@@ -1,6 +1,15 @@
+import java.util.Properties
+import java.io.FileInputStream
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+}
+
+val keystorePropsFile = rootProject.file("keystore.properties")
+val keystoreProps = Properties()
+if (keystorePropsFile.exists()) {
+    keystoreProps.load(FileInputStream(keystorePropsFile))
 }
 
 android {
@@ -15,16 +24,29 @@ android {
         versionName = "1.4"
     }
 
-    val releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
-    val hasReleaseKeystore = !releaseKeystorePath.isNullOrBlank() && file(releaseKeystorePath).exists()
-
     signingConfigs {
-        if (hasReleaseKeystore) {
-            create("release") {
-                storeFile = file(releaseKeystorePath!!)
-                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: ""
-                keyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: "floatingvolume"
-                keyPassword = System.getenv("ANDROID_KEY_PASSWORD") ?: ""
+        create("release") {
+            val envPath = System.getenv("RELEASE_KEYSTORE_PATH")
+                ?: System.getenv("ANDROID_KEYSTORE_PATH")
+            val propPath = keystoreProps.getProperty("storeFile")
+            val resolvedPath = envPath ?: propPath ?: "release.p12"
+            val candidateFile = if (resolvedPath.startsWith("/")) file(resolvedPath) else project.file(resolvedPath)
+
+            if (candidateFile.exists()) {
+                storeFile = candidateFile
+                storeType = "PKCS12"
+                storePassword = System.getenv("RELEASE_KEYSTORE_PASSWORD")
+                    ?: System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                    ?: keystoreProps.getProperty("storePassword")
+                    ?: "floatingvolume"
+                keyAlias = System.getenv("RELEASE_KEY_ALIAS")
+                    ?: System.getenv("ANDROID_KEY_ALIAS")
+                    ?: keystoreProps.getProperty("keyAlias")
+                    ?: "floatingvolume"
+                keyPassword = System.getenv("RELEASE_KEY_PASSWORD")
+                    ?: System.getenv("ANDROID_KEY_PASSWORD")
+                    ?: keystoreProps.getProperty("keyPassword")
+                    ?: "floatingvolume"
             }
         }
     }
@@ -32,13 +54,16 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            if (hasReleaseKeystore) {
-                signingConfig = signingConfigs.getByName("release")
-            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            val releaseConfig = signingConfigs.getByName("release")
+            signingConfig = if (releaseConfig.storeFile?.exists() == true) {
+                releaseConfig
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 

@@ -26,6 +26,8 @@ import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.hardware.display.DisplayManager
 import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
@@ -92,6 +94,10 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
     private var deviceBannerView: LinearLayout? = null
     private var deviceBannerLayoutParams: WindowManager.LayoutParams? = null
     private var brightnessFloatingView: FrameLayout? = null
+    private var extraDimOverlayView: View? = null
+    private var drawerTab: String = "vol"
+    private var sleepFadeInitialVol: Int? = null
+    private var sleepFadeStream: Int? = null
     private lateinit var layoutParams: WindowManager.LayoutParams
     private lateinit var brightnessLayoutParams: WindowManager.LayoutParams
     private val overlayDrawable = GradientDrawable()
@@ -244,6 +250,48 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         }
     }
 
+    private val sleepTimerTickRunnable = object : Runnable {
+        override fun run() {
+            val endMs = prefs.getLong(KEY_SLEEP_TIMER_END_MS, 0L)
+            if (endMs <= 0L) {
+                sleepFadeInitialVol = null
+                sleepFadeStream = null
+                return
+            }
+            val remMs = endMs - System.currentTimeMillis()
+            if (remMs <= 0L) {
+                prefs.edit().putLong(KEY_SLEEP_TIMER_END_MS, 0L).apply()
+                sleepFadeInitialVol = null
+                sleepFadeStream = null
+                dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PAUSE, "Sleep timer finished — media paused")
+                refreshPercentBadge()
+                handleGlyphView?.invalidate()
+                syncMiniSliderCallback?.invoke()
+                refreshForegroundNotification()
+                FloatingControlWidgetProvider.requestUpdate(this@FloatingVolumeService)
+                return
+            }
+            if (remMs <= 15_000L && prefs.getBoolean(KEY_SLEEP_TIMER_FADE_AUDIO, true)) {
+                val fadeStream = AudioManager.STREAM_MUSIC
+                if (sleepFadeInitialVol == null || sleepFadeStream != fadeStream) {
+                    sleepFadeStream = fadeStream
+                    sleepFadeInitialVol = audioManager.getStreamVolume(fadeStream)
+                }
+                val initVol = sleepFadeInitialVol ?: 0
+                if (initVol > 0) {
+                    val ratio = (remMs.toFloat() / 15_000f).coerceIn(0f, 1f)
+                    val target = (initVol * ratio).roundToInt().coerceIn(0, initVol)
+                    if (audioManager.getStreamVolume(fadeStream) != target) {
+                        safeSetStreamVolume(fadeStream, target, 0)
+                        refreshPercentBadge()
+                    }
+                }
+            }
+            syncMiniSliderCallback?.invoke()
+            mainHandler.postDelayed(this, 1000L)
+        }
+    }
+
     private val pendingAppearanceSyncRunnable = Runnable {
         applyAppearanceFromPrefs()
         applyBrightnessAppearance()
@@ -348,6 +396,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         createFloatingOverlay()
         enforceActiveStreamMaxCap()
         syncBrightnessOverlay()
+        syncExtraDimOverlay()
+        syncSleepTimerLoop()
         syncOledShiftState()
         scheduleAutoDim()
 
@@ -377,29 +427,60 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             ACTION_VOL_UP -> {
                 wakeFromIdleAndScheduleDim()
                 adjustVolumeByStep(1)
+                FloatingControlWidgetProvider.requestUpdate(this)
             }
             ACTION_VOL_DOWN -> {
                 wakeFromIdleAndScheduleDim()
                 adjustVolumeByStep(-1)
+                FloatingControlWidgetProvider.requestUpdate(this)
             }
             ACTION_CYCLE_PRESET -> {
                 wakeFromIdleAndScheduleDim()
                 cycleNextPresetFromNotification()
+                FloatingControlWidgetProvider.requestUpdate(this)
             }
             ACTION_TOGGLE_MUTE -> {
                 wakeFromIdleAndScheduleDim()
                 toggleMuteSelectedStream()
                 refreshForegroundNotification()
+                FloatingControlWidgetProvider.requestUpdate(this)
             }
             ACTION_TOGGLE_LOCK -> {
                 val nextLocked = !isPositionLocked()
                 prefs.edit().putBoolean(KEY_POSITION_LOCKED, nextLocked).apply()
                 refreshForegroundNotification()
             }
+            ACTION_OPEN_PANEL -> {
+                wakeFromIdleAndScheduleDim()
+                showMiniSlider("vol")
+            }
+            ACTION_OPEN_ASSISTIVE -> {
+                wakeFromIdleAndScheduleDim()
+                showMiniSlider("assist")
+            }
+            ACTION_TOGGLE_EXTRA_DIM -> {
+                val next = !prefs.getBoolean(KEY_EXTRA_DIM_ENABLED, false)
+                prefs.edit().putBoolean(KEY_EXTRA_DIM_ENABLED, next).apply()
+                syncExtraDimOverlay()
+                syncMiniSliderCallback?.invoke()
+                FloatingControlWidgetProvider.requestUpdate(this)
+            }
+            ACTION_TOGGLE_TORCH -> {
+                wakeFromIdleAndScheduleDim()
+                toggleTorch()
+            }
+            ACTION_START_SLEEP_TIMER -> {
+                startOrExtendSleepTimer()
+            }
+            ACTION_CANCEL_SLEEP_TIMER -> {
+                cancelSleepTimer()
+            }
             else -> {
                 enforceActiveStreamMaxCap()
                 applyAppearanceFromPrefs()
                 syncBrightnessOverlay()
+                syncExtraDimOverlay()
+                syncSleepTimerLoop()
                 syncOledShiftState()
                 handleOrientationCheck(showNotice = false)
                 scheduleAutoDim()
@@ -412,6 +493,9 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         isInstanceRunning = false
         super.onDestroy()
         restorePreAppVolumeIfNeeded()
+        if (prefs.getBoolean(KEY_FLASHLIGHT_ON, false)) {
+            setTorchEnabled(false, showToast = false)
+        }
         mainHandler.removeCallbacks(longPressRunnable)
         mainHandler.removeCallbacks(brightnessLongPressRunnable)
         mainHandler.removeCallbacks(startRepeatRunnable)
@@ -421,6 +505,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         mainHandler.removeCallbacks(dismissBannerRunnable)
         mainHandler.removeCallbacks(oledShiftRunnable)
         mainHandler.removeCallbacks(automationRunnable)
+        mainHandler.removeCallbacks(sleepTimerTickRunnable)
         mainHandler.removeCallbacks(pendingAppearanceSyncRunnable)
         tapResolveRunnable?.let { mainHandler.removeCallbacks(it) }
         audioRouteCheckRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -434,10 +519,12 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
 
         prefs.edit().putBoolean(KEY_IS_SERVICE_RUNNING, false).apply()
         requestTileRefresh()
+        FloatingControlWidgetProvider.requestUpdate(this)
 
         dismissMiniSlider()
         dismissDeviceBanner()
         removeBrightnessOverlay()
+        removeExtraDimOverlay()
         safeRemoveView(fullscreenSentinelView)
         fullscreenSentinelView = null
         safeRemoveView(floatingView)
@@ -458,6 +545,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 scheduleCoalescedAppearanceSync()
                 if (key == KEY_AUDIO_STREAM) {
                     refreshForegroundNotification()
+                    FloatingControlWidgetProvider.requestUpdate(this)
                 }
             }
             KEY_PRESET_APPLY_SEQ -> {
@@ -466,6 +554,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 wakeFromIdleAndScheduleDim()
                 applyFullscreenState(lastFullscreenDetected)
                 refreshForegroundNotification()
+                FloatingControlWidgetProvider.requestUpdate(this)
             }
             KEY_PRESETS_JSON -> {
                 refreshForegroundNotification()
@@ -503,8 +592,28 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             }
             KEY_SHOW_BRIGHTNESS_IN_SLIDER -> {
                 if (miniSliderView != null) {
-                    showMiniSlider()
+                    showMiniSlider(drawerTab)
                 }
+            }
+            KEY_VOLUME_PANEL_SKIN, KEY_SHOW_ALL_STREAMS,
+            KEY_ASSISTIVE_MENU_ENABLED, KEY_ASSISTIVE_ACTIONS,
+            KEY_EDGE_DOCK_ENABLED, KEY_EDGE_DOCK_JSON -> {
+                if (miniSliderView != null) {
+                    showMiniSlider(drawerTab)
+                }
+            }
+            KEY_EXTRA_DIM_ENABLED, KEY_EXTRA_DIM_OPACITY_PCT, KEY_EXTRA_DIM_WARMTH_PCT -> {
+                syncExtraDimOverlay()
+                syncMiniSliderCallback?.invoke()
+                FloatingControlWidgetProvider.requestUpdate(this)
+            }
+            KEY_SLEEP_TIMER_END_MS -> {
+                syncSleepTimerLoop()
+                syncMiniSliderCallback?.invoke()
+            }
+            KEY_FLASHLIGHT_ON -> {
+                syncMiniSliderCallback?.invoke()
+                FloatingControlWidgetProvider.requestUpdate(this)
             }
             KEY_QUIET_HOURS_ENABLED, KEY_QUIET_START, KEY_QUIET_END, KEY_QUIET_PRESET_ID,
             KEY_PER_APP_RULES_ENABLED, KEY_PER_APP_RULES_JSON,
@@ -644,6 +753,10 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             ?: ACTION_ID_MINI_SLIDER
         val gLocked = gestures?.optString("lockedLongPress")?.takeIf { it.isNotEmpty() }
             ?: ACTION_ID_NONE
+        val gSwipeUpDiag = gestures?.optString("swipeUpDiagonal")?.takeIf { it.isNotEmpty() }
+            ?: DEFAULT_GESTURE_SWIPE_UP_DIAGONAL
+        val gSwipeDownDiag = gestures?.optString("swipeDownDiagonal")?.takeIf { it.isNotEmpty() }
+            ?: DEFAULT_GESTURE_SWIPE_DOWN_DIAGONAL
         val nextSeq = prefs.getInt(KEY_PRESET_APPLY_SEQ, 0) + 1
         val snapEdge = obj.optBoolean("snapToEdge", false)
 
@@ -664,6 +777,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             .putString(KEY_GESTURE_TRIPLE_TAP, gTriple)
             .putString(KEY_GESTURE_INWARD_FLICK, gFlick)
             .putString(KEY_GESTURE_LOCKED_LONG_PRESS, gLocked)
+            .putString(KEY_GESTURE_SWIPE_UP_DIAGONAL, gSwipeUpDiag)
+            .putString(KEY_GESTURE_SWIPE_DOWN_DIAGONAL, gSwipeDownDiag)
             .putBoolean(KEY_DOUBLE_TAP_MUTE, gDouble != ACTION_ID_NONE)
             .putBoolean(KEY_TRIPLE_TAP_MEDIA, gTriple != ACTION_ID_NONE)
             .putBoolean(KEY_HOLD_TO_REPEAT, obj.optBoolean("holdToRepeat", true))
@@ -681,6 +796,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         enforceActiveStreamMaxCap()
         scheduleCoalescedAppearanceSync()
         refreshForegroundNotification()
+        FloatingControlWidgetProvider.requestUpdate(this)
     }
 
     private fun cycleNextPresetFromNotification() {
@@ -1250,10 +1366,138 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         if (brightnessFloatingView?.visibility != targetVis) {
             brightnessFloatingView?.visibility = targetVis
         }
+        if (extraDimOverlayView?.visibility != targetVis) {
+            extraDimOverlayView?.visibility = targetVis
+        }
         if (hide) {
             dismissMiniSlider()
             dismissDeviceBanner()
         }
+    }
+
+    private fun syncExtraDimOverlay() {
+        val enabled = prefs.getBoolean(KEY_EXTRA_DIM_ENABLED, false)
+        if (!enabled) {
+            removeExtraDimOverlay()
+            return
+        }
+        val opacityPct = prefs.getInt(KEY_EXTRA_DIM_OPACITY_PCT, DEFAULT_EXTRA_DIM_OPACITY_PCT).coerceIn(5, 85)
+        val warmthPct = prefs.getInt(KEY_EXTRA_DIM_WARMTH_PCT, DEFAULT_EXTRA_DIM_WARMTH_PCT).coerceIn(0, 100)
+        val alphaInt = ((opacityPct / 100f) * 217f).roundToInt().coerceIn(12, 220)
+        val r = ((warmthPct / 100f) * 245f).roundToInt().coerceIn(0, 245)
+        val g = ((warmthPct / 100f) * 115f).roundToInt().coerceIn(0, 115)
+        val filterColor = Color.argb(alphaInt, r, g, 0)
+        val targetVis = if (isOverlayCurrentlyHidden()) View.GONE else View.VISIBLE
+
+        val existing = extraDimOverlayView
+        if (existing != null) {
+            existing.setBackgroundColor(filterColor)
+            if (existing.visibility != targetVis) existing.visibility = targetVis
+            return
+        }
+
+        val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+        val dimView = View(this).apply {
+            setBackgroundColor(filterColor)
+            isClickable = false
+            isFocusable = false
+            visibility = targetVis
+        }
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            overlayType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        extraDimOverlayView = dimView
+        if (!safeAddView(dimView, lp)) {
+            extraDimOverlayView = null
+        }
+    }
+
+    private fun removeExtraDimOverlay() {
+        safeRemoveView(extraDimOverlayView)
+        extraDimOverlayView = null
+    }
+
+    private fun setTorchEnabled(enabled: Boolean, showToast: Boolean = true): Boolean {
+        return try {
+            val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val backId = cm.cameraIdList.firstOrNull { id ->
+                val chars = cm.getCameraCharacteristics(id)
+                chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true &&
+                    chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+            } ?: cm.cameraIdList.firstOrNull { id ->
+                cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            }
+            if (backId == null) {
+                if (showToast) Toast.makeText(this, "No flashlight available", Toast.LENGTH_SHORT).show()
+                return false
+            }
+            cm.setTorchMode(backId, enabled)
+            prefs.edit().putBoolean(KEY_FLASHLIGHT_ON, enabled).apply()
+            syncMiniSliderCallback?.invoke()
+            FloatingControlWidgetProvider.requestUpdate(this)
+            if (showToast) {
+                Toast.makeText(this, if (enabled) "Flashlight ON" else "Flashlight OFF", Toast.LENGTH_SHORT).show()
+            }
+            true
+        } catch (_: Exception) {
+            if (showToast) Toast.makeText(this, "Flashlight unavailable", Toast.LENGTH_SHORT).show()
+            false
+        }
+    }
+
+    private fun toggleTorch() {
+        val next = !prefs.getBoolean(KEY_FLASHLIGHT_ON, false)
+        setTorchEnabled(next, showToast = true)
+    }
+
+    private fun syncSleepTimerLoop() {
+        mainHandler.removeCallbacks(sleepTimerTickRunnable)
+        val endMs = prefs.getLong(KEY_SLEEP_TIMER_END_MS, 0L)
+        if (endMs > System.currentTimeMillis()) {
+            mainHandler.post(sleepTimerTickRunnable)
+        } else {
+            sleepFadeInitialVol = null
+            sleepFadeStream = null
+            if (endMs > 0L) {
+                prefs.edit().putLong(KEY_SLEEP_TIMER_END_MS, 0L).apply()
+            }
+        }
+    }
+
+    private fun startOrExtendSleepTimer() {
+        val mins = prefs.getInt(KEY_SLEEP_TIMER_MINUTES, DEFAULT_SLEEP_TIMER_MINUTES).coerceAtLeast(1)
+        val endMs = System.currentTimeMillis() + mins * 60_000L
+        sleepFadeInitialVol = null
+        sleepFadeStream = null
+        prefs.edit().putLong(KEY_SLEEP_TIMER_END_MS, endMs).apply()
+        syncSleepTimerLoop()
+        Toast.makeText(this, "Sleep timer started (${mins}m)", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun cancelSleepTimer() {
+        mainHandler.removeCallbacks(sleepTimerTickRunnable)
+        sleepFadeInitialVol = null
+        sleepFadeStream = null
+        prefs.edit().putLong(KEY_SLEEP_TIMER_END_MS, 0L).apply()
+        syncMiniSliderCallback?.invoke()
+        Toast.makeText(this, "Sleep timer cancelled", Toast.LENGTH_SHORT).show()
     }
 
     private fun applyFullscreenState(fullscreenDetected: Boolean) {
@@ -1506,7 +1750,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                             mainHandler.removeCallbacks(startRepeatRunnable)
                             mainHandler.removeCallbacks(repeatVolumeRunnable)
 
-                            if (prefs.getBoolean(KEY_SWIPE_SCRUB, true) && abs(dy) > abs(dx) * 1.25f) {
+                            if (prefs.getBoolean(KEY_SWIPE_SCRUB, true) && abs(dy) > abs(dx) * 1.65f) {
                                 if (!isScrubbing) {
                                     isScrubbing = true
                                     scrubAccumY = 0f
@@ -1554,6 +1798,20 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                             applyAppearanceFromPrefs()
                             savePositionForCurrentOrientation(layoutParams.x, layoutParams.y)
                         }
+                    } else if (
+                        prefs.getBoolean(KEY_EDGE_GESTURES_ENABLED, DEFAULT_EDGE_GESTURES_ENABLED) &&
+                        abs(dx) >= inwardFlickPx &&
+                        abs(dy) >= dpToPx(18) &&
+                        abs(dy) <= abs(dx) * 1.6f
+                    ) {
+                        val diagAction = if (dy < 0f) {
+                            prefs.getString(KEY_GESTURE_SWIPE_UP_DIAGONAL, DEFAULT_GESTURE_SWIPE_UP_DIAGONAL)
+                                ?: DEFAULT_GESTURE_SWIPE_UP_DIAGONAL
+                        } else {
+                            prefs.getString(KEY_GESTURE_SWIPE_DOWN_DIAGONAL, DEFAULT_GESTURE_SWIPE_DOWN_DIAGONAL)
+                                ?: DEFAULT_GESTURE_SWIPE_DOWN_DIAGONAL
+                        }
+                        executeGestureAction(diagAction, v)
                     } else if (abs(dx) >= inwardFlickPx && abs(dx) > abs(dy) * 1.15f) {
                         val flickAction = prefs.getString(
                             KEY_GESTURE_INWARD_FLICK,
@@ -1697,6 +1955,21 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             ACTION_ID_NEXT_TRACK -> dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT, "Next Track")
             ACTION_ID_PREV_TRACK -> dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS, "Previous Track")
             ACTION_ID_MINI_SLIDER -> toggleMiniSlider()
+            ACTION_ID_ASSISTIVE_MENU -> showMiniSlider("assist")
+            ACTION_ID_EDGE_DOCK -> showMiniSlider("dock")
+            ACTION_ID_FLASHLIGHT -> toggleTorch()
+            ACTION_ID_TOGGLE_EXTRA_DIM -> {
+                val next = !prefs.getBoolean(KEY_EXTRA_DIM_ENABLED, false)
+                prefs.edit().putBoolean(KEY_EXTRA_DIM_ENABLED, next).apply()
+                syncExtraDimOverlay()
+                syncMiniSliderCallback?.invoke()
+                FloatingControlWidgetProvider.requestUpdate(this)
+                Toast.makeText(
+                    this,
+                    if (next) "Extra Dim ON" else "Extra Dim OFF",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
             ACTION_ID_TOGGLE_LOCK -> {
                 val nextLocked = !isPositionLocked()
                 prefs.edit().putBoolean(KEY_POSITION_LOCKED, nextLocked).apply()
@@ -1717,6 +1990,24 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                     if (nextEnabled) "Brightness Handle ON" else "Brightness Handle OFF",
                     Toast.LENGTH_SHORT
                 ).show()
+            }
+            ACTION_ID_BACK,
+            ACTION_ID_HOME,
+            ACTION_ID_RECENTS,
+            ACTION_ID_SPLIT_SCREEN,
+            ACTION_ID_LOCK_SCREEN,
+            ACTION_ID_SCREENSHOT -> {
+                if (actionId == ACTION_ID_LOCK_SCREEN || actionId == ACTION_ID_SCREENSHOT) {
+                    dismissMiniSlider()
+                }
+                val ok = FloatingAccessibilityService.performNavAction(this, actionId)
+                if (!ok) {
+                    Toast.makeText(
+                        this,
+                        "Enable Floating Volume Accessibility Service in Permissions tab",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             }
         }
     }
@@ -1791,11 +2082,46 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         if (miniSliderView != null) {
             dismissMiniSlider()
         } else {
-            showMiniSlider()
+            showMiniSlider("vol")
         }
     }
 
-    private fun showMiniSlider() {
+    private fun buildDefaultEdgeDockJsonFallback(): JSONArray {
+        return JSONArray().apply {
+            put(JSONObject().apply {
+                put("id", "dock_youtube")
+                put("label", "YouTube")
+                put("packageName", "com.google.android.youtube")
+                put("accentHex", "#EF4444")
+            })
+            put(JSONObject().apply {
+                put("id", "dock_spotify")
+                put("label", "Spotify")
+                put("packageName", "com.spotify.music")
+                put("accentHex", "#10B981")
+            })
+            put(JSONObject().apply {
+                put("id", "dock_chrome")
+                put("label", "Chrome")
+                put("packageName", "com.android.chrome")
+                put("accentHex", "#3B82F6")
+            })
+            put(JSONObject().apply {
+                put("id", "dock_camera")
+                put("label", "Camera")
+                put("packageName", "com.android.camera2")
+                put("accentHex", "#F59E0B")
+            })
+            put(JSONObject().apply {
+                put("id", "dock_settings")
+                put("label", "Settings")
+                put("packageName", "com.android.settings")
+                put("accentHex", "#64748B")
+            })
+        }
+    }
+
+    private fun showMiniSlider(initialTab: String = drawerTab) {
         dismissMiniSlider()
         val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -1804,14 +2130,102 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
+        val skin = prefs.getString(KEY_VOLUME_PANEL_SKIN, DEFAULT_VOLUME_PANEL_SKIN) ?: SKIN_ANDROID14
+        val panelFillHex: String
+        val panelStrokeHex: String
+        val panelRadiusDp: Int
+        val pillFillHex: String
+        val pillStrokeHex: String
+        val accentFillHex: String
+        val accentStrokeHex: String
+        val textPrimaryHex: String
+        val textSecondaryHex: String
+        val accentTextHex: String
+        val dividerHex: String
+        when (skin) {
+            SKIN_IOS -> {
+                panelFillHex = "#F5F8FAFC"
+                panelStrokeHex = "#CBD5E1"
+                panelRadiusDp = 24
+                pillFillHex = "#E2E8F0"
+                pillStrokeHex = "#CBD5E1"
+                accentFillHex = "#DBEAFE"
+                accentStrokeHex = "#2563EB"
+                textPrimaryHex = "#0F172A"
+                textSecondaryHex = "#475569"
+                accentTextHex = "#1D4ED8"
+                dividerHex = "#CBD5E1"
+            }
+            SKIN_MIUI -> {
+                panelFillHex = "#F5111827"
+                panelStrokeHex = "#4B5563"
+                panelRadiusDp = 24
+                pillFillHex = "#1F2937"
+                pillStrokeHex = "#374151"
+                accentFillHex = "#0C4A6E"
+                accentStrokeHex = "#38BDF8"
+                textPrimaryHex = "#F8FAFC"
+                textSecondaryHex = "#9CA3AF"
+                accentTextHex = "#7DD3FC"
+                dividerHex = "#374151"
+            }
+            SKIN_ONEUI -> {
+                panelFillHex = "#F5FFFFFF"
+                panelStrokeHex = "#CBD5E1"
+                panelRadiusDp = 26
+                pillFillHex = "#F1F5F9"
+                pillStrokeHex = "#CBD5E1"
+                accentFillHex = "#E0F2FE"
+                accentStrokeHex = "#0284C7"
+                textPrimaryHex = "#0F172A"
+                textSecondaryHex = "#475569"
+                accentTextHex = "#0369A1"
+                dividerHex = "#E2E8F0"
+            }
+            SKIN_WAVE -> {
+                panelFillHex = "#F50B1324"
+                panelStrokeHex = "#2563EB"
+                panelRadiusDp = 20
+                pillFillHex = "#111C33"
+                pillStrokeHex = "#1D4ED8"
+                accentFillHex = "#1E1B4B"
+                accentStrokeHex = "#818CF8"
+                textPrimaryHex = "#F8FAFC"
+                textSecondaryHex = "#94A3B8"
+                accentTextHex = "#A5B4FC"
+                dividerHex = "#1E293B"
+            }
+            else -> {
+                panelFillHex = "#F50F172A"
+                panelStrokeHex = "#334155"
+                panelRadiusDp = 22
+                pillFillHex = "#1E293B"
+                pillStrokeHex = "#334155"
+                accentFillHex = "#172554"
+                accentStrokeHex = "#3B82F6"
+                textPrimaryHex = "#FFFFFF"
+                textSecondaryHex = "#94A3B8"
+                accentTextHex = "#93C5FD"
+                dividerHex = "#334155"
+            }
+        }
+
+        val assistiveEnabled = prefs.getBoolean(KEY_ASSISTIVE_MENU_ENABLED, DEFAULT_ASSISTIVE_MENU_ENABLED)
+        val dockEnabled = prefs.getBoolean(KEY_EDGE_DOCK_ENABLED, DEFAULT_EDGE_DOCK_ENABLED)
+        drawerTab = when (initialTab) {
+            "assist" -> if (assistiveEnabled) "assist" else "vol"
+            "dock" -> if (dockEnabled) "dock" else "vol"
+            else -> "vol"
+        }
+
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             val pad = dpToPx(12)
             setPadding(pad, pad, pad, pad)
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F50F172A"))
-                cornerRadius = dpToPx(16).toFloat()
-                setStroke(dpToPx(1), Color.parseColor("#334155"))
+                setColor(Color.parseColor(panelFillHex))
+                cornerRadius = dpToPx(panelRadiusDp).toFloat()
+                setStroke(dpToPx(1), Color.parseColor(panelStrokeHex))
             }
         }
 
@@ -1820,19 +2234,19 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             gravity = Gravity.CENTER_VERTICAL
         }
         val titleTv = TextView(this).apply {
-            setTextColor(Color.WHITE)
+            setTextColor(Color.parseColor(textPrimaryHex))
             setTypeface(null, Typeface.BOLD)
             textSize = 12f
         }
         headerRow.addView(titleTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
-        var mixerExpanded = false
+        var mixerExpanded = prefs.getBoolean(KEY_SHOW_ALL_STREAMS, DEFAULT_SHOW_ALL_STREAMS)
         val mixerContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
+            visibility = if (mixerExpanded) View.VISIBLE else View.GONE
         }
         val btnMixerToggle = Button(this).apply {
-            text = "Mixer ▾"
+            text = if (mixerExpanded) "Mixer ▴" else "Mixer ▾"
             textSize = 10f
             isAllCaps = false
             setSingleLine(true)
@@ -1840,9 +2254,10 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             minimumWidth = 0
             minHeight = 0
             minimumHeight = 0
-            setTextColor(Color.parseColor("#93C5FD"))
+            setTextColor(Color.parseColor(accentTextHex))
             setPadding(dpToPx(8), dpToPx(4), dpToPx(8), dpToPx(4))
-            background = makeServicePill("#172554", "#3B82F6", 8f)
+            background = makeServicePill(accentFillHex, accentStrokeHex, 8f)
+            visibility = if (drawerTab == "vol") View.VISIBLE else View.GONE
             setOnClickListener {
                 mixerExpanded = !mixerExpanded
                 mixerContainer.visibility = if (mixerExpanded) View.VISIBLE else View.GONE
@@ -1864,13 +2279,101 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             minimumWidth = 0
             minHeight = 0
             minimumHeight = 0
-            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextColor(Color.parseColor(textSecondaryHex))
             setPadding(dpToPx(8), dpToPx(4), dpToPx(8), dpToPx(4))
-            background = makeServicePill("#1E293B", "#334155", 8f)
+            background = makeServicePill(pillFillHex, pillStrokeHex, 8f)
             setOnClickListener { dismissMiniSlider() }
         }
         headerRow.addView(closeBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         panel.addView(headerRow)
+
+        val volContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (drawerTab == "vol") View.VISIBLE else View.GONE
+        }
+        val assistContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (drawerTab == "assist") View.VISIBLE else View.GONE
+        }
+        val dockContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (drawerTab == "dock") View.VISIBLE else View.GONE
+        }
+
+        val gap = dpToPx(4)
+
+        if (assistiveEnabled || dockEnabled) {
+            val tabStrip = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dpToPx(8), 0, dpToPx(2))
+            }
+            val btnTabVol = Button(this)
+            val btnTabAssist = Button(this)
+            val btnTabDock = Button(this)
+
+            fun styleHubTab(btn: Button, selected: Boolean) {
+                btn.textSize = 10f
+                btn.isAllCaps = false
+                btn.setSingleLine(true)
+                btn.minWidth = 0
+                btn.minimumWidth = 0
+                btn.minHeight = 0
+                btn.minimumHeight = 0
+                btn.setPadding(dpToPx(6), dpToPx(5), dpToPx(6), dpToPx(5))
+                btn.background = makeServicePill(
+                    if (selected) accentFillHex else pillFillHex,
+                    if (selected) accentStrokeHex else pillStrokeHex,
+                    8f
+                )
+                btn.setTextColor(Color.parseColor(if (selected) accentTextHex else textSecondaryHex))
+            }
+
+            fun switchHubTab(targetTab: String) {
+                drawerTab = targetTab
+                volContainer.visibility = if (targetTab == "vol") View.VISIBLE else View.GONE
+                assistContainer.visibility = if (targetTab == "assist") View.VISIBLE else View.GONE
+                dockContainer.visibility = if (targetTab == "dock") View.VISIBLE else View.GONE
+                btnMixerToggle.visibility = if (targetTab == "vol") View.VISIBLE else View.GONE
+                styleHubTab(btnTabVol, targetTab == "vol")
+                styleHubTab(btnTabAssist, targetTab == "assist")
+                styleHubTab(btnTabDock, targetTab == "dock")
+                syncMiniSliderCallback?.invoke()
+                repositionMiniSliderCallback?.invoke()
+                resetMiniSliderTimeout()
+            }
+
+            btnTabVol.apply {
+                text = "Volume"
+                setOnClickListener { switchHubTab("vol") }
+            }
+            btnTabAssist.apply {
+                text = "Assistive"
+                visibility = if (assistiveEnabled) View.VISIBLE else View.GONE
+                setOnClickListener { switchHubTab("assist") }
+            }
+            btnTabDock.apply {
+                text = "App Dock"
+                visibility = if (dockEnabled) View.VISIBLE else View.GONE
+                setOnClickListener { switchHubTab("dock") }
+            }
+
+            styleHubTab(btnTabVol, drawerTab == "vol")
+            styleHubTab(btnTabAssist, drawerTab == "assist")
+            styleHubTab(btnTabDock, drawerTab == "dock")
+
+            tabStrip.addView(btnTabVol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (assistiveEnabled || dockEnabled) marginEnd = gap
+            })
+            if (assistiveEnabled) {
+                tabStrip.addView(btnTabAssist, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (dockEnabled) marginEnd = gap
+                })
+            }
+            if (dockEnabled) {
+                tabStrip.addView(btnTabDock, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            }
+            panel.addView(tabStrip)
+        }
 
         val seekBar = SeekBar(this)
         val streamRow = LinearLayout(this).apply {
@@ -1879,12 +2382,17 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         }
 
         val btnMute = Button(this)
+        val btnQuickDim = Button(this)
+        val btnQuickSleep = Button(this)
         val showBrightness = prefs.getBoolean(KEY_SHOW_BRIGHTNESS_IN_SLIDER, true)
         val tvBrightLabel = TextView(this)
         val brightSeekBar = SeekBar(this).apply { max = 245 }
         val btnBrightHandleToggle = Button(this)
         var isPrimaryBarScrubbing = false
         var isBrightBarScrubbing = false
+
+        var assistTorchBtn: Button? = null
+        var assistMuteBtn: Button? = null
 
         data class MixerRowUi(
             val androidStream: Int,
@@ -1906,8 +2414,55 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 seekBar.progress = curVol
             }
             val pct = ((curVol.toFloat() / maxVol) * 100f).roundToInt().coerceIn(0, 100)
-            titleTv.text = "${getStreamLabel()} $pct% ($curVol/$maxVol)"
+            titleTv.text = when (drawerTab) {
+                "assist" -> "Assistive Touch Hub"
+                "dock" -> "Edge App Dock"
+                else -> "${getStreamLabel()} $pct% ($curVol/$maxVol)"
+            }
             btnMute.text = if (muted) "Unmute" else "Mute"
+
+            val dimOn = prefs.getBoolean(KEY_EXTRA_DIM_ENABLED, false)
+            btnQuickDim.text = if (dimOn) "Dim: ON" else "Extra Dim"
+            btnQuickDim.background = makeServicePill(
+                if (dimOn) "#451A03" else pillFillHex,
+                if (dimOn) "#F59E0B" else pillStrokeHex,
+                8f
+            )
+            btnQuickDim.setTextColor(Color.parseColor(if (dimOn) "#FCD34D" else textSecondaryHex))
+
+            val endMs = prefs.getLong(KEY_SLEEP_TIMER_END_MS, 0L)
+            val nowMs = System.currentTimeMillis()
+            val sleepMins = prefs.getInt(KEY_SLEEP_TIMER_MINUTES, DEFAULT_SLEEP_TIMER_MINUTES)
+            if (endMs > nowMs) {
+                val remSec = ((endMs - nowMs) / 1000L).coerceAtLeast(0L)
+                btnQuickSleep.text = String.format("Sleep %d:%02d", remSec / 60L, remSec % 60L)
+                btnQuickSleep.background = makeServicePill("#2E1065", "#8B5CF6", 8f)
+                btnQuickSleep.setTextColor(Color.parseColor("#DDD6FE"))
+            } else {
+                btnQuickSleep.text = "Sleep ${sleepMins}m"
+                btnQuickSleep.background = makeServicePill(pillFillHex, pillStrokeHex, 8f)
+                btnQuickSleep.setTextColor(Color.parseColor(textSecondaryHex))
+            }
+
+            assistTorchBtn?.let { tBtn ->
+                val torchOn = prefs.getBoolean(KEY_FLASHLIGHT_ON, false)
+                tBtn.text = if (torchOn) "🔦 Torch: ON" else "🔦 Flashlight"
+                tBtn.background = makeServicePill(
+                    if (torchOn) "#064E3B" else pillFillHex,
+                    if (torchOn) "#10B981" else pillStrokeHex,
+                    8f
+                )
+                tBtn.setTextColor(Color.parseColor(if (torchOn) "#6EE7B7" else textPrimaryHex))
+            }
+            assistMuteBtn?.let { mBtn ->
+                mBtn.text = if (muted) "🔊 Unmute" else "🔇 Mute"
+                mBtn.background = makeServicePill(
+                    if (muted) "#450A0A" else pillFillHex,
+                    if (muted) "#EF4444" else pillStrokeHex,
+                    8f
+                )
+                mBtn.setTextColor(Color.parseColor(if (muted) "#FCA5A5" else textPrimaryHex))
+            }
 
             mixerRows.forEach { mRow ->
                 val mMax = audioManager.getStreamMaxVolume(mRow.androidStream).coerceAtLeast(1)
@@ -1922,8 +2477,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 mRow.valTv.text = if (mMuted) "0%" else "$mPct%"
                 mRow.muteBtn.text = if (mMuted) "✕" else "🔊"
                 mRow.muteBtn.background = makeServicePill(
-                    if (mMuted) "#450A0A" else "#1E293B",
-                    if (mMuted) "#EF4444" else "#334155",
+                    if (mMuted) "#450A0A" else pillFillHex,
+                    if (mMuted) "#EF4444" else pillStrokeHex,
                     6f
                 )
             }
@@ -1939,12 +2494,12 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 val handleOn = prefs.getBoolean(KEY_BRIGHTNESS_HANDLE_ENABLED, false)
                 btnBrightHandleToggle.text = if (handleOn) "Handle ON" else "Handle OFF"
                 btnBrightHandleToggle.background = makeServicePill(
-                    if (handleOn) "#451A03" else "#1E293B",
-                    if (handleOn) "#F59E0B" else "#334155",
+                    if (handleOn) "#451A03" else pillFillHex,
+                    if (handleOn) "#F59E0B" else pillStrokeHex,
                     8f
                 )
                 btnBrightHandleToggle.setTextColor(
-                    Color.parseColor(if (handleOn) "#FCD34D" else "#CBD5E1")
+                    Color.parseColor(if (handleOn) "#FCD34D" else textSecondaryHex)
                 )
             }
         }
@@ -1962,11 +2517,11 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             streamButtons.forEach { (key, btn) ->
                 val isSelected = key == active
                 btn.background = makeServicePill(
-                    fillHex = if (isSelected) "#172554" else "#1E293B",
-                    strokeHex = if (isSelected) "#3B82F6" else "#334155",
+                    fillHex = if (isSelected) accentFillHex else pillFillHex,
+                    strokeHex = if (isSelected) accentStrokeHex else pillStrokeHex,
                     radiusDp = 8f
                 )
-                btn.setTextColor(Color.parseColor(if (isSelected) "#93C5FD" else "#CBD5E1"))
+                btn.setTextColor(Color.parseColor(if (isSelected) accentTextHex else textSecondaryHex))
             }
         }
         streams.forEachIndexed { index, (streamKey, label) ->
@@ -1996,7 +2551,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             streamRow.addView(btn, sLp)
         }
         refreshStreamButtonColors()
-        panel.addView(streamRow)
+        volContainer.addView(streamRow)
 
         seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
@@ -2016,7 +2571,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 resetMiniSliderTimeout()
             }
         })
-        panel.addView(seekBar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+        volContainer.addView(seekBar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             topMargin = dpToPx(4)
             bottomMargin = dpToPx(6)
         })
@@ -2031,9 +2586,9 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             minimumWidth = 0
             minHeight = 0
             minimumHeight = 0
-            setTextColor(Color.WHITE)
+            setTextColor(Color.parseColor(textPrimaryHex))
             setPadding(dpToPx(4), dpToPx(7), dpToPx(4), dpToPx(7))
-            background = makeServicePill("#1E293B", "#334155", 8f)
+            background = makeServicePill(pillFillHex, pillStrokeHex, 8f)
             setOnClickListener {
                 adjustVolumeByStep(-1)
                 syncSliderUi()
@@ -2067,9 +2622,9 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             minimumWidth = 0
             minHeight = 0
             minimumHeight = 0
-            setTextColor(Color.WHITE)
+            setTextColor(Color.parseColor(textPrimaryHex))
             setPadding(dpToPx(4), dpToPx(7), dpToPx(4), dpToPx(7))
-            background = makeServicePill("#1E293B", "#334155", 8f)
+            background = makeServicePill(pillFillHex, pillStrokeHex, 8f)
             setOnClickListener {
                 adjustVolumeByStep(1)
                 syncSliderUi()
@@ -2077,11 +2632,10 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             }
         }
 
-        val gap = dpToPx(4)
         actionRow.addView(btnDown, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = gap })
         actionRow.addView(btnMute, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.4f).apply { marginEnd = gap })
         actionRow.addView(btnUp, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        panel.addView(actionRow)
+        volContainer.addView(actionRow)
 
         val mediaRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2095,9 +2649,9 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             minimumWidth = 0
             minHeight = 0
             minimumHeight = 0
-            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextColor(Color.parseColor(textSecondaryHex))
             setPadding(dpToPx(4), dpToPx(6), dpToPx(4), dpToPx(6))
-            background = makeServicePill("#1E293B", "#334155", 8f)
+            background = makeServicePill(pillFillHex, pillStrokeHex, 8f)
             setOnClickListener {
                 dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PREVIOUS, "Previous Track")
                 resetMiniSliderTimeout()
@@ -2112,9 +2666,9 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             minimumWidth = 0
             minHeight = 0
             minimumHeight = 0
-            setTextColor(Color.parseColor("#93C5FD"))
+            setTextColor(Color.parseColor(accentTextHex))
             setPadding(dpToPx(4), dpToPx(6), dpToPx(4), dpToPx(6))
-            background = makeServicePill("#172554", "#3B82F6", 8f)
+            background = makeServicePill(accentFillHex, accentStrokeHex, 8f)
             setOnClickListener {
                 dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, "Media Play / Pause")
                 resetMiniSliderTimeout()
@@ -2129,9 +2683,9 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             minimumWidth = 0
             minHeight = 0
             minimumHeight = 0
-            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextColor(Color.parseColor(textSecondaryHex))
             setPadding(dpToPx(4), dpToPx(6), dpToPx(4), dpToPx(6))
-            background = makeServicePill("#1E293B", "#334155", 8f)
+            background = makeServicePill(pillFillHex, pillStrokeHex, 8f)
             setOnClickListener {
                 dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT, "Next Track")
                 resetMiniSliderTimeout()
@@ -2140,12 +2694,59 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         mediaRow.addView(btnPrev, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = gap })
         mediaRow.addView(btnPlayPause, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.1f).apply { marginEnd = gap })
         mediaRow.addView(btnNext, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        panel.addView(mediaRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+        volContainer.addView(mediaRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dpToPx(6)
+        })
+
+        val toolQuickRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        btnQuickDim.apply {
+            textSize = 10f
+            isAllCaps = false
+            setSingleLine(true)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(dpToPx(6), dpToPx(6), dpToPx(6), dpToPx(6))
+            setOnClickListener {
+                val nextDim = !prefs.getBoolean(KEY_EXTRA_DIM_ENABLED, false)
+                prefs.edit().putBoolean(KEY_EXTRA_DIM_ENABLED, nextDim).apply()
+                syncExtraDimOverlay()
+                syncSliderUi()
+                FloatingControlWidgetProvider.requestUpdate(this@FloatingVolumeService)
+                resetMiniSliderTimeout()
+            }
+        }
+        btnQuickSleep.apply {
+            textSize = 10f
+            isAllCaps = false
+            setSingleLine(true)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(dpToPx(6), dpToPx(6), dpToPx(6), dpToPx(6))
+            setOnClickListener {
+                val endMs = prefs.getLong(KEY_SLEEP_TIMER_END_MS, 0L)
+                if (endMs > System.currentTimeMillis()) {
+                    cancelSleepTimer()
+                } else {
+                    startOrExtendSleepTimer()
+                }
+                syncSliderUi()
+                resetMiniSliderTimeout()
+            }
+        }
+        toolQuickRow.addView(btnQuickDim, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = gap })
+        toolQuickRow.addView(btnQuickSleep, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        volContainer.addView(toolQuickRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             topMargin = dpToPx(6)
         })
 
         // Expandable 4-stream multi-stream mixer
-        val mixerDivider = View(this).apply { setBackgroundColor(Color.parseColor("#334155")) }
+        val mixerDivider = View(this).apply { setBackgroundColor(Color.parseColor(dividerHex)) }
         mixerContainer.addView(mixerDivider, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dpToPx(1)).apply {
             topMargin = dpToPx(8)
             bottomMargin = dpToPx(6)
@@ -2154,7 +2755,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             text = "Multi-Stream Mixer"
             textSize = 10f
             setTypeface(null, Typeface.BOLD)
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(Color.parseColor(textSecondaryHex))
         }
         mixerContainer.addView(mixerHeaderTv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dpToPx(4)
@@ -2180,7 +2781,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 minimumWidth = 0
                 minHeight = 0
                 minimumHeight = 0
-                setTextColor(Color.WHITE)
+                setTextColor(Color.parseColor(textPrimaryHex))
                 setPadding(dpToPx(6), dpToPx(3), dpToPx(6), dpToPx(3))
                 setOnClickListener {
                     val wasMuted = audioManager.isStreamMute(mStream) || audioManager.getStreamVolume(mStream) == 0
@@ -2196,6 +2797,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                     refreshPercentBadge()
                     handleGlyphView?.invalidate()
                     refreshForegroundNotification()
+                    FloatingControlWidgetProvider.requestUpdate(this@FloatingVolumeService)
                     resetMiniSliderTimeout()
                 }
             }
@@ -2203,14 +2805,14 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 text = mLabel
                 textSize = 10f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor("#CBD5E1"))
+                setTextColor(Color.parseColor(textSecondaryHex))
                 setSingleLine(true)
             }
             val mSb = SeekBar(this)
             val mValTv = TextView(this).apply {
                 textSize = 10f
                 setTypeface(null, Typeface.BOLD)
-                setTextColor(Color.parseColor("#93C5FD"))
+                setTextColor(Color.parseColor(accentTextHex))
                 gravity = Gravity.END
                 setSingleLine(true)
             }
@@ -2224,6 +2826,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                         refreshPercentBadge()
                         handleGlyphView?.invalidate()
                         refreshForegroundNotification()
+                        FloatingControlWidgetProvider.requestUpdate(this@FloatingVolumeService)
                         resetMiniSliderTimeout()
                     }
                 }
@@ -2244,11 +2847,11 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             mixerContainer.addView(mRow)
             mixerRows.add(rowUi)
         }
-        panel.addView(mixerContainer)
+        volContainer.addView(mixerContainer)
 
         if (showBrightness) {
-            val divider = View(this).apply { setBackgroundColor(Color.parseColor("#334155")) }
-            panel.addView(divider, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dpToPx(1)).apply {
+            val divider = View(this).apply { setBackgroundColor(Color.parseColor(dividerHex)) }
+            volContainer.addView(divider, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dpToPx(1)).apply {
                 topMargin = dpToPx(8)
                 bottomMargin = dpToPx(6)
             })
@@ -2258,7 +2861,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 gravity = Gravity.CENTER_VERTICAL
             }
             tvBrightLabel.apply {
-                setTextColor(Color.parseColor("#FCD34D"))
+                setTextColor(Color.parseColor("#F59E0B"))
                 textSize = 11f
                 setTypeface(null, Typeface.BOLD)
                 setSingleLine(true)
@@ -2282,7 +2885,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             }
             brightHeader.addView(tvBrightLabel, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             brightHeader.addView(btnBrightHandleToggle, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-            panel.addView(brightHeader)
+            volContainer.addView(brightHeader)
 
             brightSeekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
@@ -2303,9 +2906,212 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                     resetMiniSliderTimeout()
                 }
             })
-            panel.addView(brightSeekBar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            volContainer.addView(brightSeekBar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dpToPx(4)
             })
+        }
+        panel.addView(volContainer)
+
+        // Assistive Touch Grid Tab
+        if (assistiveEnabled) {
+            val assistCsv = prefs.getString(KEY_ASSISTIVE_ACTIONS, DEFAULT_ASSISTIVE_ACTIONS) ?: DEFAULT_ASSISTIVE_ACTIONS
+            val selectedIds = assistCsv.split(",").map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+                .ifEmpty { DEFAULT_ASSISTIVE_ACTIONS.split(",").map { it.trim() }.filter { it.isNotEmpty() } }
+
+            val assistPadSpacer = View(this)
+            assistContainer.addView(assistPadSpacer, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dpToPx(6)))
+
+            var rowLayout: LinearLayout? = null
+            selectedIds.forEachIndexed { idx, actId ->
+                if (idx % 2 == 0) {
+                    rowLayout = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                    }
+                    assistContainer.addView(
+                        rowLayout,
+                        LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                            bottomMargin = dpToPx(6)
+                        }
+                    )
+                }
+                val actionLabel = when (actId) {
+                    "flashlight" -> "🔦 Flashlight"
+                    "lock_screen" -> "🔒 Lock Screen"
+                    "screenshot" -> "📸 Screenshot"
+                    "back" -> "◀ Back"
+                    "home" -> "⌂ Home"
+                    "recents" -> "▢ Recents"
+                    "rotate_toggle" -> "⟳ Auto-Rotate"
+                    "mute" -> "🔇 Mute"
+                    else -> actId
+                }
+                val aBtn = Button(this).apply {
+                    text = actionLabel
+                    textSize = 11f
+                    isAllCaps = false
+                    setSingleLine(true)
+                    minWidth = 0
+                    minimumWidth = 0
+                    minHeight = 0
+                    minimumHeight = 0
+                    setTextColor(Color.parseColor(textPrimaryHex))
+                    setPadding(dpToPx(6), dpToPx(9), dpToPx(6), dpToPx(9))
+                    background = makeServicePill(pillFillHex, pillStrokeHex, 10f)
+                    setOnClickListener {
+                        when (actId) {
+                            "flashlight" -> toggleTorch()
+                            "mute" -> toggleMuteSelectedStream()
+                            "rotate_toggle" -> {
+                                if (!Settings.System.canWrite(this@FloatingVolumeService)) {
+                                    Toast.makeText(
+                                        this@FloatingVolumeService,
+                                        "Allow Modify System Settings in Permissions tab",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                } else {
+                                    val curRot = Settings.System.getInt(contentResolver, Settings.System.ACCELEROMETER_ROTATION, 0)
+                                    val nextRot = if (curRot == 1) 0 else 1
+                                    Settings.System.putInt(contentResolver, Settings.System.ACCELEROMETER_ROTATION, nextRot)
+                                    Toast.makeText(
+                                        this@FloatingVolumeService,
+                                        if (nextRot == 1) "Auto-Rotate ON" else "Rotation Locked",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+                            ACTION_ID_BACK,
+                            ACTION_ID_HOME,
+                            ACTION_ID_RECENTS,
+                            ACTION_ID_LOCK_SCREEN,
+                            ACTION_ID_SCREENSHOT -> {
+                                if (actId == ACTION_ID_LOCK_SCREEN || actId == ACTION_ID_SCREENSHOT) {
+                                    dismissMiniSlider()
+                                }
+                                val ok = FloatingAccessibilityService.performNavAction(this@FloatingVolumeService, actId)
+                                if (!ok) {
+                                    Toast.makeText(
+                                        this@FloatingVolumeService,
+                                        "Enable Accessibility Service in Permissions tab",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            }
+                        }
+                        syncSliderUi()
+                        resetMiniSliderTimeout()
+                    }
+                }
+                if (actId == "flashlight") assistTorchBtn = aBtn
+                if (actId == "mute") assistMuteBtn = aBtn
+                val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    if (idx % 2 == 0) marginEnd = gap
+                }
+                rowLayout?.addView(aBtn, lp)
+            }
+            if (selectedIds.size % 2 == 1) {
+                rowLayout?.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+            }
+            val assistHint = TextView(this).apply {
+                text = "Nav, Lock & Screenshot use optional Accessibility Service."
+                textSize = 10f
+                setTextColor(Color.parseColor(textSecondaryHex))
+            }
+            assistContainer.addView(assistHint)
+            panel.addView(assistContainer)
+        }
+
+        // Edge App Dock Tab
+        if (dockEnabled) {
+            val dockSpacer = View(this)
+            dockContainer.addView(dockSpacer, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dpToPx(6)))
+
+            val rawDock = prefs.getString(KEY_EDGE_DOCK_JSON, null)
+            val dockArr = try {
+                if (rawDock.isNullOrBlank()) buildDefaultEdgeDockJsonFallback() else JSONArray(rawDock)
+            } catch (_: Exception) {
+                buildDefaultEdgeDockJsonFallback()
+            }
+
+            if (dockArr.length() == 0) {
+                dockContainer.addView(TextView(this).apply {
+                    text = "No apps in Edge Dock yet. Add apps in the app Settings tab."
+                    textSize = 11f
+                    setTextColor(Color.parseColor(textSecondaryHex))
+                    setPadding(0, dpToPx(8), 0, dpToPx(8))
+                })
+            } else {
+                for (i in 0 until dockArr.length()) {
+                    val obj = dockArr.optJSONObject(i) ?: continue
+                    val appLabel = obj.optString("label", "App")
+                    val appPkg = obj.optString("packageName", "")
+                    val accentHex = obj.optString("accentHex", "#2563EB")
+
+                    val appRow = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dpToPx(10), dpToPx(8), dpToPx(10), dpToPx(8))
+                        background = makeServicePill(pillFillHex, pillStrokeHex, 10f)
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener {
+                            val launchIntent = if (appPkg.isNotEmpty()) {
+                                packageManager.getLaunchIntentForPackage(appPkg)
+                            } else null
+                            if (launchIntent != null) {
+                                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                try {
+                                    startActivity(launchIntent)
+                                    dismissMiniSlider()
+                                } catch (_: Exception) {
+                                    Toast.makeText(
+                                        this@FloatingVolumeService,
+                                        "Unable to open $appLabel",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            } else {
+                                Toast.makeText(
+                                    this@FloatingVolumeService,
+                                    "Not installed: $appLabel",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    }
+                    val dotView = View(this).apply {
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.OVAL
+                            setColor(try { Color.parseColor(accentHex) } catch (_: Exception) { Color.parseColor("#2563EB") })
+                        }
+                    }
+                    appRow.addView(dotView, LinearLayout.LayoutParams(dpToPx(10), dpToPx(10)).apply { marginEnd = dpToPx(8) })
+                    val textCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                    textCol.addView(TextView(this).apply {
+                        text = appLabel
+                        textSize = 12f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(Color.parseColor(textPrimaryHex))
+                        setSingleLine(true)
+                    })
+                    textCol.addView(TextView(this).apply {
+                        text = appPkg
+                        textSize = 9f
+                        setTextColor(Color.parseColor(textSecondaryHex))
+                        setSingleLine(true)
+                    })
+                    appRow.addView(textCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                    appRow.addView(TextView(this).apply {
+                        text = "Open ›"
+                        textSize = 10f
+                        setTypeface(null, Typeface.BOLD)
+                        setTextColor(Color.parseColor(accentTextHex))
+                    })
+                    dockContainer.addView(appRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dpToPx(6)
+                    })
+                }
+            }
+            panel.addView(dockContainer)
         }
 
         syncSliderUi()
@@ -3517,6 +4323,25 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val KEY_GESTURE_TRIPLE_TAP = "gesture_triple_tap"
         const val KEY_GESTURE_INWARD_FLICK = "gesture_inward_flick"
         const val KEY_GESTURE_LOCKED_LONG_PRESS = "gesture_locked_long_press"
+        const val KEY_GESTURE_SWIPE_UP_DIAGONAL = "gesture_swipe_up_diagonal"
+        const val KEY_GESTURE_SWIPE_DOWN_DIAGONAL = "gesture_swipe_down_diagonal"
+
+        const val KEY_VOLUME_PANEL_SKIN = "volume_panel_skin"
+        const val KEY_SHOW_ALL_STREAMS = "show_all_streams_in_panel"
+        const val KEY_EXTRA_DIM_ENABLED = "extra_dim_enabled"
+        const val KEY_EXTRA_DIM_OPACITY_PCT = "extra_dim_opacity_pct"
+        const val KEY_EXTRA_DIM_WARMTH_PCT = "extra_dim_warmth_pct"
+        const val KEY_EDGE_DOCK_ENABLED = "edge_dock_enabled"
+        const val KEY_EDGE_DOCK_JSON = "edge_dock_apps_json"
+        const val KEY_EDGE_GESTURES_ENABLED = "edge_gestures_enabled"
+        const val KEY_ASSISTIVE_MENU_ENABLED = "assistive_menu_enabled"
+        const val KEY_ASSISTIVE_ACTIONS = "assistive_actions_csv"
+        const val KEY_SLEEP_TIMER_MINUTES = "sleep_timer_minutes"
+        const val KEY_SLEEP_TIMER_END_MS = "sleep_timer_end_ms"
+        const val KEY_SLEEP_TIMER_FADE_AUDIO = "sleep_timer_fade_audio"
+        const val KEY_FLASHLIGHT_ON = "flashlight_torch_on"
+        const val KEY_WIDGET_ENABLED = "widget_enabled"
+        const val KEY_WIDGET_SHOW_PRESET_ROW = "widget_show_preset_row"
 
         const val KEY_QUIET_HOURS_ENABLED = "quiet_hours_enabled"
         const val KEY_QUIET_START = "quiet_start_time"
@@ -3542,6 +4367,12 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val SHAPE_LINE = "line"
         const val SHAPE_EDGE_TAB = "edge_tab"
 
+        const val SKIN_ANDROID14 = "android14"
+        const val SKIN_IOS = "ios"
+        const val SKIN_MIUI = "miui"
+        const val SKIN_ONEUI = "oneui"
+        const val SKIN_WAVE = "wave"
+
         const val ICON_STYLE_ARROWS = "arrows"
         const val ICON_STYLE_SPEAKER = "speaker"
         const val ICON_STYLE_BARS = "bars"
@@ -3556,6 +4387,16 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val ACTION_ID_MINI_SLIDER = "mini_slider"
         const val ACTION_ID_TOGGLE_LOCK = "toggle_lock"
         const val ACTION_ID_TOGGLE_BRIGHTNESS = "toggle_brightness"
+        const val ACTION_ID_ASSISTIVE_MENU = "assistive_menu"
+        const val ACTION_ID_EDGE_DOCK = "edge_dock"
+        const val ACTION_ID_FLASHLIGHT = "flashlight"
+        const val ACTION_ID_TOGGLE_EXTRA_DIM = "toggle_extra_dim"
+        const val ACTION_ID_BACK = "back"
+        const val ACTION_ID_HOME = "home"
+        const val ACTION_ID_RECENTS = "recents"
+        const val ACTION_ID_SPLIT_SCREEN = "split_screen"
+        const val ACTION_ID_LOCK_SCREEN = "lock_screen"
+        const val ACTION_ID_SCREENSHOT = "screenshot"
 
         const val POPOUT_SWIPE_INWARD = "swipe_inward"
         const val POPOUT_SINGLE_TAP = "single_tap"
@@ -3586,6 +4427,18 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val DEFAULT_AUDIO_DEVICE_MODE = "off"
         const val DEFAULT_HEADPHONE_PRESET_ID = "bedtime"
         const val DEFAULT_SPEAKER_PRESET_ID = "gaming"
+        const val DEFAULT_VOLUME_PANEL_SKIN = "android14"
+        const val DEFAULT_ASSISTIVE_ACTIONS = "flashlight,lock_screen,screenshot,back,home,recents,rotate_toggle,mute"
+        const val DEFAULT_EXTRA_DIM_OPACITY_PCT = 35
+        const val DEFAULT_EXTRA_DIM_WARMTH_PCT = 30
+        const val DEFAULT_SLEEP_TIMER_MINUTES = 15
+        const val DEFAULT_SHOW_ALL_STREAMS = true
+        const val DEFAULT_ASSISTIVE_MENU_ENABLED = true
+        const val DEFAULT_EDGE_DOCK_ENABLED = true
+        const val DEFAULT_EDGE_GESTURES_ENABLED = true
+        const val DEFAULT_SLEEP_TIMER_FADE_AUDIO = true
+        const val DEFAULT_WIDGET_ENABLED = true
+        const val DEFAULT_WIDGET_SHOW_PRESET_ROW = true
 
         const val DEFAULT_WIDTH_DP = 17
         const val DEFAULT_HEIGHT_DP = 80
@@ -3604,6 +4457,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val DEFAULT_GESTURE_TRIPLE_TAP = "none"
         const val DEFAULT_GESTURE_INWARD_FLICK = "mini_slider"
         const val DEFAULT_GESTURE_LOCKED_LONG_PRESS = "none"
+        const val DEFAULT_GESTURE_SWIPE_UP_DIAGONAL = "assistive_menu"
+        const val DEFAULT_GESTURE_SWIPE_DOWN_DIAGONAL = "back"
 
         const val DEFAULT_QUIET_START = "22:30"
         const val DEFAULT_QUIET_END = "07:00"
@@ -3614,6 +4469,12 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val ACTION_CYCLE_PRESET = "com.example.floatingvolume.ACTION_CYCLE_PRESET"
         const val ACTION_TOGGLE_MUTE = "com.example.floatingvolume.ACTION_TOGGLE_MUTE"
         const val ACTION_TOGGLE_LOCK = "com.example.floatingvolume.ACTION_TOGGLE_LOCK"
+        const val ACTION_OPEN_PANEL = "com.example.floatingvolume.ACTION_OPEN_PANEL"
+        const val ACTION_OPEN_ASSISTIVE = "com.example.floatingvolume.ACTION_OPEN_ASSISTIVE"
+        const val ACTION_TOGGLE_EXTRA_DIM = "com.example.floatingvolume.ACTION_TOGGLE_EXTRA_DIM"
+        const val ACTION_TOGGLE_TORCH = "com.example.floatingvolume.ACTION_TOGGLE_TORCH"
+        const val ACTION_START_SLEEP_TIMER = "com.example.floatingvolume.ACTION_START_SLEEP_TIMER"
+        const val ACTION_CANCEL_SLEEP_TIMER = "com.example.floatingvolume.ACTION_CANCEL_SLEEP_TIMER"
         private const val VOLUME_CHANGED_ACTION = "android.media.VOLUME_CHANGED_ACTION"
 
         private const val CHANNEL_ID = "floating_volume_channel"

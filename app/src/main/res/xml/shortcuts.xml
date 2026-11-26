@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="toggle_mute"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_mute_short"
+        android:shortcutLongLabel="@string/shortcut_mute_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.example.floatingvolume"
+            android:targetClass="com.example.floatingvolume.MainActivity">
+            <extra
+                android:name="shortcut_action"
+                android:value="com.example.floatingvolume.ACTION_TOGGLE_MUTE" />
+        </intent>
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="toggle_extra_dim"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_dim_short"
+        android:shortcutLongLabel="@string/shortcut_dim_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.example.floatingvolume"
+            android:targetClass="com.example.floatingvolume.MainActivity">
+            <extra
+                android:name="shortcut_action"
+                android:value="com.example.floatingvolume.ACTION_TOGGLE_EXTRA_DIM" />
+        </intent>
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="toggle_torch"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_torch_short"
+        android:shortcutLongLabel="@string/shortcut_torch_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.example.floatingvolume"
+            android:targetClass="com.example.floatingvolume.MainActivity">
+            <extra
+                android:name="shortcut_action"
+                android:value="com.example.floatingvolume.ACTION_TOGGLE_TORCH" />
+        </intent>
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="start_sleep_timer"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_sleep_short"
+        android:shortcutLongLabel="@string/shortcut_sleep_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.example.floatingvolume"
+            android:targetClass="com.example.floatingvolume.MainActivity">
+            <extra
+                android:name="shortcut_action"
+                android:value="com.example.floatingvolume.ACTION_START_SLEEP_TIMER" />
+        </intent>
+    </shortcut>
+</shortcuts>
