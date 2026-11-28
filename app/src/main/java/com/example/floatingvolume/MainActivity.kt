@@ -4687,13 +4687,14 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     }
 
     private fun handleShortcutIntent(shortcutIntent: Intent?) {
-        val actionStr = shortcutIntent?.getStringExtra("shortcut_action")
-            ?: shortcutIntent?.action
+        val safeIntent = shortcutIntent ?: return
+        val actionStr = safeIntent.getStringExtra("shortcut_action")
+            ?: safeIntent.action
             ?: return
         when (actionStr) {
             FloatingVolumeService.ACTION_TOGGLE_MUTE -> {
-                shortcutIntent.action = null
-                shortcutIntent.removeExtra("shortcut_action")
+                safeIntent.action = null
+                safeIntent.removeExtra("shortcut_action")
                 if (FloatingVolumeService.isInstanceRunning) {
                     try {
                         ContextCompat.startForegroundService(
@@ -4723,18 +4724,18 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 }
             }
             FloatingVolumeService.ACTION_TOGGLE_EXTRA_DIM -> {
-                shortcutIntent.action = null
-                shortcutIntent.removeExtra("shortcut_action")
+                safeIntent.action = null
+                safeIntent.removeExtra("shortcut_action")
                 toggleHomeExtraDim()
             }
             FloatingVolumeService.ACTION_TOGGLE_TORCH -> {
-                shortcutIntent.action = null
-                shortcutIntent.removeExtra("shortcut_action")
+                safeIntent.action = null
+                safeIntent.removeExtra("shortcut_action")
                 toggleHomeTorch()
             }
             FloatingVolumeService.ACTION_START_SLEEP_TIMER -> {
-                shortcutIntent.action = null
-                shortcutIntent.removeExtra("shortcut_action")
+                safeIntent.action = null
+                safeIntent.removeExtra("shortcut_action")
                 toggleHomeSleepTimer()
             }
         }
