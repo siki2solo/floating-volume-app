@@ -139,7 +139,6 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
     private var brightnessHandleH = 0
 
     private var oledStepIndex = 0
-    private var oledOffsetPxX = 0
     private var oledOffsetPxY = 0
     private var lastQuietActive = false
     private var lastForegroundPackage = ""
@@ -228,14 +227,11 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 return
             }
             if (!isDragging && !isScrubbing && !isBrightnessDragging && !isBrightnessScrubbing) {
-                val pattern = arrayOf(
-                    0 to 0, 2 to 0, 2 to 2, 0 to 2, -2 to 2, -2 to 0, -2 to -2, 0 to -2, 2 to -2
-                )
-                oledStepIndex = (oledStepIndex + 1) % pattern.size
-                val (dpX, dpY) = pattern[oledStepIndex]
-                val nextOffX = if (dpX == 0) 0 else dpToPx(abs(dpX)) * if (dpX > 0) 1 else -1
+                val patternY = intArrayOf(0, 2, 3, 1, -1, -3, -2)
+                oledStepIndex = (oledStepIndex + 1) % patternY.size
+                val dpY = patternY[oledStepIndex]
                 val nextOffY = if (dpY == 0) 0 else dpToPx(abs(dpY)) * if (dpY > 0) 1 else -1
-                applyOledShiftOffset(nextOffX, nextOffY)
+                applyOledShiftOffset(nextOffY)
             }
             mainHandler.postDelayed(this, OLED_SHIFT_INTERVAL_MS)
         }
@@ -538,7 +534,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
 
     override fun onSharedPreferenceChanged(sharedPreferences: SharedPreferences?, key: String?) {
         when (key) {
-            KEY_WIDTH_DP, KEY_HEIGHT_DP, KEY_TRANSPARENCY_PCT, KEY_SHAPE, KEY_OVERLAY_COLOR, KEY_DISPLAY_MODE, KEY_HANDLE_ICON_STYLE, KEY_AUDIO_STREAM -> {
+            KEY_WIDTH_DP, KEY_HEIGHT_DP, KEY_TRANSPARENCY_PCT, KEY_OVERLAY_COLOR, KEY_DISPLAY_MODE, KEY_HANDLE_ICON_STYLE, KEY_AUDIO_STREAM -> {
                 if (key == KEY_AUDIO_STREAM) {
                     enforceActiveStreamMaxCap()
                 }
@@ -574,11 +570,6 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             }
             KEY_POSITION_LOCKED -> {
                 refreshForegroundNotification()
-            }
-            KEY_SNAP_TO_EDGE -> {
-                if (prefs.getBoolean(KEY_SNAP_TO_EDGE, false)) {
-                    snapCurrentOverlayToNearestEdge()
-                }
             }
             KEY_OLED_PIXEL_SHIFT -> {
                 syncOledShiftState()
@@ -757,38 +748,41 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             ?: DEFAULT_GESTURE_SWIPE_UP_DIAGONAL
         val gSwipeDownDiag = gestures?.optString("swipeDownDiagonal")?.takeIf { it.isNotEmpty() }
             ?: DEFAULT_GESTURE_SWIPE_DOWN_DIAGONAL
+        val rawDisplay = obj.optString("overlayDisplayMode", DISPLAY_MINIMAL)
+        val cleanDisplay = if (rawDisplay == DISPLAY_PERCENT_BADGE) DISPLAY_PERCENT_BADGE else DISPLAY_MINIMAL
+        val singleTap = when {
+            obj.has("singleTapBehavior") -> {
+                if (obj.optString("singleTapBehavior") == SINGLE_TAP_OPEN_PANEL) SINGLE_TAP_OPEN_PANEL else SINGLE_TAP_STEP
+            }
+            obj.optString("popoutSliderMode", "") == "single_tap" || rawDisplay == "slider_focus" -> SINGLE_TAP_OPEN_PANEL
+            else -> SINGLE_TAP_STEP
+        }
         val nextSeq = prefs.getInt(KEY_PRESET_APPLY_SEQ, 0) + 1
-        val snapEdge = obj.optBoolean("snapToEdge", false)
 
         prefs.edit()
             .putString("active_preset_id", obj.optString("id", ""))
             .putBoolean(KEY_MANUAL_OVERRIDE, isManualTap)
             .putInt(KEY_PRESET_APPLY_SEQ, nextSeq)
-            .putInt(KEY_WIDTH_DP, obj.optInt("widthDp", DEFAULT_WIDTH_DP))
-            .putInt(KEY_HEIGHT_DP, obj.optInt("heightDp", DEFAULT_HEIGHT_DP))
+            .putInt(KEY_WIDTH_DP, obj.optInt("widthDp", DEFAULT_WIDTH_DP).coerceIn(12, 48))
+            .putInt(KEY_HEIGHT_DP, obj.optInt("heightDp", DEFAULT_HEIGHT_DP).coerceIn(48, 180))
             .putInt(KEY_TRANSPARENCY_PCT, obj.optInt("transparencyPct", DEFAULT_TRANSPARENCY_PCT))
-            .putString(KEY_SHAPE, obj.optString("shape", SHAPE_CIRCLE))
             .putInt(KEY_OVERLAY_COLOR, parsedColor)
             .putString(KEY_AUDIO_STREAM, obj.optString("audioStream", STREAM_MUSIC))
-            .putBoolean(KEY_HAPTIC_TAP, hapticStrength != HAPTIC_OFF)
             .putString(KEY_HAPTIC_STRENGTH, hapticStrength)
-            .putBoolean(KEY_SNAP_TO_EDGE, snapEdge)
             .putString(KEY_GESTURE_DOUBLE_TAP, gDouble)
             .putString(KEY_GESTURE_TRIPLE_TAP, gTriple)
             .putString(KEY_GESTURE_INWARD_FLICK, gFlick)
             .putString(KEY_GESTURE_LOCKED_LONG_PRESS, gLocked)
             .putString(KEY_GESTURE_SWIPE_UP_DIAGONAL, gSwipeUpDiag)
             .putString(KEY_GESTURE_SWIPE_DOWN_DIAGONAL, gSwipeDownDiag)
-            .putBoolean(KEY_DOUBLE_TAP_MUTE, gDouble != ACTION_ID_NONE)
-            .putBoolean(KEY_TRIPLE_TAP_MEDIA, gTriple != ACTION_ID_NONE)
             .putBoolean(KEY_HOLD_TO_REPEAT, obj.optBoolean("holdToRepeat", true))
             .putInt(KEY_AUTO_DIM_SEC, obj.optInt("autoDimSeconds", 0))
             .putInt(KEY_DIM_OPACITY_PCT, obj.optInt("dimOpacityPct", 15))
             .putInt(KEY_VOLUME_STEP, obj.optInt("volumeStep", 1))
             .putInt(KEY_MAX_VOLUME_LIMIT_PCT, obj.optInt("maxVolumeLimitPct", 100))
             .putBoolean(KEY_SWIPE_SCRUB, obj.optBoolean("swipeScrub", true))
-            .putString(KEY_POPOUT_MODE, obj.optString("popoutSliderMode", POPOUT_SWIPE_INWARD))
-            .putString(KEY_DISPLAY_MODE, obj.optString("overlayDisplayMode", DISPLAY_MINIMAL))
+            .putString(KEY_SINGLE_TAP_BEHAVIOR, singleTap)
+            .putString(KEY_DISPLAY_MODE, cleanDisplay)
             .putString(KEY_HANDLE_ICON_STYLE, obj.optString("handleIconStyle", DEFAULT_HANDLE_ICON_STYLE))
             .putBoolean(KEY_SMOOTH_FADE, obj.optBoolean("smoothFadeAnimation", true))
             .putBoolean(KEY_HIDE_FULLSCREEN, obj.optBoolean("hideInFullscreen", false))
@@ -977,11 +971,6 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         return screenW > screenH
     }
 
-    private fun shouldDockToEdge(): Boolean {
-        return prefs.getBoolean(KEY_SNAP_TO_EDGE, false) ||
-            prefs.getString(KEY_SHAPE, SHAPE_CIRCLE) == SHAPE_EDGE_TAB
-    }
-
     private fun getDockedEdgeX(rawX: Int, totalW: Int): Int {
         val (screenW, _) = getScreenDimensionsPx()
         val rawMaxX = (screenW - totalW).coerceAtLeast(0)
@@ -997,10 +986,11 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         brightX: Int,
         brightY: Int
     ): Pair<Int, Int> {
-        val (clampedBX, clampedBY) = clampBrightnessCoordinates(brightX, brightY)
-        val (screenW, screenH) = getScreenDimensionsPx()
         val bw = brightnessHandleW.takeIf { it > 0 } ?: dpToPx(DEFAULT_BRIGHTNESS_WIDTH_DP)
         val bh = brightnessHandleH.takeIf { it > 0 } ?: dpToPx(DEFAULT_BRIGHTNESS_HEIGHT_DP)
+        val (rawClampedBX, clampedBY) = clampBrightnessCoordinates(brightX, brightY)
+        val clampedBX = getDockedEdgeX(rawClampedBX, bw)
+        val (screenW, screenH) = getScreenDimensionsPx()
         val avoidSafe = prefs.getBoolean(KEY_AVOID_SAFE_ZONES, DEFAULT_AVOID_SAFE_ZONES)
         val minBX = if (avoidSafe) safeInsetLeft.coerceIn(0, (screenW - bw).coerceAtLeast(0)) else 0
         val maxBX = if (avoidSafe) (screenW - safeInsetRight - bw).coerceIn(minBX, (screenW - bw).coerceAtLeast(0)) else (screenW - bw).coerceAtLeast(0)
@@ -1027,8 +1017,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         val candidates = listOf(
             clampedBX to (volY + volH + gap).coerceIn(minBY, maxBY),
             clampedBX to (volY - bh - gap).coerceIn(minBY, maxBY),
-            (if (volOnRight) minBX else maxBX) to clampedBY,
-            (if (volOnRight) (volX - bw - gap) else (volX + volW + gap)).coerceIn(minBX, maxBX) to clampedBY
+            (if (volOnRight) minBX else maxBX) to clampedBY
         )
         return candidates.firstOrNull { (cx, cy) -> !overlaps(cx, cy) } ?: candidates[2]
     }
@@ -1036,10 +1025,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
     private fun moveOverlayToOrientationPosition(isLandscape: Boolean, showNotice: Boolean) {
         val view = floatingView ?: return
         val (savedX, savedY) = loadPositionForOrientation(isLandscape)
-        var (clampedX, clampedY) = clampCoordinates(savedX, savedY)
-        if (shouldDockToEdge()) {
-            clampedX = getDockedEdgeX(clampedX, currentRootWidthPx())
-        }
+        val (rawX, clampedY) = clampCoordinates(savedX, savedY + oledOffsetPxY)
+        val clampedX = getDockedEdgeX(rawX, currentRootWidthPx())
 
         layoutParams.x = clampedX
         layoutParams.y = clampedY
@@ -1053,22 +1040,21 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             if (bView.isAttachedToWindow && !isBrightnessDragging) {
                 val (screenW, screenH) = getScreenDimensionsPx()
                 val savedBX = if (isLandscape) {
-                    prefs.getInt(KEY_BRIGHTNESS_POS_X_LANDSCAPE, (screenW * 0.85f).toInt())
+                    prefs.getInt(KEY_BRIGHTNESS_POS_X_LANDSCAPE, screenW)
                 } else {
-                    prefs.getInt(KEY_BRIGHTNESS_POS_X_PORTRAIT, (screenW * 0.10f).toInt())
+                    prefs.getInt(KEY_BRIGHTNESS_POS_X_PORTRAIT, 0)
                 }
                 val savedBY = if (isLandscape) {
                     prefs.getInt(KEY_BRIGHTNESS_POS_Y_LANDSCAPE, (screenH * 0.30f).toInt())
                 } else {
                     prefs.getInt(KEY_BRIGHTNESS_POS_Y_PORTRAIT, (screenH * 0.56f).toInt())
                 }
-                var (bx, by) = clampBrightnessCoordinates(savedBX + oledOffsetPxX, savedBY + oledOffsetPxY)
-                if (prefs.getBoolean(KEY_SNAP_TO_EDGE, false)) {
-                    bx = getDockedEdgeX(bx, brightnessHandleW)
-                }
-                val resolved = resolveBrightnessNonOverlap(layoutParams.x, layoutParams.y, bx, by)
+                val (rawBX, by) = clampBrightnessCoordinates(savedBX, savedBY + oledOffsetPxY)
+                val dockedBX = getDockedEdgeX(rawBX, brightnessHandleW)
+                val resolved = resolveBrightnessNonOverlap(layoutParams.x, layoutParams.y, dockedBX, by)
                 brightnessLayoutParams.x = resolved.first
                 brightnessLayoutParams.y = resolved.second
+                updateBrightnessTabCorners(brightnessLayoutParams.x)
                 safeUpdateViewLayout(bView, brightnessLayoutParams)
             }
         }
@@ -1105,6 +1091,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 )
                 brightnessLayoutParams.x = resolved.first
                 brightnessLayoutParams.y = resolved.second
+                updateBrightnessTabCorners(brightnessLayoutParams.x)
                 safeUpdateViewLayout(bView, brightnessLayoutParams)
             }
         }
@@ -1307,10 +1294,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         val view = floatingView
         if (view != null && view.isAttachedToWindow && !isDragging) {
             val (savedX, savedY) = loadPositionForOrientation(isCurrentlyLandscape())
-            var (cx, cy) = clampCoordinates(savedX + oledOffsetPxX, savedY + oledOffsetPxY)
-            if (shouldDockToEdge()) {
-                cx = getDockedEdgeX(cx, currentRootWidthPx())
-            }
+            val (rawX, cy) = clampCoordinates(savedX, savedY + oledOffsetPxY)
+            val cx = getDockedEdgeX(rawX, currentRootWidthPx())
             layoutParams.x = cx
             layoutParams.y = cy
             applyAppearanceFromPrefs(addIfMissing = true)
@@ -1320,22 +1305,21 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             val isLand = isCurrentlyLandscape()
             val (screenW, screenH) = getScreenDimensionsPx()
             val savedBX = if (isLand) {
-                prefs.getInt(KEY_BRIGHTNESS_POS_X_LANDSCAPE, (screenW * 0.85f).toInt())
+                prefs.getInt(KEY_BRIGHTNESS_POS_X_LANDSCAPE, screenW)
             } else {
-                prefs.getInt(KEY_BRIGHTNESS_POS_X_PORTRAIT, (screenW * 0.10f).toInt())
+                prefs.getInt(KEY_BRIGHTNESS_POS_X_PORTRAIT, 0)
             }
             val savedBY = if (isLand) {
                 prefs.getInt(KEY_BRIGHTNESS_POS_Y_LANDSCAPE, (screenH * 0.30f).toInt())
             } else {
                 prefs.getInt(KEY_BRIGHTNESS_POS_Y_PORTRAIT, (screenH * 0.56f).toInt())
             }
-            var (bx, by) = clampBrightnessCoordinates(savedBX + oledOffsetPxX, savedBY + oledOffsetPxY)
-            if (prefs.getBoolean(KEY_SNAP_TO_EDGE, false)) {
-                bx = getDockedEdgeX(bx, brightnessHandleW)
-            }
+            val (rawBX, by) = clampBrightnessCoordinates(savedBX, savedBY + oledOffsetPxY)
+            val bx = getDockedEdgeX(rawBX, brightnessHandleW)
             val resolved = resolveBrightnessNonOverlap(layoutParams.x, layoutParams.y, bx, by)
             brightnessLayoutParams.x = resolved.first
             brightnessLayoutParams.y = resolved.second
+            updateBrightnessTabCorners(brightnessLayoutParams.x)
             safeUpdateViewLayout(bView, brightnessLayoutParams)
         }
     }
@@ -1582,16 +1566,6 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                     return
                 }
 
-                val displayMode = prefs.getString(KEY_DISPLAY_MODE, DEFAULT_DISPLAY_MODE) ?: DISPLAY_MINIMAL
-                if (displayMode == DISPLAY_SLIDER_FOCUS) {
-                    val barW = (w * 0.44f).coerceIn(dpToPx(8).toFloat(), dpToPx(18).toFloat())
-                    val dy = dpToPx(5).toFloat()
-                    canvas.drawLine(cx - barW / 2f, cy - dy, cx + barW / 2f, cy - dy, strokePaint)
-                    canvas.drawLine(cx - barW / 2f, cy, cx + barW / 2f, cy, strokePaint)
-                    canvas.drawLine(cx - barW / 2f, cy + dy, cx + barW / 2f, cy + dy, strokePaint)
-                    return
-                }
-
                 val iconStyle = prefs.getString(KEY_HANDLE_ICON_STYLE, DEFAULT_HANDLE_ICON_STYLE) ?: ICON_STYLE_ARROWS
                 when (iconStyle) {
                     ICON_STYLE_NONE -> Unit
@@ -1784,6 +1758,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
 
                     val dx = event.rawX - initialTouchX
                     val dy = event.rawY - initialTouchY
+                    val startedOnRight = isOverlayOnRightHalf(initialX)
+                    val inwardDx = if (startedOnRight) -dx else dx
 
                     if (repeatActive || isScrubbing || lockedLongPressTriggered) {
                         repeatActive = false
@@ -1792,17 +1768,12 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                     } else if (isDragging) {
                         isDragging = false
                         v.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
-                        if (shouldDockToEdge()) {
-                            snapCurrentOverlayToNearestEdge()
-                        } else {
-                            applyAppearanceFromPrefs()
-                            savePositionForCurrentOrientation(layoutParams.x, layoutParams.y)
-                        }
+                        snapCurrentOverlayToNearestEdge()
                     } else if (
                         prefs.getBoolean(KEY_EDGE_GESTURES_ENABLED, DEFAULT_EDGE_GESTURES_ENABLED) &&
-                        abs(dx) >= inwardFlickPx &&
+                        inwardDx >= inwardFlickPx &&
                         abs(dy) >= dpToPx(18) &&
-                        abs(dy) <= abs(dx) * 1.6f
+                        abs(dy) <= inwardDx * 1.6f
                     ) {
                         val diagAction = if (dy < 0f) {
                             prefs.getString(KEY_GESTURE_SWIPE_UP_DIAGONAL, DEFAULT_GESTURE_SWIPE_UP_DIAGONAL)
@@ -1812,7 +1783,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                                 ?: DEFAULT_GESTURE_SWIPE_DOWN_DIAGONAL
                         }
                         executeGestureAction(diagAction, v)
-                    } else if (abs(dx) >= inwardFlickPx && abs(dx) > abs(dy) * 1.15f) {
+                    } else if (inwardDx >= inwardFlickPx && inwardDx > abs(dy) * 1.15f) {
                         val flickAction = prefs.getString(
                             KEY_GESTURE_INWARD_FLICK,
                             DEFAULT_GESTURE_INWARD_FLICK
@@ -1899,9 +1870,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
     private fun handleOverlayTap(view: View, isUpperHalf: Boolean) {
         val doubleAction = prefs.getString(KEY_GESTURE_DOUBLE_TAP, DEFAULT_GESTURE_DOUBLE_TAP) ?: ACTION_ID_NONE
         val tripleAction = prefs.getString(KEY_GESTURE_TRIPLE_TAP, DEFAULT_GESTURE_TRIPLE_TAP) ?: ACTION_ID_NONE
-        val popoutMode = prefs.getString(KEY_POPOUT_MODE, POPOUT_SWIPE_INWARD)
-        val displayMode = prefs.getString(KEY_DISPLAY_MODE, DEFAULT_DISPLAY_MODE)
-        val openSliderOnSingleTap = popoutMode == POPOUT_SINGLE_TAP || displayMode == DISPLAY_SLIDER_FOCUS
+        val singleTapBehavior = prefs.getString(KEY_SINGLE_TAP_BEHAVIOR, DEFAULT_SINGLE_TAP_BEHAVIOR)
+        val openSliderOnSingleTap = singleTapBehavior == SINGLE_TAP_OPEN_PANEL
 
         if (doubleAction == ACTION_ID_NONE && tripleAction == ACTION_ID_NONE) {
             triggerHapticIfEnabled(view)
@@ -3254,7 +3224,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
 
     private fun triggerHapticIfEnabled(view: View) {
         val strength = prefs.getString(KEY_HAPTIC_STRENGTH, DEFAULT_HAPTIC_STRENGTH) ?: HAPTIC_MEDIUM
-        if (strength == HAPTIC_OFF || !prefs.getBoolean(KEY_HAPTIC_TAP, true)) return
+        if (strength == HAPTIC_OFF) return
 
         val durationMs = when (strength) {
             HAPTIC_LIGHT -> 14L
@@ -3390,11 +3360,11 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         val dimPct = prefs.getInt(KEY_DIM_OPACITY_PCT, DEFAULT_DIM_OPACITY_PCT).coerceIn(0, 50)
         val effectivePct = if (isIdleDimmed) min(basePct, dimPct) else basePct
 
-        val widthDp = prefs.getInt(KEY_WIDTH_DP, DEFAULT_WIDTH_DP).coerceAtLeast(1)
-        val heightDp = prefs.getInt(KEY_HEIGHT_DP, DEFAULT_HEIGHT_DP).coerceAtLeast(1)
+        val widthDp = prefs.getInt(KEY_WIDTH_DP, DEFAULT_WIDTH_DP).coerceIn(12, 48)
+        val heightDp = prefs.getInt(KEY_HEIGHT_DP, DEFAULT_HEIGHT_DP).coerceIn(48, 180)
         val fitsInside = widthDp >= 44 && heightDp >= 32
         val hideGlyphForBadge = displayMode == DISPLAY_PERCENT_BADGE && fitsInside
-        if (effectivePct == 0 || widthDp < 15 || heightDp < 24 || hideGlyphForBadge) {
+        if (effectivePct == 0 || widthDp < 14 || heightDp < 24 || hideGlyphForBadge) {
             glyph?.visibility = View.GONE
         } else {
             glyph?.visibility = View.VISIBLE
@@ -3408,8 +3378,9 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 floatingView?.let { root ->
                     if (root.isAttachedToWindow) {
                         val (cx, cy) = clampCoordinates(layoutParams.x, layoutParams.y)
-                        if (cx != layoutParams.x || cy != layoutParams.y) {
-                            layoutParams.x = cx
+                        val dockedX = if (!isDragging) getDockedEdgeX(cx, currentRootWidthPx()) else cx
+                        if (dockedX != layoutParams.x || cy != layoutParams.y) {
+                            layoutParams.x = dockedX
                             layoutParams.y = cy
                             windowManager.updateViewLayout(root, layoutParams)
                         }
@@ -3445,12 +3416,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             if (repositionIfNeeded) {
                 floatingView?.let { root ->
                     if (root.isAttachedToWindow && !isDragging) {
-                        val onRight = isOverlayOnRightHalf(layoutParams.x)
-                        val targetX = if (shouldDockToEdge() && onRight) {
-                            getDockedEdgeX(layoutParams.x, currentRootWidthPx())
-                        } else {
-                            clampCoordinates(layoutParams.x, layoutParams.y).first
-                        }
+                        val targetX = getDockedEdgeX(layoutParams.x, currentRootWidthPx())
                         reorderSideBadgeForScreenEdge()
                         if (targetX != layoutParams.x) {
                             layoutParams.x = targetX
@@ -3466,14 +3432,13 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         val root = floatingView ?: return
         val handle = handleView ?: return
 
-        val widthDp = prefs.getInt(KEY_WIDTH_DP, DEFAULT_WIDTH_DP).coerceAtLeast(1)
-        val heightDp = prefs.getInt(KEY_HEIGHT_DP, DEFAULT_HEIGHT_DP).coerceAtLeast(1)
+        val widthDp = prefs.getInt(KEY_WIDTH_DP, DEFAULT_WIDTH_DP).coerceIn(12, 48)
+        val heightDp = prefs.getInt(KEY_HEIGHT_DP, DEFAULT_HEIGHT_DP).coerceIn(48, 180)
         val basePct =
             prefs.getInt(KEY_TRANSPARENCY_PCT, DEFAULT_TRANSPARENCY_PCT).coerceIn(0, 100)
         val dimPct =
             prefs.getInt(KEY_DIM_OPACITY_PCT, DEFAULT_DIM_OPACITY_PCT).coerceIn(0, 50)
         val effectivePct = if (isIdleDimmed) min(basePct, dimPct) else basePct
-        val shape = prefs.getString(KEY_SHAPE, SHAPE_CIRCLE)
         val baseColor = prefs.getInt(KEY_OVERLAY_COLOR, DEFAULT_COLOR)
         val smoothFade = prefs.getBoolean(KEY_SMOOTH_FADE, true)
 
@@ -3489,7 +3454,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
 
         val (clampedX, clampedY) = clampCoordinates(layoutParams.x, layoutParams.y)
         val onRightSide = isOverlayOnRightHalf(clampedX)
-        val dockedX = if (shouldDockToEdge() && !isDragging) {
+        val dockedX = if (!isDragging) {
             getDockedEdgeX(clampedX, currentRootWidthPx())
         } else {
             clampedX
@@ -3497,19 +3462,12 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         layoutParams.x = dockedX
         layoutParams.y = clampedY
 
-        if (shape == SHAPE_EDGE_TAB) {
-            overlayDrawable.shape = GradientDrawable.RECTANGLE
-            val r = (min(widthPx, heightPx) * 0.85f).coerceAtLeast(dpToPx(8).toFloat())
-            overlayDrawable.cornerRadii = if (onRightSide) {
-                floatArrayOf(r, r, 0f, 0f, 0f, 0f, r, r)
-            } else {
-                floatArrayOf(0f, 0f, r, r, r, r, 0f, 0f)
-            }
-        } else if (shape == SHAPE_LINE) {
-            overlayDrawable.shape = GradientDrawable.RECTANGLE
-            overlayDrawable.cornerRadius = min(widthPx, heightPx) / 2f
+        overlayDrawable.shape = GradientDrawable.RECTANGLE
+        val r = (min(widthPx, heightPx) * 0.85f).coerceAtLeast(dpToPx(8).toFloat())
+        overlayDrawable.cornerRadii = if (onRightSide) {
+            floatArrayOf(r, r, 0f, 0f, 0f, 0f, r, r)
         } else {
-            overlayDrawable.shape = GradientDrawable.OVAL
+            floatArrayOf(0f, 0f, r, r, r, r, 0f, 0f)
         }
 
         overlayDrawable.setColor(
@@ -3546,28 +3504,26 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
     }
 
     private fun resetOledShiftToZero() {
-        if (oledOffsetPxX == 0 && oledOffsetPxY == 0) return
-        applyOledShiftOffset(0, 0)
+        if (oledOffsetPxY == 0) return
+        applyOledShiftOffset(0)
     }
 
-    private fun applyOledShiftOffset(nextOffX: Int, nextOffY: Int) {
-        val deltaX = nextOffX - oledOffsetPxX
+    private fun applyOledShiftOffset(nextOffY: Int) {
         val deltaY = nextOffY - oledOffsetPxY
-        oledOffsetPxX = nextOffX
         oledOffsetPxY = nextOffY
 
         floatingView?.let { view ->
             if (view.isAttachedToWindow) {
-                val (cx, cy) = clampCoordinates(layoutParams.x + deltaX, layoutParams.y + deltaY)
-                layoutParams.x = cx
+                val (cx, cy) = clampCoordinates(layoutParams.x, layoutParams.y + deltaY)
+                layoutParams.x = getDockedEdgeX(cx, currentRootWidthPx())
                 layoutParams.y = cy
                 windowManager.updateViewLayout(view, layoutParams)
             }
         }
         brightnessFloatingView?.let { bView ->
             if (bView.isAttachedToWindow) {
-                val (bx, by) = clampBrightnessCoordinates(brightnessLayoutParams.x + deltaX, brightnessLayoutParams.y + deltaY)
-                brightnessLayoutParams.x = bx
+                val (bx, by) = clampBrightnessCoordinates(brightnessLayoutParams.x, brightnessLayoutParams.y + deltaY)
+                brightnessLayoutParams.x = getDockedEdgeX(bx, brightnessHandleW)
                 brightnessLayoutParams.y = by
                 windowManager.updateViewLayout(bView, brightnessLayoutParams)
             }
@@ -3600,9 +3556,9 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         val isLandscape = isCurrentlyLandscape()
         val (screenW, screenH) = getScreenDimensionsPx()
         val rawX = if (isLandscape) {
-            prefs.getInt(KEY_BRIGHTNESS_POS_X_LANDSCAPE, (screenW * 0.85f).toInt())
+            prefs.getInt(KEY_BRIGHTNESS_POS_X_LANDSCAPE, screenW)
         } else {
-            prefs.getInt(KEY_BRIGHTNESS_POS_X_PORTRAIT, (screenW * 0.10f).toInt())
+            prefs.getInt(KEY_BRIGHTNESS_POS_X_PORTRAIT, 0)
         }
         val rawY = if (isLandscape) {
             prefs.getInt(KEY_BRIGHTNESS_POS_Y_LANDSCAPE, (screenH * 0.30f).toInt())
@@ -3625,7 +3581,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
 
         val sunTv = TextView(this).apply {
             text = "☀"
-            textSize = 13f
+            textSize = 11f
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
             setSingleLine(true)
@@ -3671,7 +3627,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                     if (!isBrightnessDragging) {
                         if (hypot(dx.toDouble(), dy.toDouble()) > touchSlop) {
                             mainHandler.removeCallbacks(brightnessLongPressRunnable)
-                            if (abs(dy) > abs(dx) * 1.15f) {
+                            if (abs(dy) > abs(dx) * 1.35f) {
                                 if (!isBrightnessScrubbing) {
                                     isBrightnessScrubbing = true
                                     brightnessScrubAccumY = 0f
@@ -3692,6 +3648,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                         )
                         brightnessLayoutParams.x = cx
                         brightnessLayoutParams.y = cy
+                        updateBrightnessTabCorners(cx)
                         windowManager.updateViewLayout(v, brightnessLayoutParams)
                     }
                     true
@@ -3705,17 +3662,16 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                     } else if (isBrightnessDragging) {
                         isBrightnessDragging = false
                         v.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
-                        if (prefs.getBoolean(KEY_SNAP_TO_EDGE, false)) {
-                            brightnessLayoutParams.x = getDockedEdgeX(brightnessLayoutParams.x, brightnessHandleW)
-                        }
+                        val dockedX = getDockedEdgeX(brightnessLayoutParams.x, brightnessHandleW)
                         val resolved = resolveBrightnessNonOverlap(
                             layoutParams.x,
                             layoutParams.y,
-                            brightnessLayoutParams.x,
+                            dockedX,
                             brightnessLayoutParams.y
                         )
                         brightnessLayoutParams.x = resolved.first
                         brightnessLayoutParams.y = resolved.second
+                        updateBrightnessTabCorners(brightnessLayoutParams.x)
                         windowManager.updateViewLayout(v, brightnessLayoutParams)
                         saveBrightnessPosition(brightnessLayoutParams.x, brightnessLayoutParams.y)
                     } else if (hypot(dx.toDouble(), dy.toDouble()) <= touchSlop) {
@@ -3741,14 +3697,16 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
 
         brightnessFloatingView = bView
         applyBrightnessAppearance(addIfMissing = false)
+        val dockedInitX = getDockedEdgeX(brightnessLayoutParams.x, brightnessHandleW)
         val resolvedInit = resolveBrightnessNonOverlap(
             layoutParams.x,
             layoutParams.y,
-            brightnessLayoutParams.x,
+            dockedInitX,
             brightnessLayoutParams.y
         )
         brightnessLayoutParams.x = resolvedInit.first
         brightnessLayoutParams.y = resolvedInit.second
+        updateBrightnessTabCorners(brightnessLayoutParams.x)
         if (!safeAddView(bView, brightnessLayoutParams)) {
             brightnessFloatingView = null
         }
@@ -3760,9 +3718,23 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         brightnessFloatingView = null
     }
 
+    private fun updateBrightnessTabCorners(posX: Int) {
+        val (screenW, _) = getScreenDimensionsPx()
+        val bw = brightnessHandleW.takeIf { it > 0 } ?: dpToPx(DEFAULT_BRIGHTNESS_WIDTH_DP)
+        val bh = brightnessHandleH.takeIf { it > 0 } ?: dpToPx(DEFAULT_BRIGHTNESS_HEIGHT_DP)
+        val onRight = posX + bw / 2 >= screenW / 2
+        val r = (min(bw, bh) * 0.85f).coerceAtLeast(dpToPx(8).toFloat())
+        brightnessDrawable.shape = GradientDrawable.RECTANGLE
+        brightnessDrawable.cornerRadii = if (onRight) {
+            floatArrayOf(r, r, 0f, 0f, 0f, 0f, r, r)
+        } else {
+            floatArrayOf(0f, 0f, r, r, r, r, 0f, 0f)
+        }
+    }
+
     private fun applyBrightnessAppearance(addIfMissing: Boolean = true) {
         val bView = brightnessFloatingView ?: return
-        val wDp = prefs.getInt(KEY_BRIGHTNESS_WIDTH_DP, DEFAULT_BRIGHTNESS_WIDTH_DP).coerceIn(16, 80)
+        val wDp = prefs.getInt(KEY_BRIGHTNESS_WIDTH_DP, DEFAULT_BRIGHTNESS_WIDTH_DP).coerceIn(12, 40)
         val hDp = prefs.getInt(KEY_BRIGHTNESS_HEIGHT_DP, DEFAULT_BRIGHTNESS_HEIGHT_DP).coerceIn(48, 160)
         val basePct = prefs.getInt(KEY_TRANSPARENCY_PCT, DEFAULT_TRANSPARENCY_PCT).coerceIn(20, 100)
         val dimPct = prefs.getInt(KEY_DIM_OPACITY_PCT, DEFAULT_DIM_OPACITY_PCT).coerceIn(0, 50)
@@ -3773,8 +3745,6 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         brightnessHandleH = dpToPx(hDp)
         val alphaInt = ((effectivePct / 100f) * 255).toInt().coerceIn(25, 255)
 
-        brightnessDrawable.shape = GradientDrawable.RECTANGLE
-        brightnessDrawable.cornerRadius = min(brightnessHandleW, brightnessHandleH) / 2f
         brightnessDrawable.setColor(
             Color.argb(alphaInt, Color.red(baseColor), Color.green(baseColor), Color.blue(baseColor))
         )
@@ -3782,9 +3752,10 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
 
         brightnessLayoutParams.width = brightnessHandleW
         brightnessLayoutParams.height = brightnessHandleH
-        var targetBX = brightnessLayoutParams.x
-        if (prefs.getBoolean(KEY_SNAP_TO_EDGE, false) && !isBrightnessDragging) {
-            targetBX = getDockedEdgeX(targetBX, brightnessHandleW)
+        val targetBX = if (!isBrightnessDragging) {
+            getDockedEdgeX(brightnessLayoutParams.x, brightnessHandleW)
+        } else {
+            brightnessLayoutParams.x
         }
         val resolved = resolveBrightnessNonOverlap(
             layoutParams.x,
@@ -3794,8 +3765,11 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         )
         brightnessLayoutParams.x = resolved.first
         brightnessLayoutParams.y = resolved.second
+        updateBrightnessTabCorners(brightnessLayoutParams.x)
 
-        safeUpdateViewLayout(bView, brightnessLayoutParams)
+        if (addIfMissing) {
+            safeUpdateViewLayout(bView, brightnessLayoutParams)
+        }
     }
 
     private fun clampBrightnessCoordinates(x: Int, y: Int): Pair<Int, Int> {
@@ -4162,7 +4136,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
     }
 
     private fun savePositionForCurrentOrientation(x: Int, y: Int) {
-        val cleanX = (x - oledOffsetPxX).coerceAtLeast(0)
+        val cleanX = x.coerceAtLeast(0)
         val cleanY = (y - oledOffsetPxY).coerceAtLeast(0)
         val isLandscape = isCurrentlyLandscape()
         val editor = prefs.edit()
@@ -4179,11 +4153,11 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
     private fun loadPositionForOrientation(isLandscape: Boolean): Pair<Int, Int> {
         val (screenW, screenH) = getScreenDimensionsPx()
         return if (isLandscape) {
-            val defaultX = prefs.getInt(KEY_POS_X_LANDSCAPE, (screenW * 0.10f).toInt())
+            val defaultX = prefs.getInt(KEY_POS_X_LANDSCAPE, 0)
             val defaultY = prefs.getInt(KEY_POS_Y_LANDSCAPE, (screenH * 0.25f).toInt())
             defaultX to defaultY
         } else {
-            val defaultX = prefs.getInt(KEY_POS_X_PORTRAIT, (screenW * 0.85f).toInt())
+            val defaultX = prefs.getInt(KEY_POS_X_PORTRAIT, screenW)
             val defaultY = prefs.getInt(KEY_POS_Y_PORTRAIT, (screenH * 0.38f).toInt())
             defaultX to defaultY
         }
@@ -4277,7 +4251,6 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val KEY_WIDTH_DP = "width_dp"
         const val KEY_HEIGHT_DP = "height_dp"
         const val KEY_TRANSPARENCY_PCT = "transparency_pct"
-        const val KEY_SHAPE = "shape"
         const val KEY_OVERLAY_COLOR = "overlay_color"
         const val KEY_POSITION_LOCKED = "position_locked"
         const val KEY_DARK_THEME = "dark_theme"
@@ -4287,7 +4260,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val KEY_VOLUME_STEP = "volume_step"
         const val KEY_MAX_VOLUME_LIMIT_PCT = "max_volume_limit_pct"
         const val KEY_SWIPE_SCRUB = "swipe_scrub"
-        const val KEY_POPOUT_MODE = "popout_slider_mode"
+        const val KEY_SINGLE_TAP_BEHAVIOR = "single_tap_behavior"
         const val KEY_DISPLAY_MODE = "overlay_display_mode"
         const val KEY_HANDLE_ICON_STYLE = "handle_icon_style"
         const val KEY_SMOOTH_FADE = "smooth_fade_animation"
@@ -4296,11 +4269,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val KEY_IS_PROTECTED_APP_HIDDEN = "is_protected_app_hidden"
         const val KEY_TEMP_PAUSE_UNTIL_MS = "temp_pause_until_ms"
 
-        const val KEY_HAPTIC_TAP = "haptic_tap"
         const val KEY_HAPTIC_STRENGTH = "haptic_strength"
-        const val KEY_SNAP_TO_EDGE = "snap_to_edge"
-        const val KEY_DOUBLE_TAP_MUTE = "double_tap_mute"
-        const val KEY_TRIPLE_TAP_MEDIA = "triple_tap_play_pause"
         const val KEY_HOLD_TO_REPEAT = "hold_to_repeat"
         const val KEY_AUTO_BOOT = "auto_start_boot"
         const val KEY_AUTO_DIM_SEC = "auto_dim_seconds"
@@ -4363,10 +4332,6 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val KEY_POS_X_LANDSCAPE = "pos_x_landscape"
         const val KEY_POS_Y_LANDSCAPE = "pos_y_landscape"
 
-        const val SHAPE_CIRCLE = "circle"
-        const val SHAPE_LINE = "line"
-        const val SHAPE_EDGE_TAB = "edge_tab"
-
         const val SKIN_ANDROID14 = "android14"
         const val SKIN_IOS = "ios"
         const val SKIN_MIUI = "miui"
@@ -4398,12 +4363,11 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val ACTION_ID_LOCK_SCREEN = "lock_screen"
         const val ACTION_ID_SCREENSHOT = "screenshot"
 
-        const val POPOUT_SWIPE_INWARD = "swipe_inward"
-        const val POPOUT_SINGLE_TAP = "single_tap"
+        const val SINGLE_TAP_STEP = "step_volume"
+        const val SINGLE_TAP_OPEN_PANEL = "open_panel"
 
         const val DISPLAY_MINIMAL = "minimal"
         const val DISPLAY_PERCENT_BADGE = "percent_badge"
-        const val DISPLAY_SLIDER_FOCUS = "slider_focus"
 
         const val HAPTIC_OFF = "off"
         const val HAPTIC_LIGHT = "light"
@@ -4419,7 +4383,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val STREAM_ALARM = "alarm"
         const val STREAM_VOICE = "voice"
         const val DEFAULT_STREAM = "music"
-        const val DEFAULT_DISPLAY_MODE = "slider_focus"
+        const val DEFAULT_DISPLAY_MODE = "minimal"
+        const val DEFAULT_SINGLE_TAP_BEHAVIOR = "open_panel"
         const val DEFAULT_HANDLE_ICON_STYLE = "arrows"
         const val DEFAULT_AVOID_SAFE_ZONES = true
         const val DEFAULT_PAUSE_IN_PROTECTED_APPS = true
@@ -4449,7 +4414,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val DEFAULT_MAX_VOLUME_LIMIT_PCT = 100
         val DEFAULT_COLOR = 0xFF06B6D4.toInt()
 
-        const val DEFAULT_BRIGHTNESS_WIDTH_DP = 46
+        const val DEFAULT_BRIGHTNESS_WIDTH_DP = 20
         const val DEFAULT_BRIGHTNESS_HEIGHT_DP = 102
         val DEFAULT_BRIGHTNESS_COLOR = 0xFFF59E0B.toInt()
 

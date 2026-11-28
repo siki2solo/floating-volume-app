@@ -130,7 +130,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var btnSaveCurrentToPreset: Button
     private lateinit var btnDeletePresetInline: Button
     private lateinit var etEditPresetName: EditText
-    private lateinit var spinnerEditPresetShape: Spinner
+    private lateinit var spinnerEditPresetSingleTap: Spinner
     private lateinit var spinnerEditPresetIcon: Spinner
     private lateinit var etEditPresetOpacity: EditText
     private lateinit var etEditPresetMaxCap: EditText
@@ -166,9 +166,6 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var switchPauseProtectedApps: Switch
 
     @SuppressLint("UseSwitchCompatOrMaterialCode")
-    private lateinit var switchSnapToEdge: Switch
-
-    @SuppressLint("UseSwitchCompatOrMaterialCode")
     private lateinit var switchHoldRepeat: Switch
 
     @SuppressLint("UseSwitchCompatOrMaterialCode")
@@ -198,6 +195,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     @SuppressLint("UseSwitchCompatOrMaterialCode")
     private lateinit var switchPerAppRules: Switch
 
+    private lateinit var radioGroupBrightSide: RadioGroup
+    private lateinit var seekBarBrightnessWidth: SeekBar
+    private lateinit var tvBrightnessWidthValue: TextView
     private lateinit var seekBarBrightnessHeight: SeekBar
     private lateinit var tvBrightnessHeightValue: TextView
 
@@ -245,7 +245,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var radioGroupStream: RadioGroup
     private lateinit var radioGroupStepSize: RadioGroup
     private lateinit var radioGroupHapticStrength: RadioGroup
-    private lateinit var radioGroupShape: RadioGroup
+    private lateinit var radioGroupSingleTap: RadioGroup
     private lateinit var radioGroupHandleIconStyle: RadioGroup
     private lateinit var radioGroupAutoDim: RadioGroup
     private lateinit var seekBarMaxLimit: SeekBar
@@ -274,7 +274,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var tvPreviewHint: TextView
     private lateinit var tvPosXLabel: TextView
     private lateinit var tvPosYLabel: TextView
-    private lateinit var seekBarPosX: SeekBar
+    private lateinit var radioGroupDockedSide: RadioGroup
     private lateinit var seekBarPosY: SeekBar
     private lateinit var tvSavedPositions: TextView
     private lateinit var btnTestRotate: Button
@@ -296,12 +296,11 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private var suppressPrefReload = false
     private var lastSpinnerPresetSignature = ""
 
-    private val inlineShapeIds = listOf(
-        FloatingVolumeService.SHAPE_CIRCLE,
-        FloatingVolumeService.SHAPE_LINE,
-        FloatingVolumeService.SHAPE_EDGE_TAB
+    private val inlineSingleTapIds = listOf(
+        FloatingVolumeService.SINGLE_TAP_STEP,
+        FloatingVolumeService.SINGLE_TAP_OPEN_PANEL
     )
-    private val inlineShapeLabels = listOf("Circle", "Line", "Edge Tab")
+    private val inlineSingleTapLabels = listOf("Tap: Step Volume", "Tap: Open Panel")
 
     private val inlineIconIds = listOf(
         FloatingVolumeService.ICON_STYLE_ARROWS,
@@ -847,7 +846,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         btnSaveCurrentToPreset = findViewById(R.id.btnSaveCurrentToPreset)
         btnDeletePresetInline = findViewById(R.id.btnDeletePresetInline)
         etEditPresetName = findViewById(R.id.etEditPresetName)
-        spinnerEditPresetShape = findViewById(R.id.spinnerEditPresetShape)
+        spinnerEditPresetSingleTap = findViewById(R.id.spinnerEditPresetSingleTap)
         spinnerEditPresetIcon = findViewById(R.id.spinnerEditPresetIcon)
         etEditPresetOpacity = findViewById(R.id.etEditPresetOpacity)
         etEditPresetMaxCap = findViewById(R.id.etEditPresetMaxCap)
@@ -872,7 +871,6 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         switchSmoothFade = findViewById(R.id.switchSmoothFade)
         switchHideFullscreen = findViewById(R.id.switchHideFullscreen)
         switchPauseProtectedApps = findViewById(R.id.switchPauseProtectedApps)
-        switchSnapToEdge = findViewById(R.id.switchSnapToEdge)
         switchHoldRepeat = findViewById(R.id.switchHoldRepeat)
         switchAutoBoot = findViewById(R.id.switchAutoBoot)
         switchLockPosition = findViewById(R.id.switchLockPosition)
@@ -884,6 +882,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         switchQuietHours = findViewById(R.id.switchQuietHours)
         switchPerAppRules = findViewById(R.id.switchPerAppRules)
 
+        radioGroupBrightSide = findViewById(R.id.radioGroupBrightSide)
+        seekBarBrightnessWidth = findViewById(R.id.seekBarBrightnessWidth)
+        tvBrightnessWidthValue = findViewById(R.id.tvBrightnessWidthValue)
         seekBarBrightnessHeight = findViewById(R.id.seekBarBrightnessHeight)
         tvBrightnessHeightValue = findViewById(R.id.tvBrightnessHeightValue)
 
@@ -923,7 +924,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         radioGroupStream = findViewById(R.id.radioGroupStream)
         radioGroupStepSize = findViewById(R.id.radioGroupStepSize)
         radioGroupHapticStrength = findViewById(R.id.radioGroupHapticStrength)
-        radioGroupShape = findViewById(R.id.radioGroupShape)
+        radioGroupSingleTap = findViewById(R.id.radioGroupSingleTap)
         radioGroupHandleIconStyle = findViewById(R.id.radioGroupHandleIconStyle)
         radioGroupAutoDim = findViewById(R.id.radioGroupAutoDim)
         seekBarMaxLimit = findViewById(R.id.seekBarMaxLimit)
@@ -952,7 +953,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         tvPreviewHint = findViewById(R.id.tvPreviewHint)
         tvPosXLabel = findViewById(R.id.tvPosXLabel)
         tvPosYLabel = findViewById(R.id.tvPosYLabel)
-        seekBarPosX = findViewById(R.id.seekBarPosX)
+        radioGroupDockedSide = findViewById(R.id.radioGroupDockedSide)
         seekBarPosY = findViewById(R.id.seekBarPosY)
         tvSavedPositions = findViewById(R.id.tvSavedPositions)
         btnTestRotate = findViewById(R.id.btnTestRotate)
@@ -991,7 +992,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         val inputFill = if (dark) "#0F172A" else "#FFFFFF"
         val inputStroke = if (dark) "#334155" else "#CBD5E1"
         etEditPresetName.background = makePillDrawable(inputFill, inputStroke, radiusDp = 8f)
-        spinnerEditPresetShape.background = makePillDrawable(inputFill, inputStroke, radiusDp = 8f)
+        spinnerEditPresetSingleTap.background = makePillDrawable(inputFill, inputStroke, radiusDp = 8f)
         spinnerEditPresetIcon.background = makePillDrawable(inputFill, inputStroke, radiusDp = 8f)
         etEditPresetOpacity.background = makePillDrawable(inputFill, inputStroke, radiusDp = 8f)
         etEditPresetMaxCap.background = makePillDrawable(inputFill, inputStroke, radiusDp = 8f)
@@ -1259,14 +1260,26 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         var changed = false
         if (!prefs.contains(FloatingVolumeService.KEY_POS_X_PORTRAIT)) {
             val (maxPX, maxPY) = getMaxBoundsForOrientation(false)
-            editor.putInt(FloatingVolumeService.KEY_POS_X_PORTRAIT, (maxPX * 0.88f).toInt())
+            editor.putInt(FloatingVolumeService.KEY_POS_X_PORTRAIT, maxPX)
             editor.putInt(FloatingVolumeService.KEY_POS_Y_PORTRAIT, (maxPY * 0.38f).toInt())
             changed = true
         }
         if (!prefs.contains(FloatingVolumeService.KEY_POS_X_LANDSCAPE)) {
             val (maxLX, maxLY) = getMaxBoundsForOrientation(true)
-            editor.putInt(FloatingVolumeService.KEY_POS_X_LANDSCAPE, (maxLX * 0.10f).toInt())
+            editor.putInt(FloatingVolumeService.KEY_POS_X_LANDSCAPE, 0)
             editor.putInt(FloatingVolumeService.KEY_POS_Y_LANDSCAPE, (maxLY * 0.25f).toInt())
+            changed = true
+        }
+        if (!prefs.contains(FloatingVolumeService.KEY_BRIGHTNESS_POS_X_PORTRAIT)) {
+            val (_, maxPY) = getMaxBoundsForOrientation(false)
+            editor.putInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_X_PORTRAIT, 0)
+            editor.putInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_Y_PORTRAIT, (maxPY * 0.56f).toInt())
+            changed = true
+        }
+        if (!prefs.contains(FloatingVolumeService.KEY_BRIGHTNESS_POS_X_LANDSCAPE)) {
+            val (maxLX, maxLY) = getMaxBoundsForOrientation(true)
+            editor.putInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_X_LANDSCAPE, maxLX)
+            editor.putInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_Y_LANDSCAPE, (maxLY * 0.30f).toInt())
             changed = true
         }
         if (changed) editor.apply()
@@ -1280,12 +1293,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 widthDp = 44,
                 heightDp = 96,
                 transparencyPct = 55,
-                shape = "line",
                 colorHex = "#06B6D4",
                 audioStream = "music",
-                hapticTap = true,
                 hapticStrength = "medium",
-                snapToEdge = true,
                 gestureDoubleTap = "none",
                 gestureTripleTap = "none",
                 gestureInwardFlick = "mini_slider",
@@ -1298,7 +1308,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 volumeStep = 1,
                 maxVolumeLimitPct = 100,
                 swipeScrub = true,
-                popoutMode = "swipe_inward",
+                singleTapBehavior = "step_volume",
                 overlayDisplayMode = "minimal",
                 handleIconStyle = "bars",
                 smoothFadeAnimation = true,
@@ -1307,15 +1317,12 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             put(buildPresetJson(
                 id = "bedtime",
                 name = "Bedtime",
-                widthDp = 52,
+                widthDp = 24,
                 heightDp = 112,
                 transparencyPct = 28,
-                shape = "circle",
                 colorHex = "#10B981",
                 audioStream = "music",
-                hapticTap = true,
                 hapticStrength = "light",
-                snapToEdge = true,
                 gestureDoubleTap = "mute",
                 gestureTripleTap = "play_pause",
                 gestureInwardFlick = "mini_slider",
@@ -1328,7 +1335,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 volumeStep = 1,
                 maxVolumeLimitPct = 60,
                 swipeScrub = true,
-                popoutMode = "swipe_inward",
+                singleTapBehavior = "step_volume",
                 overlayDisplayMode = "percent_badge",
                 handleIconStyle = "arrows",
                 smoothFadeAnimation = true,
@@ -1337,15 +1344,12 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             put(buildPresetJson(
                 id = "stealth",
                 name = "Stealth",
-                widthDp = 58,
+                widthDp = 16,
                 heightDp = 124,
                 transparencyPct = 12,
-                shape = "line",
                 colorHex = "#2563EB",
                 audioStream = "music",
-                hapticTap = true,
                 hapticStrength = "light",
-                snapToEdge = true,
                 gestureDoubleTap = "none",
                 gestureTripleTap = "play_pause",
                 gestureInwardFlick = "mini_slider",
@@ -1358,7 +1362,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 volumeStep = 1,
                 maxVolumeLimitPct = 100,
                 swipeScrub = true,
-                popoutMode = "swipe_inward",
+                singleTapBehavior = "step_volume",
                 overlayDisplayMode = "minimal",
                 handleIconStyle = "dot",
                 smoothFadeAnimation = false,
@@ -1373,12 +1377,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         widthDp: Int,
         heightDp: Int,
         transparencyPct: Int,
-        shape: String,
         colorHex: String,
         audioStream: String,
-        hapticTap: Boolean,
         hapticStrength: String,
-        snapToEdge: Boolean,
         gestureDoubleTap: String,
         gestureTripleTap: String,
         gestureInwardFlick: String,
@@ -1391,26 +1392,31 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         volumeStep: Int,
         maxVolumeLimitPct: Int,
         swipeScrub: Boolean,
-        popoutMode: String,
+        singleTapBehavior: String,
         overlayDisplayMode: String,
         handleIconStyle: String,
         smoothFadeAnimation: Boolean,
         hideInFullscreen: Boolean
     ): JSONObject {
+        val cleanDisplay = if (overlayDisplayMode == FloatingVolumeService.DISPLAY_PERCENT_BADGE) {
+            FloatingVolumeService.DISPLAY_PERCENT_BADGE
+        } else {
+            FloatingVolumeService.DISPLAY_MINIMAL
+        }
+        val cleanSingleTap = if (singleTapBehavior == FloatingVolumeService.SINGLE_TAP_OPEN_PANEL) {
+            FloatingVolumeService.SINGLE_TAP_OPEN_PANEL
+        } else {
+            FloatingVolumeService.SINGLE_TAP_STEP
+        }
         return JSONObject().apply {
             put("id", id)
             put("name", name)
-            put("widthDp", widthDp)
-            put("heightDp", heightDp)
+            put("widthDp", widthDp.coerceIn(MIN_WIDTH_DP, MAX_WIDTH_DP))
+            put("heightDp", heightDp.coerceIn(MIN_HEIGHT_DP, MAX_HEIGHT_DP))
             put("transparencyPct", transparencyPct)
-            put("shape", shape)
             put("colorHex", colorHex)
             put("audioStream", audioStream)
-            put("hapticTap", hapticTap)
             put("hapticStrength", hapticStrength)
-            put("snapToEdge", snapToEdge)
-            put("doubleTapMute", gestureDoubleTap != FloatingVolumeService.ACTION_ID_NONE)
-            put("tripleTapPlayPause", gestureTripleTap != FloatingVolumeService.ACTION_ID_NONE)
             put("gestureActions", JSONObject().apply {
                 put("doubleTap", gestureDoubleTap)
                 put("tripleTap", gestureTripleTap)
@@ -1425,8 +1431,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             put("volumeStep", volumeStep)
             put("maxVolumeLimitPct", maxVolumeLimitPct)
             put("swipeScrub", swipeScrub)
-            put("popoutSliderMode", popoutMode)
-            put("overlayDisplayMode", overlayDisplayMode)
+            put("singleTapBehavior", cleanSingleTap)
+            put("overlayDisplayMode", cleanDisplay)
             put("handleIconStyle", handleIconStyle)
             put("smoothFadeAnimation", smoothFadeAnimation)
             put("hideInFullscreen", hideInFullscreen)
@@ -1538,6 +1544,31 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                         else -> FloatingVolumeService.ICON_STYLE_ARROWS
                     }
                     obj.put("handleIconStyle", inferredIcon)
+                    migrated = true
+                }
+                if (!obj.has("singleTapBehavior")) {
+                    val legacyOpen = obj.optString("popoutSliderMode", "") == "single_tap" ||
+                        obj.optString("overlayDisplayMode", "") == "slider_focus"
+                    obj.put(
+                        "singleTapBehavior",
+                        if (legacyOpen) FloatingVolumeService.SINGLE_TAP_OPEN_PANEL else FloatingVolumeService.SINGLE_TAP_STEP
+                    )
+                    migrated = true
+                }
+                if (obj.optString("overlayDisplayMode", "") == "slider_focus") {
+                    obj.put("overlayDisplayMode", FloatingVolumeService.DISPLAY_MINIMAL)
+                    migrated = true
+                }
+                val rawW = obj.optInt("widthDp", FloatingVolumeService.DEFAULT_WIDTH_DP)
+                val clampedW = rawW.coerceIn(MIN_WIDTH_DP, MAX_WIDTH_DP)
+                if (rawW != clampedW) {
+                    obj.put("widthDp", clampedW)
+                    migrated = true
+                }
+                val rawH = obj.optInt("heightDp", FloatingVolumeService.DEFAULT_HEIGHT_DP)
+                val clampedH = rawH.coerceIn(MIN_HEIGHT_DP, MAX_HEIGHT_DP)
+                if (rawH != clampedH) {
+                    obj.put("heightDp", clampedH)
                     migrated = true
                 }
             }
@@ -2111,7 +2142,11 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         val entry = resolveEditedPresetEntry() ?: return
         val preset = entry.second
         val name = preset.optString("name", "Preset")
-        val shape = preset.optString("shape", FloatingVolumeService.SHAPE_CIRCLE)
+        val singleTap = if (preset.optString("singleTapBehavior", FloatingVolumeService.SINGLE_TAP_STEP) == FloatingVolumeService.SINGLE_TAP_OPEN_PANEL) {
+            FloatingVolumeService.SINGLE_TAP_OPEN_PANEL
+        } else {
+            FloatingVolumeService.SINGLE_TAP_STEP
+        }
         val iconStyle = preset.optString("handleIconStyle", FloatingVolumeService.DEFAULT_HANDLE_ICON_STYLE)
         val opacity = preset.optInt("transparencyPct", FloatingVolumeService.DEFAULT_TRANSPARENCY_PCT).coerceIn(0, 100)
         val maxCap = preset.optInt("maxVolumeLimitPct", 100).coerceIn(30, 100)
@@ -2127,9 +2162,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 etEditPresetName.setText(name)
             }
         }
-        val shapeIdx = inlineShapeIds.indexOf(shape).let { if (it >= 0) it else 0 }
-        if (spinnerEditPresetShape.selectedItemPosition != shapeIdx) {
-            spinnerEditPresetShape.setSelection(shapeIdx, false)
+        val tapIdx = inlineSingleTapIds.indexOf(singleTap).let { if (it >= 0) it else 0 }
+        if (spinnerEditPresetSingleTap.selectedItemPosition != tapIdx) {
+            spinnerEditPresetSingleTap.setSelection(tapIdx, false)
         }
         val iconIdx = inlineIconIds.indexOf(iconStyle).let { if (it >= 0) it else 0 }
         if (spinnerEditPresetIcon.selectedItemPosition != iconIdx) {
@@ -2155,7 +2190,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             setStroke(dpI(1), Color.parseColor(if (dark) "#64748B" else "#94A3B8"))
         }
         btnEditPresetColor.text = ""
-        spinnerEditPresetShape.post { syncingInlinePresetEditor = false }
+        spinnerEditPresetSingleTap.post { syncingInlinePresetEditor = false }
     }
 
     private fun updateEditedPresetInPlace(
@@ -2180,22 +2215,21 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         if (applyLiveToOverlay) {
             val colorStr = obj.optString("colorHex", "#2563EB")
             val parsedColor = try { Color.parseColor(colorStr) } catch (_: Exception) { FloatingVolumeService.DEFAULT_COLOR }
-            val shape = obj.optString("shape", FloatingVolumeService.SHAPE_CIRCLE)
+            val singleTap = if (obj.optString("singleTapBehavior", FloatingVolumeService.SINGLE_TAP_STEP) == FloatingVolumeService.SINGLE_TAP_OPEN_PANEL) {
+                FloatingVolumeService.SINGLE_TAP_OPEN_PANEL
+            } else {
+                FloatingVolumeService.SINGLE_TAP_STEP
+            }
             val iconStyle = obj.optString("handleIconStyle", FloatingVolumeService.DEFAULT_HANDLE_ICON_STYLE)
             val opacity = obj.optInt("transparencyPct", FloatingVolumeService.DEFAULT_TRANSPARENCY_PCT).coerceIn(0, 100)
             val maxCap = obj.optInt("maxVolumeLimitPct", 100).coerceIn(30, 100)
-            val snapEdge = obj.optBoolean(
-                "snapToEdge",
-                prefs.getBoolean(FloatingVolumeService.KEY_SNAP_TO_EDGE, false)
-            )
             val nextSeq = prefs.getInt(FloatingVolumeService.KEY_PRESET_APPLY_SEQ, 0) + 1
 
             suppressPrefReload = true
             prefs.edit()
                 .putString(KEY_ACTIVE_PRESET_ID, id)
                 .putBoolean(FloatingVolumeService.KEY_MANUAL_OVERRIDE, false)
-                .putString(FloatingVolumeService.KEY_SHAPE, shape)
-                .putBoolean(FloatingVolumeService.KEY_SNAP_TO_EDGE, snapEdge)
+                .putString(FloatingVolumeService.KEY_SINGLE_TAP_BEHAVIOR, singleTap)
                 .putString(FloatingVolumeService.KEY_HANDLE_ICON_STYLE, iconStyle)
                 .putInt(FloatingVolumeService.KEY_TRANSPARENCY_PCT, opacity)
                 .putInt(FloatingVolumeService.KEY_MAX_VOLUME_LIMIT_PCT, maxCap)
@@ -2204,10 +2238,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 .apply()
             suppressPrefReload = false
 
-            if (shape == FloatingVolumeService.SHAPE_EDGE_TAB || snapEdge) {
-                snapAllOrientationsToEdgeIfNeeded(forceSnap = true)
-            }
-            syncLiveEditFieldsToCustomizeAndSettings(shape, iconStyle, opacity, maxCap, parsedColor)
+            snapAllOrientationsToEdgeIfNeeded()
+            syncLiveEditFieldsToCustomizeAndSettings(singleTap, iconStyle, opacity, maxCap, parsedColor)
             renderPresetButtons()
             updatePresetPriorityStatusRow()
         }
@@ -2217,7 +2249,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     }
 
     private fun syncLiveEditFieldsToCustomizeAndSettings(
-        shape: String,
+        singleTapBehavior: String,
         iconStyle: String,
         opacity: Int,
         maxCap: Int,
@@ -2225,13 +2257,11 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     ) {
         syncingViews = true
         val myGen = ++syncGeneration
-        radioGroupShape.check(
-            when (shape) {
-                FloatingVolumeService.SHAPE_LINE -> R.id.radioLine
-                FloatingVolumeService.SHAPE_EDGE_TAB -> R.id.radioEdgeTab
-                else -> R.id.radioCircle
-            }
+        val opensPanel = singleTapBehavior == FloatingVolumeService.SINGLE_TAP_OPEN_PANEL
+        radioGroupSingleTap.check(
+            if (opensPanel) R.id.radioTapOpenPanel else R.id.radioTapStepVolume
         )
+        switchSingleTapSlider.isChecked = opensPanel
         radioGroupHandleIconStyle.check(
             when (iconStyle) {
                 FloatingVolumeService.ICON_STYLE_SPEAKER -> R.id.radioIconSpeaker
@@ -2350,10 +2380,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         spinnerGestureSwipeUpDiagonal.adapter = actionAdapter
         spinnerGestureSwipeDownDiagonal.adapter = actionAdapter
 
-        val shapeAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, inlineShapeLabels).apply {
+        val singleTapAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, inlineSingleTapLabels).apply {
             setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
         }
-        spinnerEditPresetShape.adapter = shapeAdapter
+        spinnerEditPresetSingleTap.adapter = singleTapAdapter
 
         val iconAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, inlineIconLabels).apply {
             setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
@@ -2414,10 +2444,26 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             ?: FloatingVolumeService.ACTION_ID_HOME
         val gSwipeDownDiag = gestures?.optString("swipeDownDiagonal")?.takeIf { it.isNotEmpty() }
             ?: FloatingVolumeService.ACTION_ID_BACK
+        val rawDisplayMode = obj.optString("overlayDisplayMode", FloatingVolumeService.DISPLAY_MINIMAL)
+        val cleanDisplayMode = if (rawDisplayMode == FloatingVolumeService.DISPLAY_PERCENT_BADGE) {
+            FloatingVolumeService.DISPLAY_PERCENT_BADGE
+        } else {
+            FloatingVolumeService.DISPLAY_MINIMAL
+        }
+        val singleTap = when {
+            obj.has("singleTapBehavior") -> {
+                if (obj.optString("singleTapBehavior") == FloatingVolumeService.SINGLE_TAP_OPEN_PANEL) {
+                    FloatingVolumeService.SINGLE_TAP_OPEN_PANEL
+                } else {
+                    FloatingVolumeService.SINGLE_TAP_STEP
+                }
+            }
+            obj.optString("popoutSliderMode", "") == "single_tap" || rawDisplayMode == "slider_focus" ->
+                FloatingVolumeService.SINGLE_TAP_OPEN_PANEL
+            else -> FloatingVolumeService.SINGLE_TAP_STEP
+        }
         val nextSeq = prefs.getInt(FloatingVolumeService.KEY_PRESET_APPLY_SEQ, 0) + 1
         val presetId = obj.optString("id", "")
-        val shape = obj.optString("shape", FloatingVolumeService.SHAPE_CIRCLE)
-        val snapEdge = obj.optBoolean("snapToEdge", false)
         val deviceMode = prefs.getString(
             FloatingVolumeService.KEY_AUDIO_DEVICE_MODE,
             FloatingVolumeService.DEFAULT_AUDIO_DEVICE_MODE
@@ -2436,40 +2482,33 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             .putString(KEY_ACTIVE_PRESET_ID, presetId)
             .putBoolean(FloatingVolumeService.KEY_MANUAL_OVERRIDE, anyRuleActive)
             .putInt(FloatingVolumeService.KEY_PRESET_APPLY_SEQ, nextSeq)
-            .putInt(FloatingVolumeService.KEY_WIDTH_DP, obj.optInt("widthDp", FloatingVolumeService.DEFAULT_WIDTH_DP))
-            .putInt(FloatingVolumeService.KEY_HEIGHT_DP, obj.optInt("heightDp", FloatingVolumeService.DEFAULT_HEIGHT_DP))
+            .putInt(FloatingVolumeService.KEY_WIDTH_DP, obj.optInt("widthDp", FloatingVolumeService.DEFAULT_WIDTH_DP).coerceIn(MIN_WIDTH_DP, MAX_WIDTH_DP))
+            .putInt(FloatingVolumeService.KEY_HEIGHT_DP, obj.optInt("heightDp", FloatingVolumeService.DEFAULT_HEIGHT_DP).coerceIn(MIN_HEIGHT_DP, MAX_HEIGHT_DP))
             .putInt(FloatingVolumeService.KEY_TRANSPARENCY_PCT, obj.optInt("transparencyPct", FloatingVolumeService.DEFAULT_TRANSPARENCY_PCT))
-            .putString(FloatingVolumeService.KEY_SHAPE, shape)
             .putInt(FloatingVolumeService.KEY_OVERLAY_COLOR, parsedColor)
             .putString(FloatingVolumeService.KEY_AUDIO_STREAM, obj.optString("audioStream", FloatingVolumeService.STREAM_MUSIC))
-            .putBoolean(FloatingVolumeService.KEY_HAPTIC_TAP, hapticStrength != FloatingVolumeService.HAPTIC_OFF)
             .putString(FloatingVolumeService.KEY_HAPTIC_STRENGTH, hapticStrength)
-            .putBoolean(FloatingVolumeService.KEY_SNAP_TO_EDGE, snapEdge)
             .putString(FloatingVolumeService.KEY_GESTURE_DOUBLE_TAP, gDouble)
             .putString(FloatingVolumeService.KEY_GESTURE_TRIPLE_TAP, gTriple)
             .putString(FloatingVolumeService.KEY_GESTURE_INWARD_FLICK, gFlick)
             .putString(FloatingVolumeService.KEY_GESTURE_LOCKED_LONG_PRESS, gLocked)
             .putString(FloatingVolumeService.KEY_GESTURE_SWIPE_UP_DIAGONAL, gSwipeUpDiag)
             .putString(FloatingVolumeService.KEY_GESTURE_SWIPE_DOWN_DIAGONAL, gSwipeDownDiag)
-            .putBoolean(FloatingVolumeService.KEY_DOUBLE_TAP_MUTE, gDouble != FloatingVolumeService.ACTION_ID_NONE)
-            .putBoolean(FloatingVolumeService.KEY_TRIPLE_TAP_MEDIA, gTriple != FloatingVolumeService.ACTION_ID_NONE)
             .putBoolean(FloatingVolumeService.KEY_HOLD_TO_REPEAT, obj.optBoolean("holdToRepeat", true))
             .putInt(FloatingVolumeService.KEY_AUTO_DIM_SEC, obj.optInt("autoDimSeconds", 0))
             .putInt(FloatingVolumeService.KEY_DIM_OPACITY_PCT, obj.optInt("dimOpacityPct", 15))
             .putInt(FloatingVolumeService.KEY_VOLUME_STEP, obj.optInt("volumeStep", 1))
             .putInt(FloatingVolumeService.KEY_MAX_VOLUME_LIMIT_PCT, obj.optInt("maxVolumeLimitPct", 100))
             .putBoolean(FloatingVolumeService.KEY_SWIPE_SCRUB, obj.optBoolean("swipeScrub", true))
-            .putString(FloatingVolumeService.KEY_POPOUT_MODE, obj.optString("popoutSliderMode", FloatingVolumeService.POPOUT_SWIPE_INWARD))
-            .putString(FloatingVolumeService.KEY_DISPLAY_MODE, obj.optString("overlayDisplayMode", FloatingVolumeService.DISPLAY_MINIMAL))
+            .putString(FloatingVolumeService.KEY_SINGLE_TAP_BEHAVIOR, singleTap)
+            .putString(FloatingVolumeService.KEY_DISPLAY_MODE, cleanDisplayMode)
             .putString(FloatingVolumeService.KEY_HANDLE_ICON_STYLE, obj.optString("handleIconStyle", FloatingVolumeService.DEFAULT_HANDLE_ICON_STYLE))
             .putBoolean(FloatingVolumeService.KEY_SMOOTH_FADE, obj.optBoolean("smoothFadeAnimation", true))
             .putBoolean(FloatingVolumeService.KEY_HIDE_FULLSCREEN, obj.optBoolean("hideInFullscreen", false))
             .apply()
         suppressPrefReload = false
 
-        if (shape == FloatingVolumeService.SHAPE_EDGE_TAB || snapEdge) {
-            snapAllOrientationsToEdgeIfNeeded(forceSnap = true)
-        }
+        snapAllOrientationsToEdgeIfNeeded()
         loadSavedSettingsIntoViews()
         Toast.makeText(this, "Applied ${obj.optString("name", "Preset")}", Toast.LENGTH_SHORT).show()
     }
@@ -2484,15 +2523,12 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         return buildPresetJson(
             id = id,
             name = name,
-            widthDp = prefs.getInt(FloatingVolumeService.KEY_WIDTH_DP, FloatingVolumeService.DEFAULT_WIDTH_DP),
-            heightDp = prefs.getInt(FloatingVolumeService.KEY_HEIGHT_DP, FloatingVolumeService.DEFAULT_HEIGHT_DP),
+            widthDp = prefs.getInt(FloatingVolumeService.KEY_WIDTH_DP, FloatingVolumeService.DEFAULT_WIDTH_DP).coerceIn(MIN_WIDTH_DP, MAX_WIDTH_DP),
+            heightDp = prefs.getInt(FloatingVolumeService.KEY_HEIGHT_DP, FloatingVolumeService.DEFAULT_HEIGHT_DP).coerceIn(MIN_HEIGHT_DP, MAX_HEIGHT_DP),
             transparencyPct = prefs.getInt(FloatingVolumeService.KEY_TRANSPARENCY_PCT, FloatingVolumeService.DEFAULT_TRANSPARENCY_PCT),
-            shape = prefs.getString(FloatingVolumeService.KEY_SHAPE, FloatingVolumeService.SHAPE_CIRCLE) ?: FloatingVolumeService.SHAPE_CIRCLE,
             colorHex = colorHex,
             audioStream = prefs.getString(FloatingVolumeService.KEY_AUDIO_STREAM, FloatingVolumeService.DEFAULT_STREAM) ?: FloatingVolumeService.STREAM_MUSIC,
-            hapticTap = hapticStrength != FloatingVolumeService.HAPTIC_OFF,
             hapticStrength = hapticStrength,
-            snapToEdge = prefs.getBoolean(FloatingVolumeService.KEY_SNAP_TO_EDGE, false),
             gestureDoubleTap = prefs.getString(FloatingVolumeService.KEY_GESTURE_DOUBLE_TAP, FloatingVolumeService.DEFAULT_GESTURE_DOUBLE_TAP) ?: FloatingVolumeService.ACTION_ID_NONE,
             gestureTripleTap = prefs.getString(FloatingVolumeService.KEY_GESTURE_TRIPLE_TAP, FloatingVolumeService.DEFAULT_GESTURE_TRIPLE_TAP) ?: FloatingVolumeService.ACTION_ID_NONE,
             gestureInwardFlick = prefs.getString(FloatingVolumeService.KEY_GESTURE_INWARD_FLICK, FloatingVolumeService.DEFAULT_GESTURE_INWARD_FLICK) ?: FloatingVolumeService.ACTION_ID_MINI_SLIDER,
@@ -2505,7 +2541,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             volumeStep = prefs.getInt(FloatingVolumeService.KEY_VOLUME_STEP, 1),
             maxVolumeLimitPct = prefs.getInt(FloatingVolumeService.KEY_MAX_VOLUME_LIMIT_PCT, 100),
             swipeScrub = prefs.getBoolean(FloatingVolumeService.KEY_SWIPE_SCRUB, true),
-            popoutMode = prefs.getString(FloatingVolumeService.KEY_POPOUT_MODE, FloatingVolumeService.POPOUT_SWIPE_INWARD) ?: FloatingVolumeService.POPOUT_SWIPE_INWARD,
+            singleTapBehavior = prefs.getString(FloatingVolumeService.KEY_SINGLE_TAP_BEHAVIOR, FloatingVolumeService.DEFAULT_SINGLE_TAP_BEHAVIOR) ?: FloatingVolumeService.SINGLE_TAP_STEP,
             overlayDisplayMode = prefs.getString(FloatingVolumeService.KEY_DISPLAY_MODE, FloatingVolumeService.DISPLAY_MINIMAL) ?: FloatingVolumeService.DISPLAY_MINIMAL,
             handleIconStyle = prefs.getString(FloatingVolumeService.KEY_HANDLE_ICON_STYLE, FloatingVolumeService.DEFAULT_HANDLE_ICON_STYLE) ?: FloatingVolumeService.DEFAULT_HANDLE_ICON_STYLE,
             smoothFadeAnimation = prefs.getBoolean(FloatingVolumeService.KEY_SMOOTH_FADE, true),
@@ -2580,10 +2616,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             FloatingVolumeService.DEFAULT_DISPLAY_MODE
         )
         radioGroupDisplayMode.check(
-            when (displayMode) {
-                FloatingVolumeService.DISPLAY_PERCENT_BADGE -> R.id.radioDisplayBadge
-                FloatingVolumeService.DISPLAY_SLIDER_FOCUS -> R.id.radioDisplaySliderFocus
-                else -> R.id.radioDisplayMinimal
+            if (displayMode == FloatingVolumeService.DISPLAY_PERCENT_BADGE) {
+                R.id.radioDisplayBadge
+            } else {
+                R.id.radioDisplayMinimal
             }
         )
 
@@ -2602,19 +2638,21 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
         switchSwipeScrub.isChecked =
             prefs.getBoolean(FloatingVolumeService.KEY_SWIPE_SCRUB, false)
-        val popoutMode = prefs.getString(
-            FloatingVolumeService.KEY_POPOUT_MODE,
-            "swipe_inward"
+        val singleTapBehavior = prefs.getString(
+            FloatingVolumeService.KEY_SINGLE_TAP_BEHAVIOR,
+            FloatingVolumeService.DEFAULT_SINGLE_TAP_BEHAVIOR
         )
-        switchSingleTapSlider.isChecked = popoutMode == FloatingVolumeService.POPOUT_SINGLE_TAP
+        val opensPanelOnTap = singleTapBehavior == FloatingVolumeService.SINGLE_TAP_OPEN_PANEL
+        radioGroupSingleTap.check(
+            if (opensPanelOnTap) R.id.radioTapOpenPanel else R.id.radioTapStepVolume
+        )
+        switchSingleTapSlider.isChecked = opensPanelOnTap
         switchSmoothFade.isChecked =
             prefs.getBoolean(FloatingVolumeService.KEY_SMOOTH_FADE, true)
         switchHideFullscreen.isChecked =
             prefs.getBoolean(FloatingVolumeService.KEY_HIDE_FULLSCREEN, false)
         switchPauseProtectedApps.isChecked =
             prefs.getBoolean(FloatingVolumeService.KEY_PAUSE_IN_PROTECTED_APPS, true)
-        switchSnapToEdge.isChecked =
-            prefs.getBoolean(FloatingVolumeService.KEY_SNAP_TO_EDGE, true)
         switchHoldRepeat.isChecked =
             prefs.getBoolean(FloatingVolumeService.KEY_HOLD_TO_REPEAT, true)
         switchAutoBoot.isChecked =
@@ -2635,6 +2673,13 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             prefs.getBoolean(FloatingVolumeService.KEY_QUIET_HOURS_ENABLED, false)
         switchPerAppRules.isChecked =
             prefs.getBoolean(FloatingVolumeService.KEY_PER_APP_RULES_ENABLED, false)
+
+        val bWidthDp = prefs.getInt(
+            FloatingVolumeService.KEY_BRIGHTNESS_WIDTH_DP,
+            FloatingVolumeService.DEFAULT_BRIGHTNESS_WIDTH_DP
+        ).coerceIn(12, 40)
+        seekBarBrightnessWidth.progress = bWidthDp - 12
+        tvBrightnessWidthValue.text = "$bWidthDp dp"
 
         val bHeightDp = prefs.getInt(
             FloatingVolumeService.KEY_BRIGHTNESS_HEIGHT_DP,
@@ -2780,11 +2825,6 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             FloatingVolumeService.DEFAULT_TRANSPARENCY_PCT
         ).coerceIn(MIN_ALPHA_PCT, MAX_ALPHA_PCT)
 
-        val shape = prefs.getString(
-            FloatingVolumeService.KEY_SHAPE,
-            FloatingVolumeService.SHAPE_CIRCLE
-        )
-
         val colorInt = prefs.getInt(
             FloatingVolumeService.KEY_OVERLAY_COLOR,
             FloatingVolumeService.DEFAULT_COLOR
@@ -2801,14 +2841,6 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         seekBarTransparency.max = MAX_ALPHA_PCT - MIN_ALPHA_PCT
         seekBarTransparency.progress = transparencyPct - MIN_ALPHA_PCT
         tvTransparencyValue.text = "$transparencyPct%"
-
-        radioGroupShape.check(
-            when (shape) {
-                FloatingVolumeService.SHAPE_LINE -> R.id.radioLine
-                FloatingVolumeService.SHAPE_EDGE_TAB -> R.id.radioEdgeTab
-                else -> R.id.radioCircle
-            }
-        )
 
         val handleIconStyle = prefs.getString(
             FloatingVolumeService.KEY_HANDLE_ICON_STYLE,
@@ -2953,12 +2985,12 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             }
         })
 
-        spinnerEditPresetShape.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+        spinnerEditPresetSingleTap.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (syncingInlinePresetEditor || position !in inlineShapeIds.indices) return
-                val nextShape = inlineShapeIds[position]
+                if (syncingInlinePresetEditor || position !in inlineSingleTapIds.indices) return
+                val nextTap = inlineSingleTapIds[position]
                 updateEditedPresetInPlace(applyLiveToOverlay = true, preserveFocusedInputs = true) { obj ->
-                    obj.put("shape", nextShape)
+                    obj.put("singleTapBehavior", nextTap)
                 }
             }
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
@@ -3116,10 +3148,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
         radioGroupDisplayMode.setOnCheckedChangeListener { _, checkedId ->
             if (syncingViews) return@setOnCheckedChangeListener
-            val mode = when (checkedId) {
-                R.id.radioDisplayBadge -> FloatingVolumeService.DISPLAY_PERCENT_BADGE
-                R.id.radioDisplaySliderFocus -> FloatingVolumeService.DISPLAY_SLIDER_FOCUS
-                else -> FloatingVolumeService.DISPLAY_MINIMAL
+            val mode = if (checkedId == R.id.radioDisplayBadge) {
+                FloatingVolumeService.DISPLAY_PERCENT_BADGE
+            } else {
+                FloatingVolumeService.DISPLAY_MINIMAL
             }
             markCustomPresetAndApply { it.putString(FloatingVolumeService.KEY_DISPLAY_MODE, mode) }
         }
@@ -3134,7 +3166,6 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             }
             markCustomPresetAndApply {
                 it.putString(FloatingVolumeService.KEY_HAPTIC_STRENGTH, strength)
-                    .putBoolean(FloatingVolumeService.KEY_HAPTIC_TAP, strength != FloatingVolumeService.HAPTIC_OFF)
             }
         }
 
@@ -3145,8 +3176,11 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
         switchSingleTapSlider.setOnCheckedChangeListener { _, isChecked ->
             if (syncingViews) return@setOnCheckedChangeListener
-            val mode = if (isChecked) FloatingVolumeService.POPOUT_SINGLE_TAP else FloatingVolumeService.POPOUT_SWIPE_INWARD
-            markCustomPresetAndApply { it.putString(FloatingVolumeService.KEY_POPOUT_MODE, mode) }
+            val mode = if (isChecked) FloatingVolumeService.SINGLE_TAP_OPEN_PANEL else FloatingVolumeService.SINGLE_TAP_STEP
+            syncingViews = true
+            radioGroupSingleTap.check(if (isChecked) R.id.radioTapOpenPanel else R.id.radioTapStepVolume)
+            syncingViews = false
+            markCustomPresetAndApply { it.putString(FloatingVolumeService.KEY_SINGLE_TAP_BEHAVIOR, mode) }
         }
 
         switchSmoothFade.setOnCheckedChangeListener { _, isChecked ->
@@ -3162,17 +3196,6 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         switchPauseProtectedApps.setOnCheckedChangeListener { _, isChecked ->
             if (syncingViews) return@setOnCheckedChangeListener
             prefs.edit().putBoolean(FloatingVolumeService.KEY_PAUSE_IN_PROTECTED_APPS, isChecked).apply()
-        }
-
-        switchSnapToEdge.setOnCheckedChangeListener { _, isChecked ->
-            if (syncingViews) return@setOnCheckedChangeListener
-            markCustomPresetAndApply { it.putBoolean(FloatingVolumeService.KEY_SNAP_TO_EDGE, isChecked) }
-            if (isChecked) {
-                snapAllOrientationsToEdgeIfNeeded(forceSnap = true)
-            } else {
-                syncPositionSlidersForSelectedTarget()
-                refreshSavedPositionsText()
-            }
         }
 
         btnResetPresets.setOnClickListener {
@@ -3322,6 +3345,38 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             prefs.edit().putBoolean(FloatingVolumeService.KEY_SHOW_BRIGHTNESS_IN_SLIDER, isChecked).apply()
         }
 
+        radioGroupBrightSide.setOnCheckedChangeListener { _, checkedId ->
+            if (syncingViews || updatingPositionSliders) return@setOnCheckedChangeListener
+            val isLand = radioGroupOrientTarget.checkedRadioButtonId == R.id.radioTargetLandscape
+            val (maxBX, _) = getMaxBrightnessBoundsForOrientation(isLand)
+            val (safeMinBX, safeMaxBX) = getSafeXRangeForOrientation(isLand, maxBX)
+            val targetBX = if (checkedId == R.id.radioBrightLeft) safeMinBX else safeMaxBX
+            updatingPositionSliders = true
+            prefs.edit().apply {
+                if (isLand) {
+                    putInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_X_LANDSCAPE, targetBX)
+                } else {
+                    putInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_X_PORTRAIT, targetBX)
+                }
+                apply()
+            }
+            updatingPositionSliders = false
+            updateOrientationPreviewBox()
+        }
+
+        seekBarBrightnessWidth.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                val w = 12 + progress
+                tvBrightnessWidthValue.text = "$w dp"
+                if (fromUser) {
+                    prefs.edit().putInt(FloatingVolumeService.KEY_BRIGHTNESS_WIDTH_DP, w).apply()
+                    snapAllOrientationsToEdgeIfNeeded()
+                }
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+        })
+
         seekBarBrightnessHeight.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                 val h = 48 + progress
@@ -3353,11 +3408,6 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                     val actionId = gestureActionIds[position]
                     markCustomPresetAndApply { editor ->
                         editor.putString(prefKey, actionId)
-                        if (prefKey == FloatingVolumeService.KEY_GESTURE_DOUBLE_TAP) {
-                            editor.putBoolean(FloatingVolumeService.KEY_DOUBLE_TAP_MUTE, actionId != FloatingVolumeService.ACTION_ID_NONE)
-                        } else if (prefKey == FloatingVolumeService.KEY_GESTURE_TRIPLE_TAP) {
-                            editor.putBoolean(FloatingVolumeService.KEY_TRIPLE_TAP_MEDIA, actionId != FloatingVolumeService.ACTION_ID_NONE)
-                        }
                     }
                 }
                 override fun onNothingSelected(parent: AdapterView<*>?) = Unit
@@ -3579,19 +3629,14 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
         })
 
-        radioGroupShape.setOnCheckedChangeListener { _, checkedId ->
+        radioGroupSingleTap.setOnCheckedChangeListener { _, checkedId ->
             if (syncingViews) return@setOnCheckedChangeListener
-            val shape = when (checkedId) {
-                R.id.radioLine -> FloatingVolumeService.SHAPE_LINE
-                R.id.radioEdgeTab -> FloatingVolumeService.SHAPE_EDGE_TAB
-                else -> FloatingVolumeService.SHAPE_CIRCLE
-            }
-            markCustomPresetAndApply { it.putString(FloatingVolumeService.KEY_SHAPE, shape) }
-            if (shape == FloatingVolumeService.SHAPE_EDGE_TAB) {
-                snapAllOrientationsToEdgeIfNeeded(forceSnap = true)
-            } else {
-                updateOrientationPreviewBox()
-            }
+            val opensPanel = checkedId == R.id.radioTapOpenPanel
+            val mode = if (opensPanel) FloatingVolumeService.SINGLE_TAP_OPEN_PANEL else FloatingVolumeService.SINGLE_TAP_STEP
+            syncingViews = true
+            switchSingleTapSlider.isChecked = opensPanel
+            syncingViews = false
+            markCustomPresetAndApply { it.putString(FloatingVolumeService.KEY_SINGLE_TAP_BEHAVIOR, mode) }
             updatePresetPriorityStatusRow()
         }
 
@@ -3646,49 +3691,48 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             }
         }
 
-        val posSliderListener = object : SeekBar.OnSeekBarChangeListener {
+        fun saveDockedSideAndY() {
+            val isLandscapeTarget =
+                radioGroupOrientTarget.checkedRadioButtonId == R.id.radioTargetLandscape
+            val (maxX, maxY) = getMaxBoundsForOrientation(isLandscapeTarget)
+            val (safeMinX, safeMaxX) = getSafeXRangeForOrientation(isLandscapeTarget, maxX)
+            val (safeMinY, safeMaxY) = getSafeYRangeForOrientation(isLandscapeTarget, maxY)
+            val isLeft = radioGroupDockedSide.checkedRadioButtonId == R.id.radioSideLeft
+            val pxX = if (isLeft) safeMinX else safeMaxX
+            val yPct = seekBarPosY.progress
+            val pxY = (((yPct / 100f) * (safeMaxY - safeMinY)) + safeMinY).toInt().coerceIn(safeMinY, safeMaxY)
+
+            updatingPositionSliders = true
+            prefs.edit().apply {
+                if (isLandscapeTarget) {
+                    putInt(FloatingVolumeService.KEY_POS_X_LANDSCAPE, pxX)
+                    putInt(FloatingVolumeService.KEY_POS_Y_LANDSCAPE, pxY)
+                } else {
+                    putInt(FloatingVolumeService.KEY_POS_X_PORTRAIT, pxX)
+                    putInt(FloatingVolumeService.KEY_POS_Y_PORTRAIT, pxY)
+                }
+                apply()
+            }
+            updatingPositionSliders = false
+            updatePositionLabels(isLandscapeTarget, isLeft, pxY, yPct)
+            refreshSavedPositionsText()
+            updateOrientationPreviewBox()
+        }
+
+        radioGroupDockedSide.setOnCheckedChangeListener { _, _ ->
+            if (updatingPositionSliders || syncingViews) return@setOnCheckedChangeListener
+            saveDockedSideAndY()
+        }
+
+        seekBarPosY.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                 if (updatingPositionSliders || !fromUser) return
-                val isLandscapeTarget =
-                    radioGroupOrientTarget.checkedRadioButtonId == R.id.radioTargetLandscape
-                val (maxX, maxY) = getMaxBoundsForOrientation(isLandscapeTarget)
-                val (safeMinX, safeMaxX) = getSafeXRangeForOrientation(isLandscapeTarget, maxX)
-                val (safeMinY, safeMaxY) = getSafeYRangeForOrientation(isLandscapeTarget, maxY)
-                val xPct = seekBarPosX.progress
-                val yPct = seekBarPosY.progress
-                val activeShape = prefs.getString(FloatingVolumeService.KEY_SHAPE, FloatingVolumeService.SHAPE_CIRCLE)
-                val dockEdge = activeShape == FloatingVolumeService.SHAPE_EDGE_TAB ||
-                    prefs.getBoolean(FloatingVolumeService.KEY_SNAP_TO_EDGE, false)
-                val pxX = if (dockEdge) {
-                    if (xPct < 50) safeMinX else safeMaxX
-                } else {
-                    (((xPct / 100f) * (safeMaxX - safeMinX)) + safeMinX).toInt().coerceIn(safeMinX, safeMaxX)
-                }
-                val finalXPct = if (dockEdge) (if (pxX == safeMinX) 0 else 100) else xPct
-                val pxY = (((yPct / 100f) * (safeMaxY - safeMinY)) + safeMinY).toInt().coerceIn(safeMinY, safeMaxY)
-
-                updatingPositionSliders = true
-                prefs.edit().apply {
-                    if (isLandscapeTarget) {
-                        putInt(FloatingVolumeService.KEY_POS_X_LANDSCAPE, pxX)
-                        putInt(FloatingVolumeService.KEY_POS_Y_LANDSCAPE, pxY)
-                    } else {
-                        putInt(FloatingVolumeService.KEY_POS_X_PORTRAIT, pxX)
-                        putInt(FloatingVolumeService.KEY_POS_Y_PORTRAIT, pxY)
-                    }
-                    apply()
-                }
-                updatingPositionSliders = false
-                updatePositionLabels(isLandscapeTarget, pxX, pxY, finalXPct, yPct)
-                refreshSavedPositionsText()
-                updateOrientationPreviewBox()
+                saveDockedSideAndY()
             }
 
             override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
             override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
-        }
-        seekBarPosX.setOnSeekBarChangeListener(posSliderListener)
-        seekBarPosY.setOnSeekBarChangeListener(posSliderListener)
+        })
 
         btnTestRotate.setOnClickListener {
             val isNowLandscape =
@@ -3726,18 +3770,13 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             }
             val settingsObj = JSONObject().apply {
                 put("appName", "Floating Volume")
-                put("widthDp", prefs.getInt(FloatingVolumeService.KEY_WIDTH_DP, FloatingVolumeService.DEFAULT_WIDTH_DP))
-                put("heightDp", prefs.getInt(FloatingVolumeService.KEY_HEIGHT_DP, FloatingVolumeService.DEFAULT_HEIGHT_DP))
+                put("widthDp", prefs.getInt(FloatingVolumeService.KEY_WIDTH_DP, FloatingVolumeService.DEFAULT_WIDTH_DP).coerceIn(MIN_WIDTH_DP, MAX_WIDTH_DP))
+                put("heightDp", prefs.getInt(FloatingVolumeService.KEY_HEIGHT_DP, FloatingVolumeService.DEFAULT_HEIGHT_DP).coerceIn(MIN_HEIGHT_DP, MAX_HEIGHT_DP))
                 put("transparencyPct", prefs.getInt(FloatingVolumeService.KEY_TRANSPARENCY_PCT, FloatingVolumeService.DEFAULT_TRANSPARENCY_PCT))
-                put("shape", prefs.getString(FloatingVolumeService.KEY_SHAPE, FloatingVolumeService.SHAPE_CIRCLE))
                 put("colorHex", colorHex)
                 put("audioStream", prefs.getString(FloatingVolumeService.KEY_AUDIO_STREAM, FloatingVolumeService.DEFAULT_STREAM))
                 put("darkTheme", prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true))
-                put("hapticTap", prefs.getBoolean(FloatingVolumeService.KEY_HAPTIC_TAP, true))
                 put("hapticStrength", prefs.getString(FloatingVolumeService.KEY_HAPTIC_STRENGTH, FloatingVolumeService.DEFAULT_HAPTIC_STRENGTH))
-                put("snapToEdge", prefs.getBoolean(FloatingVolumeService.KEY_SNAP_TO_EDGE, false))
-                put("doubleTapMute", prefs.getBoolean(FloatingVolumeService.KEY_DOUBLE_TAP_MUTE, false))
-                put("tripleTapPlayPause", prefs.getBoolean(FloatingVolumeService.KEY_TRIPLE_TAP_MEDIA, false))
                 put("holdToRepeat", prefs.getBoolean(FloatingVolumeService.KEY_HOLD_TO_REPEAT, true))
                 put("autoStartBoot", prefs.getBoolean(FloatingVolumeService.KEY_AUTO_BOOT, false))
                 put("positionLocked", prefs.getBoolean(FloatingVolumeService.KEY_POSITION_LOCKED, false))
@@ -3747,7 +3786,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 put("volumeStep", prefs.getInt(FloatingVolumeService.KEY_VOLUME_STEP, 1))
                 put("maxVolumeLimitPct", prefs.getInt(FloatingVolumeService.KEY_MAX_VOLUME_LIMIT_PCT, 100))
                 put("swipeScrub", prefs.getBoolean(FloatingVolumeService.KEY_SWIPE_SCRUB, true))
-                put("popoutSliderMode", prefs.getString(FloatingVolumeService.KEY_POPOUT_MODE, FloatingVolumeService.POPOUT_SWIPE_INWARD))
+                put("singleTapBehavior", prefs.getString(FloatingVolumeService.KEY_SINGLE_TAP_BEHAVIOR, FloatingVolumeService.DEFAULT_SINGLE_TAP_BEHAVIOR))
                 put("overlayDisplayMode", prefs.getString(FloatingVolumeService.KEY_DISPLAY_MODE, FloatingVolumeService.DISPLAY_MINIMAL))
                 put("handleIconStyle", prefs.getString(FloatingVolumeService.KEY_HANDLE_ICON_STYLE, FloatingVolumeService.DEFAULT_HANDLE_ICON_STYLE))
                 put("smoothFadeAnimation", prefs.getBoolean(FloatingVolumeService.KEY_SMOOTH_FADE, true))
@@ -3757,24 +3796,24 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 put("avoidSafeZones", prefs.getBoolean(FloatingVolumeService.KEY_AVOID_SAFE_ZONES, FloatingVolumeService.DEFAULT_AVOID_SAFE_ZONES))
                 put("brightnessHandleEnabled", prefs.getBoolean(FloatingVolumeService.KEY_BRIGHTNESS_HANDLE_ENABLED, false))
                 put("brightnessColorHex", brightHex)
-                put("brightnessWidthDp", prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_WIDTH_DP, FloatingVolumeService.DEFAULT_BRIGHTNESS_WIDTH_DP))
-                put("brightnessHeightDp", prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_HEIGHT_DP, FloatingVolumeService.DEFAULT_BRIGHTNESS_HEIGHT_DP))
+                put("brightnessWidthDp", prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_WIDTH_DP, FloatingVolumeService.DEFAULT_BRIGHTNESS_WIDTH_DP).coerceIn(12, 40))
+                put("brightnessHeightDp", prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_HEIGHT_DP, FloatingVolumeService.DEFAULT_BRIGHTNESS_HEIGHT_DP).coerceIn(48, 160))
                 put("showBrightnessInSlider", prefs.getBoolean(FloatingVolumeService.KEY_SHOW_BRIGHTNESS_IN_SLIDER, true))
                 put("activePreset", prefs.getString(KEY_ACTIVE_PRESET_ID, "custom"))
                 put("portraitPos", JSONObject().apply {
-                    put("x", prefs.getInt(FloatingVolumeService.KEY_POS_X_PORTRAIT, (maxPX * 0.88f).toInt()))
+                    put("x", prefs.getInt(FloatingVolumeService.KEY_POS_X_PORTRAIT, maxPX))
                     put("y", prefs.getInt(FloatingVolumeService.KEY_POS_Y_PORTRAIT, (maxPY * 0.38f).toInt()))
                 })
                 put("landscapePos", JSONObject().apply {
-                    put("x", prefs.getInt(FloatingVolumeService.KEY_POS_X_LANDSCAPE, (maxLX * 0.10f).toInt()))
+                    put("x", prefs.getInt(FloatingVolumeService.KEY_POS_X_LANDSCAPE, 0))
                     put("y", prefs.getInt(FloatingVolumeService.KEY_POS_Y_LANDSCAPE, (maxLY * 0.25f).toInt()))
                 })
                 put("brightnessPortraitPos", JSONObject().apply {
-                    put("x", prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_X_PORTRAIT, (screenW * 0.10f).toInt()))
+                    put("x", prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_X_PORTRAIT, 0))
                     put("y", prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_Y_PORTRAIT, (screenH * 0.56f).toInt()))
                 })
                 put("brightnessLandscapePos", JSONObject().apply {
-                    put("x", prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_X_LANDSCAPE, (screenH * 0.85f).toInt()))
+                    put("x", prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_X_LANDSCAPE, screenH))
                     put("y", prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_Y_LANDSCAPE, (screenW * 0.30f).toInt()))
                 })
                 put("gestureActions", gesturesObj)
@@ -3801,7 +3840,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 put("widgetShowPresetRow", prefs.getBoolean(FloatingVolumeService.KEY_WIDGET_SHOW_PRESET_ROW, true))
             }
             val root = JSONObject().apply {
-                put("schemaVersion", 7)
+                put("schemaVersion", 8)
                 put("packageName", packageName)
                 put("settings", settingsObj)
             }
@@ -3822,22 +3861,17 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             val editor = prefs.edit()
             val prevDark = prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true)
 
-            val validShapes = setOf(FloatingVolumeService.SHAPE_CIRCLE, FloatingVolumeService.SHAPE_LINE, FloatingVolumeService.SHAPE_EDGE_TAB)
             val validStreams = setOf(FloatingVolumeService.STREAM_MUSIC, FloatingVolumeService.STREAM_RING, FloatingVolumeService.STREAM_ALARM, FloatingVolumeService.STREAM_VOICE)
-            val validDisplayModes = setOf(FloatingVolumeService.DISPLAY_MINIMAL, FloatingVolumeService.DISPLAY_PERCENT_BADGE, FloatingVolumeService.DISPLAY_SLIDER_FOCUS)
+            val validDisplayModes = setOf(FloatingVolumeService.DISPLAY_MINIMAL, FloatingVolumeService.DISPLAY_PERCENT_BADGE)
             val validIconStyles = setOf(FloatingVolumeService.ICON_STYLE_ARROWS, FloatingVolumeService.ICON_STYLE_SPEAKER, FloatingVolumeService.ICON_STYLE_BARS, FloatingVolumeService.ICON_STYLE_DOT, FloatingVolumeService.ICON_STYLE_NONE)
             val validHaptics = setOf(FloatingVolumeService.HAPTIC_OFF, FloatingVolumeService.HAPTIC_LIGHT, FloatingVolumeService.HAPTIC_MEDIUM, FloatingVolumeService.HAPTIC_STRONG)
-            val validPopouts = setOf(FloatingVolumeService.POPOUT_SWIPE_INWARD, FloatingVolumeService.POPOUT_SINGLE_TAP)
+            val validSingleTaps = setOf(FloatingVolumeService.SINGLE_TAP_STEP, FloatingVolumeService.SINGLE_TAP_OPEN_PANEL)
             val validDeviceModes = setOf(FloatingVolumeService.DEVICE_MODE_OFF, FloatingVolumeService.DEVICE_MODE_AUTO, FloatingVolumeService.DEVICE_MODE_TOAST)
             val validActions = gestureActionIds.toSet()
 
             if (s.has("widthDp")) editor.putInt(FloatingVolumeService.KEY_WIDTH_DP, s.optInt("widthDp", FloatingVolumeService.DEFAULT_WIDTH_DP).coerceIn(MIN_WIDTH_DP, MAX_WIDTH_DP))
             if (s.has("heightDp")) editor.putInt(FloatingVolumeService.KEY_HEIGHT_DP, s.optInt("heightDp", FloatingVolumeService.DEFAULT_HEIGHT_DP).coerceIn(MIN_HEIGHT_DP, MAX_HEIGHT_DP))
             if (s.has("transparencyPct")) editor.putInt(FloatingVolumeService.KEY_TRANSPARENCY_PCT, s.optInt("transparencyPct", FloatingVolumeService.DEFAULT_TRANSPARENCY_PCT).coerceIn(MIN_ALPHA_PCT, MAX_ALPHA_PCT))
-            if (s.has("shape")) {
-                val shapeVal = s.optString("shape")
-                if (shapeVal in validShapes) editor.putString(FloatingVolumeService.KEY_SHAPE, shapeVal)
-            }
             if (s.has("colorHex")) {
                 try {
                     editor.putInt(FloatingVolumeService.KEY_OVERLAY_COLOR, Color.parseColor(s.getString("colorHex")))
@@ -3857,17 +3891,13 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 val strength = s.optString("hapticStrength")
                 if (strength in validHaptics) {
                     editor.putString(FloatingVolumeService.KEY_HAPTIC_STRENGTH, strength)
-                    editor.putBoolean(FloatingVolumeService.KEY_HAPTIC_TAP, strength != FloatingVolumeService.HAPTIC_OFF)
                 }
             } else if (s.has("hapticTap")) {
                 val tap = s.optBoolean("hapticTap")
-                editor.putBoolean(FloatingVolumeService.KEY_HAPTIC_TAP, tap)
                 editor.putString(FloatingVolumeService.KEY_HAPTIC_STRENGTH, if (tap) FloatingVolumeService.HAPTIC_MEDIUM else FloatingVolumeService.HAPTIC_OFF)
             }
-            if (s.has("snapToEdge")) editor.putBoolean(FloatingVolumeService.KEY_SNAP_TO_EDGE, s.optBoolean("snapToEdge"))
             if (s.has("doubleTapMute")) {
                 val legacyDouble = s.optBoolean("doubleTapMute")
-                editor.putBoolean(FloatingVolumeService.KEY_DOUBLE_TAP_MUTE, legacyDouble)
                 editor.putString(
                     FloatingVolumeService.KEY_GESTURE_DOUBLE_TAP,
                     if (legacyDouble) FloatingVolumeService.ACTION_ID_MUTE else FloatingVolumeService.ACTION_ID_NONE
@@ -3875,7 +3905,6 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             }
             if (s.has("tripleTapPlayPause")) {
                 val legacyTriple = s.optBoolean("tripleTapPlayPause")
-                editor.putBoolean(FloatingVolumeService.KEY_TRIPLE_TAP_MEDIA, legacyTriple)
                 editor.putString(
                     FloatingVolumeService.KEY_GESTURE_TRIPLE_TAP,
                     if (legacyTriple) FloatingVolumeService.ACTION_ID_PLAY_PAUSE else FloatingVolumeService.ACTION_ID_NONE
@@ -3896,13 +3925,24 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             }
             if (s.has("maxVolumeLimitPct")) editor.putInt(FloatingVolumeService.KEY_MAX_VOLUME_LIMIT_PCT, s.optInt("maxVolumeLimitPct", 100).coerceIn(30, 100))
             if (s.has("swipeScrub")) editor.putBoolean(FloatingVolumeService.KEY_SWIPE_SCRUB, s.optBoolean("swipeScrub"))
-            if (s.has("popoutSliderMode")) {
-                val popVal = s.optString("popoutSliderMode")
-                if (popVal in validPopouts) editor.putString(FloatingVolumeService.KEY_POPOUT_MODE, popVal)
+            val legacySliderFocus = s.optString("overlayDisplayMode", "") == "slider_focus"
+            if (s.has("singleTapBehavior")) {
+                val tapVal = s.optString("singleTapBehavior")
+                if (tapVal in validSingleTaps) editor.putString(FloatingVolumeService.KEY_SINGLE_TAP_BEHAVIOR, tapVal)
+            } else if (s.has("popoutSliderMode") || legacySliderFocus) {
+                val openPanel = s.optString("popoutSliderMode", "") == "single_tap" || legacySliderFocus
+                editor.putString(
+                    FloatingVolumeService.KEY_SINGLE_TAP_BEHAVIOR,
+                    if (openPanel) FloatingVolumeService.SINGLE_TAP_OPEN_PANEL else FloatingVolumeService.SINGLE_TAP_STEP
+                )
             }
             if (s.has("overlayDisplayMode")) {
                 val dmVal = s.optString("overlayDisplayMode")
-                if (dmVal in validDisplayModes) editor.putString(FloatingVolumeService.KEY_DISPLAY_MODE, dmVal)
+                if (dmVal in validDisplayModes) {
+                    editor.putString(FloatingVolumeService.KEY_DISPLAY_MODE, dmVal)
+                } else if (dmVal == "slider_focus") {
+                    editor.putString(FloatingVolumeService.KEY_DISPLAY_MODE, FloatingVolumeService.DISPLAY_MINIMAL)
+                }
             }
             if (s.has("handleIconStyle")) {
                 val iconVal = s.optString("handleIconStyle")
@@ -3914,7 +3954,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             if (s.has("oledPixelShift")) editor.putBoolean(FloatingVolumeService.KEY_OLED_PIXEL_SHIFT, s.optBoolean("oledPixelShift"))
             if (s.has("avoidSafeZones")) editor.putBoolean(FloatingVolumeService.KEY_AVOID_SAFE_ZONES, s.optBoolean("avoidSafeZones"))
             if (s.has("brightnessHandleEnabled")) editor.putBoolean(FloatingVolumeService.KEY_BRIGHTNESS_HANDLE_ENABLED, s.optBoolean("brightnessHandleEnabled"))
-            if (s.has("brightnessWidthDp")) editor.putInt(FloatingVolumeService.KEY_BRIGHTNESS_WIDTH_DP, s.optInt("brightnessWidthDp", FloatingVolumeService.DEFAULT_BRIGHTNESS_WIDTH_DP).coerceIn(16, 80))
+            if (s.has("brightnessWidthDp")) editor.putInt(FloatingVolumeService.KEY_BRIGHTNESS_WIDTH_DP, s.optInt("brightnessWidthDp", FloatingVolumeService.DEFAULT_BRIGHTNESS_WIDTH_DP).coerceIn(12, 40))
             if (s.has("brightnessHeightDp")) editor.putInt(FloatingVolumeService.KEY_BRIGHTNESS_HEIGHT_DP, s.optInt("brightnessHeightDp", FloatingVolumeService.DEFAULT_BRIGHTNESS_HEIGHT_DP).coerceIn(48, 160))
             if (s.has("showBrightnessInSlider")) editor.putBoolean(FloatingVolumeService.KEY_SHOW_BRIGHTNESS_IN_SLIDER, s.optBoolean("showBrightnessInSlider"))
             if (s.has("activePreset")) {
@@ -3940,17 +3980,11 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             s.optJSONObject("gestureActions")?.let { g ->
                 if (g.has("doubleTap")) {
                     val act = g.optString("doubleTap")
-                    if (act in validActions) {
-                        editor.putString(FloatingVolumeService.KEY_GESTURE_DOUBLE_TAP, act)
-                        editor.putBoolean(FloatingVolumeService.KEY_DOUBLE_TAP_MUTE, act != FloatingVolumeService.ACTION_ID_NONE)
-                    }
+                    if (act in validActions) editor.putString(FloatingVolumeService.KEY_GESTURE_DOUBLE_TAP, act)
                 }
                 if (g.has("tripleTap")) {
                     val act = g.optString("tripleTap")
-                    if (act in validActions) {
-                        editor.putString(FloatingVolumeService.KEY_GESTURE_TRIPLE_TAP, act)
-                        editor.putBoolean(FloatingVolumeService.KEY_TRIPLE_TAP_MEDIA, act != FloatingVolumeService.ACTION_ID_NONE)
-                    }
+                    if (act in validActions) editor.putString(FloatingVolumeService.KEY_GESTURE_TRIPLE_TAP, act)
                 }
                 if (g.has("inwardFlick")) {
                     val act = g.optString("inwardFlick")
@@ -4043,7 +4077,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             editor.apply()
 
             ensurePresetsExist()
-            snapAllOrientationsToEdgeIfNeeded(forceSnap = false)
+            snapAllOrientationsToEdgeIfNeeded()
 
             val newDark = prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true)
             if (newDark != prevDark) {
@@ -4128,16 +4162,26 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         return minY to safeMaxY
     }
 
-    private fun snapAllOrientationsToEdgeIfNeeded(forceSnap: Boolean = false) {
-        val activeShape = prefs.getString(
-            FloatingVolumeService.KEY_SHAPE,
-            FloatingVolumeService.SHAPE_CIRCLE
-        )
-        val shouldDock = forceSnap ||
-            prefs.getBoolean(FloatingVolumeService.KEY_SNAP_TO_EDGE, false) ||
-            activeShape == FloatingVolumeService.SHAPE_EDGE_TAB
-        if (!shouldDock) return
+    private fun getMaxBrightnessBoundsForOrientation(isLandscape: Boolean): Pair<Int, Int> {
+        val metrics = resources.displayMetrics
+        val shortSide = min(metrics.widthPixels, metrics.heightPixels)
+        val longSide = max(metrics.widthPixels, metrics.heightPixels)
+        val screenW = if (isLandscape) longSide else shortSide
+        val screenH = if (isLandscape) shortSide else longSide
+        val bwDp = prefs.getInt(
+            FloatingVolumeService.KEY_BRIGHTNESS_WIDTH_DP,
+            FloatingVolumeService.DEFAULT_BRIGHTNESS_WIDTH_DP
+        ).coerceIn(12, 40)
+        val bhDp = prefs.getInt(
+            FloatingVolumeService.KEY_BRIGHTNESS_HEIGHT_DP,
+            FloatingVolumeService.DEFAULT_BRIGHTNESS_HEIGHT_DP
+        ).coerceIn(48, 160)
+        val wPx = (bwDp * metrics.density).toInt().coerceAtLeast(1)
+        val hPx = (bhDp * metrics.density).toInt().coerceAtLeast(1)
+        return (screenW - wPx).coerceAtLeast(1) to (screenH - hPx).coerceAtLeast(1)
+    }
 
+    private fun snapAllOrientationsToEdgeIfNeeded() {
         val (maxPX, _) = getMaxBoundsForOrientation(false)
         val (maxLX, _) = getMaxBoundsForOrientation(true)
         val (minPX, safeMaxPX) = getSafeXRangeForOrientation(false, maxPX)
@@ -4147,9 +4191,20 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         val dockedPX = if (pX <= (minPX + safeMaxPX) / 2) minPX else safeMaxPX
         val dockedLX = if (lX <= (minLX + safeMaxLX) / 2) minLX else safeMaxLX
 
+        val (maxBPX, _) = getMaxBrightnessBoundsForOrientation(false)
+        val (maxBLX, _) = getMaxBrightnessBoundsForOrientation(true)
+        val (minBPX, safeMaxBPX) = getSafeXRangeForOrientation(false, maxBPX)
+        val (minBLX, safeMaxBLX) = getSafeXRangeForOrientation(true, maxBLX)
+        val bpX = prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_X_PORTRAIT, minBPX)
+        val blX = prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_X_LANDSCAPE, safeMaxBLX)
+        val dockedBPX = if (bpX <= (minBPX + safeMaxBPX) / 2) minBPX else safeMaxBPX
+        val dockedBLX = if (blX <= (minBLX + safeMaxBLX) / 2) minBLX else safeMaxBLX
+
         prefs.edit()
             .putInt(FloatingVolumeService.KEY_POS_X_PORTRAIT, dockedPX)
             .putInt(FloatingVolumeService.KEY_POS_X_LANDSCAPE, dockedLX)
+            .putInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_X_PORTRAIT, dockedBPX)
+            .putInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_X_LANDSCAPE, dockedBLX)
             .apply()
         syncPositionSlidersForSelectedTarget()
         refreshSavedPositionsText()
@@ -4162,48 +4217,47 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         val (maxX, maxY) = getMaxBoundsForOrientation(isLandscapeTarget)
         val (safeMinX, safeMaxX) = getSafeXRangeForOrientation(isLandscapeTarget, maxX)
         val (safeMinY, safeMaxY) = getSafeYRangeForOrientation(isLandscapeTarget, maxY)
-        val activeShape = prefs.getString(
-            FloatingVolumeService.KEY_SHAPE,
-            FloatingVolumeService.SHAPE_CIRCLE
-        )
-        val shouldDock = prefs.getBoolean(FloatingVolumeService.KEY_SNAP_TO_EDGE, false) ||
-            activeShape == FloatingVolumeService.SHAPE_EDGE_TAB
         val rawX = if (isLandscapeTarget) {
-            prefs.getInt(FloatingVolumeService.KEY_POS_X_LANDSCAPE, (maxX * 0.10f).toInt())
+            prefs.getInt(FloatingVolumeService.KEY_POS_X_LANDSCAPE, safeMinX)
         } else {
-            prefs.getInt(FloatingVolumeService.KEY_POS_X_PORTRAIT, (maxX * 0.88f).toInt())
+            prefs.getInt(FloatingVolumeService.KEY_POS_X_PORTRAIT, safeMaxX)
         }
-        val x = if (shouldDock) {
-            if (rawX <= (safeMinX + safeMaxX) / 2) safeMinX else safeMaxX
-        } else {
-            rawX.coerceIn(safeMinX, safeMaxX)
-        }
+        val isLeft = rawX <= (safeMinX + safeMaxX) / 2
         val y = (if (isLandscapeTarget) {
             prefs.getInt(FloatingVolumeService.KEY_POS_Y_LANDSCAPE, (maxY * 0.25f).toInt())
         } else {
             prefs.getInt(FloatingVolumeService.KEY_POS_Y_PORTRAIT, (maxY * 0.38f).toInt())
         }).coerceIn(safeMinY, safeMaxY)
-        val spanX = (safeMaxX - safeMinX).coerceAtLeast(1)
         val spanY = (safeMaxY - safeMinY).coerceAtLeast(1)
-        val xPct = (((x - safeMinX).toFloat() / spanX) * 100f).toInt().coerceIn(0, 100)
         val yPct = (((y - safeMinY).toFloat() / spanY) * 100f).toInt().coerceIn(0, 100)
-        seekBarPosX.progress = xPct
+        radioGroupDockedSide.check(if (isLeft) R.id.radioSideLeft else R.id.radioSideRight)
         seekBarPosY.progress = yPct
-        updatePositionLabels(isLandscapeTarget, x, y, xPct, yPct)
+        updatePositionLabels(isLandscapeTarget, isLeft, y, yPct)
+
+        val (maxBX, _) = getMaxBrightnessBoundsForOrientation(isLandscapeTarget)
+        val (safeMinBX, safeMaxBX) = getSafeXRangeForOrientation(isLandscapeTarget, maxBX)
+        val rawBX = if (isLandscapeTarget) {
+            prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_X_LANDSCAPE, safeMaxBX)
+        } else {
+            prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_X_PORTRAIT, safeMinBX)
+        }
+        val bIsLeft = rawBX <= (safeMinBX + safeMaxBX) / 2
+        radioGroupBrightSide.check(if (bIsLeft) R.id.radioBrightLeft else R.id.radioBrightRight)
+
         updatingPositionSliders = false
         updateOrientationPreviewBox()
     }
 
     private fun updatePositionLabels(
         isLandscapeTarget: Boolean,
-        pxX: Int,
+        isLeft: Boolean,
         pxY: Int,
-        xPct: Int,
         yPct: Int
     ) {
         val prefix = if (isLandscapeTarget) "Landscape" else "Portrait"
-        tvPreviewHint.text = "$prefix Spot Preview ($xPct%, $yPct%)"
-        tvPosXLabel.text = "$prefix Horizontal (X): $pxX px ($xPct%)"
+        val sideLabel = if (isLeft) "Left Edge" else "Right Edge"
+        tvPreviewHint.text = "$prefix Spot Preview ($sideLabel, $yPct%)"
+        tvPosXLabel.text = "$prefix Docked Side: $sideLabel"
         tvPosYLabel.text = "$prefix Vertical (Y): $pxY px ($yPct%)"
     }
 
@@ -4255,36 +4309,34 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 FloatingVolumeService.KEY_BRIGHTNESS_COLOR,
                 FloatingVolumeService.DEFAULT_BRIGHTNESS_COLOR
             )
-            previewBrightnessDot.background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = 6f * density
-                setColor(bColor)
-                setStroke(dpI(1), Color.WHITE)
-            }
-            val bwPx = (prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_WIDTH_DP, FloatingVolumeService.DEFAULT_BRIGHTNESS_WIDTH_DP) * density).toInt()
-            val bhPx = (prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_HEIGHT_DP, FloatingVolumeService.DEFAULT_BRIGHTNESS_HEIGHT_DP) * density).toInt()
-            val maxBX = (targetScreenW - bwPx).coerceAtLeast(1)
-            val maxBY = (targetScreenH - bhPx).coerceAtLeast(1)
+            val (maxBX, maxBY) = getMaxBrightnessBoundsForOrientation(isLandscapeTarget)
             val (safeMinBX, safeMaxBX) = getSafeXRangeForOrientation(isLandscapeTarget, maxBX)
             val (safeMinBY, safeMaxBY) = getSafeYRangeForOrientation(isLandscapeTarget, maxBY)
             val rawBX = if (isLandscapeTarget) {
-                prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_X_LANDSCAPE, (targetScreenW * 0.85f).toInt())
+                prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_X_LANDSCAPE, safeMaxBX)
             } else {
-                prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_X_PORTRAIT, (targetScreenW * 0.10f).toInt())
+                prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_X_PORTRAIT, safeMinBX)
             }
+            val bOnLeft = rawBX <= (safeMinBX + safeMaxBX) / 2
             val rawBY = if (isLandscapeTarget) {
                 prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_Y_LANDSCAPE, (targetScreenH * 0.30f).toInt())
             } else {
                 prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_Y_PORTRAIT, (targetScreenH * 0.56f).toInt())
             }.coerceIn(safeMinBY, safeMaxBY)
-            val clampedBX = if (prefs.getBoolean(FloatingVolumeService.KEY_SNAP_TO_EDGE, false)) {
-                if (rawBX <= (safeMinBX + safeMaxBX) / 2) safeMinBX else safeMaxBX
-            } else {
-                rawBX.coerceIn(safeMinBX, safeMaxBX)
+            val bRad = 6f * density
+            previewBrightnessDot.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadii = if (bOnLeft) {
+                    floatArrayOf(0f, 0f, bRad, bRad, bRad, bRad, 0f, 0f)
+                } else {
+                    floatArrayOf(bRad, bRad, 0f, 0f, 0f, 0f, bRad, bRad)
+                }
+                setColor(bColor)
+                setStroke(dpI(1), Color.WHITE)
             }
-            val bDotW = (9 * density).toInt()
-            val bDotH = (14 * density).toInt()
-            previewBrightnessDot.translationX = (clampedBX.toFloat() / maxBX) * (boxWidthPx - bDotW).coerceAtLeast(0)
+            val bDotW = (8 * density).toInt()
+            val bDotH = (16 * density).toInt()
+            previewBrightnessDot.translationX = if (bOnLeft) 0f else (boxWidthPx - bDotW).coerceAtLeast(0).toFloat()
             previewBrightnessDot.translationY = (rawBY.toFloat() / maxBY) * (boxHeightPx - bDotH).coerceAtLeast(0)
         } else {
             previewBrightnessDot.visibility = View.GONE
@@ -4294,43 +4346,25 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             FloatingVolumeService.KEY_OVERLAY_COLOR,
             FloatingVolumeService.DEFAULT_COLOR
         )
-        val shape = prefs.getString(
-            FloatingVolumeService.KEY_SHAPE,
-            FloatingVolumeService.SHAPE_CIRCLE
-        )
+        val volOnLeft = radioGroupDockedSide.checkedRadioButtonId == R.id.radioSideLeft
+        val r = 8f * density
         val dotDrawable = GradientDrawable().apply {
-            this.shape = if (shape == FloatingVolumeService.SHAPE_LINE || shape == FloatingVolumeService.SHAPE_EDGE_TAB) {
-                GradientDrawable.RECTANGLE
+            this.shape = GradientDrawable.RECTANGLE
+            cornerRadii = if (volOnLeft) {
+                floatArrayOf(0f, 0f, r, r, r, r, 0f, 0f)
             } else {
-                GradientDrawable.OVAL
-            }
-            if (shape == FloatingVolumeService.SHAPE_LINE) {
-                cornerRadius = 8f * density
-            } else if (shape == FloatingVolumeService.SHAPE_EDGE_TAB) {
-                val r = 10f * density
-                cornerRadii = if (seekBarPosX.progress < 50) {
-                    floatArrayOf(0f, 0f, r, r, r, r, 0f, 0f)
-                } else {
-                    floatArrayOf(r, r, 0f, 0f, 0f, 0f, r, r)
-                }
+                floatArrayOf(r, r, 0f, 0f, 0f, 0f, r, r)
             }
             setColor(colorInt)
             setStroke((1.5f * density).toInt().coerceAtLeast(1), Color.WHITE)
         }
         previewDot.background = dotDrawable
 
-        val dotW = (14 * density).toInt()
+        val dotW = (9 * density).toInt()
         val dotH = (22 * density).toInt()
         val maxPreviewX = (boxWidthPx - dotW).coerceAtLeast(0)
         val maxPreviewY = (boxHeightPx - dotH).coerceAtLeast(0)
-        val shouldDock = shape == FloatingVolumeService.SHAPE_EDGE_TAB ||
-            prefs.getBoolean(FloatingVolumeService.KEY_SNAP_TO_EDGE, false)
-        val effectiveXPct = if (shouldDock) {
-            if (seekBarPosX.progress < 50) 0 else 100
-        } else {
-            seekBarPosX.progress
-        }
-        previewDot.translationX = (effectiveXPct / 100f) * maxPreviewX
+        previewDot.translationX = if (volOnLeft) 0f else maxPreviewX.toFloat()
         previewDot.translationY = (seekBarPosY.progress / 100f) * maxPreviewY
     }
 
@@ -4788,10 +4822,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         private const val STATE_SLIDE_INDEX = "state_slide_index"
         private const val STATE_EDITOR_EXPANDED = "state_editor_expanded"
         private const val STATE_EDIT_PRESET_ID = "state_edit_preset_id"
-        private const val MIN_WIDTH_DP = 1
-        private const val MAX_WIDTH_DP = 160
-        private const val MIN_HEIGHT_DP = 24
-        private const val MAX_HEIGHT_DP = 220
+        private const val MIN_WIDTH_DP = 12
+        private const val MAX_WIDTH_DP = 48
+        private const val MIN_HEIGHT_DP = 48
+        private const val MAX_HEIGHT_DP = 180
         private const val MIN_ALPHA_PCT = 0
         private const val MAX_ALPHA_PCT = 100
     }

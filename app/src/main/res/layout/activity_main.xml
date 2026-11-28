@@ -400,7 +400,7 @@
                             android:textSize="12sp" />
 
                         <Spinner
-                            android:id="@+id/spinnerEditPresetShape"
+                            android:id="@+id/spinnerEditPresetSingleTap"
                             android:layout_width="0dp"
                             android:layout_height="38dp"
                             android:layout_weight="1"
@@ -754,7 +754,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Overlay Display Mode"
+                    android:text="Edge Tab Visual Style"
                     android:textColor="@color/text_primary"
                     android:textSize="15sp"
                     android:textStyle="bold" />
@@ -774,8 +774,8 @@
                         android:singleLine="true"
                         android:ellipsize="end"
                         android:textSize="12sp"
-                        android:checked="false"
-                        android:text="Minimal"
+                        android:checked="true"
+                        android:text="Minimal Tab"
                         android:textColor="@color/text_primary" />
 
                     <RadioButton
@@ -787,19 +787,7 @@
                         android:ellipsize="end"
                         android:textSize="12sp"
                         android:checked="false"
-                        android:text="Live %"
-                        android:textColor="@color/text_primary" />
-
-                    <RadioButton
-                        android:id="@+id/radioDisplaySliderFocus"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:singleLine="true"
-                        android:ellipsize="end"
-                        android:textSize="12sp"
-                        android:checked="true"
-                        android:text="Slider"
+                        android:text="Live % Badge"
                         android:textColor="@color/text_primary" />
                 </RadioGroup>
 
@@ -810,53 +798,42 @@
                     android:layout_marginBottom="16dp"
                     android:background="@color/divider_line" />
 
-                <!-- Shape Selector -->
+                <!-- Single-Tap Behavior (Decoupled from Visual Style) -->
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Overlay Shape"
+                    android:text="Single-Tap Behavior"
                     android:textColor="@color/text_primary"
                     android:textSize="15sp"
                     android:textStyle="bold" />
 
                 <RadioGroup
-                    android:id="@+id/radioGroupShape"
+                    android:id="@+id/radioGroupSingleTap"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
                     android:orientation="horizontal">
 
                     <RadioButton
-                        android:id="@+id/radioCircle"
+                        android:id="@+id/radioTapStepVolume"
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
                         android:singleLine="true"
                         android:textSize="12sp"
                         android:checked="false"
-                        android:text="Circle"
+                        android:text="Step Volume +/-"
                         android:textColor="@color/text_primary" />
 
                     <RadioButton
-                        android:id="@+id/radioLine"
+                        android:id="@+id/radioTapOpenPanel"
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:singleLine="true"
-                        android:textSize="12sp"
-                        android:checked="false"
-                        android:text="Line"
-                        android:textColor="@color/text_primary" />
-
-                    <RadioButton
-                        android:id="@+id/radioEdgeTab"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1.15"
                         android:singleLine="true"
                         android:textSize="12sp"
                         android:checked="true"
-                        android:text="Edge Tab"
+                        android:text="Open Tool Hub"
                         android:textColor="@color/text_primary" />
                 </RadioGroup>
 
@@ -944,7 +921,7 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:text="Width (1 - 160 dp)"
+                        android:text="Edge Tab Width (12 - 48 dp)"
                         android:textColor="@color/text_primary"
                         android:textSize="14sp"
                         android:textStyle="bold" />
@@ -963,8 +940,8 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
-                    android:max="159"
-                    android:progress="16" />
+                    android:max="36"
+                    android:progress="5" />
 
                 <LinearLayout
                     android:layout_width="match_parent"
@@ -976,7 +953,7 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:text="Height (24 - 220 dp)"
+                        android:text="Edge Tab Height (48 - 180 dp)"
                         android:textColor="@color/text_primary"
                         android:textSize="14sp"
                         android:textStyle="bold" />
@@ -995,8 +972,8 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
-                    android:max="196"
-                    android:progress="56" />
+                    android:max="132"
+                    android:progress="32" />
 
                 <LinearLayout
                     android:layout_width="match_parent"
@@ -1253,11 +1230,11 @@
                     android:layout_marginBottom="16dp"
                     android:background="@color/divider_line" />
 
-                <!-- OLED Protection & Floating Brightness Companion -->
+                <!-- OLED Protection & Brightness Edge Tab -->
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="OLED Shift &amp; Brightness Handle"
+                    android:text="OLED Shift &amp; Brightness Edge Tab"
                     android:textColor="@color/text_primary"
                     android:textSize="15sp"
                     android:textStyle="bold" />
@@ -1268,7 +1245,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
                     android:checked="false"
-                    android:text="OLED Burn-In Pixel Shift (±2dp idle drift)"
+                    android:text="OLED Burn-In Pixel Shift (Vertical-only ±3dp)"
                     android:textColor="@color/text_primary" />
 
                 <Switch
@@ -1286,7 +1263,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
                     android:checked="false"
-                    android:text="Floating Brightness Handle (Swipe Up/Down)"
+                    android:text="Brightness Edge Tab (Flush Side Tab)"
                     android:textColor="@color/text_primary" />
 
                 <Switch
@@ -1298,17 +1275,77 @@
                     android:text="Show Brightness &amp; Prev/Next in Mini Slider"
                     android:textColor="@color/text_primary" />
 
+                <RadioGroup
+                    android:id="@+id/radioGroupBrightSide"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="horizontal">
+
+                    <RadioButton
+                        android:id="@+id/radioBrightLeft"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:singleLine="true"
+                        android:textSize="12sp"
+                        android:checked="true"
+                        android:text="Brightness: Left Edge"
+                        android:textColor="@color/text_primary" />
+
+                    <RadioButton
+                        android:id="@+id/radioBrightRight"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:singleLine="true"
+                        android:textSize="12sp"
+                        android:text="Brightness: Right Edge"
+                        android:textColor="@color/text_primary" />
+                </RadioGroup>
+
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
+                    android:layout_marginTop="10dp"
                     android:orientation="horizontal">
 
                     <TextView
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:text="Brightness Handle Height (48 - 160 dp)"
+                        android:text="Brightness Tab Width (12 - 40 dp)"
+                        android:textColor="@color/text_primary"
+                        android:textSize="13sp" />
+
+                    <TextView
+                        android:id="@+id/tvBrightnessWidthValue"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="20 dp"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
+                <SeekBar
+                    android:id="@+id/seekBarBrightnessWidth"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:max="28"
+                    android:progress="8" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="Brightness Tab Height (48 - 160 dp)"
                         android:textColor="@color/text_primary"
                         android:textSize="13sp" />
 
@@ -1871,8 +1908,8 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:checked="false"
-                    android:text="Single-Tap Pops Out Mini Slider (Else Swipe Inward)"
+                    android:checked="true"
+                    android:text="Single-Tap Opens Tool Hub Panel (Else Step Volume +/-)"
                     android:textColor="@color/text_primary" />
 
                 <Switch
@@ -1903,21 +1940,12 @@
                     android:textColor="@color/text_primary" />
 
                 <Switch
-                    android:id="@+id/switchSnapToEdge"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:checked="true"
-                    android:text="Snap to Left/Right Screen Edge After Drag"
-                    android:textColor="@color/text_primary" />
-
-                <Switch
                     android:id="@+id/switchHoldRepeat"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
                     android:checked="true"
-                    android:text="Hold Top/Bottom to Repeat Volume (When Locked)"
+                    android:text="Hold Top/Bottom to Repeat Volume (When Dragging Off)"
                     android:textColor="@color/text_primary" />
 
                 <Switch
@@ -2354,7 +2382,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
                     android:checked="false"
-                    android:text="Lock Icon Position (Disable Dragging)"
+                    android:text="Disable Edge Tab Dragging (Lock Spot)"
                     android:textColor="@color/text_primary" />
 
                 <Switch
@@ -2420,7 +2448,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginBottom="8dp"
-                        android:text="Portrait Spot Preview"
+                        android:text="Portrait Edge Spot Preview"
                         android:textColor="@color/text_primary"
                         android:textSize="12sp"
                         android:textStyle="bold" />
@@ -2439,14 +2467,14 @@
 
                         <View
                             android:id="@+id/previewBrightnessDot"
-                            android:layout_width="9dp"
-                            android:layout_height="14dp"
+                            android:layout_width="8dp"
+                            android:layout_height="16dp"
                             android:background="#F59E0B"
                             android:visibility="gone" />
 
                         <View
                             android:id="@+id/previewDot"
-                            android:layout_width="14dp"
+                            android:layout_width="9dp"
                             android:layout_height="22dp"
                             android:background="#2563EB" />
                     </FrameLayout>
@@ -2457,16 +2485,38 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="10dp"
-                    android:text="Portrait Horizontal (X): 0 px (0%)"
+                    android:text="Portrait Docked Side: Right Edge"
                     android:textColor="@color/text_primary"
                     android:textSize="13sp" />
 
-                <SeekBar
-                    android:id="@+id/seekBarPosX"
+                <RadioGroup
+                    android:id="@+id/radioGroupDockedSide"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
-                    android:max="100" />
+                    android:orientation="horizontal">
+
+                    <RadioButton
+                        android:id="@+id/radioSideLeft"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:singleLine="true"
+                        android:textSize="12sp"
+                        android:text="Left Edge"
+                        android:textColor="@color/text_primary" />
+
+                    <RadioButton
+                        android:id="@+id/radioSideRight"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:singleLine="true"
+                        android:checked="true"
+                        android:textSize="12sp"
+                        android:text="Right Edge"
+                        android:textColor="@color/text_primary" />
+                </RadioGroup>
 
                 <TextView
                     android:id="@+id/tvPosYLabel"
