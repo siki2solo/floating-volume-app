@@ -3524,7 +3524,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
 
         btnAccessibilityBatteryFix.setOnClickListener {
-            requestAutostartPermission()
+            requestBackgroundAutostartPermission()
         }
 
         switchOledPixelShift.setOnCheckedChangeListener { _, isChecked ->
