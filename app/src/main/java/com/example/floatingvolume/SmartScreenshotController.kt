@@ -1,0 +1,1854 @@
+package com.example.floatingvolume
+
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.DashPathEffect
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.PointF
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.RectF
+import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import android.util.DisplayMetrics
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.SeekBar
+import android.widget.TextView
+import android.widget.Toast
+import androidx.core.content.FileProvider
+import java.io.File
+import java.io.FileOutputStream
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+class SmartScreenshotController(
+    private val context: Context,
+    private val windowManager: WindowManager,
+    private val prefs: SharedPreferences,
+    private val onHideServiceOverlays: (Boolean) -> Unit,
+    private val onEnsureMediaProjectionForeground: (Boolean) -> Unit
+) {
+    private val handler = Handler(Looper.getMainLooper())
+
+    private var orbView: ConcentricOrbView? = null
+    private var orbParams: WindowManager.LayoutParams? = null
+    private var toolbarView: LinearLayout? = null
+    private var toolbarParams: WindowManager.LayoutParams? = null
+    private var selectionRoot: FrameLayout? = null
+    private var previewRoot: FrameLayout? = null
+    private val pinnedWindows = mutableListOf<View>()
+
+    private var frozenBitmap: Bitmap? = null
+    private var currentMode: String = MODE_RECT
+    private var multiSubMode: String = MODE_RECT
+    private val queuedShapes = mutableListOf<CutoutShape>()
+
+    private var mediaProjection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
+    private var imageReader: ImageReader? = null
+
+    private data class CutoutShape(
+        val kind: String,
+        val rect: RectF? = null,
+        val points: List<PointF> = emptyList()
+    )
+
+    private fun dp(value: Float): Int =
+        (value * context.resources.displayMetrics.density).roundToInt()
+
+    private fun dpF(value: Float): Float =
+        value * context.resources.displayMetrics.density
+
+    private fun overlayWindowType(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+    private fun screenSize(): Pair<Int, Int> {
+        val dm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getRealMetrics(dm)
+        return dm.widthPixels to dm.heightPixels
+    }
+
+    private fun isLandscape(): Boolean =
+        context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+
+    fun syncOrbVisibility(forceHidden: Boolean = false) {
+        val enabled = prefs.getBoolean(KEY_SMART_SHOT_ENABLED, DEFAULT_ENABLED)
+        if (!enabled || forceHidden || selectionRoot != null || previewRoot != null) {
+            removeToolbarOnly()
+            removeOrbOnly()
+            return
+        }
+        if (orbView == null) {
+            createOrbWindow()
+        } else {
+            updateOrbAppearance()
+        }
+    }
+
+    fun triggerToolbarOrCapture(directMode: String? = null) {
+        if (directMode != null) {
+            startCaptureFlow(directMode)
+            return
+        }
+        if (orbView == null) {
+            createOrbWindow()
+        }
+        if (toolbarView == null) {
+            showFiveToolPill()
+        } else {
+            removeToolbarOnly()
+        }
+    }
+
+    fun handleMediaProjectionResult(resultCode: Int, data: Intent?, mode: String) {
+        if (data == null) {
+            onHideServiceOverlays(false)
+            syncOrbVisibility(false)
+            Toast.makeText(context, "Screen capture cancelled", Toast.LENGTH_SHORT).show()
+            return
+        }
+        onEnsureMediaProjectionForeground(true)
+        handler.postDelayed({
+            captureSingleFrameWithMediaProjection(resultCode, data, mode)
+        }, 120L)
+    }
+
+    fun destroy() {
+        cleanupMediaProjection()
+        removeSelectionOverlay()
+        removePreviewOverlay()
+        removeToolbarOnly()
+        removeOrbOnly()
+        val copy = pinnedWindows.toList()
+        pinnedWindows.clear()
+        copy.forEach { v ->
+            try {
+                windowManager.removeView(v)
+            } catch (_: Exception) {}
+        }
+        frozenBitmap?.recycle()
+        frozenBitmap = null
+    }
+
+    private fun createOrbWindow() {
+        val (sw, sh) = screenSize()
+        val sizePx = dp(prefs.getInt(KEY_ORB_SIZE_DP, DEFAULT_ORB_SIZE_DP).coerceIn(40, 60).toFloat())
+        val posXKey = if (isLandscape()) KEY_ORB_LAND_X else KEY_ORB_PORT_X
+        val posYKey = if (isLandscape()) KEY_ORB_LAND_Y else KEY_ORB_PORT_Y
+        val defaultX = sw - sizePx - dp(18f)
+        val defaultY = (sh * 0.56f).roundToInt()
+        val initX = prefs.getInt(posXKey, defaultX).coerceIn(dp(6f), max(dp(6f), sw - sizePx - dp(6f)))
+        val initY = prefs.getInt(posYKey, defaultY).coerceIn(dp(28f), max(dp(28f), sh - sizePx - dp(24f)))
+
+        val view = ConcentricOrbView(context).apply {
+            accentColor = parseColorSafe(prefs.getString(KEY_ORB_COLOR, DEFAULT_ORB_COLOR), Color.parseColor("#2563EB"))
+            alpha = prefs.getInt(KEY_ORB_OPACITY, DEFAULT_ORB_OPACITY).coerceIn(25, 100) / 100f
+        }
+
+        val params = WindowManager.LayoutParams(
+            sizePx,
+            sizePx,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = initX
+            y = initY
+        }
+
+        var downRawX = 0f
+        var downRawY = 0f
+        var startX = 0
+        var startY = 0
+        var moved = false
+        val slop = dpF(8f)
+
+        view.setOnTouchListener { _, ev ->
+            val locked = prefs.getBoolean(FloatingVolumeService.KEY_POSITION_LOCKED, false)
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = ev.rawX
+                    downRawY = ev.rawY
+                    startX = params.x
+                    startY = params.y
+                    moved = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = ev.rawX - downRawX
+                    val dy = ev.rawY - downRawY
+                    if (!moved && hypot(dx.toDouble(), dy.toDouble()) > slop) {
+                        moved = true
+                        removeToolbarOnly()
+                    }
+                    if (moved && !locked) {
+                        val (cw, ch) = screenSize()
+                        params.x = (startX + dx).roundToInt().coerceIn(dp(6f), max(dp(6f), cw - params.width - dp(6f)))
+                        params.y = (startY + dy).roundToInt().coerceIn(dp(28f), max(dp(28f), ch - params.height - dp(24f)))
+                        try {
+                            windowManager.updateViewLayout(view, params)
+                        } catch (_: Exception) {}
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) {
+                        if (toolbarView == null) {
+                            showFiveToolPill()
+                        } else {
+                            removeToolbarOnly()
+                        }
+                    } else if (!locked) {
+                        val xKey = if (isLandscape()) KEY_ORB_LAND_X else KEY_ORB_PORT_X
+                        val yKey = if (isLandscape()) KEY_ORB_LAND_Y else KEY_ORB_PORT_Y
+                        prefs.edit().putInt(xKey, params.x).putInt(yKey, params.y).apply()
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+
+        try {
+            windowManager.addView(view, params)
+            orbView = view
+            orbParams = params
+        } catch (_: Exception) {}
+    }
+
+    private fun updateOrbAppearance() {
+        val v = orbView ?: return
+        val p = orbParams ?: return
+        val sizePx = dp(prefs.getInt(KEY_ORB_SIZE_DP, DEFAULT_ORB_SIZE_DP).coerceIn(40, 60).toFloat())
+        v.accentColor = parseColorSafe(prefs.getString(KEY_ORB_COLOR, DEFAULT_ORB_COLOR), Color.parseColor("#2563EB"))
+        v.alpha = prefs.getInt(KEY_ORB_OPACITY, DEFAULT_ORB_OPACITY).coerceIn(25, 100) / 100f
+        v.invalidate()
+        p.width = sizePx
+        p.height = sizePx
+        try {
+            windowManager.updateViewLayout(v, p)
+        } catch (_: Exception) {}
+    }
+
+    private fun removeOrbOnly() {
+        orbView?.let {
+            try {
+                windowManager.removeView(it)
+            } catch (_: Exception) {}
+        }
+        orbView = null
+        orbParams = null
+    }
+
+    private fun removeToolbarOnly() {
+        toolbarView?.let {
+            try {
+                windowManager.removeView(it)
+            } catch (_: Exception) {}
+        }
+        toolbarView = null
+        toolbarParams = null
+    }
+
+    private fun showFiveToolPill() {
+        removeToolbarOnly()
+        val (sw, sh) = screenSize()
+        val oParams = orbParams
+        val pillW = dp(246f)
+        val pillH = dp(48f)
+
+        val container = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6f), dp(4f), dp(6f), dp(4f))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(14f)
+                setColor(Color.parseColor("#EE0F172A"))
+                setStroke(dp(1f), Color.parseColor("#33FFFFFF"))
+            }
+            elevation = dpF(10f)
+        }
+
+        val tools = listOf(
+            MODE_RECT to "Rect",
+            MODE_OVAL to "Oval",
+            MODE_LASSO to "Lasso",
+            MODE_POLYGON to "Pin",
+            MODE_MULTI to "Multi"
+        )
+        val defaultMode = prefs.getString(KEY_DEFAULT_MODE, DEFAULT_MODE) ?: DEFAULT_MODE
+
+        tools.forEach { (modeId, desc) ->
+            val btn = ToolIconButton(context, modeId, modeId == defaultMode).apply {
+                contentDescription = desc
+                layoutParams = LinearLayout.LayoutParams(dp(44f), dp(40f)).apply {
+                    marginStart = dp(1f)
+                    marginEnd = dp(1f)
+                }
+                setOnClickListener {
+                    removeToolbarOnly()
+                    startCaptureFlow(modeId)
+                }
+            }
+            container.addView(btn)
+        }
+
+        val anchorX = oParams?.x ?: (sw - dp(66f))
+        val anchorY = oParams?.y ?: (sh / 2)
+        val anchorW = oParams?.width ?: dp(48f)
+        val anchorH = oParams?.height ?: dp(48f)
+
+        val pillX = if (anchorX > sw / 2) {
+            (anchorX - pillW - dp(8f)).coerceAtLeast(dp(8f))
+        } else {
+            (anchorX + anchorW + dp(8f)).coerceAtMost(max(dp(8f), sw - pillW - dp(8f)))
+        }
+        val pillY = (anchorY + (anchorH - pillH) / 2).coerceIn(dp(28f), max(dp(28f), sh - pillH - dp(24f)))
+
+        val params = WindowManager.LayoutParams(
+            pillW,
+            pillH,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = pillX
+            y = pillY
+        }
+
+        container.setOnTouchListener { _, ev ->
+            if (ev.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                removeToolbarOnly()
+                true
+            } else {
+                false
+            }
+        }
+
+        try {
+            windowManager.addView(container, params)
+            toolbarView = container
+            toolbarParams = params
+        } catch (_: Exception) {}
+    }
+
+    private fun startCaptureFlow(mode: String) {
+        currentMode = mode
+        multiSubMode = MODE_RECT
+        queuedShapes.clear()
+        removeToolbarOnly()
+        removeOrbOnly()
+        onHideServiceOverlays(true)
+
+        handler.postDelayed({
+            val usedAccessibility = FloatingAccessibilityService.captureScreenBitmap { bmp ->
+                handler.post {
+                    if (bmp != null) {
+                        openSelectionWithBitmap(bmp, mode)
+                    } else {
+                        launchMediaProjectionFallback(mode)
+                    }
+                }
+            }
+            if (!usedAccessibility) {
+                launchMediaProjectionFallback(mode)
+            }
+        }, 120L)
+    }
+
+    private fun launchMediaProjectionFallback(mode: String) {
+        val intent = Intent(context, ScreenCaptureConsentActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+            putExtra(ScreenCaptureConsentActivity.EXTRA_CAPTURE_MODE, mode)
+        }
+        try {
+            context.startActivity(intent)
+        } catch (_: Exception) {
+            onHideServiceOverlays(false)
+            syncOrbVisibility(false)
+            Toast.makeText(context, "Unable to request screen capture", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun captureSingleFrameWithMediaProjection(resultCode: Int, data: Intent, mode: String) {
+        cleanupMediaProjection()
+        val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+        val projection = try {
+            mpm?.getMediaProjection(resultCode, data)
+        } catch (_: Exception) {
+            null
+        }
+        if (projection == null) {
+            onEnsureMediaProjectionForeground(false)
+            onHideServiceOverlays(false)
+            syncOrbVisibility(false)
+            return
+        }
+        mediaProjection = projection
+        val dm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getRealMetrics(dm)
+        val width = max(1, dm.widthPixels)
+        val height = max(1, dm.heightPixels)
+        val densityDpi = dm.densityDpi
+
+        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        imageReader = reader
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            projection.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() {
+                    cleanupMediaProjection()
+                }
+            }, handler)
+        }
+
+        var captured = false
+        reader.setOnImageAvailableListener({ r ->
+            if (captured) return@setOnImageAvailableListener
+            val img = try { r.acquireLatestImage() } catch (_: Exception) { null } ?: return@setOnImageAvailableListener
+            captured = true
+            try {
+                val plane = img.planes[0]
+                val buffer = plane.buffer
+                val pixelStride = plane.pixelStride
+                val rowStride = plane.rowStride
+                val rowPadding = rowStride - pixelStride * width
+                val fullBmp = Bitmap.createBitmap(
+                    width + rowPadding / pixelStride,
+                    height,
+                    Bitmap.Config.ARGB_8888
+                )
+                fullBmp.copyPixelsFromBuffer(buffer)
+                val cropped = Bitmap.createBitmap(fullBmp, 0, 0, width, height)
+                if (cropped !== fullBmp) fullBmp.recycle()
+                img.close()
+                cleanupMediaProjection()
+                onEnsureMediaProjectionForeground(false)
+                openSelectionWithBitmap(cropped, mode)
+            } catch (_: Exception) {
+                try { img.close() } catch (_: Exception) {}
+                cleanupMediaProjection()
+                onEnsureMediaProjectionForeground(false)
+                onHideServiceOverlays(false)
+                syncOrbVisibility(false)
+            }
+        }, handler)
+
+        virtualDisplay = try {
+            projection.createVirtualDisplay(
+                "FloatingVolumeSmartShot",
+                width,
+                height,
+                densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                reader.surface,
+                null,
+                handler
+            )
+        } catch (_: Exception) {
+            cleanupMediaProjection()
+            onEnsureMediaProjectionForeground(false)
+            onHideServiceOverlays(false)
+            syncOrbVisibility(false)
+            null
+        }
+    }
+
+    private fun cleanupMediaProjection() {
+        try { virtualDisplay?.release() } catch (_: Exception) {}
+        virtualDisplay = null
+        try { imageReader?.close() } catch (_: Exception) {}
+        imageReader = null
+        try { mediaProjection?.stop() } catch (_: Exception) {}
+        mediaProjection = null
+    }
+
+    private fun openSelectionWithBitmap(bitmap: Bitmap, mode: String) {
+        removeSelectionOverlay()
+        removePreviewOverlay()
+        frozenBitmap?.recycle()
+        frozenBitmap = bitmap
+        currentMode = mode
+        if (mode != MODE_MULTI) {
+            queuedShapes.clear()
+        }
+
+        val root = FrameLayout(context).apply {
+            setBackgroundColor(Color.BLACK)
+        }
+
+        val canvasView = CutoutSelectionView(
+            context = context,
+            sourceBitmap = bitmap,
+            initialMode = mode,
+            initialSubMode = multiSubMode,
+            existingBatch = queuedShapes
+        )
+
+        root.addView(
+            canvasView,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        // Top hint & cancel strip
+        val topStrip = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(12f)
+                setColor(Color.parseColor("#E60F172A"))
+                setStroke(dp(1f), Color.parseColor("#33FFFFFF"))
+            }
+        }
+        val tvHint = TextView(context).apply {
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnCancelTop = TextView(context).apply {
+            text = "Cancel"
+            setTextColor(Color.parseColor("#E2E8F0"))
+            textSize = 12f
+            setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(Color.parseColor("#33FFFFFF"))
+            }
+            setOnClickListener {
+                exitAllCaptureOverlays()
+            }
+        }
+        topStrip.addView(tvHint)
+        topStrip.addView(btnCancelTop)
+        root.addView(
+            topStrip,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP
+            ).apply {
+                setMargins(dp(12f), dp(36f), dp(12f), 0)
+            }
+        )
+
+        // Polygon 3-button mini bar (Trash / Minus / Green Check)
+        val polyBar = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(14f), dp(8f), dp(14f), dp(8f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(16f)
+                setColor(Color.parseColor("#EE0F172A"))
+                setStroke(dp(1f), Color.parseColor("#33FFFFFF"))
+            }
+        }
+        val btnPolyClear = makeMiniSymbolButton("🗑", Color.parseColor("#EF4444")) {
+            canvasView.clearPolygonPins()
+        }
+        val btnPolyUndo = makeMiniSymbolButton("—", Color.WHITE) {
+            canvasView.undoLastPolygonPin()
+        }
+        val btnPolyOk = makeMiniSymbolButton("✓", Color.parseColor("#22C55E")) {
+            canvasView.confirmPolygonSelection()
+        }
+        polyBar.addView(btnPolyClear)
+        polyBar.addView(btnPolyUndo)
+        polyBar.addView(btnPolyOk)
+        root.addView(
+            polyBar,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                bottomMargin = if (mode == MODE_MULTI) dp(72f) else dp(28f)
+            }
+        )
+
+        // Multi-Cutout Batch sub-tool switcher & bottom review bar
+        var tvBatchCount: TextView? = null
+        if (mode == MODE_MULTI) {
+            val subStrip = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                setPadding(dp(6f), dp(4f), dp(6f), dp(4f))
+                background = GradientDrawable().apply {
+                    cornerRadius = dpF(12f)
+                    setColor(Color.parseColor("#E60F172A"))
+                    setStroke(dp(1f), Color.parseColor("#33FFFFFF"))
+                }
+            }
+            val subModes = listOf(
+                MODE_RECT to "Rect",
+                MODE_OVAL to "Oval",
+                MODE_LASSO to "Lasso",
+                MODE_POLYGON to "Pin"
+            )
+            val subButtons = mutableMapOf<String, TextView>()
+            fun refreshSubButtons() {
+                subButtons.forEach { (id, tv) ->
+                    val active = id == multiSubMode
+                    tv.background = GradientDrawable().apply {
+                        cornerRadius = dpF(8f)
+                        setColor(if (active) Color.parseColor("#2563EB") else Color.TRANSPARENT)
+                    }
+                    tv.setTextColor(if (active) Color.WHITE else Color.parseColor("#CBD5E1"))
+                }
+                polyBar.visibility = if (multiSubMode == MODE_POLYGON) View.VISIBLE else View.GONE
+            }
+            subModes.forEach { (id, label) ->
+                val tv = TextView(context).apply {
+                    text = label
+                    textSize = 11f
+                    setPadding(dp(12f), dp(6f), dp(12f), dp(6f))
+                    setOnClickListener {
+                        multiSubMode = id
+                        canvasView.setActiveSubMode(id)
+                        refreshSubButtons()
+                    }
+                }
+                subButtons[id] = tv
+                subStrip.addView(tv)
+            }
+            refreshSubButtons()
+            root.addView(
+                subStrip,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                ).apply {
+                    topMargin = dp(86f)
+                }
+            )
+
+            val batchBar = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
+                background = GradientDrawable().apply {
+                    cornerRadius = dpF(14f)
+                    setColor(Color.parseColor("#EE0F172A"))
+                    setStroke(dp(1f), Color.parseColor("#33FFFFFF"))
+                }
+            }
+            val btnUndoBatch = TextView(context).apply {
+                text = "Undo"
+                setTextColor(Color.WHITE)
+                textSize = 12f
+                setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
+                background = GradientDrawable().apply {
+                    cornerRadius = dpF(8f)
+                    setColor(Color.parseColor("#26FFFFFF"))
+                }
+                setOnClickListener {
+                    if (queuedShapes.isNotEmpty()) {
+                        queuedShapes.removeAt(queuedShapes.lastIndex)
+                        canvasView.invalidate()
+                        tvBatchCount?.text = "${queuedShapes.size} selected"
+                    }
+                }
+            }
+            tvBatchCount = TextView(context).apply {
+                text = "${queuedShapes.size} selected"
+                setTextColor(Color.parseColor("#CBD5E1"))
+                textSize = 12f
+                setPadding(dp(12f), 0, dp(12f), 0)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val btnReviewBatch = TextView(context).apply {
+                text = "Review Batch"
+                setTextColor(Color.WHITE)
+                textSize = 12f
+                setPadding(dp(14f), dp(6f), dp(14f), dp(6f))
+                background = GradientDrawable().apply {
+                    cornerRadius = dpF(8f)
+                    setColor(Color.parseColor("#16A34A"))
+                }
+                setOnClickListener {
+                    if (queuedShapes.isEmpty()) {
+                        Toast.makeText(context, "Draw at least 1 cutout first", Toast.LENGTH_SHORT).show()
+                    } else {
+                        openPreviewPanel(queuedShapes.toList())
+                    }
+                }
+            }
+            batchBar.addView(btnUndoBatch)
+            batchBar.addView(tvBatchCount)
+            batchBar.addView(btnReviewBatch)
+            root.addView(
+                batchBar,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.BOTTOM
+                ).apply {
+                    setMargins(dp(12f), 0, dp(12f), dp(16f))
+                }
+            )
+        } else {
+            polyBar.visibility = if (mode == MODE_POLYGON) View.VISIBLE else View.GONE
+        }
+
+        fun updateHintText(pinCount: Int) {
+            val active = if (mode == MODE_MULTI) multiSubMode else mode
+            tvHint.text = when {
+                active == MODE_POLYGON -> "Cursor Polygon · Slide to move, tap to pin ($pinCount)"
+                mode == MODE_MULTI -> "Multi-Cutout Batch · ${queuedShapes.size} queued"
+                active == MODE_RECT -> "Drag to slice Rectangle / Square"
+                active == MODE_OVAL -> "Drag to slice Circle / Oval"
+                else -> "Draw loop to slice Freehand Lasso"
+            }
+        }
+        updateHintText(0)
+
+        canvasView.onPinCountChanged = { count -> updateHintText(count) }
+        canvasView.onShapeCompleted = { shape ->
+            if (mode == MODE_MULTI) {
+                queuedShapes.add(shape)
+                tvBatchCount?.text = "${queuedShapes.size} selected"
+                updateHintText(0)
+                canvasView.invalidate()
+            } else {
+                openPreviewPanel(listOf(shape))
+            }
+        }
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }.apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        try {
+            windowManager.addView(root, params)
+            selectionRoot = root
+        } catch (_: Exception) {
+            exitAllCaptureOverlays()
+        }
+    }
+
+    private fun openPreviewPanel(shapes: List<CutoutShape>) {
+        val src = frozenBitmap ?: return
+        removeSelectionOverlay()
+        removePreviewOverlay()
+
+        var opacity255 = 255
+        var borderHue = 0
+        var borderWidthDp = prefs.getInt(KEY_DEFAULT_BORDER_DP, DEFAULT_BORDER_WIDTH_DP).coerceIn(0, 16)
+        val defaultBorderColor = parseColorSafe(
+            prefs.getString(KEY_DEFAULT_BORDER_COLOR, DEFAULT_BORDER_COLOR),
+            Color.WHITE
+        )
+        val solidBg = prefs.getString(KEY_SAVE_FORMAT, DEFAULT_SAVE_FORMAT) == FORMAT_PNG_SOLID
+        var selectedIndex = 0
+        var renderedBitmaps: List<Bitmap> = emptyList()
+
+        val root = FrameLayout(context).apply {
+            setBackgroundColor(Color.parseColor("#EB020617"))
+        }
+
+        val contentCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14f), dp(42f), dp(14f), dp(20f))
+        }
+
+        val tvHeader = TextView(context).apply {
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            text = if (shapes.size > 1) "Batch Cutouts (1/${shapes.size})" else "Cutout Preview · PNG"
+        }
+        contentCol.addView(tvHeader)
+
+        val previewImage = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(dp(12f), dp(12f), dp(12f), dp(12f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(16f)
+                setColor(Color.parseColor("#1E293B"))
+                setStroke(dp(1f), Color.parseColor("#26FFFFFF"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            ).apply {
+                topMargin = dp(10f)
+                bottomMargin = dp(10f)
+            }
+        }
+        contentCol.addView(previewImage)
+
+        // Optional thumbnail row for Multi-Cutout batch
+        val thumbRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        if (shapes.size > 1) {
+            val hScroll = HorizontalScrollView(context).apply {
+                addView(thumbRow)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(8f) }
+            }
+            contentCol.addView(hScroll)
+        }
+
+        fun resolveBorderColor(): Int {
+            return if (borderHue == 0) defaultBorderColor else Color.HSVToColor(floatArrayOf(borderHue.toFloat(), 0.9f, 0.96f))
+        }
+
+        fun releasePreviewBitmaps() {
+            previewImage.setImageDrawable(null)
+            thumbRow.removeAllViews()
+            val old = renderedBitmaps
+            renderedBitmaps = emptyList()
+            old.forEach { if (!it.isRecycled) it.recycle() }
+        }
+
+        fun rebuildPreviews() {
+            releasePreviewBitmaps()
+            val strokeColor = resolveBorderColor()
+            renderedBitmaps = shapes.mapNotNull { shape ->
+                renderCutoutBitmap(src, shape, opacity255, dpF(borderWidthDp.toFloat()), strokeColor, solidBg)
+            }
+            if (renderedBitmaps.isNotEmpty()) {
+                val safeIdx = selectedIndex.coerceIn(0, renderedBitmaps.lastIndex)
+                selectedIndex = safeIdx
+                val active = renderedBitmaps[safeIdx]
+                previewImage.setImageBitmap(active)
+                tvHeader.text = if (renderedBitmaps.size > 1) {
+                    "Batch Cutouts (${safeIdx + 1}/${renderedBitmaps.size}) · ${active.width}×${active.height}px"
+                } else {
+                    "Cutout Preview · ${active.width}×${active.height}px PNG"
+                }
+                if (shapes.size > 1) {
+                    renderedBitmaps.forEachIndexed { idx, bmp ->
+                        val iv = ImageView(context).apply {
+                            setImageBitmap(bmp)
+                            scaleType = ImageView.ScaleType.FIT_CENTER
+                            setPadding(dp(4f), dp(4f), dp(4f), dp(4f))
+                            background = GradientDrawable().apply {
+                                cornerRadius = dpF(8f)
+                                setColor(Color.parseColor("#0F172A"))
+                                setStroke(
+                                    dp(if (idx == safeIdx) 2f else 1f),
+                                    if (idx == safeIdx) Color.parseColor("#3B82F6") else Color.parseColor("#33FFFFFF")
+                                )
+                            }
+                            layoutParams = LinearLayout.LayoutParams(dp(46f), dp(46f)).apply {
+                                marginEnd = dp(6f)
+                            }
+                            setOnClickListener {
+                                selectedIndex = idx
+                                rebuildPreviews()
+                            }
+                        }
+                        thumbRow.addView(iv)
+                    }
+                }
+            }
+        }
+
+        // Post-selection control card (Top 5 icons + 3 adjustment sliders)
+        val controlCard = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12f), dp(10f), dp(12f), dp(12f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(16f)
+                setColor(Color.parseColor("#F20F172A"))
+                setStroke(dp(1f), Color.parseColor("#33FFFFFF"))
+            }
+        }
+
+        val iconRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8f) }
+        }
+
+        val btnDiscard = makeActionIconButton("🗑", Color.parseColor("#EF4444"), "Discard") {
+            releasePreviewBitmaps()
+            exitAllCaptureOverlays()
+        }
+        val btnShare = makeActionIconButton("•••", Color.WHITE, "Share") {
+            shareCutoutBitmaps(renderedBitmaps)
+        }
+        val btnRedraw = makeActionIconButton("✕", Color.parseColor("#E2E8F0"), "Back") {
+            releasePreviewBitmaps()
+            val keepBmp = frozenBitmap
+            if (keepBmp != null) {
+                openSelectionWithBitmap(keepBmp, currentMode)
+            } else {
+                exitAllCaptureOverlays()
+            }
+        }
+        val btnPin = makeActionIconButton("❐", Color.parseColor("#60A5FA"), "Pin") {
+            val toPin = if (renderedBitmaps.size > 1) {
+                renderedBitmaps.map { it.copy(Bitmap.Config.ARGB_8888, false) }
+            } else {
+                renderedBitmaps.getOrNull(selectedIndex)?.let { listOf(it.copy(Bitmap.Config.ARGB_8888, false)) }
+                    ?: emptyList()
+            }
+            releasePreviewBitmaps()
+            exitAllCaptureOverlays()
+            toPin.forEachIndexed { idx, copyBmp ->
+                spawnPinnedStickyCutout(copyBmp, idx)
+            }
+        }
+        val btnSave = makeActionIconButton("✓", Color.parseColor("#22C55E"), "Save") {
+            val savedCount = saveCutoutBitmapsToGallery(renderedBitmaps)
+            Toast.makeText(
+                context,
+                if (savedCount > 1) "Saved $savedCount PNG cutouts to Pictures/FloatingVolume"
+                else if (savedCount == 1) "Saved PNG cutout to Pictures/FloatingVolume"
+                else "Unable to save cutout",
+                Toast.LENGTH_SHORT
+            ).show()
+            releasePreviewBitmaps()
+            exitAllCaptureOverlays()
+        }
+
+        listOf(btnDiscard, btnShare, btnRedraw, btnPin, btnSave).forEach { b ->
+            iconRow.addView(
+                b,
+                LinearLayout.LayoutParams(0, dp(44f), 1f)
+            )
+        }
+        controlCard.addView(iconRow)
+
+        // Slider 1: Opacity (25..255)
+        controlCard.addView(
+            makeSliderRow("💧", 230, opacity255 - 25, "$opacity255") { progress, tvVal ->
+                opacity255 = (progress + 25).coerceIn(25, 255)
+                tvVal.text = "$opacity255"
+                rebuildPreviews()
+            }
+        )
+        // Slider 2: Border Hue (0..360)
+        controlCard.addView(
+            makeSliderRow("🎨", 360, borderHue, "${borderHue}°") { progress, tvVal ->
+                borderHue = progress
+                tvVal.text = "${borderHue}°"
+                rebuildPreviews()
+            }
+        )
+        // Slider 3: Border Thickness (0..16 dp)
+        controlCard.addView(
+            makeSliderRow("✎", 16, borderWidthDp, "${borderWidthDp}dp") { progress, tvVal ->
+                borderWidthDp = progress
+                tvVal.text = "${borderWidthDp}dp"
+                rebuildPreviews()
+            }
+        )
+
+        contentCol.addView(controlCard)
+        root.addView(
+            contentCol,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+
+        rebuildPreviews()
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        )
+        try {
+            windowManager.addView(root, params)
+            previewRoot = root
+        } catch (_: Exception) {
+            releasePreviewBitmaps()
+            exitAllCaptureOverlays()
+        }
+    }
+
+    private fun spawnPinnedStickyCutout(bitmap: Bitmap, offsetIdx: Int) {
+        val (sw, sh) = screenSize()
+        val maxW = min(dp(190f), sw - dp(40f))
+        val scale = min(1f, maxW.toFloat() / max(1, bitmap.width).toFloat())
+        val viewW = max(dp(64f), (bitmap.width * scale).roundToInt())
+        val viewH = max(dp(64f), (bitmap.height * scale).roundToInt())
+
+        val wrapper = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+
+        val img = ImageView(context).apply {
+            setImageBitmap(bitmap)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(10f)
+                setStroke(dp(1f), Color.parseColor("#66FFFFFF"))
+            }
+            layoutParams = LinearLayout.LayoutParams(viewW, viewH)
+        }
+
+        val miniBar = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            setPadding(dp(6f), dp(3f), dp(6f), dp(3f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(10f)
+                setColor(Color.parseColor("#EE0F172A"))
+                setStroke(dp(1f), Color.parseColor("#33FFFFFF"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(4f) }
+        }
+
+        var dimHalf = false
+        val btnAlpha = TextView(context).apply {
+            text = "100%"
+            textSize = 10f
+            setTextColor(Color.WHITE)
+            setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
+            setOnClickListener {
+                dimHalf = !dimHalf
+                img.alpha = if (dimHalf) 0.5f else 1f
+                text = if (dimHalf) "50%" else "100%"
+            }
+        }
+        val btnSavePin = TextView(context).apply {
+            text = "Save"
+            textSize = 10f
+            setTextColor(Color.parseColor("#4ADE80"))
+            setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
+            setOnClickListener {
+                saveCutoutBitmapsToGallery(listOf(bitmap))
+                Toast.makeText(context, "Saved pinned cutout PNG", Toast.LENGTH_SHORT).show()
+            }
+        }
+        val btnClosePin = TextView(context).apply {
+            text = "✕"
+            textSize = 11f
+            setTextColor(Color.parseColor("#F87171"))
+            setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
+            setOnClickListener {
+                pinnedWindows.remove(wrapper)
+                try { windowManager.removeView(wrapper) } catch (_: Exception) {}
+                bitmap.recycle()
+            }
+        }
+        miniBar.addView(btnAlpha)
+        miniBar.addView(btnSavePin)
+        miniBar.addView(btnClosePin)
+
+        wrapper.addView(img)
+        wrapper.addView(miniBar)
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = (dp(20f) + offsetIdx * dp(24f)).coerceIn(dp(8f), max(dp(8f), sw - viewW - dp(8f)))
+            y = (dp(88f) + offsetIdx * dp(28f)).coerceIn(dp(28f), max(dp(28f), sh - viewH - dp(40f)))
+        }
+
+        var downX = 0f
+        var downY = 0f
+        var origX = 0
+        var origY = 0
+        var moved = false
+        val slop = dpF(6f)
+        img.setOnTouchListener { _, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.rawX
+                    downY = ev.rawY
+                    origX = params.x
+                    origY = params.y
+                    moved = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = ev.rawX - downX
+                    val dy = ev.rawY - downY
+                    if (!moved && hypot(dx.toDouble(), dy.toDouble()) > slop) moved = true
+                    if (moved) {
+                        params.x = (origX + dx).roundToInt()
+                        params.y = (origY + dy).roundToInt()
+                        try { windowManager.updateViewLayout(wrapper, params) } catch (_: Exception) {}
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) {
+                        miniBar.visibility = if (miniBar.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+
+        try {
+            windowManager.addView(wrapper, params)
+            pinnedWindows.add(wrapper)
+        } catch (_: Exception) {
+            bitmap.recycle()
+        }
+    }
+
+    private fun renderCutoutBitmap(
+        source: Bitmap,
+        shape: CutoutShape,
+        opacity255: Int,
+        borderPx: Float,
+        borderColor: Int,
+        solidBg: Boolean
+    ): Bitmap? {
+        val bounds = computeShapeBounds(shape)
+        if (bounds.width() < 8f || bounds.height() < 8f) return null
+        val pad = (borderPx + 4f).roundToInt()
+        val outW = max(1, (bounds.width() + pad * 2).roundToInt())
+        val outH = max(1, (bounds.height() + pad * 2).roundToInt())
+
+        val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        val path = buildShapePath(shape, -(bounds.left - pad), -(bounds.top - pad))
+
+        if (solidBg) {
+            canvas.drawColor(Color.parseColor("#0F172A"))
+        }
+
+        val layerId = canvas.saveLayer(0f, 0f, outW.toFloat(), outH.toFloat(), null)
+        val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+            alpha = opacity255.coerceIn(25, 255)
+        }
+        canvas.drawPath(path, maskPaint)
+
+        val imgPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_IN)
+            alpha = opacity255.coerceIn(25, 255)
+        }
+        canvas.drawBitmap(source, -(bounds.left - pad), -(bounds.top - pad), imgPaint)
+        canvas.restoreToCount(layerId)
+
+        if (borderPx > 0.5f) {
+            val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = borderPx
+                strokeJoin = Paint.Join.ROUND
+                strokeCap = Paint.Cap.ROUND
+                color = borderColor
+                alpha = opacity255.coerceIn(40, 255)
+            }
+            canvas.drawPath(path, strokePaint)
+        }
+        return out
+    }
+
+    private fun computeShapeBounds(shape: CutoutShape): RectF {
+        if (shape.rect != null) return RectF(shape.rect)
+        if (shape.points.isEmpty()) return RectF()
+        var minX = shape.points[0].x
+        var minY = shape.points[0].y
+        var maxX = minX
+        var maxY = minY
+        for (p in shape.points) {
+            if (p.x < minX) minX = p.x
+            if (p.y < minY) minY = p.y
+            if (p.x > maxX) maxX = p.x
+            if (p.y > maxY) maxY = p.y
+        }
+        return RectF(minX, minY, maxX, maxY)
+    }
+
+    private fun buildShapePath(shape: CutoutShape, offsetX: Float, offsetY: Float): Path {
+        val path = Path()
+        when (shape.kind) {
+            MODE_RECT -> shape.rect?.let {
+                path.addRect(it.left + offsetX, it.top + offsetY, it.right + offsetX, it.bottom + offsetY, Path.Direction.CW)
+            }
+            MODE_OVAL -> shape.rect?.let {
+                path.addOval(
+                    RectF(it.left + offsetX, it.top + offsetY, it.right + offsetX, it.bottom + offsetY),
+                    Path.Direction.CW
+                )
+            }
+            else -> {
+                if (shape.points.size >= 2) {
+                    path.moveTo(shape.points[0].x + offsetX, shape.points[0].y + offsetY)
+                    for (i in 1 until shape.points.size) {
+                        path.lineTo(shape.points[i].x + offsetX, shape.points[i].y + offsetY)
+                    }
+                    path.close()
+                }
+            }
+        }
+        return path
+    }
+
+    private fun saveCutoutBitmapsToGallery(bitmaps: List<Bitmap>): Int {
+        var saved = 0
+        val stamp = System.currentTimeMillis()
+        bitmaps.forEachIndexed { idx, bmp ->
+            val fileName = "FloatingCutout_${stamp}_${idx + 1}.png"
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                        put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                        put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/FloatingVolume")
+                        put(MediaStore.Images.Media.IS_PENDING, 1)
+                    }
+                    val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                    if (uri != null) {
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                        }
+                        values.clear()
+                        values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                        context.contentResolver.update(uri, values, null, null)
+                        saved++
+                    }
+                } else {
+                    val dir = File(
+                        context.getExternalFilesDir(Environment.DIRECTORY_PICTURES),
+                        "FloatingVolume"
+                    )
+                    if (!dir.exists()) dir.mkdirs()
+                    val file = File(dir, fileName)
+                    FileOutputStream(file).use { out ->
+                        bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                    }
+                    saved++
+                }
+            } catch (_: Exception) {}
+        }
+        return saved
+    }
+
+    private fun shareCutoutBitmaps(bitmaps: List<Bitmap>) {
+        if (bitmaps.isEmpty()) return
+        try {
+            val cacheDir = File(context.cacheDir, "cutouts")
+            if (!cacheDir.exists()) cacheDir.mkdirs()
+            val uris = ArrayList<Uri>()
+            val stamp = System.currentTimeMillis()
+            bitmaps.forEachIndexed { idx, bmp ->
+                val f = File(cacheDir, "share_${stamp}_${idx + 1}.png")
+                FileOutputStream(f).use { out ->
+                    bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
+                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f)
+                uris.add(uri)
+            }
+            val intent = if (uris.size == 1) {
+                Intent(Intent.ACTION_SEND).apply {
+                    type = "image/png"
+                    putExtra(Intent.EXTRA_STREAM, uris[0])
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            } else {
+                Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                    type = "image/png"
+                    putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            }
+            val chooser = Intent.createChooser(intent, "Share Cutout PNG").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(chooser)
+        } catch (_: Exception) {
+            Toast.makeText(context, "Unable to open share sheet", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun removeSelectionOverlay() {
+        selectionRoot?.let {
+            try { windowManager.removeView(it) } catch (_: Exception) {}
+        }
+        selectionRoot = null
+    }
+
+    private fun removePreviewOverlay() {
+        previewRoot?.let {
+            try { windowManager.removeView(it) } catch (_: Exception) {}
+        }
+        previewRoot = null
+    }
+
+    private fun exitAllCaptureOverlays() {
+        removeSelectionOverlay()
+        removePreviewOverlay()
+        queuedShapes.clear()
+        frozenBitmap?.recycle()
+        frozenBitmap = null
+        onHideServiceOverlays(false)
+        syncOrbVisibility(false)
+    }
+
+    private fun makeMiniSymbolButton(symbol: String, color: Int, onClick: () -> Unit): TextView =
+        TextView(context).apply {
+            text = symbol
+            setTextColor(color)
+            textSize = 18f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(46f), dp(42f)).apply {
+                marginStart = dp(4f)
+                marginEnd = dp(4f)
+            }
+            setOnClickListener { onClick() }
+        }
+
+    private fun makeActionIconButton(symbol: String, color: Int, label: String, onClick: () -> Unit): TextView =
+        TextView(context).apply {
+            text = symbol
+            contentDescription = label
+            setTextColor(color)
+            textSize = 18f
+            gravity = Gravity.CENTER
+            setOnClickListener { onClick() }
+        }
+
+    private fun makeSliderRow(
+        icon: String,
+        maxVal: Int,
+        initial: Int,
+        initialLabel: String,
+        onChanged: (Int, TextView) -> Unit
+    ): LinearLayout {
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(4f) }
+        }
+        val tvIcon = TextView(context).apply {
+            text = icon
+            textSize = 13f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(26f), ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        val tvValue = TextView(context).apply {
+            text = initialLabel
+            setTextColor(Color.parseColor("#E2E8F0"))
+            textSize = 11f
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(dp(42f), ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        val seek = SeekBar(context).apply {
+            max = maxVal
+            progress = initial.coerceIn(0, maxVal)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (fromUser) onChanged(progress, tvValue)
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+                override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+            })
+        }
+        row.addView(tvIcon)
+        row.addView(seek)
+        row.addView(tvValue)
+        return row
+    }
+
+    private fun parseColorSafe(hex: String?, fallback: Int): Int {
+        return try {
+            Color.parseColor(hex ?: "")
+        } catch (_: Exception) {
+            fallback
+        }
+    }
+
+    private inner class ConcentricOrbView(ctx: Context) : View(ctx) {
+        var accentColor: Int = Color.parseColor("#2563EB")
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val cx = width / 2f
+            val cy = height / 2f
+            val maxR = min(cx, cy) - dpF(2f)
+            fillPaint.color = Color.parseColor("#B80F172A")
+            canvas.drawCircle(cx, cy, maxR, fillPaint)
+
+            ringPaint.color = accentColor
+            ringPaint.strokeWidth = dpF(2.2f)
+            ringPaint.alpha = 245
+            canvas.drawCircle(cx, cy, maxR, ringPaint)
+
+            ringPaint.strokeWidth = dpF(1.8f)
+            ringPaint.alpha = 215
+            canvas.drawCircle(cx, cy, maxR * 0.68f, ringPaint)
+
+            ringPaint.strokeWidth = dpF(1.6f)
+            ringPaint.alpha = 235
+            canvas.drawCircle(cx, cy, maxR * 0.40f, ringPaint)
+
+            fillPaint.color = accentColor
+            canvas.drawCircle(cx, cy, maxR * 0.18f, fillPaint)
+        }
+    }
+
+    private inner class ToolIconButton(
+        ctx: Context,
+        private val modeId: String,
+        private val highlighted: Boolean
+    ) : View(ctx) {
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = Color.WHITE
+            strokeWidth = dpF(1.8f)
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.WHITE
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            if (highlighted) {
+                bgPaint.color = Color.parseColor("#3D2563EB")
+                canvas.drawRoundRect(dpF(2f), dpF(2f), width - dpF(2f), height - dpF(2f), dpF(8f), dpF(8f), bgPaint)
+            }
+            val cx = width / 2f
+            val cy = height / 2f
+            val r = min(width, height) * 0.28f
+            when (modeId) {
+                MODE_RECT -> {
+                    strokePaint.pathEffect = DashPathEffect(floatArrayOf(dpF(3.5f), dpF(2.5f)), 0f)
+                    canvas.drawRect(cx - r, cy - r, cx + r, cy + r, strokePaint)
+                }
+                MODE_OVAL -> {
+                    strokePaint.pathEffect = DashPathEffect(floatArrayOf(dpF(3.5f), dpF(2.5f)), 0f)
+                    canvas.drawCircle(cx, cy, r, strokePaint)
+                }
+                MODE_LASSO -> {
+                    strokePaint.pathEffect = DashPathEffect(floatArrayOf(dpF(3f), dpF(2f)), 0f)
+                    val p = Path().apply {
+                        moveTo(cx - r, cy)
+                        cubicTo(cx - r, cy - r, cx + r, cy - r, cx + r * 0.8f, cy + r * 0.1f)
+                        cubicTo(cx + r * 0.5f, cy + r, cx - r * 0.7f, cy + r, cx - r, cy)
+                    }
+                    canvas.drawPath(p, strokePaint)
+                    canvas.drawCircle(cx + r * 0.6f, cy + r * 0.7f, dpF(2f), fillPaint)
+                }
+                MODE_POLYGON -> {
+                    strokePaint.pathEffect = null
+                    val p = Path().apply {
+                        moveTo(cx - r * 0.9f, cy - r * 0.6f)
+                        lineTo(cx + r * 0.2f, cy - r)
+                        lineTo(cx + r, cy - r * 0.1f)
+                        lineTo(cx + r * 0.3f, cy + r)
+                        lineTo(cx - r * 0.7f, cy + r * 0.5f)
+                        close()
+                    }
+                    canvas.drawPath(p, strokePaint)
+                }
+                MODE_MULTI -> {
+                    strokePaint.pathEffect = DashPathEffect(floatArrayOf(dpF(2.8f), dpF(2f)), 0f)
+                    canvas.drawRect(cx - r, cy - r, cx + r, cy + r, strokePaint)
+                    val cell = r * 0.48f
+                    val gap = r * 0.16f
+                    canvas.drawRect(cx - cell - gap, cy - cell - gap, cx - gap, cy - gap, fillPaint)
+                    canvas.drawRect(cx + gap, cy - cell - gap, cx + cell + gap, cy - gap, fillPaint)
+                    canvas.drawRect(cx - cell - gap, cy + gap, cx - gap, cy + cell + gap, fillPaint)
+                    canvas.drawRect(cx + gap, cy + gap, cx + cell + gap, cy + cell + gap, fillPaint)
+                }
+            }
+        }
+    }
+
+    private inner class CutoutSelectionView(
+        ctx: Context,
+        private val sourceBitmap: Bitmap,
+        private val initialMode: String,
+        initialSubMode: String,
+        private val existingBatch: List<CutoutShape>
+    ) : View(ctx) {
+
+        var onShapeCompleted: ((CutoutShape) -> Unit)? = null
+        var onPinCountChanged: ((Int) -> Unit)? = null
+
+        private var subMode: String = initialSubMode
+        private var startX = 0f
+        private var startY = 0f
+        private var lastX = 0f
+        private var lastY = 0f
+        private var moved = false
+        private var draftRect: RectF? = null
+        private val draftLasso = mutableListOf<PointF>()
+        private val polygonPins = mutableListOf<PointF>()
+        private var cursorX = -1f
+        private var cursorY = -1f
+
+        private val scrimPaint = Paint().apply { color = Color.parseColor("#8C020617") }
+        private val fillHighlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#2E3B82F6")
+            style = Paint.Style.FILL
+        }
+        private val outlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.STROKE
+            strokeWidth = dpF(2.2f)
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val dashedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#60A5FA")
+            style = Paint.Style.STROKE
+            strokeWidth = dpF(1.8f)
+            pathEffect = DashPathEffect(floatArrayOf(dpF(5f), dpF(4f)), 0f)
+        }
+        private val pinFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#2563EB")
+            style = Paint.Style.FILL
+        }
+        private val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = dpF(11f)
+            textAlign = Paint.Align.CENTER
+        }
+        private val cursorDarkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#0F172A")
+            style = Paint.Style.STROKE
+            strokeWidth = dpF(3.2f)
+        }
+        private val cursorLightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.STROKE
+            strokeWidth = dpF(1.6f)
+        }
+
+        private fun activeKind(): String = if (initialMode == MODE_MULTI) subMode else initialMode
+
+        fun setActiveSubMode(mode: String) {
+            subMode = mode
+            polygonPins.clear()
+            draftRect = null
+            draftLasso.clear()
+            onPinCountChanged?.invoke(0)
+            invalidate()
+        }
+
+        fun clearPolygonPins() {
+            polygonPins.clear()
+            onPinCountChanged?.invoke(0)
+            invalidate()
+        }
+
+        fun undoLastPolygonPin() {
+            if (polygonPins.isNotEmpty()) {
+                polygonPins.removeAt(polygonPins.lastIndex)
+                onPinCountChanged?.invoke(polygonPins.size)
+                invalidate()
+            }
+        }
+
+        private fun toBitmapShape(shape: CutoutShape): CutoutShape {
+            val sx = if (width > 0) sourceBitmap.width.toFloat() / width.toFloat() else 1f
+            val sy = if (height > 0) sourceBitmap.height.toFloat() / height.toFloat() else 1f
+            val scaledRect = shape.rect?.let {
+                RectF(it.left * sx, it.top * sy, it.right * sx, it.bottom * sy)
+            }
+            val scaledPts = shape.points.map { PointF(it.x * sx, it.y * sy) }
+            return CutoutShape(shape.kind, rect = scaledRect, points = scaledPts)
+        }
+
+        private fun toViewShape(shape: CutoutShape): CutoutShape {
+            val sx = if (sourceBitmap.width > 0 && width > 0) width.toFloat() / sourceBitmap.width.toFloat() else 1f
+            val sy = if (sourceBitmap.height > 0 && height > 0) height.toFloat() / sourceBitmap.height.toFloat() else 1f
+            val scaledRect = shape.rect?.let {
+                RectF(it.left * sx, it.top * sy, it.right * sx, it.bottom * sy)
+            }
+            val scaledPts = shape.points.map { PointF(it.x * sx, it.y * sy) }
+            return CutoutShape(shape.kind, rect = scaledRect, points = scaledPts)
+        }
+
+        fun confirmPolygonSelection() {
+            if (polygonPins.size < 3) {
+                Toast.makeText(context, "Tap to place at least 3 pins", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val pts = polygonPins.map { PointF(it.x, it.y) }
+            polygonPins.clear()
+            onPinCountChanged?.invoke(0)
+            onShapeCompleted?.invoke(toBitmapShape(CutoutShape(MODE_POLYGON, points = pts)))
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            if (cursorX < 0f) {
+                cursorX = w * 0.5f
+                cursorY = h * 0.45f
+            }
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            val x = event.x.coerceIn(0f, width.toFloat())
+            val y = event.y.coerceIn(0f, height.toFloat())
+            val kind = activeKind()
+            val slop = dpF(7f)
+
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    startX = x
+                    startY = y
+                    lastX = x
+                    lastY = y
+                    moved = false
+                    if (kind == MODE_RECT || kind == MODE_OVAL) {
+                        draftRect = RectF(x, y, x, y)
+                    } else if (kind == MODE_LASSO) {
+                        draftLasso.clear()
+                        draftLasso.add(PointF(x, y))
+                    }
+                    invalidate()
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = x - lastX
+                    val dy = y - lastY
+                    lastX = x
+                    lastY = y
+                    if (!moved && hypot((x - startX).toDouble(), (y - startY).toDouble()) > slop) {
+                        moved = true
+                    }
+                    when (kind) {
+                        MODE_POLYGON -> {
+                            if (moved) {
+                                cursorX = (cursorX + dx * 1.15f).coerceIn(dpF(6f), max(dpF(6f), width - dpF(6f)))
+                                cursorY = (cursorY + dy * 1.15f).coerceIn(dpF(24f), max(dpF(24f), height - dpF(24f)))
+                            }
+                        }
+                        MODE_RECT, MODE_OVAL -> {
+                            draftRect = RectF(min(startX, x), min(startY, y), max(startX, x), max(startY, y))
+                        }
+                        MODE_LASSO -> {
+                            val prev = draftLasso.lastOrNull()
+                            if (prev == null || hypot((x - prev.x).toDouble(), (y - prev.y).toDouble()) >= dpF(3f)) {
+                                draftLasso.add(PointF(x, y))
+                            }
+                        }
+                    }
+                    invalidate()
+                    return true
+                }
+                MotionEvent.ACTION_UP -> {
+                    when (kind) {
+                        MODE_POLYGON -> {
+                            if (!moved) {
+                                polygonPins.add(PointF(cursorX, cursorY))
+                                onPinCountChanged?.invoke(polygonPins.size)
+                            }
+                        }
+                        MODE_RECT, MODE_OVAL -> {
+                            val r = draftRect
+                            draftRect = null
+                            if (r != null && r.width() >= dpF(16f) && r.height() >= dpF(16f)) {
+                                onShapeCompleted?.invoke(toBitmapShape(CutoutShape(kind, rect = RectF(r))))
+                            }
+                        }
+                        MODE_LASSO -> {
+                            val pts = draftLasso.toList()
+                            draftLasso.clear()
+                            if (pts.size >= 4) {
+                                val shape = CutoutShape(MODE_LASSO, points = pts)
+                                val b = computeShapeBounds(shape)
+                                if (b.width() >= dpF(16f) && b.height() >= dpF(16f)) {
+                                    onShapeCompleted?.invoke(toBitmapShape(shape))
+                                }
+                            }
+                        }
+                    }
+                    invalidate()
+                    return true
+                }
+            }
+            return super.onTouchEvent(event)
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val destRect = RectF(0f, 0f, width.toFloat(), height.toFloat())
+            canvas.drawBitmap(sourceBitmap, null, destRect, null)
+            canvas.drawRect(destRect, scrimPaint)
+
+            // Queued batch shapes
+            existingBatch.forEachIndexed { idx, rawShape ->
+                val shape = toViewShape(rawShape)
+                val p = buildShapePath(shape, 0f, 0f)
+                canvas.drawPath(p, fillHighlightPaint)
+                canvas.drawPath(p, outlinePaint)
+                val b = computeShapeBounds(shape)
+                val bx = b.left + dpF(14f)
+                val by = b.top + dpF(14f)
+                canvas.drawCircle(bx, by, dpF(11f), pinFillPaint)
+                canvas.drawText("${idx + 1}", bx, by + dpF(4f), badgeTextPaint)
+            }
+
+            // Active draft rect/oval
+            draftRect?.let { r ->
+                if (activeKind() == MODE_OVAL) {
+                    canvas.drawOval(r, fillHighlightPaint)
+                    canvas.drawOval(r, outlinePaint)
+                } else {
+                    canvas.drawRect(r, fillHighlightPaint)
+                    canvas.drawRect(r, outlinePaint)
+                }
+            }
+
+            // Active draft lasso
+            if (draftLasso.size >= 2) {
+                val p = Path().apply {
+                    moveTo(draftLasso[0].x, draftLasso[0].y)
+                    for (i in 1 until draftLasso.size) lineTo(draftLasso[i].x, draftLasso[i].y)
+                }
+                canvas.drawPath(p, fillHighlightPaint)
+                canvas.drawPath(p, outlinePaint)
+            }
+
+            // Active Trackpad-Cursor Polygon pins & crosshair
+            if (activeKind() == MODE_POLYGON) {
+                if (polygonPins.size >= 2) {
+                    val p = Path().apply {
+                        moveTo(polygonPins[0].x, polygonPins[0].y)
+                        for (i in 1 until polygonPins.size) lineTo(polygonPins[i].x, polygonPins[i].y)
+                    }
+                    if (polygonPins.size >= 3) {
+                        val closed = Path(p).apply { close() }
+                        canvas.drawPath(closed, fillHighlightPaint)
+                    }
+                    canvas.drawPath(p, outlinePaint)
+                }
+                if (polygonPins.isNotEmpty()) {
+                    val last = polygonPins.last()
+                    canvas.drawLine(last.x, last.y, cursorX, cursorY, dashedPaint)
+                }
+                polygonPins.forEach { pt ->
+                    canvas.drawCircle(pt.x, pt.y, dpF(5.5f), pinFillPaint)
+                    canvas.drawCircle(pt.x, pt.y, dpF(5.5f), cursorLightPaint)
+                }
+                // Precision Crosshair Cursor
+                val arm = dpF(12f)
+                canvas.drawLine(cursorX - arm, cursorY, cursorX + arm, cursorY, cursorDarkPaint)
+                canvas.drawLine(cursorX, cursorY - arm, cursorX, cursorY + arm, cursorDarkPaint)
+                canvas.drawLine(cursorX - arm + dpF(1.5f), cursorY, cursorX + arm - dpF(1.5f), cursorY, cursorLightPaint)
+                canvas.drawLine(cursorX, cursorY - arm + dpF(1.5f), cursorX, cursorY + arm - dpF(1.5f), cursorLightPaint)
+                canvas.drawCircle(cursorX, cursorY, dpF(2.5f), pinFillPaint)
+            }
+        }
+    }
+
+    companion object {
+        const val KEY_SMART_SHOT_ENABLED = "smart_screenshot_enabled"
+        const val KEY_ORB_SIZE_DP = "screenshot_orb_size_dp"
+        const val KEY_ORB_OPACITY = "screenshot_orb_opacity_pct"
+        const val KEY_ORB_COLOR = "screenshot_orb_color_hex"
+        const val KEY_ORB_PORT_X = "screenshot_orb_port_x"
+        const val KEY_ORB_PORT_Y = "screenshot_orb_port_y"
+        const val KEY_ORB_LAND_X = "screenshot_orb_land_x"
+        const val KEY_ORB_LAND_Y = "screenshot_orb_land_y"
+        const val KEY_DEFAULT_MODE = "screenshot_default_mode"
+        const val KEY_DEFAULT_BORDER_DP = "screenshot_default_border_dp"
+        const val KEY_DEFAULT_BORDER_COLOR = "screenshot_default_border_color"
+        const val KEY_SAVE_FORMAT = "screenshot_save_format"
+
+        const val MODE_RECT = "rect"
+        const val MODE_OVAL = "oval"
+        const val MODE_LASSO = "lasso"
+        const val MODE_POLYGON = "polygon"
+        const val MODE_MULTI = "multi"
+
+        const val FORMAT_PNG_TRANSPARENT = "png_transparent"
+        const val FORMAT_PNG_SOLID = "png_solid"
+
+        const val DEFAULT_ENABLED = true
+        const val DEFAULT_ORB_SIZE_DP = 48
+        const val DEFAULT_ORB_OPACITY = 88
+        const val DEFAULT_ORB_COLOR = "#2563EB"
+        const val DEFAULT_MODE = "rect"
+        const val DEFAULT_BORDER_WIDTH_DP = 0
+        const val DEFAULT_BORDER_COLOR = "#FFFFFF"
+        const val DEFAULT_SAVE_FORMAT = "png_transparent"
+    }
+}
