@@ -114,11 +114,14 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var tvWriteSettingsStatus: TextView
     private lateinit var tvUsageAccessStatus: TextView
     private lateinit var tvAccessibilityStatus: TextView
+    private lateinit var tvAccessibilityHealthDetail: TextView
     private lateinit var btnOverlayPermission: Button
     private lateinit var btnAutostartPermission: Button
     private lateinit var btnWriteSettingsPermission: Button
     private lateinit var btnUsageAccessPermission: Button
     private lateinit var btnAccessibilityPermission: Button
+    private lateinit var btnOpenAppInfoRestricted: Button
+    private lateinit var btnAccessibilityBatteryFix: Button
     private lateinit var btnStartService: Button
     private lateinit var btnStopService: Button
 
@@ -229,6 +232,11 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var seekBarShotCornerRadius: SeekBar
     @SuppressLint("UseSwitchCompatOrMaterialCode")
     private lateinit var switchShotSolidBg: Switch
+    @SuppressLint("UseSwitchCompatOrMaterialCode")
+    private lateinit var switchShotKeepProjectionAlive: Switch
+    private lateinit var spinnerShotProjectionTimeout: Spinner
+    private lateinit var tvShotSessionStatus: TextView
+    private lateinit var btnStopCaptureSession: Button
     @SuppressLint("UseSwitchCompatOrMaterialCode")
     private lateinit var switchExtraDim: Switch
     private lateinit var tvExtraDimOpacityValue: TextView
@@ -385,6 +393,13 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         "Freehand Lasso",
         "Trackpad Cursor Polygon",
         "Multi-Cutout Batch"
+    )
+    private val projectionTimeoutMins = listOf(5, 10, 15, 30)
+    private val projectionTimeoutLabels = listOf(
+        "5 minutes idle",
+        "10 minutes idle (Recommended)",
+        "15 minutes idle",
+        "30 minutes idle"
     )
 
     private val assistiveCatalogIds = listOf(
@@ -699,6 +714,25 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                     syncingViews = false
                 }
             }
+            SmartScreenshotController.KEY_KEEP_PROJECTION_ALIVE,
+            SmartScreenshotController.KEY_PROJECTION_TIMEOUT_MIN,
+            SmartScreenshotController.KEY_PROJECTION_ACTIVE_UNTIL_MS -> {
+                if (!syncingViews) {
+                    syncingViews = true
+                    switchShotKeepProjectionAlive.isChecked = prefs.getBoolean(
+                        SmartScreenshotController.KEY_KEEP_PROJECTION_ALIVE,
+                        SmartScreenshotController.DEFAULT_KEEP_PROJECTION_ALIVE
+                    )
+                    val mins = prefs.getInt(
+                        SmartScreenshotController.KEY_PROJECTION_TIMEOUT_MIN,
+                        SmartScreenshotController.DEFAULT_PROJECTION_TIMEOUT_MIN
+                    )
+                    val tIdx = projectionTimeoutMins.indexOf(mins).let { if (it >= 0) it else 1 }
+                    spinnerShotProjectionTimeout.setSelection(tIdx, false)
+                    syncingViews = false
+                }
+                refreshSmartShotSessionStatusUi()
+            }
             FloatingVolumeService.KEY_BRIGHTNESS_HANDLE_ENABLED -> {
                 if (!syncingViews) {
                     syncingViews = true
@@ -896,11 +930,14 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         tvWriteSettingsStatus = findViewById(R.id.tvWriteSettingsStatus)
         tvUsageAccessStatus = findViewById(R.id.tvUsageAccessStatus)
         tvAccessibilityStatus = findViewById(R.id.tvAccessibilityStatus)
+        tvAccessibilityHealthDetail = findViewById(R.id.tvAccessibilityHealthDetail)
         btnOverlayPermission = findViewById(R.id.btnOverlayPermission)
         btnAutostartPermission = findViewById(R.id.btnAutostartPermission)
         btnWriteSettingsPermission = findViewById(R.id.btnWriteSettingsPermission)
         btnUsageAccessPermission = findViewById(R.id.btnUsageAccessPermission)
         btnAccessibilityPermission = findViewById(R.id.btnAccessibilityPermission)
+        btnOpenAppInfoRestricted = findViewById(R.id.btnOpenAppInfoRestricted)
+        btnAccessibilityBatteryFix = findViewById(R.id.btnAccessibilityBatteryFix)
         btnStartService = findViewById(R.id.btnStartService)
         btnStopService = findViewById(R.id.btnStopService)
 
@@ -977,6 +1014,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         tvShotCornerRadiusValue = findViewById(R.id.tvShotCornerRadiusValue)
         seekBarShotCornerRadius = findViewById(R.id.seekBarShotCornerRadius)
         switchShotSolidBg = findViewById(R.id.switchShotSolidBg)
+        switchShotKeepProjectionAlive = findViewById(R.id.switchShotKeepProjectionAlive)
+        spinnerShotProjectionTimeout = findViewById(R.id.spinnerShotProjectionTimeout)
+        tvShotSessionStatus = findViewById(R.id.tvShotSessionStatus)
+        btnStopCaptureSession = findViewById(R.id.btnStopCaptureSession)
         switchExtraDim = findViewById(R.id.switchExtraDim)
         tvExtraDimOpacityValue = findViewById(R.id.tvExtraDimOpacityValue)
         seekBarExtraDimOpacity = findViewById(R.id.seekBarExtraDimOpacity)
@@ -1139,6 +1180,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         btnWriteSettingsPermission.background = makePillDrawable("#B45309", "#F59E0B", radiusDp = 10f)
         btnUsageAccessPermission.background = makePillDrawable("#4338CA", "#6366F1", radiusDp = 10f)
         btnAccessibilityPermission.background = makePillDrawable("#0E7490", "#06B6D4", radiusDp = 10f)
+        btnOpenAppInfoRestricted.background = makePillDrawable("#334155", "#475569", radiusDp = 8f)
+        btnAccessibilityBatteryFix.background = makePillDrawable("#0F766E", "#14B8A6", radiusDp = 8f)
+        btnStopCaptureSession.background = makePillDrawable("#B91C1C", "#EF4444", radiusDp = 8f)
 
         viewPermDot.background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
@@ -2841,6 +2885,22 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         switchShotSolidBg.isChecked =
             prefs.getString(SmartScreenshotController.KEY_SAVE_FORMAT, SmartScreenshotController.DEFAULT_SAVE_FORMAT) ==
                 SmartScreenshotController.FORMAT_PNG_SOLID
+        switchShotKeepProjectionAlive.isChecked =
+            prefs.getBoolean(
+                SmartScreenshotController.KEY_KEEP_PROJECTION_ALIVE,
+                SmartScreenshotController.DEFAULT_KEEP_PROJECTION_ALIVE
+            )
+        val timeoutAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, projectionTimeoutLabels).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+        spinnerShotProjectionTimeout.adapter = timeoutAdapter
+        val savedTimeoutMin = prefs.getInt(
+            SmartScreenshotController.KEY_PROJECTION_TIMEOUT_MIN,
+            SmartScreenshotController.DEFAULT_PROJECTION_TIMEOUT_MIN
+        )
+        val timeoutIdx = projectionTimeoutMins.indexOf(savedTimeoutMin).let { if (it >= 0) it else 1 }
+        spinnerShotProjectionTimeout.setSelection(timeoutIdx, false)
+        refreshSmartShotSessionStatusUi()
 
         switchExtraDim.isChecked =
             prefs.getBoolean(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED, false)
@@ -3447,6 +3507,26 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             requestAccessibilityPermission()
         }
 
+        btnOpenAppInfoRestricted.setOnClickListener {
+            markTemporarySettingsPause()
+            try {
+                startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+                )
+                Toast.makeText(
+                    this,
+                    "Tap ⋮ (top-right) -> Allow restricted settings & turn off 'Pause app if unused'",
+                    Toast.LENGTH_LONG
+                ).show()
+            } catch (_: Exception) {
+                Toast.makeText(this, "Unable to open App Info", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        btnAccessibilityBatteryFix.setOnClickListener {
+            requestAutostartPermission()
+        }
+
         switchOledPixelShift.setOnCheckedChangeListener { _, isChecked ->
             if (syncingViews) return@setOnCheckedChangeListener
             prefs.edit().putBoolean(FloatingVolumeService.KEY_OLED_PIXEL_SHIFT, isChecked).apply()
@@ -3636,6 +3716,33 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             if (syncingViews) return@setOnCheckedChangeListener
             val fmt = if (isChecked) SmartScreenshotController.FORMAT_PNG_SOLID else SmartScreenshotController.FORMAT_PNG_TRANSPARENT
             prefs.edit().putString(SmartScreenshotController.KEY_SAVE_FORMAT, fmt).apply()
+        }
+
+        switchShotKeepProjectionAlive.setOnCheckedChangeListener { _, isChecked ->
+            if (syncingViews) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(SmartScreenshotController.KEY_KEEP_PROJECTION_ALIVE, isChecked).apply()
+            refreshSmartShotSessionStatusUi()
+        }
+
+        spinnerShotProjectionTimeout.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (syncingViews || position !in projectionTimeoutMins.indices) return
+                prefs.edit().putInt(SmartScreenshotController.KEY_PROJECTION_TIMEOUT_MIN, projectionTimeoutMins[position]).apply()
+                refreshSmartShotSessionStatusUi()
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+
+        btnStopCaptureSession.setOnClickListener {
+            val stopIntent = Intent(this, FloatingVolumeService::class.java).apply {
+                action = FloatingVolumeService.ACTION_STOP_CAPTURE_SESSION
+            }
+            try {
+                ContextCompat.startForegroundService(this, stopIntent)
+            } catch (_: Exception) {
+                prefs.edit().putLong(SmartScreenshotController.KEY_PROJECTION_ACTIVE_UNTIL_MS, 0L).apply()
+            }
+            refreshSmartShotSessionStatusUi()
         }
 
         switchExtraDim.setOnCheckedChangeListener { _, isChecked ->
@@ -5050,15 +5157,29 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         btnUsageAccessPermission.isEnabled = !usageOk
         btnUsageAccessPermission.alpha = if (usageOk) 0.55f else 1f
 
-        tvAccessibilityStatus.text = if (accOk) {
-            "Accessibility (Nav, Lock & Screenshot): Granted"
-        } else {
-            "Accessibility (Nav, Lock & Screenshot): Optional · Needed for Back, Home, Lock & Screenshot"
-        }
-        btnAccessibilityPermission.text = if (accOk) {
-            "Accessibility Enabled (Open Settings)"
-        } else {
-            "Open Accessibility Service Settings"
+        val accConnected = FloatingAccessibilityService.isConnected()
+        when {
+            accOk && accConnected -> {
+                tvAccessibilityStatus.text = "Accessibility (Smart Shot & Nav): Active & Connected (Zero-Prompt)"
+                tvAccessibilityStatus.setTextColor(Color.parseColor("#10B981"))
+                tvAccessibilityHealthDetail.text =
+                    "Zero-prompt instant capture is live. Keep Battery Unrestricted & disable 'Pause app if unused' so Android does not turn it off."
+                btnAccessibilityPermission.text = "Accessibility Connected (Open Settings)"
+            }
+            accOk && !accConnected -> {
+                tvAccessibilityStatus.text = "Accessibility: ON in Settings, but Disconnected"
+                tvAccessibilityStatus.setTextColor(Color.parseColor("#F59E0B"))
+                tvAccessibilityHealthDetail.text =
+                    "Android killed or unbound the service while leaving the switch ON. Tap below to toggle Accessibility OFF and back ON once."
+                btnAccessibilityPermission.text = "Re-toggle Accessibility (Fix Disconnect)"
+            }
+            else -> {
+                tvAccessibilityStatus.text = "Accessibility: Turned OFF by System (Fallback Active)"
+                tvAccessibilityStatus.setTextColor(Color.parseColor("#F43F5E"))
+                tvAccessibilityHealthDetail.text =
+                    "To stop Android from asking every time: 1) App Info -> ⋮ -> Allow restricted settings & disable 'Pause app if unused'. 2) Set Battery to Unrestricted. 3) Turn Accessibility ON."
+                btnAccessibilityPermission.text = "Open Accessibility Service Settings"
+            }
         }
 
         tvHomeServiceHint.visibility = if (overlayOk) View.GONE else View.VISIBLE
@@ -5072,6 +5193,51 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             "Grant Background Autostart Permission"
         }
         btnStartService.isEnabled = true
+        refreshSmartShotSessionStatusUi()
+    }
+
+    private fun refreshSmartShotSessionStatusUi() {
+        val now = System.currentTimeMillis()
+        val expiresAt = prefs.getLong(SmartScreenshotController.KEY_PROJECTION_ACTIVE_UNTIL_MS, 0L)
+        val keepAliveOn = prefs.getBoolean(
+            SmartScreenshotController.KEY_KEEP_PROJECTION_ALIVE,
+            SmartScreenshotController.DEFAULT_KEEP_PROJECTION_ALIVE
+        )
+        val timeoutMin = prefs.getInt(
+            SmartScreenshotController.KEY_PROJECTION_TIMEOUT_MIN,
+            SmartScreenshotController.DEFAULT_PROJECTION_TIMEOUT_MIN
+        )
+        val accConnected = FloatingAccessibilityService.isConnected()
+        val accInSettings = isAccessibilityServiceEnabled()
+
+        when {
+            expiresAt > now -> {
+                val remMin = (((expiresAt - now) + 59_999L) / 60_000L).coerceAtLeast(1L)
+                tvShotSessionStatus.text = "Fallback Keep-Alive: Active (~${remMin}m idle left · Zero repeat prompts)"
+                tvShotSessionStatus.setTextColor(Color.parseColor("#10B981"))
+                btnStopCaptureSession.visibility = View.VISIBLE
+            }
+            accConnected -> {
+                tvShotSessionStatus.text = "Capture Engine: Accessibility Connected (Instant · Zero Prompt)"
+                tvShotSessionStatus.setTextColor(Color.parseColor("#10B981"))
+                btnStopCaptureSession.visibility = View.GONE
+            }
+            accInSettings -> {
+                tvShotSessionStatus.text = "Accessibility Disconnected — Re-toggle in Permissions, or Keep-Alive (${timeoutMin}m) will handle fallback"
+                tvShotSessionStatus.setTextColor(Color.parseColor("#F59E0B"))
+                btnStopCaptureSession.visibility = View.GONE
+            }
+            keepAliveOn -> {
+                tvShotSessionStatus.text = "Fallback Keep-Alive Ready: asks once, then stays instant for ${timeoutMin}m idle"
+                tvShotSessionStatus.setTextColor(Color.parseColor("#38BDF8"))
+                btnStopCaptureSession.visibility = View.GONE
+            }
+            else -> {
+                tvShotSessionStatus.text = "Single-Shot Fallback: Android will ask before each capture unless Accessibility is ON"
+                tvShotSessionStatus.setTextColor(Color.parseColor("#94A3B8"))
+                btnStopCaptureSession.visibility = View.GONE
+            }
+        }
     }
 
     companion object {

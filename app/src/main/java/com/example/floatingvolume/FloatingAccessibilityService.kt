@@ -2,6 +2,7 @@ package com.example.floatingvolume
 
 import android.accessibilityservice.AccessibilityService
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.os.Build
 import android.view.Display
@@ -12,11 +13,20 @@ class FloatingAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        lastConnectedAtMs = System.currentTimeMillis()
+        lastErrorCode = 0
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
 
     override fun onInterrupt() = Unit
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        if (instance === this) {
+            instance = null
+        }
+        return super.onUnbind(intent)
+    }
 
     override fun onDestroy() {
         if (instance === this) {
@@ -28,6 +38,14 @@ class FloatingAccessibilityService : AccessibilityService() {
     companion object {
         @Volatile
         var instance: FloatingAccessibilityService? = null
+
+        @Volatile
+        var lastConnectedAtMs: Long = 0L
+
+        @Volatile
+        var lastErrorCode: Int = 0
+
+        fun isConnected(): Boolean = instance != null
 
         fun captureScreenBitmap(onResult: (Bitmap?) -> Unit): Boolean {
             return captureScreenBitmapWithStatus { bmp, _ -> onResult(bmp) }
@@ -50,22 +68,31 @@ class FloatingAccessibilityService : AccessibilityService() {
                                 val softBmp = hwBmp?.copy(Bitmap.Config.ARGB_8888, false)
                                 hwBmp?.recycle()
                                 screenshot.hardwareBuffer.close()
-                                onResult(softBmp, 0)
+                                if (softBmp != null) {
+                                    lastErrorCode = 0
+                                    onResult(softBmp, 0)
+                                } else {
+                                    lastErrorCode = -1
+                                    onResult(null, -1)
+                                }
                             } catch (_: Exception) {
                                 try {
                                     screenshot.hardwareBuffer.close()
                                 } catch (_: Exception) {}
+                                lastErrorCode = -1
                                 onResult(null, -1)
                             }
                         }
 
                         override fun onFailure(errorCode: Int) {
+                            lastErrorCode = errorCode
                             onResult(null, errorCode)
                         }
                     }
                 )
                 true
             } catch (_: Exception) {
+                lastErrorCode = -1
                 false
             }
         }

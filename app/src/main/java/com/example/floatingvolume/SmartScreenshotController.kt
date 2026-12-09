@@ -65,7 +65,8 @@ class SmartScreenshotController(
     private val windowManager: WindowManager,
     private val prefs: SharedPreferences,
     private val onHideServiceOverlays: (Boolean) -> Unit,
-    private val onEnsureMediaProjectionForeground: (Boolean) -> Unit
+    private val onEnsureMediaProjectionForeground: (Boolean) -> Unit,
+    private val onProjectionSessionStateChanged: (Boolean) -> Unit = {}
 ) {
     private val handler = Handler(Looper.getMainLooper())
 
@@ -85,11 +86,19 @@ class SmartScreenshotController(
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    private var projectionWidth: Int = 0
+    private var projectionHeight: Int = 0
+    private var projectionDensityDpi: Int = 0
+    private var pendingProjectionCaptureMode: String? = null
+    private var projectionFirstShotNoticePending: Boolean = false
 
     private var isCapturing: Boolean = false
     private var lastForceHidden: Boolean = false
     private var consentWatchdogRunnable: Runnable? = null
     private var frameTimeoutRunnable: Runnable? = null
+    private var frameNudgeRunnable: Runnable? = null
+    private var frameNudgeView: View? = null
+    private var projectionIdleStopRunnable: Runnable? = null
     private val orbAutoFadeRunnable = Runnable { applyOrbAutoFadeTuck() }
 
     private data class PinnedWindowEntry(
@@ -198,6 +207,63 @@ class SmartScreenshotController(
                 windowManager.updateViewLayout(entry.root, entry.params)
             } catch (_: Exception) {}
         }
+
+        if (isProjectionSessionActive()) {
+            resizeLiveProjectionIfNeeded()
+        }
+    }
+
+    fun isProjectionSessionActive(): Boolean =
+        mediaProjection != null && virtualDisplay != null && imageReader != null
+
+    private fun isKeepProjectionAliveEnabled(): Boolean =
+        prefs.getBoolean(KEY_KEEP_PROJECTION_ALIVE, DEFAULT_KEEP_PROJECTION_ALIVE)
+
+    private fun projectionTimeoutMinutes(): Int =
+        prefs.getInt(KEY_PROJECTION_TIMEOUT_MIN, DEFAULT_PROJECTION_TIMEOUT_MIN).coerceIn(5, 30)
+
+    fun stopKeepAliveProjectionSession(showToast: Boolean = false, reason: String? = null) {
+        cancelProjectionIdleTimeout()
+        cancelFrameNudge()
+        cancelFrameTimeout()
+        pendingProjectionCaptureMode = null
+        val wasActive = isProjectionSessionActive() || prefs.getLong(KEY_PROJECTION_ACTIVE_UNTIL_MS, 0L) > 0L
+        cleanupMediaProjection()
+        prefs.edit().putLong(KEY_PROJECTION_ACTIVE_UNTIL_MS, 0L).apply()
+        onEnsureMediaProjectionForeground(false)
+        if (wasActive) {
+            onProjectionSessionStateChanged(false)
+        }
+        if (showToast && wasActive) {
+            Toast.makeText(context, reason ?: "Capture session stopped", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun cancelProjectionIdleTimeout() {
+        projectionIdleStopRunnable?.let { handler.removeCallbacks(it) }
+        projectionIdleStopRunnable = null
+    }
+
+    private fun scheduleProjectionIdleTimeout() {
+        cancelProjectionIdleTimeout()
+        if (!isKeepProjectionAliveEnabled() || !isProjectionSessionActive()) {
+            prefs.edit().putLong(KEY_PROJECTION_ACTIVE_UNTIL_MS, 0L).apply()
+            onProjectionSessionStateChanged(false)
+            return
+        }
+        val mins = projectionTimeoutMinutes()
+        val timeoutMs = mins * 60_000L
+        val expiresAt = System.currentTimeMillis() + timeoutMs
+        prefs.edit().putLong(KEY_PROJECTION_ACTIVE_UNTIL_MS, expiresAt).apply()
+        onProjectionSessionStateChanged(true)
+        val idleStop = Runnable {
+            stopKeepAliveProjectionSession(
+                showToast = true,
+                reason = "Capture session auto-stopped after ${mins}m idle"
+            )
+        }
+        projectionIdleStopRunnable = idleStop
+        handler.postDelayed(idleStop, timeoutMs)
     }
 
     fun triggerToolbarOrCapture(directMode: String? = null) {
@@ -220,7 +286,7 @@ class SmartScreenshotController(
         cancelConsentWatchdog()
         cancelCaptureFallbackNotification()
         if (data == null) {
-            abortCaptureAndRestore("Screen capture cancelled")
+            abortCaptureAndRestore("Screen capture cancelled", releaseProjection = false)
             return
         }
         isCapturing = true
@@ -239,9 +305,15 @@ class SmartScreenshotController(
         isCapturing = false
         cancelConsentWatchdog()
         cancelFrameTimeout()
+        cancelFrameNudge()
+        cancelProjectionIdleTimeout()
         handler.removeCallbacks(orbAutoFadeRunnable)
         cancelCaptureFallbackNotification()
+        pendingProjectionCaptureMode = null
         cleanupMediaProjection()
+        prefs.edit().putLong(KEY_PROJECTION_ACTIVE_UNTIL_MS, 0L).apply()
+        onEnsureMediaProjectionForeground(false)
+        onProjectionSessionStateChanged(false)
         removeSelectionOverlay()
         removePreviewOverlay()
         removeToolbarOnly()
@@ -528,6 +600,9 @@ class SmartScreenshotController(
             handler.post {
                 when {
                     bmp != null -> {
+                        if (isProjectionSessionActive()) {
+                            stopKeepAliveProjectionSession(showToast = false)
+                        }
                         openSelectionWithBitmap(bmp, mode)
                     }
                     errorCode == 3 && allowCooldownRetry -> {
@@ -537,10 +612,20 @@ class SmartScreenshotController(
                         }, 1150L)
                     }
                     else -> {
+                        if (isProjectionSessionActive() && isKeepProjectionAliveEnabled()) {
+                            captureFromLiveProjectionSession(mode)
+                            return@post
+                        }
                         if (errorCode == 2) {
                             Toast.makeText(
                                 context,
-                                "Re-toggle Accessibility once for instant capture; using fallback",
+                                "Accessibility disconnected — re-toggle once in Settings; using fallback",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else if (errorCode == 5) {
+                            Toast.makeText(
+                                context,
+                                "Protected/DRM screen detected; trying fallback capture",
                                 Toast.LENGTH_SHORT
                             ).show()
                         }
@@ -550,7 +635,11 @@ class SmartScreenshotController(
             }
         }
         if (!usedAccessibility) {
-            launchMediaProjectionFallback(mode)
+            if (isProjectionSessionActive() && isKeepProjectionAliveEnabled()) {
+                captureFromLiveProjectionSession(mode)
+            } else {
+                launchMediaProjectionFallback(mode)
+            }
         }
     }
 
@@ -564,12 +653,63 @@ class SmartScreenshotController(
         frameTimeoutRunnable = null
     }
 
-    private fun abortCaptureAndRestore(toastMsg: String? = null) {
+    private fun cancelFrameNudge() {
+        frameNudgeRunnable?.let { handler.removeCallbacks(it) }
+        frameNudgeRunnable = null
+        frameNudgeView?.let { v ->
+            try { windowManager.removeView(v) } catch (_: Exception) {}
+        }
+        frameNudgeView = null
+    }
+
+    private fun scheduleFrameNudge(delayMs: Long = 160L) {
+        cancelFrameNudge()
+        val nudge = Runnable {
+            if (pendingProjectionCaptureMode == null) return@Runnable
+            try {
+                val dot = View(context).apply {
+                    setBackgroundColor(Color.argb(1, 0, 0, 0))
+                }
+                val lp = WindowManager.LayoutParams(
+                    1,
+                    1,
+                    overlayWindowType(),
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.START
+                    x = 0
+                    y = 0
+                }
+                windowManager.addView(dot, lp)
+                frameNudgeView = dot
+                handler.postDelayed({
+                    if (frameNudgeView === dot) {
+                        try { windowManager.removeView(dot) } catch (_: Exception) {}
+                        frameNudgeView = null
+                    }
+                }, 60L)
+            } catch (_: Exception) {}
+        }
+        frameNudgeRunnable = nudge
+        handler.postDelayed(nudge, delayMs)
+    }
+
+    private fun abortCaptureAndRestore(toastMsg: String? = null, releaseProjection: Boolean = true) {
         isCapturing = false
+        pendingProjectionCaptureMode = null
         cancelConsentWatchdog()
         cancelFrameTimeout()
-        cleanupMediaProjection()
-        onEnsureMediaProjectionForeground(false)
+        cancelFrameNudge()
+        if (releaseProjection || !isKeepProjectionAliveEnabled()) {
+            stopKeepAliveProjectionSession(showToast = false)
+        } else if (isProjectionSessionActive()) {
+            scheduleProjectionIdleTimeout()
+        } else {
+            onEnsureMediaProjectionForeground(false)
+        }
         onHideServiceOverlays(false)
         if (toastMsg != null) {
             Toast.makeText(context, toastMsg, Toast.LENGTH_SHORT).show()
@@ -670,53 +810,18 @@ class SmartScreenshotController(
         }
     }
 
-    private fun captureSingleFrameWithMediaProjection(resultCode: Int, data: Intent, mode: String) {
-        cancelFrameTimeout()
-        cleanupMediaProjection()
-        val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
-        val projection = try {
-            mpm?.getMediaProjection(resultCode, data)
-        } catch (_: Exception) {
-            null
-        }
-        if (projection == null) {
-            abortCaptureAndRestore("Unable to start screen capture")
-            return
-        }
-        mediaProjection = projection
-        val dm = DisplayMetrics()
-        @Suppress("DEPRECATION")
-        windowManager.defaultDisplay.getRealMetrics(dm)
-        val width = max(1, dm.widthPixels)
-        val height = max(1, dm.heightPixels)
-        val densityDpi = dm.densityDpi
-
-        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-        imageReader = reader
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            projection.registerCallback(object : MediaProjection.Callback() {
-                override fun onStop() {
-                    cleanupMediaProjection()
-                }
-            }, handler)
-        }
-
-        var captured = false
-        val timeoutRunnable = Runnable {
-            if (!captured) {
-                captured = true
-                abortCaptureAndRestore("Capture timed out; tap Snap again")
-            }
-        }
-        frameTimeoutRunnable = timeoutRunnable
-        handler.postDelayed(timeoutRunnable, 2500L)
-
+    private fun attachImageReaderListener(reader: ImageReader, width: Int, height: Int) {
         reader.setOnImageAvailableListener({ r ->
-            if (captured) return@setOnImageAvailableListener
             val img = try { r.acquireLatestImage() } catch (_: Exception) { null } ?: return@setOnImageAvailableListener
-            captured = true
+            val captureMode = pendingProjectionCaptureMode
+            if (captureMode == null) {
+                // Idle drain while Keep-Alive session waits between screenshots
+                try { img.close() } catch (_: Exception) {}
+                return@setOnImageAvailableListener
+            }
+            pendingProjectionCaptureMode = null
             cancelFrameTimeout()
+            cancelFrameNudge()
             try {
                 val plane = img.planes[0]
                 val buffer = plane.buffer
@@ -732,14 +837,137 @@ class SmartScreenshotController(
                 val cropped = Bitmap.createBitmap(fullBmp, 0, 0, width, height)
                 if (cropped !== fullBmp) fullBmp.recycle()
                 img.close()
-                cleanupMediaProjection()
-                onEnsureMediaProjectionForeground(false)
-                openSelectionWithBitmap(cropped, mode)
+
+                if (isKeepProjectionAliveEnabled()) {
+                    scheduleProjectionIdleTimeout()
+                    if (projectionFirstShotNoticePending) {
+                        projectionFirstShotNoticePending = false
+                        val mins = projectionTimeoutMinutes()
+                        Toast.makeText(
+                            context,
+                            "Capture session active (${mins}m idle) — no repeat prompts",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                } else {
+                    stopKeepAliveProjectionSession(showToast = false)
+                }
+                openSelectionWithBitmap(cropped, captureMode)
             } catch (_: Exception) {
                 try { img.close() } catch (_: Exception) {}
-                abortCaptureAndRestore("Unable to capture screen frame")
+                abortCaptureAndRestore("Unable to capture screen frame", releaseProjection = true)
             }
         }, handler)
+    }
+
+    private fun resizeLiveProjectionIfNeeded() {
+        val vd = virtualDisplay ?: return
+        if (mediaProjection == null) return
+        val dm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getRealMetrics(dm)
+        val width = max(1, dm.widthPixels)
+        val height = max(1, dm.heightPixels)
+        val densityDpi = dm.densityDpi
+        if (width == projectionWidth && height == projectionHeight && densityDpi == projectionDensityDpi) {
+            return
+        }
+        try {
+            val newReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+            attachImageReaderListener(newReader, width, height)
+            vd.resize(width, height, densityDpi)
+            vd.setSurface(newReader.surface)
+            val oldReader = imageReader
+            imageReader = newReader
+            projectionWidth = width
+            projectionHeight = height
+            projectionDensityDpi = densityDpi
+            try { oldReader?.close() } catch (_: Exception) {}
+        } catch (_: Exception) {
+            stopKeepAliveProjectionSession(showToast = false)
+        }
+    }
+
+    private fun captureFromLiveProjectionSession(mode: String) {
+        if (!isProjectionSessionActive()) {
+            launchMediaProjectionFallback(mode)
+            return
+        }
+        resizeLiveProjectionIfNeeded()
+        val reader = imageReader
+        if (reader == null || !isProjectionSessionActive()) {
+            launchMediaProjectionFallback(mode)
+            return
+        }
+        cancelFrameTimeout()
+        cancelFrameNudge()
+        // Drain any stale pre-hide buffered frames before waiting for the clean frame
+        while (true) {
+            val stale = try { reader.acquireLatestImage() } catch (_: Exception) { null } ?: break
+            try { stale.close() } catch (_: Exception) {}
+        }
+        pendingProjectionCaptureMode = mode
+        val timeoutRunnable = Runnable {
+            if (pendingProjectionCaptureMode != null) {
+                pendingProjectionCaptureMode = null
+                abortCaptureAndRestore("Capture timed out; tap Snap again", releaseProjection = true)
+            }
+        }
+        frameTimeoutRunnable = timeoutRunnable
+        handler.postDelayed(timeoutRunnable, 2500L)
+        scheduleFrameNudge(150L)
+    }
+
+    private fun captureSingleFrameWithMediaProjection(resultCode: Int, data: Intent, mode: String) {
+        cancelFrameTimeout()
+        cancelFrameNudge()
+        cancelProjectionIdleTimeout()
+        cleanupMediaProjection()
+        val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+        val projection = try {
+            mpm?.getMediaProjection(resultCode, data)
+        } catch (_: Exception) {
+            null
+        }
+        if (projection == null) {
+            abortCaptureAndRestore("Unable to start screen capture", releaseProjection = true)
+            return
+        }
+        mediaProjection = projection
+        val dm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getRealMetrics(dm)
+        val width = max(1, dm.widthPixels)
+        val height = max(1, dm.heightPixels)
+        val densityDpi = dm.densityDpi
+        projectionWidth = width
+        projectionHeight = height
+        projectionDensityDpi = densityDpi
+
+        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        imageReader = reader
+        attachImageReaderListener(reader, width, height)
+
+        projection.registerCallback(object : MediaProjection.Callback() {
+            override fun onStop() {
+                handler.post {
+                    if (mediaProjection === projection) {
+                        stopKeepAliveProjectionSession(showToast = false)
+                    }
+                }
+            }
+        }, handler)
+
+        pendingProjectionCaptureMode = mode
+        projectionFirstShotNoticePending = isKeepProjectionAliveEnabled()
+        val timeoutRunnable = Runnable {
+            if (pendingProjectionCaptureMode != null) {
+                pendingProjectionCaptureMode = null
+                abortCaptureAndRestore("Capture timed out; tap Snap again", releaseProjection = true)
+            }
+        }
+        frameTimeoutRunnable = timeoutRunnable
+        handler.postDelayed(timeoutRunnable, 2500L)
 
         virtualDisplay = try {
             projection.createVirtualDisplay(
@@ -753,20 +981,27 @@ class SmartScreenshotController(
                 handler
             )
         } catch (_: Exception) {
-            captured = true
-            abortCaptureAndRestore("Unable to capture screen")
+            pendingProjectionCaptureMode = null
+            abortCaptureAndRestore("Unable to capture screen", releaseProjection = true)
             null
+        }
+        if (virtualDisplay != null) {
+            scheduleFrameNudge(180L)
         }
     }
 
     private fun cleanupMediaProjection() {
         cancelFrameTimeout()
+        cancelFrameNudge()
         try { virtualDisplay?.release() } catch (_: Exception) {}
         virtualDisplay = null
         try { imageReader?.close() } catch (_: Exception) {}
         imageReader = null
         try { mediaProjection?.stop() } catch (_: Exception) {}
         mediaProjection = null
+        projectionWidth = 0
+        projectionHeight = 0
+        projectionDensityDpi = 0
     }
 
     private inner class BackInterceptFrameLayout(
@@ -1791,15 +2026,21 @@ class SmartScreenshotController(
 
     private fun exitAllCaptureOverlays() {
         isCapturing = false
+        pendingProjectionCaptureMode = null
         cancelConsentWatchdog()
         cancelFrameTimeout()
+        cancelFrameNudge()
         removeSelectionOverlay()
         removePreviewOverlay()
         queuedShapes.clear()
         val oldFrozen = frozenBitmap
         frozenBitmap = null
         safeRecycleDeferred(oldFrozen)
-        onEnsureMediaProjectionForeground(false)
+        if (isProjectionSessionActive() && isKeepProjectionAliveEnabled()) {
+            scheduleProjectionIdleTimeout()
+        } else {
+            onEnsureMediaProjectionForeground(false)
+        }
         onHideServiceOverlays(false)
     }
 
@@ -2377,6 +2618,9 @@ class SmartScreenshotController(
         const val KEY_DEFAULT_BORDER_DP = "screenshot_default_border_dp"
         const val KEY_DEFAULT_BORDER_COLOR = "screenshot_default_border_color"
         const val KEY_SAVE_FORMAT = "screenshot_save_format"
+        const val KEY_KEEP_PROJECTION_ALIVE = "screenshot_keep_projection_alive"
+        const val KEY_PROJECTION_TIMEOUT_MIN = "screenshot_projection_timeout_min"
+        const val KEY_PROJECTION_ACTIVE_UNTIL_MS = "screenshot_projection_active_until_ms"
 
         const val MODE_RECT = "rect"
         const val MODE_OVAL = "oval"
@@ -2398,5 +2642,7 @@ class SmartScreenshotController(
         const val DEFAULT_BORDER_WIDTH_DP = 0
         const val DEFAULT_BORDER_COLOR = "#FFFFFF"
         const val DEFAULT_SAVE_FORMAT = "png_transparent"
+        const val DEFAULT_KEEP_PROJECTION_ALIVE = true
+        const val DEFAULT_PROJECTION_TIMEOUT_MIN = 10
     }
 }

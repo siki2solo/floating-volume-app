@@ -405,6 +405,9 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             },
             onEnsureMediaProjectionForeground = { enableMp ->
                 updateForegroundTypeForMediaProjection(enableMp)
+            },
+            onProjectionSessionStateChanged = { _ ->
+                refreshForegroundNotification()
             }
         )
         smartScreenshotController?.syncOrbVisibility(isOverlayCurrentlyHidden())
@@ -503,6 +506,13 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 val mode = intent.getStringExtra(ScreenCaptureConsentActivity.EXTRA_CAPTURE_MODE)
                     ?: SmartScreenshotController.MODE_RECT
                 smartScreenshotController?.handleMediaProjectionResult(resCode, resData, mode)
+            }
+            ACTION_STOP_CAPTURE_SESSION -> {
+                smartScreenshotController?.stopKeepAliveProjectionSession(
+                    showToast = true,
+                    reason = "Capture session stopped"
+                )
+                refreshForegroundNotification()
             }
             else -> {
                 enforceActiveStreamMaxCap()
@@ -676,6 +686,15 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             SmartScreenshotController.KEY_DEFAULT_CORNER_RADIUS_DP,
             SmartScreenshotController.KEY_DEFAULT_MODE -> {
                 smartScreenshotController?.syncOrbVisibility(isOverlayCurrentlyHidden())
+            }
+            SmartScreenshotController.KEY_KEEP_PROJECTION_ALIVE -> {
+                val keepAlive = prefs.getBoolean(
+                    SmartScreenshotController.KEY_KEEP_PROJECTION_ALIVE,
+                    SmartScreenshotController.DEFAULT_KEEP_PROJECTION_ALIVE
+                )
+                if (!keepAlive && smartScreenshotController?.isProjectionSessionActive() == true) {
+                    smartScreenshotController?.stopKeepAliveProjectionSession(showToast = false)
+                }
             }
         }
     }
@@ -1214,7 +1233,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         } else {
             findPresetById(activeId)?.takeIf { it.optString("id") == activeId }?.optString("name", "Custom") ?: "Custom"
         }
-        return "$modeLabel · $presetName · $lockState"
+        val castSuffix = if (smartScreenshotController?.isProjectionSessionActive() == true) " · Cast Ready" else ""
+        return "$modeLabel · $presetName · $lockState$castSuffix"
     }
 
     private fun refreshForegroundNotification() {
@@ -1251,8 +1271,9 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         val muted = audioManager.getStreamVolume(stream) == 0 || audioManager.isStreamMute(stream)
         val muteLabel = if (muted) "Unmute" else "Mute"
         val lockLabel = if (isPositionLocked()) "Unlock" else "Lock"
+        val castActive = smartScreenshotController?.isProjectionSessionActive() == true
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(getString(R.string.app_name))
             .setContentText(statusText)
             .setSmallIcon(android.R.drawable.ic_lock_silent_mode_off)
@@ -1261,8 +1282,12 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             .setContentIntent(pendingIntent)
             .addAction(0, "Preset ↻", buildServiceActionPendingIntent(ACTION_CYCLE_PRESET, 13))
             .addAction(0, muteLabel, buildServiceActionPendingIntent(ACTION_TOGGLE_MUTE, 14))
-            .addAction(0, lockLabel, buildServiceActionPendingIntent(ACTION_TOGGLE_LOCK, 12))
-            .build()
+        if (castActive) {
+            builder.addAction(0, "Stop Cast", buildServiceActionPendingIntent(ACTION_STOP_CAPTURE_SESSION, 15))
+        } else {
+            builder.addAction(0, lockLabel, buildServiceActionPendingIntent(ACTION_TOGGLE_LOCK, 12))
+        }
+        return builder.build()
     }
 
     private fun handleWindowInsets(insets: WindowInsets): WindowInsets {
@@ -4610,6 +4635,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val ACTION_CANCEL_SLEEP_TIMER = "com.example.floatingvolume.ACTION_CANCEL_SLEEP_TIMER"
         const val ACTION_SMART_SCREENSHOT = "com.example.floatingvolume.ACTION_SMART_SCREENSHOT"
         const val ACTION_MEDIA_PROJECTION_RESULT = "com.example.floatingvolume.ACTION_MEDIA_PROJECTION_RESULT"
+        const val ACTION_STOP_CAPTURE_SESSION = "com.example.floatingvolume.ACTION_STOP_CAPTURE_SESSION"
         const val EXTRA_SMART_SHOT_MODE = "extra_smart_shot_mode"
         private const val VOLUME_CHANGED_ACTION = "android.media.VOLUME_CHANGED_ACTION"
 
