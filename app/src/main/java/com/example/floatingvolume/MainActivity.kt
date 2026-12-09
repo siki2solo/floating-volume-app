@@ -214,6 +214,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var switchShowAllStreamsInPanel: Switch
     @SuppressLint("UseSwitchCompatOrMaterialCode")
     private lateinit var switchSmartShotEnabled: Switch
+    @SuppressLint("UseSwitchCompatOrMaterialCode")
+    private lateinit var switchOrbAutoFade: Switch
+    @SuppressLint("UseSwitchCompatOrMaterialCode")
+    private lateinit var switchShotMagnifier: Switch
     private lateinit var tvOrbSizeValue: TextView
     private lateinit var seekBarOrbSize: SeekBar
     private lateinit var tvOrbOpacityValue: TextView
@@ -221,6 +225,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var spinnerSmartShotMode: Spinner
     private lateinit var tvShotBorderWidthValue: TextView
     private lateinit var seekBarShotBorderWidth: SeekBar
+    private lateinit var tvShotCornerRadiusValue: TextView
+    private lateinit var seekBarShotCornerRadius: SeekBar
     @SuppressLint("UseSwitchCompatOrMaterialCode")
     private lateinit var switchShotSolidBg: Switch
     @SuppressLint("UseSwitchCompatOrMaterialCode")
@@ -930,6 +936,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         radioGroupPanelSkin = findViewById(R.id.radioGroupPanelSkin)
         switchShowAllStreamsInPanel = findViewById(R.id.switchShowAllStreamsInPanel)
         switchSmartShotEnabled = findViewById(R.id.switchSmartShotEnabled)
+        switchOrbAutoFade = findViewById(R.id.switchOrbAutoFade)
+        switchShotMagnifier = findViewById(R.id.switchShotMagnifier)
         tvOrbSizeValue = findViewById(R.id.tvOrbSizeValue)
         seekBarOrbSize = findViewById(R.id.seekBarOrbSize)
         tvOrbOpacityValue = findViewById(R.id.tvOrbOpacityValue)
@@ -937,6 +945,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         spinnerSmartShotMode = findViewById(R.id.spinnerSmartShotMode)
         tvShotBorderWidthValue = findViewById(R.id.tvShotBorderWidthValue)
         seekBarShotBorderWidth = findViewById(R.id.seekBarShotBorderWidth)
+        tvShotCornerRadiusValue = findViewById(R.id.tvShotCornerRadiusValue)
+        seekBarShotCornerRadius = findViewById(R.id.seekBarShotCornerRadius)
         switchShotSolidBg = findViewById(R.id.switchShotSolidBg)
         switchExtraDim = findViewById(R.id.switchExtraDim)
         tvExtraDimOpacityValue = findViewById(R.id.tvExtraDimOpacityValue)
@@ -2765,6 +2775,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         spinnerSmartShotMode.adapter = shotModeAdapter
         switchSmartShotEnabled.isChecked =
             prefs.getBoolean(SmartScreenshotController.KEY_SMART_SHOT_ENABLED, SmartScreenshotController.DEFAULT_ENABLED)
+        switchOrbAutoFade.isChecked =
+            prefs.getBoolean(SmartScreenshotController.KEY_ORB_AUTO_FADE, SmartScreenshotController.DEFAULT_ORB_AUTO_FADE)
+        switchShotMagnifier.isChecked =
+            prefs.getBoolean(SmartScreenshotController.KEY_MAGNIFIER_ENABLED, SmartScreenshotController.DEFAULT_MAGNIFIER_ENABLED)
         val orbSizeDp = prefs.getInt(
             SmartScreenshotController.KEY_ORB_SIZE_DP,
             SmartScreenshotController.DEFAULT_ORB_SIZE_DP
@@ -2789,6 +2803,12 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         ).coerceIn(0, 16)
         seekBarShotBorderWidth.progress = shotBorderDp
         tvShotBorderWidthValue.text = "${shotBorderDp}dp"
+        val shotCornerDp = prefs.getInt(
+            SmartScreenshotController.KEY_DEFAULT_CORNER_RADIUS_DP,
+            SmartScreenshotController.DEFAULT_CORNER_RADIUS_DP
+        ).coerceIn(0, 48)
+        seekBarShotCornerRadius.progress = shotCornerDp
+        tvShotCornerRadiusValue.text = "${shotCornerDp}dp"
         switchShotSolidBg.isChecked =
             prefs.getString(SmartScreenshotController.KEY_SAVE_FORMAT, SmartScreenshotController.DEFAULT_SAVE_FORMAT) ==
                 SmartScreenshotController.FORMAT_PNG_SOLID
@@ -3519,6 +3539,16 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             prefs.edit().putBoolean(SmartScreenshotController.KEY_SMART_SHOT_ENABLED, isChecked).apply()
         }
 
+        switchOrbAutoFade.setOnCheckedChangeListener { _, isChecked ->
+            if (syncingViews) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(SmartScreenshotController.KEY_ORB_AUTO_FADE, isChecked).apply()
+        }
+
+        switchShotMagnifier.setOnCheckedChangeListener { _, isChecked ->
+            if (syncingViews) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(SmartScreenshotController.KEY_MAGNIFIER_ENABLED, isChecked).apply()
+        }
+
         seekBarOrbSize.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                 val dpVal = 40 + progress
@@ -3556,6 +3586,17 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 tvShotBorderWidthValue.text = "${progress}dp"
                 if (fromUser) {
                     prefs.edit().putInt(SmartScreenshotController.KEY_DEFAULT_BORDER_DP, progress).apply()
+                }
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+        })
+
+        seekBarShotCornerRadius.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                tvShotCornerRadiusValue.text = "${progress}dp"
+                if (fromUser) {
+                    prefs.edit().putInt(SmartScreenshotController.KEY_DEFAULT_CORNER_RADIUS_DP, progress).apply()
                 }
             }
             override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
@@ -3970,6 +4011,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 put("widgetEnabled", prefs.getBoolean(FloatingVolumeService.KEY_WIDGET_ENABLED, true))
                 put("widgetShowPresetRow", prefs.getBoolean(FloatingVolumeService.KEY_WIDGET_SHOW_PRESET_ROW, true))
                 put("smartScreenshotEnabled", prefs.getBoolean(SmartScreenshotController.KEY_SMART_SHOT_ENABLED, SmartScreenshotController.DEFAULT_ENABLED))
+                put("screenshotOrbAutoFade", prefs.getBoolean(SmartScreenshotController.KEY_ORB_AUTO_FADE, SmartScreenshotController.DEFAULT_ORB_AUTO_FADE))
+                put("screenshotMagnifierEnabled", prefs.getBoolean(SmartScreenshotController.KEY_MAGNIFIER_ENABLED, SmartScreenshotController.DEFAULT_MAGNIFIER_ENABLED))
+                put("screenshotDefaultCornerRadiusDp", prefs.getInt(SmartScreenshotController.KEY_DEFAULT_CORNER_RADIUS_DP, SmartScreenshotController.DEFAULT_CORNER_RADIUS_DP))
                 put("screenshotOrbSizeDp", prefs.getInt(SmartScreenshotController.KEY_ORB_SIZE_DP, SmartScreenshotController.DEFAULT_ORB_SIZE_DP))
                 put("screenshotOrbOpacityPct", prefs.getInt(SmartScreenshotController.KEY_ORB_OPACITY, SmartScreenshotController.DEFAULT_ORB_OPACITY))
                 put("screenshotOrbColorHex", prefs.getString(SmartScreenshotController.KEY_ORB_COLOR, SmartScreenshotController.DEFAULT_ORB_COLOR))
@@ -3978,7 +4022,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 put("screenshotSaveFormat", prefs.getString(SmartScreenshotController.KEY_SAVE_FORMAT, SmartScreenshotController.DEFAULT_SAVE_FORMAT))
             }
             val root = JSONObject().apply {
-                put("schemaVersion", 9)
+                put("schemaVersion", 10)
                 put("packageName", packageName)
                 put("settings", settingsObj)
             }
@@ -4026,6 +4070,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             }
             if (s.has("darkTheme")) editor.putBoolean(FloatingVolumeService.KEY_DARK_THEME, s.optBoolean("darkTheme"))
             if (s.has("smartScreenshotEnabled")) editor.putBoolean(SmartScreenshotController.KEY_SMART_SHOT_ENABLED, s.optBoolean("smartScreenshotEnabled"))
+            if (s.has("screenshotOrbAutoFade")) editor.putBoolean(SmartScreenshotController.KEY_ORB_AUTO_FADE, s.optBoolean("screenshotOrbAutoFade"))
+            if (s.has("screenshotMagnifierEnabled")) editor.putBoolean(SmartScreenshotController.KEY_MAGNIFIER_ENABLED, s.optBoolean("screenshotMagnifierEnabled"))
+            if (s.has("screenshotDefaultCornerRadiusDp")) editor.putInt(SmartScreenshotController.KEY_DEFAULT_CORNER_RADIUS_DP, s.optInt("screenshotDefaultCornerRadiusDp", SmartScreenshotController.DEFAULT_CORNER_RADIUS_DP).coerceIn(0, 48))
             if (s.has("screenshotOrbSizeDp")) editor.putInt(SmartScreenshotController.KEY_ORB_SIZE_DP, s.optInt("screenshotOrbSizeDp", SmartScreenshotController.DEFAULT_ORB_SIZE_DP).coerceIn(40, 60))
             if (s.has("screenshotOrbOpacityPct")) editor.putInt(SmartScreenshotController.KEY_ORB_OPACITY, s.optInt("screenshotOrbOpacityPct", SmartScreenshotController.DEFAULT_ORB_OPACITY).coerceIn(25, 100))
             if (s.has("screenshotOrbColorHex")) editor.putString(SmartScreenshotController.KEY_ORB_COLOR, s.optString("screenshotOrbColorHex", SmartScreenshotController.DEFAULT_ORB_COLOR))

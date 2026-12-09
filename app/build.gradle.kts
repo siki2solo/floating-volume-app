@@ -20,8 +20,8 @@ android {
         applicationId = "com.example.floatingvolume"
         minSdk = 26
         targetSdk = 34
-        versionCode = 3
-        versionName = "1.4"
+        versionCode = 9
+        versionName = "2.3"
     }
 
     signingConfigs {

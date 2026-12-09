@@ -57,7 +57,10 @@
         <activity
             android:name=".ScreenCaptureConsentActivity"
             android:exported="false"
+            android:launchMode="singleInstance"
+            android:taskAffinity="${applicationId}.capture_consent"
             android:excludeFromRecents="true"
+            android:noHistory="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <provider

@@ -671,6 +671,9 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             SmartScreenshotController.KEY_ORB_SIZE_DP,
             SmartScreenshotController.KEY_ORB_OPACITY,
             SmartScreenshotController.KEY_ORB_COLOR,
+            SmartScreenshotController.KEY_ORB_AUTO_FADE,
+            SmartScreenshotController.KEY_MAGNIFIER_ENABLED,
+            SmartScreenshotController.KEY_DEFAULT_CORNER_RADIUS_DP,
             SmartScreenshotController.KEY_DEFAULT_MODE -> {
                 smartScreenshotController?.syncOrbVisibility(isOverlayCurrentlyHidden())
             }
@@ -2431,6 +2434,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         val tvBrightLabel = TextView(this)
         val brightSeekBar = SeekBar(this).apply { max = 245 }
         val btnBrightHandleToggle = Button(this)
+        val btnSmartOrbToggle = Button(this)
+        val btnQuickSmartSnap = Button(this)
         var isPrimaryBarScrubbing = false
         var isBrightBarScrubbing = false
 
@@ -2545,6 +2550,20 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                     Color.parseColor(if (handleOn) "#FCD34D" else textSecondaryHex)
                 )
             }
+
+            val orbOn = prefs.getBoolean(
+                SmartScreenshotController.KEY_SMART_SHOT_ENABLED,
+                SmartScreenshotController.DEFAULT_ENABLED
+            )
+            btnSmartOrbToggle.text = if (orbOn) "◎ Orb ON" else "◎ Orb OFF"
+            btnSmartOrbToggle.background = makeServicePill(
+                if (orbOn) "#172554" else pillFillHex,
+                if (orbOn) "#3B82F6" else pillStrokeHex,
+                8f
+            )
+            btnSmartOrbToggle.setTextColor(
+                Color.parseColor(if (orbOn) "#93C5FD" else textSecondaryHex)
+            )
         }
         syncMiniSliderCallback = { syncSliderUi() }
 
@@ -2953,6 +2972,73 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 topMargin = dpToPx(4)
             })
         }
+
+        // Smart Shape Screenshot Quick Row (directly below Brightness Handle in Edge Tab)
+        val smartShotDivider = View(this).apply { setBackgroundColor(Color.parseColor(dividerHex)) }
+        volContainer.addView(smartShotDivider, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dpToPx(1)).apply {
+            topMargin = dpToPx(8)
+            bottomMargin = dpToPx(6)
+        })
+        val smartShotRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val tvSmartShotLabel = TextView(this).apply {
+            text = "◎ Smart Shot"
+            setTextColor(Color.parseColor("#60A5FA"))
+            textSize = 11f
+            setTypeface(null, Typeface.BOLD)
+            setSingleLine(true)
+        }
+        btnSmartOrbToggle.apply {
+            textSize = 10f
+            isAllCaps = false
+            setSingleLine(true)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(dpToPx(8), dpToPx(4), dpToPx(8), dpToPx(4))
+            setOnClickListener {
+                val curOn = prefs.getBoolean(
+                    SmartScreenshotController.KEY_SMART_SHOT_ENABLED,
+                    SmartScreenshotController.DEFAULT_ENABLED
+                )
+                val nextOn = !curOn
+                prefs.edit().putBoolean(SmartScreenshotController.KEY_SMART_SHOT_ENABLED, nextOn).apply()
+                smartScreenshotController?.syncOrbVisibility(isOverlayCurrentlyHidden())
+                syncSliderUi()
+                resetMiniSliderTimeout()
+            }
+        }
+        btnQuickSmartSnap.apply {
+            text = "✂ Snap"
+            textSize = 10f
+            isAllCaps = false
+            setSingleLine(true)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setTextColor(Color.WHITE)
+            background = makeServicePill("#2563EB", "#60A5FA", 8f)
+            setPadding(dpToPx(9), dpToPx(4), dpToPx(9), dpToPx(4))
+            setOnClickListener {
+                val mode = prefs.getString(
+                    SmartScreenshotController.KEY_DEFAULT_MODE,
+                    SmartScreenshotController.DEFAULT_MODE
+                ) ?: SmartScreenshotController.DEFAULT_MODE
+                dismissMiniSlider()
+                smartScreenshotController?.triggerToolbarOrCapture(mode)
+            }
+        }
+        smartShotRow.addView(tvSmartShotLabel, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        smartShotRow.addView(btnSmartOrbToggle, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = dpToPx(6)
+        })
+        smartShotRow.addView(btnQuickSmartSnap, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        volContainer.addView(smartShotRow)
+
         panel.addView(volContainer)
 
         // Assistive Touch Grid Tab

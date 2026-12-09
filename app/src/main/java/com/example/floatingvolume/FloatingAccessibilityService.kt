@@ -30,6 +30,10 @@ class FloatingAccessibilityService : AccessibilityService() {
         var instance: FloatingAccessibilityService? = null
 
         fun captureScreenBitmap(onResult: (Bitmap?) -> Unit): Boolean {
+            return captureScreenBitmapWithStatus { bmp, _ -> onResult(bmp) }
+        }
+
+        fun captureScreenBitmapWithStatus(onResult: (Bitmap?, Int) -> Unit): Boolean {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
             val svc = instance ?: return false
             return try {
@@ -46,17 +50,17 @@ class FloatingAccessibilityService : AccessibilityService() {
                                 val softBmp = hwBmp?.copy(Bitmap.Config.ARGB_8888, false)
                                 hwBmp?.recycle()
                                 screenshot.hardwareBuffer.close()
-                                onResult(softBmp)
+                                onResult(softBmp, 0)
                             } catch (_: Exception) {
                                 try {
                                     screenshot.hardwareBuffer.close()
                                 } catch (_: Exception) {}
-                                onResult(null)
+                                onResult(null, -1)
                             }
                         }
 
                         override fun onFailure(errorCode: Int) {
-                            onResult(null)
+                            onResult(null, errorCode)
                         }
                     }
                 )

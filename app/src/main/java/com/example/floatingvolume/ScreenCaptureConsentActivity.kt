@@ -1,9 +1,11 @@
 package com.example.floatingvolume
 
 import android.app.Activity
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
@@ -12,6 +14,16 @@ import androidx.core.content.ContextCompat
 class ScreenCaptureConsentActivity : ComponentActivity() {
 
     private var requestedMode: String = SmartScreenshotController.MODE_RECT
+
+    private fun finishSilent() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            finishAndRemoveTask()
+        } else {
+            finish()
+        }
+        @Suppress("DEPRECATION")
+        overridePendingTransition(0, 0)
+    }
 
     private val projectionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -31,22 +43,28 @@ class ScreenCaptureConsentActivity : ComponentActivity() {
                 startService(serviceIntent)
             } catch (_: Exception) {}
         }
-        finish()
+        finishSilent()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        SmartScreenshotController.consentActivityOpened = true
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            nm?.cancel(SmartScreenshotController.CAPTURE_NOTIFICATION_ID)
+        } catch (_: Exception) {}
+
         requestedMode = intent?.getStringExtra(EXTRA_CAPTURE_MODE)
             ?: SmartScreenshotController.MODE_RECT
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
         if (mpm == null) {
-            finish()
+            finishSilent()
             return
         }
         try {
             projectionLauncher.launch(mpm.createScreenCaptureIntent())
         } catch (_: Exception) {
-            finish()
+            finishSilent()
         }
     }
 

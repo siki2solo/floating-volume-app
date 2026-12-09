@@ -1429,95 +1429,7 @@
                     android:layout_marginBottom="16dp"
                     android:background="@color/divider_line" />
 
-                <!-- Volume Panel Skin -->
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="Custom Volume Panel Skin"
-                    android:textColor="@color/text_primary"
-                    android:textSize="15sp"
-                    android:textStyle="bold" />
-
-                <RadioGroup
-                    android:id="@+id/radioGroupPanelSkin"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
-                    android:orientation="horizontal">
-
-                    <RadioButton
-                        android:id="@+id/radioSkinAndroid14"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:singleLine="true"
-                        android:textSize="11sp"
-                        android:checked="true"
-                        android:text="A14"
-                        android:textColor="@color/text_primary" />
-
-                    <RadioButton
-                        android:id="@+id/radioSkinIos"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="0.9"
-                        android:singleLine="true"
-                        android:textSize="11sp"
-                        android:checked="false"
-                        android:text="iOS"
-                        android:textColor="@color/text_primary" />
-
-                    <RadioButton
-                        android:id="@+id/radioSkinMiui"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:singleLine="true"
-                        android:textSize="11sp"
-                        android:checked="false"
-                        android:text="MIUI"
-                        android:textColor="@color/text_primary" />
-
-                    <RadioButton
-                        android:id="@+id/radioSkinOneUi"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1.1"
-                        android:singleLine="true"
-                        android:textSize="11sp"
-                        android:checked="false"
-                        android:text="OneUI"
-                        android:textColor="@color/text_primary" />
-
-                    <RadioButton
-                        android:id="@+id/radioSkinWave"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:singleLine="true"
-                        android:textSize="11sp"
-                        android:checked="false"
-                        android:text="Wave"
-                        android:textColor="@color/text_primary" />
-                </RadioGroup>
-
-                <Switch
-                    android:id="@+id/switchShowAllStreamsInPanel"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
-                    android:checked="true"
-                    android:text="Auto-Expand 4-Stream Mixer in Panel"
-                    android:textColor="@color/text_primary" />
-
-                <View
-                    android:layout_width="match_parent"
-                    android:layout_height="1dp"
-                    android:layout_marginTop="16dp"
-                    android:layout_marginBottom="16dp"
-                    android:background="@color/divider_line" />
-
-                <!-- Smart Shape Screenshot Module (v2.2) -->
+                <!-- Smart Shape Screenshot Module (v2.3 — Right Below Brightness Edge Tab) -->
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
@@ -1532,7 +1444,25 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
                     android:checked="true"
-                    android:text="Show Floating Concentric Screenshot Orb"
+                    android:text="Floating Screenshot Orb (Smart Cutout)"
+                    android:textColor="@color/text_primary" />
+
+                <Switch
+                    android:id="@+id/switchOrbAutoFade"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:checked="true"
+                    android:text="Auto-Fade &amp; Edge-Tuck Orb (3s Idle)"
+                    android:textColor="@color/text_primary" />
+
+                <Switch
+                    android:id="@+id/switchShotMagnifier"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:checked="true"
+                    android:text="Live 2.5x Zoom Magnifier Loupe"
                     android:textColor="@color/text_primary" />
 
                 <LinearLayout
@@ -1639,6 +1569,36 @@
                     android:max="16"
                     android:progress="0" />
 
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="Default Rect Corner Radius (0 - 48 dp)"
+                        android:textColor="@color/text_primary"
+                        android:textSize="13sp" />
+
+                    <TextView
+                        android:id="@+id/tvShotCornerRadiusValue"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="0dp"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
+                <SeekBar
+                    android:id="@+id/seekBarShotCornerRadius"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:max="48"
+                    android:progress="0" />
+
                 <Switch
                     android:id="@+id/switchShotSolidBg"
                     android:layout_width="match_parent"
@@ -1646,6 +1606,94 @@
                     android:layout_marginTop="6dp"
                     android:checked="false"
                     android:text="Solid Dark PNG Background (Off = Transparent PNG)"
+                    android:textColor="@color/text_primary" />
+
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:layout_marginTop="16dp"
+                    android:layout_marginBottom="16dp"
+                    android:background="@color/divider_line" />
+
+                <!-- Volume Panel Skin -->
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Custom Volume Panel Skin"
+                    android:textColor="@color/text_primary"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <RadioGroup
+                    android:id="@+id/radioGroupPanelSkin"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:orientation="horizontal">
+
+                    <RadioButton
+                        android:id="@+id/radioSkinAndroid14"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:singleLine="true"
+                        android:textSize="11sp"
+                        android:checked="true"
+                        android:text="A14"
+                        android:textColor="@color/text_primary" />
+
+                    <RadioButton
+                        android:id="@+id/radioSkinIos"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="0.9"
+                        android:singleLine="true"
+                        android:textSize="11sp"
+                        android:checked="false"
+                        android:text="iOS"
+                        android:textColor="@color/text_primary" />
+
+                    <RadioButton
+                        android:id="@+id/radioSkinMiui"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:singleLine="true"
+                        android:textSize="11sp"
+                        android:checked="false"
+                        android:text="MIUI"
+                        android:textColor="@color/text_primary" />
+
+                    <RadioButton
+                        android:id="@+id/radioSkinOneUi"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1.1"
+                        android:singleLine="true"
+                        android:textSize="11sp"
+                        android:checked="false"
+                        android:text="OneUI"
+                        android:textColor="@color/text_primary" />
+
+                    <RadioButton
+                        android:id="@+id/radioSkinWave"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:singleLine="true"
+                        android:textSize="11sp"
+                        android:checked="false"
+                        android:text="Wave"
+                        android:textColor="@color/text_primary" />
+                </RadioGroup>
+
+                <Switch
+                    android:id="@+id/switchShowAllStreamsInPanel"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:checked="true"
+                    android:text="Auto-Expand 4-Stream Mixer in Panel"
                     android:textColor="@color/text_primary" />
 
                 <View

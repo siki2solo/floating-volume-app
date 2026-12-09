@@ -1,5 +1,11 @@
 package com.example.floatingvolume
 
+import android.app.ActivityOptions
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -16,6 +22,7 @@ import android.graphics.PixelFormat
 import android.graphics.PointF
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
@@ -42,6 +49,7 @@ import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileOutputStream
@@ -76,6 +84,9 @@ class SmartScreenshotController(
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+
+    private var consentWatchdogRunnable: Runnable? = null
+    private val orbAutoFadeRunnable = Runnable { applyOrbAutoFadeTuck() }
 
     private data class CutoutShape(
         val kind: String,
@@ -137,19 +148,28 @@ class SmartScreenshotController(
     }
 
     fun handleMediaProjectionResult(resultCode: Int, data: Intent?, mode: String) {
+        cancelConsentWatchdog()
+        cancelCaptureFallbackNotification()
         if (data == null) {
             onHideServiceOverlays(false)
             syncOrbVisibility(false)
             Toast.makeText(context, "Screen capture cancelled", Toast.LENGTH_SHORT).show()
             return
         }
+        removeToolbarOnly()
+        removeOrbOnly()
+        onHideServiceOverlays(true)
         onEnsureMediaProjectionForeground(true)
+        // Wait 420ms so the system MediaProjection consent popup finishes fading out over the outside app
         handler.postDelayed({
             captureSingleFrameWithMediaProjection(resultCode, data, mode)
-        }, 120L)
+        }, 420L)
     }
 
     fun destroy() {
+        cancelConsentWatchdog()
+        handler.removeCallbacks(orbAutoFadeRunnable)
+        cancelCaptureFallbackNotification()
         cleanupMediaProjection()
         removeSelectionOverlay()
         removePreviewOverlay()
@@ -205,6 +225,7 @@ class SmartScreenshotController(
             val locked = prefs.getBoolean(FloatingVolumeService.KEY_POSITION_LOCKED, false)
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    wakeOrbAndScheduleFade(scheduleFade = false)
                     downRawX = ev.rawX
                     downRawY = ev.rawY
                     startX = params.x
@@ -241,6 +262,7 @@ class SmartScreenshotController(
                         val yKey = if (isLandscape()) KEY_ORB_LAND_Y else KEY_ORB_PORT_Y
                         prefs.edit().putInt(xKey, params.x).putInt(yKey, params.y).apply()
                     }
+                    wakeOrbAndScheduleFade(scheduleFade = toolbarView == null)
                     true
                 }
                 else -> false
@@ -251,7 +273,38 @@ class SmartScreenshotController(
             windowManager.addView(view, params)
             orbView = view
             orbParams = params
+            wakeOrbAndScheduleFade(scheduleFade = true)
         } catch (_: Exception) {}
+    }
+
+    private fun wakeOrbAndScheduleFade(scheduleFade: Boolean = true) {
+        handler.removeCallbacks(orbAutoFadeRunnable)
+        val v = orbView ?: return
+        val fullAlpha = prefs.getInt(KEY_ORB_OPACITY, DEFAULT_ORB_OPACITY).coerceIn(25, 100) / 100f
+        v.animate().cancel()
+        v.animate()
+            .alpha(fullAlpha)
+            .translationX(0f)
+            .setDuration(140L)
+            .start()
+        if (scheduleFade && toolbarView == null && prefs.getBoolean(KEY_ORB_AUTO_FADE, DEFAULT_ORB_AUTO_FADE)) {
+            handler.postDelayed(orbAutoFadeRunnable, 3000L)
+        }
+    }
+
+    private fun applyOrbAutoFadeTuck() {
+        val v = orbView ?: return
+        val p = orbParams ?: return
+        if (toolbarView != null || !prefs.getBoolean(KEY_ORB_AUTO_FADE, DEFAULT_ORB_AUTO_FADE)) return
+        val (sw, _) = screenSize()
+        val isLeftHalf = (p.x + p.width / 2) < (sw / 2)
+        val tuckPx = if (isLeftHalf) -(p.width * 0.45f) else (p.width * 0.45f)
+        v.animate().cancel()
+        v.animate()
+            .alpha(0.28f)
+            .translationX(tuckPx)
+            .setDuration(220L)
+            .start()
     }
 
     private fun updateOrbAppearance() {
@@ -266,11 +319,14 @@ class SmartScreenshotController(
         try {
             windowManager.updateViewLayout(v, p)
         } catch (_: Exception) {}
+        wakeOrbAndScheduleFade(scheduleFade = toolbarView == null)
     }
 
     private fun removeOrbOnly() {
+        handler.removeCallbacks(orbAutoFadeRunnable)
         orbView?.let {
             try {
+                it.animate().cancel()
                 windowManager.removeView(it)
             } catch (_: Exception) {}
         }
@@ -286,6 +342,9 @@ class SmartScreenshotController(
         }
         toolbarView = null
         toolbarParams = null
+        if (orbView != null) {
+            wakeOrbAndScheduleFade(scheduleFade = true)
+        }
     }
 
     private fun showFiveToolPill() {
@@ -383,32 +442,138 @@ class SmartScreenshotController(
         onHideServiceOverlays(true)
 
         handler.postDelayed({
-            val usedAccessibility = FloatingAccessibilityService.captureScreenBitmap { bmp ->
-                handler.post {
-                    if (bmp != null) {
+            attemptAccessibilityCapture(mode, allowCooldownRetry = true)
+        }, 140L)
+    }
+
+    private fun attemptAccessibilityCapture(mode: String, allowCooldownRetry: Boolean) {
+        val usedAccessibility = FloatingAccessibilityService.captureScreenBitmapWithStatus { bmp, errorCode ->
+            handler.post {
+                when {
+                    bmp != null -> {
                         openSelectionWithBitmap(bmp, mode)
-                    } else {
+                    }
+                    errorCode == 3 && allowCooldownRetry -> {
+                        // Android 11+ ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT: wait 1.15s and retry once
+                        handler.postDelayed({
+                            attemptAccessibilityCapture(mode, allowCooldownRetry = false)
+                        }, 1150L)
+                    }
+                    else -> {
+                        if (errorCode == 2) {
+                            Toast.makeText(
+                                context,
+                                "Re-toggle Accessibility once for instant capture; using fallback",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
                         launchMediaProjectionFallback(mode)
                     }
                 }
             }
-            if (!usedAccessibility) {
-                launchMediaProjectionFallback(mode)
-            }
-        }, 120L)
+        }
+        if (!usedAccessibility) {
+            launchMediaProjectionFallback(mode)
+        }
+    }
+
+    private fun cancelConsentWatchdog() {
+        consentWatchdogRunnable?.let { handler.removeCallbacks(it) }
+        consentWatchdogRunnable = null
+    }
+
+    private fun cancelCaptureFallbackNotification() {
+        try {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            nm?.cancel(CAPTURE_NOTIFICATION_ID)
+        } catch (_: Exception) {}
     }
 
     private fun launchMediaProjectionFallback(mode: String) {
+        cancelConsentWatchdog()
+        consentActivityOpened = false
+
         val intent = Intent(context, ScreenCaptureConsentActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_MULTIPLE_TASK or
+                    Intent.FLAG_ACTIVITY_NO_ANIMATION or
+                    Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+            )
             putExtra(ScreenCaptureConsentActivity.EXTRA_CAPTURE_MODE, mode)
         }
+
+        val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+        val pendingIntent = PendingIntent.getActivity(context, CAPTURE_NOTIFICATION_ID, intent, piFlags)
+
+        var startedDirectly = false
         try {
-            context.startActivity(intent)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val opts = ActivityOptions.makeBasic()
+                    .setPendingIntentCreatorBackgroundActivityStartMode(
+                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                    )
+                pendingIntent.send(context, 0, null, null, null, null, opts.toBundle())
+            } else {
+                context.startActivity(intent)
+            }
+            startedDirectly = true
         } catch (_: Exception) {
+            startedDirectly = false
+        }
+
+        if (!startedDirectly) {
+            postCaptureFallbackNotification(pendingIntent)
             onHideServiceOverlays(false)
             syncOrbVisibility(false)
-            Toast.makeText(context, "Unable to request screen capture", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        // Watchdog for Android 14+ / OEM ROMs that silently drop background activity launches
+        val watchdog = Runnable {
+            if (!consentActivityOpened && selectionRoot == null && previewRoot == null) {
+                postCaptureFallbackNotification(pendingIntent)
+                onHideServiceOverlays(false)
+                syncOrbVisibility(false)
+            }
+        }
+        consentWatchdogRunnable = watchdog
+        handler.postDelayed(watchdog, 900L)
+    }
+
+    private fun postCaptureFallbackNotification(pendingIntent: PendingIntent) {
+        try {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val ch = NotificationChannel(
+                    CAPTURE_CHANNEL_ID,
+                    "Smart Screenshot Prompt",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "One-tap capture prompt when background launch is restricted"
+                    setSound(null, null)
+                }
+                nm.createNotificationChannel(ch)
+            }
+            val notif = NotificationCompat.Builder(context, CAPTURE_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.ic_menu_camera)
+                .setContentTitle("Smart Shape Screenshot Ready")
+                .setContentText("Tap to capture current screen without leaving this app")
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_STATUS)
+                .setAutoCancel(true)
+                .setContentIntent(pendingIntent)
+                .setFullScreenIntent(pendingIntent, true)
+                .build()
+            nm.notify(CAPTURE_NOTIFICATION_ID, notif)
+            Toast.makeText(context, "Tap notification to capture screen", Toast.LENGTH_SHORT).show()
+        } catch (_: Exception) {
+            Toast.makeText(
+                context,
+                "Enable Accessibility Service in Permissions tab for instant outside-app capture",
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 
@@ -772,10 +937,6 @@ class SmartScreenshotController(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
-        }.apply {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-            }
         }
         try {
             windowManager.addView(root, params)
@@ -793,6 +954,7 @@ class SmartScreenshotController(
         var opacity255 = 255
         var borderHue = 0
         var borderWidthDp = prefs.getInt(KEY_DEFAULT_BORDER_DP, DEFAULT_BORDER_WIDTH_DP).coerceIn(0, 16)
+        var cornerRadiusDp = prefs.getInt(KEY_DEFAULT_CORNER_RADIUS_DP, DEFAULT_CORNER_RADIUS_DP).coerceIn(0, 48)
         val defaultBorderColor = parseColorSafe(
             prefs.getString(KEY_DEFAULT_BORDER_COLOR, DEFAULT_BORDER_COLOR),
             Color.WHITE
@@ -867,8 +1029,9 @@ class SmartScreenshotController(
         fun rebuildPreviews() {
             releasePreviewBitmaps()
             val strokeColor = resolveBorderColor()
+            val cornerPx = dpF(cornerRadiusDp.toFloat())
             renderedBitmaps = shapes.mapNotNull { shape ->
-                renderCutoutBitmap(src, shape, opacity255, dpF(borderWidthDp.toFloat()), strokeColor, solidBg)
+                renderCutoutBitmap(src, shape, opacity255, dpF(borderWidthDp.toFloat()), strokeColor, solidBg, cornerPx)
             }
             if (renderedBitmaps.isNotEmpty()) {
                 val safeIdx = selectedIndex.coerceIn(0, renderedBitmaps.lastIndex)
@@ -908,7 +1071,7 @@ class SmartScreenshotController(
             }
         }
 
-        // Post-selection control card (Top 5 icons + 3 adjustment sliders)
+        // Post-selection control card (Top 6 icons + 3-4 adjustment sliders)
         val controlCard = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12f), dp(10f), dp(12f), dp(12f))
@@ -931,6 +1094,12 @@ class SmartScreenshotController(
         val btnDiscard = makeActionIconButton("🗑", Color.parseColor("#EF4444"), "Discard") {
             releasePreviewBitmaps()
             exitAllCaptureOverlays()
+        }
+        val btnCopy = makeActionIconButton("📋", Color.parseColor("#38BDF8"), "Copy") {
+            val active = renderedBitmaps.getOrNull(selectedIndex) ?: renderedBitmaps.firstOrNull()
+            if (active != null) {
+                copyCutoutBitmapToClipboard(active)
+            }
         }
         val btnShare = makeActionIconButton("•••", Color.WHITE, "Share") {
             shareCutoutBitmaps(renderedBitmaps)
@@ -970,7 +1139,7 @@ class SmartScreenshotController(
             exitAllCaptureOverlays()
         }
 
-        listOf(btnDiscard, btnShare, btnRedraw, btnPin, btnSave).forEach { b ->
+        listOf(btnDiscard, btnCopy, btnShare, btnRedraw, btnPin, btnSave).forEach { b ->
             iconRow.addView(
                 b,
                 LinearLayout.LayoutParams(0, dp(44f), 1f)
@@ -1002,6 +1171,16 @@ class SmartScreenshotController(
                 rebuildPreviews()
             }
         )
+        // Slider 4 (Rectangle only): Corner Radius (0..48 dp)
+        if (shapes.any { it.kind == MODE_RECT }) {
+            controlCard.addView(
+                makeSliderRow("▢", 48, cornerRadiusDp, "${cornerRadiusDp}dp") { progress, tvVal ->
+                    cornerRadiusDp = progress.coerceIn(0, 48)
+                    tvVal.text = "${cornerRadiusDp}dp"
+                    rebuildPreviews()
+                }
+            )
+        }
 
         contentCol.addView(controlCard)
         root.addView(
@@ -1032,14 +1211,19 @@ class SmartScreenshotController(
 
     private fun spawnPinnedStickyCutout(bitmap: Bitmap, offsetIdx: Int) {
         val (sw, sh) = screenSize()
-        val maxW = min(dp(190f), sw - dp(40f))
-        val scale = min(1f, maxW.toFloat() / max(1, bitmap.width).toFloat())
-        val viewW = max(dp(64f), (bitmap.width * scale).roundToInt())
-        val viewH = max(dp(64f), (bitmap.height * scale).roundToInt())
+        val aspectRatio = max(1, bitmap.height).toFloat() / max(1, bitmap.width).toFloat()
+        val minW = dp(64f)
+        val maxW = min(dp(300f), sw - dp(24f))
+        var curW = min(dp(185f), maxW).coerceAtLeast(minW)
+        var curH = max(dp(48f), (curW * aspectRatio).roundToInt()).coerceAtMost(sh - dp(96f))
 
         val wrapper = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
+        }
+
+        val imageBox = FrameLayout(context).apply {
+            layoutParams = LinearLayout.LayoutParams(curW, curH)
         }
 
         val img = ImageView(context).apply {
@@ -1049,14 +1233,36 @@ class SmartScreenshotController(
                 cornerRadius = dpF(10f)
                 setStroke(dp(1f), Color.parseColor("#66FFFFFF"))
             }
-            layoutParams = LinearLayout.LayoutParams(viewW, viewH)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
         }
+
+        val resizeGrip = TextView(context).apply {
+            text = "⤡"
+            textSize = 11f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#E62563EB"))
+                setStroke(dp(1.2f), Color.WHITE)
+            }
+            layoutParams = FrameLayout.LayoutParams(dp(22f), dp(22f), Gravity.BOTTOM or Gravity.END).apply {
+                marginEnd = dp(3f)
+                bottomMargin = dp(3f)
+            }
+        }
+
+        imageBox.addView(img)
+        imageBox.addView(resizeGrip)
 
         val miniBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             visibility = View.GONE
-            setPadding(dp(6f), dp(3f), dp(6f), dp(3f))
+            setPadding(dp(5f), dp(3f), dp(5f), dp(3f))
             background = GradientDrawable().apply {
                 cornerRadius = dpF(10f)
                 setColor(Color.parseColor("#EE0F172A"))
@@ -1068,46 +1274,6 @@ class SmartScreenshotController(
             ).apply { topMargin = dp(4f) }
         }
 
-        var dimHalf = false
-        val btnAlpha = TextView(context).apply {
-            text = "100%"
-            textSize = 10f
-            setTextColor(Color.WHITE)
-            setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
-            setOnClickListener {
-                dimHalf = !dimHalf
-                img.alpha = if (dimHalf) 0.5f else 1f
-                text = if (dimHalf) "50%" else "100%"
-            }
-        }
-        val btnSavePin = TextView(context).apply {
-            text = "Save"
-            textSize = 10f
-            setTextColor(Color.parseColor("#4ADE80"))
-            setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
-            setOnClickListener {
-                saveCutoutBitmapsToGallery(listOf(bitmap))
-                Toast.makeText(context, "Saved pinned cutout PNG", Toast.LENGTH_SHORT).show()
-            }
-        }
-        val btnClosePin = TextView(context).apply {
-            text = "✕"
-            textSize = 11f
-            setTextColor(Color.parseColor("#F87171"))
-            setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
-            setOnClickListener {
-                pinnedWindows.remove(wrapper)
-                try { windowManager.removeView(wrapper) } catch (_: Exception) {}
-                bitmap.recycle()
-            }
-        }
-        miniBar.addView(btnAlpha)
-        miniBar.addView(btnSavePin)
-        miniBar.addView(btnClosePin)
-
-        wrapper.addView(img)
-        wrapper.addView(miniBar)
-
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -1117,9 +1283,83 @@ class SmartScreenshotController(
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = (dp(20f) + offsetIdx * dp(24f)).coerceIn(dp(8f), max(dp(8f), sw - viewW - dp(8f)))
-            y = (dp(88f) + offsetIdx * dp(28f)).coerceIn(dp(28f), max(dp(28f), sh - viewH - dp(40f)))
+            x = (dp(20f) + offsetIdx * dp(24f)).coerceIn(dp(8f), max(dp(8f), sw - curW - dp(8f)))
+            y = (dp(88f) + offsetIdx * dp(28f)).coerceIn(dp(28f), max(dp(28f), sh - curH - dp(40f)))
         }
+
+        fun applyPinWidth(nextW: Int) {
+            curW = nextW.coerceIn(minW, maxW)
+            curH = max(dp(44f), (curW * aspectRatio).roundToInt()).coerceAtMost(sh - dp(96f))
+            val lp = imageBox.layoutParams
+            lp.width = curW
+            lp.height = curH
+            imageBox.layoutParams = lp
+            try { windowManager.updateViewLayout(wrapper, params) } catch (_: Exception) {}
+        }
+
+        var dimHalf = false
+        val btnShrink = TextView(context).apply {
+            text = "−"
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            setPadding(dp(7f), dp(3f), dp(7f), dp(3f))
+            setOnClickListener { applyPinWidth(curW - dp(24f)) }
+        }
+        val btnGrow = TextView(context).apply {
+            text = "+"
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            setPadding(dp(7f), dp(3f), dp(7f), dp(3f))
+            setOnClickListener { applyPinWidth(curW + dp(24f)) }
+        }
+        val btnAlpha = TextView(context).apply {
+            text = "100%"
+            textSize = 10f
+            setTextColor(Color.WHITE)
+            setPadding(dp(6f), dp(4f), dp(6f), dp(4f))
+            setOnClickListener {
+                dimHalf = !dimHalf
+                img.alpha = if (dimHalf) 0.5f else 1f
+                text = if (dimHalf) "50%" else "100%"
+            }
+        }
+        val btnCopyPin = TextView(context).apply {
+            text = "Copy"
+            textSize = 10f
+            setTextColor(Color.parseColor("#38BDF8"))
+            setPadding(dp(6f), dp(4f), dp(6f), dp(4f))
+            setOnClickListener { copyCutoutBitmapToClipboard(bitmap) }
+        }
+        val btnSavePin = TextView(context).apply {
+            text = "Save"
+            textSize = 10f
+            setTextColor(Color.parseColor("#4ADE80"))
+            setPadding(dp(6f), dp(4f), dp(6f), dp(4f))
+            setOnClickListener {
+                saveCutoutBitmapsToGallery(listOf(bitmap))
+                Toast.makeText(context, "Saved pinned cutout PNG", Toast.LENGTH_SHORT).show()
+            }
+        }
+        val btnClosePin = TextView(context).apply {
+            text = "✕"
+            textSize = 11f
+            setTextColor(Color.parseColor("#F87171"))
+            setPadding(dp(6f), dp(4f), dp(6f), dp(4f))
+            setOnClickListener {
+                pinnedWindows.remove(wrapper)
+                try { windowManager.removeView(wrapper) } catch (_: Exception) {}
+                bitmap.recycle()
+            }
+        }
+        miniBar.addView(btnShrink)
+        miniBar.addView(btnGrow)
+        miniBar.addView(btnAlpha)
+        miniBar.addView(btnCopyPin)
+        miniBar.addView(btnSavePin)
+        miniBar.addView(btnClosePin)
+
+        wrapper.addView(imageBox)
+        wrapper.addView(miniBar)
 
         var downX = 0f
         var downY = 0f
@@ -1158,6 +1398,25 @@ class SmartScreenshotController(
             }
         }
 
+        var resizeStartX = 0f
+        var resizeStartW = curW
+        resizeGrip.setOnTouchListener { _, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    resizeStartX = ev.rawX
+                    resizeStartW = curW
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (ev.rawX - resizeStartX).roundToInt()
+                    applyPinWidth(resizeStartW + dx)
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> true
+                else -> false
+            }
+        }
+
         try {
             windowManager.addView(wrapper, params)
             pinnedWindows.add(wrapper)
@@ -1172,7 +1431,8 @@ class SmartScreenshotController(
         opacity255: Int,
         borderPx: Float,
         borderColor: Int,
-        solidBg: Boolean
+        solidBg: Boolean,
+        cornerRadiusPx: Float = 0f
     ): Bitmap? {
         val bounds = computeShapeBounds(shape)
         if (bounds.width() < 8f || bounds.height() < 8f) return null
@@ -1182,7 +1442,7 @@ class SmartScreenshotController(
 
         val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
-        val path = buildShapePath(shape, -(bounds.left - pad), -(bounds.top - pad))
+        val path = buildShapePath(shape, -(bounds.left - pad), -(bounds.top - pad), cornerRadiusPx)
 
         if (solidBg) {
             canvas.drawColor(Color.parseColor("#0F172A"))
@@ -1233,11 +1493,22 @@ class SmartScreenshotController(
         return RectF(minX, minY, maxX, maxY)
     }
 
-    private fun buildShapePath(shape: CutoutShape, offsetX: Float, offsetY: Float): Path {
+    private fun buildShapePath(
+        shape: CutoutShape,
+        offsetX: Float,
+        offsetY: Float,
+        cornerRadiusPx: Float = 0f
+    ): Path {
         val path = Path()
         when (shape.kind) {
             MODE_RECT -> shape.rect?.let {
-                path.addRect(it.left + offsetX, it.top + offsetY, it.right + offsetX, it.bottom + offsetY, Path.Direction.CW)
+                val rect = RectF(it.left + offsetX, it.top + offsetY, it.right + offsetX, it.bottom + offsetY)
+                val r = min(cornerRadiusPx, min(rect.width(), rect.height()) / 2f)
+                if (r > 0.5f) {
+                    path.addRoundRect(rect, r, r, Path.Direction.CW)
+                } else {
+                    path.addRect(rect, Path.Direction.CW)
+                }
             }
             MODE_OVAL -> shape.rect?.let {
                 path.addOval(
@@ -1256,6 +1527,27 @@ class SmartScreenshotController(
             }
         }
         return path
+    }
+
+    private fun copyCutoutBitmapToClipboard(bitmap: Bitmap) {
+        try {
+            val cacheDir = File(context.cacheDir, "cutouts")
+            if (!cacheDir.exists()) cacheDir.mkdirs()
+            val file = File(cacheDir, "clip_${System.currentTimeMillis()}.png")
+            FileOutputStream(file).use { out ->
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+            }
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            if (clipboard != null) {
+                clipboard.setPrimaryClip(ClipData.newUri(context.contentResolver, "Floating Cutout PNG", uri))
+                Toast.makeText(context, "Copied PNG cutout to clipboard", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(context, "Clipboard unavailable", Toast.LENGTH_SHORT).show()
+            }
+        } catch (_: Exception) {
+            Toast.makeText(context, "Unable to copy cutout to clipboard", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun saveCutoutBitmapsToGallery(bitmaps: List<Bitmap>): Int {
@@ -1561,6 +1853,24 @@ class SmartScreenshotController(
         private val polygonPins = mutableListOf<PointF>()
         private var cursorX = -1f
         private var cursorY = -1f
+        private var loupeVisible = false
+        private var loupeX = 0f
+        private var loupeY = 0f
+        private val loupeClipPath = Path()
+        private val loupeBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.STROKE
+            strokeWidth = dpF(2.4f)
+        }
+        private val loupeBadgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#CC0F172A")
+            style = Paint.Style.FILL
+        }
+        private val loupeLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = dpF(9.5f)
+            textAlign = Paint.Align.CENTER
+        }
 
         private val scrimPaint = Paint().apply { color = Color.parseColor("#8C020617") }
         private val fillHighlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1606,6 +1916,7 @@ class SmartScreenshotController(
             polygonPins.clear()
             draftRect = null
             draftLasso.clear()
+            loupeVisible = false
             onPinCountChanged?.invoke(0)
             invalidate()
         }
@@ -1651,6 +1962,7 @@ class SmartScreenshotController(
             }
             val pts = polygonPins.map { PointF(it.x, it.y) }
             polygonPins.clear()
+            loupeVisible = false
             onPinCountChanged?.invoke(0)
             onShapeCompleted?.invoke(toBitmapShape(CutoutShape(MODE_POLYGON, points = pts)))
         }
@@ -1676,6 +1988,14 @@ class SmartScreenshotController(
                     lastX = x
                     lastY = y
                     moved = false
+                    loupeVisible = true
+                    if (kind == MODE_POLYGON) {
+                        loupeX = cursorX
+                        loupeY = cursorY
+                    } else {
+                        loupeX = x
+                        loupeY = y
+                    }
                     if (kind == MODE_RECT || kind == MODE_OVAL) {
                         draftRect = RectF(x, y, x, y)
                     } else if (kind == MODE_LASSO) {
@@ -1693,58 +2013,119 @@ class SmartScreenshotController(
                     if (!moved && hypot((x - startX).toDouble(), (y - startY).toDouble()) > slop) {
                         moved = true
                     }
+                    loupeVisible = true
                     when (kind) {
                         MODE_POLYGON -> {
                             if (moved) {
                                 cursorX = (cursorX + dx * 1.15f).coerceIn(dpF(6f), max(dpF(6f), width - dpF(6f)))
                                 cursorY = (cursorY + dy * 1.15f).coerceIn(dpF(24f), max(dpF(24f), height - dpF(24f)))
                             }
+                            loupeX = cursorX
+                            loupeY = cursorY
                         }
                         MODE_RECT, MODE_OVAL -> {
                             draftRect = RectF(min(startX, x), min(startY, y), max(startX, x), max(startY, y))
+                            loupeX = x
+                            loupeY = y
                         }
                         MODE_LASSO -> {
                             val prev = draftLasso.lastOrNull()
                             if (prev == null || hypot((x - prev.x).toDouble(), (y - prev.y).toDouble()) >= dpF(3f)) {
                                 draftLasso.add(PointF(x, y))
                             }
+                            loupeX = x
+                            loupeY = y
                         }
                     }
                     invalidate()
                     return true
                 }
-                MotionEvent.ACTION_UP -> {
-                    when (kind) {
-                        MODE_POLYGON -> {
-                            if (!moved) {
-                                polygonPins.add(PointF(cursorX, cursorY))
-                                onPinCountChanged?.invoke(polygonPins.size)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    loupeVisible = false
+                    if (event.actionMasked == MotionEvent.ACTION_UP) {
+                        when (kind) {
+                            MODE_POLYGON -> {
+                                if (!moved) {
+                                    polygonPins.add(PointF(cursorX, cursorY))
+                                    onPinCountChanged?.invoke(polygonPins.size)
+                                }
                             }
-                        }
-                        MODE_RECT, MODE_OVAL -> {
-                            val r = draftRect
-                            draftRect = null
-                            if (r != null && r.width() >= dpF(16f) && r.height() >= dpF(16f)) {
-                                onShapeCompleted?.invoke(toBitmapShape(CutoutShape(kind, rect = RectF(r))))
+                            MODE_RECT, MODE_OVAL -> {
+                                val r = draftRect
+                                draftRect = null
+                                if (r != null && r.width() >= dpF(16f) && r.height() >= dpF(16f)) {
+                                    onShapeCompleted?.invoke(toBitmapShape(CutoutShape(kind, rect = RectF(r))))
+                                }
                             }
-                        }
-                        MODE_LASSO -> {
-                            val pts = draftLasso.toList()
-                            draftLasso.clear()
-                            if (pts.size >= 4) {
-                                val shape = CutoutShape(MODE_LASSO, points = pts)
-                                val b = computeShapeBounds(shape)
-                                if (b.width() >= dpF(16f) && b.height() >= dpF(16f)) {
-                                    onShapeCompleted?.invoke(toBitmapShape(shape))
+                            MODE_LASSO -> {
+                                val pts = draftLasso.toList()
+                                draftLasso.clear()
+                                if (pts.size >= 4) {
+                                    val shape = CutoutShape(MODE_LASSO, points = pts)
+                                    val b = computeShapeBounds(shape)
+                                    if (b.width() >= dpF(16f) && b.height() >= dpF(16f)) {
+                                        onShapeCompleted?.invoke(toBitmapShape(shape))
+                                    }
                                 }
                             }
                         }
+                    } else {
+                        draftRect = null
+                        draftLasso.clear()
                     }
                     invalidate()
                     return true
                 }
             }
             return super.onTouchEvent(event)
+        }
+
+        private fun drawMagnifierLoupe(canvas: Canvas) {
+            if (!loupeVisible || width <= 0 || height <= 0) return
+            if (!prefs.getBoolean(KEY_MAGNIFIER_ENABLED, DEFAULT_MAGNIFIER_ENABLED)) return
+
+            val radius = dpF(44f)
+            val margin = dpF(16f)
+            val topOffset = if (initialMode == MODE_MULTI) dpF(132f) else dpF(92f)
+            val centerX = if (loupeX < width * 0.5f) width - margin - radius else margin + radius
+            val centerY = topOffset + radius
+
+            val sx = sourceBitmap.width.toFloat() / width.toFloat()
+            val sy = sourceBitmap.height.toFloat() / height.toFloat()
+            val bmpFocusX = loupeX * sx
+            val bmpFocusY = loupeY * sy
+            val zoom = 2.5f
+            val srcHalfW = (radius / zoom) * sx
+            val srcHalfH = (radius / zoom) * sy
+
+            val srcRect = Rect(
+                (bmpFocusX - srcHalfW).roundToInt().coerceIn(0, max(0, sourceBitmap.width - 2)),
+                (bmpFocusY - srcHalfH).roundToInt().coerceIn(0, max(0, sourceBitmap.height - 2)),
+                (bmpFocusX + srcHalfW).roundToInt().coerceIn(1, sourceBitmap.width),
+                (bmpFocusY + srcHalfH).roundToInt().coerceIn(1, sourceBitmap.height)
+            )
+            val dstRect = RectF(centerX - radius, centerY - radius, centerX + radius, centerY + radius)
+
+            canvas.save()
+            loupeClipPath.reset()
+            loupeClipPath.addCircle(centerX, centerY, radius, Path.Direction.CW)
+            canvas.clipPath(loupeClipPath)
+            canvas.drawColor(Color.parseColor("#020617"))
+            canvas.drawBitmap(sourceBitmap, srcRect, dstRect, null)
+
+            // Center precision crosshair inside loupe
+            val arm = dpF(10f)
+            canvas.drawLine(centerX - arm, centerY, centerX + arm, centerY, cursorDarkPaint)
+            canvas.drawLine(centerX, centerY - arm, centerX, centerY + arm, cursorDarkPaint)
+            canvas.drawLine(centerX - arm + dpF(1f), centerY, centerX + arm - dpF(1f), centerY, cursorLightPaint)
+            canvas.drawLine(centerX, centerY - arm + dpF(1f), centerX, centerY + arm - dpF(1f), cursorLightPaint)
+            canvas.drawCircle(centerX, centerY, dpF(2.2f), pinFillPaint)
+            canvas.restore()
+
+            canvas.drawCircle(centerX, centerY, radius, loupeBorderPaint)
+            val badgeRect = RectF(centerX - dpF(18f), centerY + radius - dpF(15f), centerX + dpF(18f), centerY + radius - dpF(2f))
+            canvas.drawRoundRect(badgeRect, dpF(6f), dpF(6f), loupeBadgeBgPaint)
+            canvas.drawText("2.5×", centerX, badgeRect.bottom - dpF(3f), loupeLabelPaint)
         }
 
         override fun onDraw(canvas: Canvas) {
@@ -1816,14 +2197,25 @@ class SmartScreenshotController(
                 canvas.drawLine(cursorX, cursorY - arm + dpF(1.5f), cursorX, cursorY + arm - dpF(1.5f), cursorLightPaint)
                 canvas.drawCircle(cursorX, cursorY, dpF(2.5f), pinFillPaint)
             }
+
+            drawMagnifierLoupe(canvas)
         }
     }
 
     companion object {
+        @Volatile
+        var consentActivityOpened: Boolean = false
+
+        const val CAPTURE_NOTIFICATION_ID = 4202
+        const val CAPTURE_CHANNEL_ID = "floating_volume_capture_prompt"
+
         const val KEY_SMART_SHOT_ENABLED = "smart_screenshot_enabled"
         const val KEY_ORB_SIZE_DP = "screenshot_orb_size_dp"
         const val KEY_ORB_OPACITY = "screenshot_orb_opacity_pct"
         const val KEY_ORB_COLOR = "screenshot_orb_color_hex"
+        const val KEY_ORB_AUTO_FADE = "screenshot_orb_auto_fade"
+        const val KEY_MAGNIFIER_ENABLED = "screenshot_magnifier_enabled"
+        const val KEY_DEFAULT_CORNER_RADIUS_DP = "screenshot_default_corner_radius_dp"
         const val KEY_ORB_PORT_X = "screenshot_orb_port_x"
         const val KEY_ORB_PORT_Y = "screenshot_orb_port_y"
         const val KEY_ORB_LAND_X = "screenshot_orb_land_x"
@@ -1846,6 +2238,9 @@ class SmartScreenshotController(
         const val DEFAULT_ORB_SIZE_DP = 48
         const val DEFAULT_ORB_OPACITY = 88
         const val DEFAULT_ORB_COLOR = "#2563EB"
+        const val DEFAULT_ORB_AUTO_FADE = true
+        const val DEFAULT_MAGNIFIER_ENABLED = true
+        const val DEFAULT_CORNER_RADIUS_DP = 0
         const val DEFAULT_MODE = "rect"
         const val DEFAULT_BORDER_WIDTH_DP = 0
         const val DEFAULT_BORDER_COLOR = "#FFFFFF"
