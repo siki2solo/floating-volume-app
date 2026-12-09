@@ -521,7 +521,7 @@ class SmartScreenshotController(
         }
 
         val canvasView = CutoutSelectionView(
-            context = context,
+            ctx = context,
             sourceBitmap = bitmap,
             initialMode = mode,
             initialSubMode = multiSubMode,
