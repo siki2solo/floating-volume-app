@@ -38,6 +38,7 @@ import android.os.Looper
 import android.provider.MediaStore
 import android.util.DisplayMetrics
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -74,7 +75,7 @@ class SmartScreenshotController(
     private var toolbarParams: WindowManager.LayoutParams? = null
     private var selectionRoot: FrameLayout? = null
     private var previewRoot: FrameLayout? = null
-    private val pinnedWindows = mutableListOf<View>()
+    private val pinnedWindows = mutableListOf<PinnedWindowEntry>()
 
     private var frozenBitmap: Bitmap? = null
     private var currentMode: String = MODE_RECT
@@ -85,14 +86,35 @@ class SmartScreenshotController(
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
 
+    private var isCapturing: Boolean = false
+    private var lastForceHidden: Boolean = false
     private var consentWatchdogRunnable: Runnable? = null
+    private var frameTimeoutRunnable: Runnable? = null
     private val orbAutoFadeRunnable = Runnable { applyOrbAutoFadeTuck() }
+
+    private data class PinnedWindowEntry(
+        val root: View,
+        val imageView: ImageView,
+        val bitmap: Bitmap,
+        val params: WindowManager.LayoutParams
+    )
 
     private data class CutoutShape(
         val kind: String,
         val rect: RectF? = null,
         val points: List<PointF> = emptyList()
     )
+
+    private fun safeRecycleDeferred(bitmap: Bitmap?) {
+        if (bitmap == null) return
+        handler.post {
+            try {
+                if (!bitmap.isRecycled) {
+                    bitmap.recycle()
+                }
+            } catch (_: Exception) {}
+        }
+    }
 
     private fun dp(value: Float): Int =
         (value * context.resources.displayMetrics.density).roundToInt()
@@ -118,9 +140,22 @@ class SmartScreenshotController(
     private fun isLandscape(): Boolean =
         context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
+    private fun updatePinnedWindowsVisibility(hide: Boolean) {
+        val targetVis = if (hide) View.GONE else View.VISIBLE
+        pinnedWindows.forEach { entry ->
+            if (entry.root.visibility != targetVis) {
+                entry.root.visibility = targetVis
+            }
+        }
+    }
+
     fun syncOrbVisibility(forceHidden: Boolean = false) {
+        lastForceHidden = forceHidden
+        val hidePinned = forceHidden || isCapturing || selectionRoot != null || previewRoot != null
+        updatePinnedWindowsVisibility(hidePinned)
+
         val enabled = prefs.getBoolean(KEY_SMART_SHOT_ENABLED, DEFAULT_ENABLED)
-        if (!enabled || forceHidden || selectionRoot != null || previewRoot != null) {
+        if (!enabled || hidePinned) {
             removeToolbarOnly()
             removeOrbOnly()
             return
@@ -132,7 +167,41 @@ class SmartScreenshotController(
         }
     }
 
+    fun repositionForOrientation() {
+        removeToolbarOnly()
+        val (sw, sh) = screenSize()
+
+        val v = orbView
+        val p = orbParams
+        if (v != null && p != null) {
+            val sizePx = dp(prefs.getInt(KEY_ORB_SIZE_DP, DEFAULT_ORB_SIZE_DP).coerceIn(40, 60).toFloat())
+            val posXKey = if (isLandscape()) KEY_ORB_LAND_X else KEY_ORB_PORT_X
+            val posYKey = if (isLandscape()) KEY_ORB_LAND_Y else KEY_ORB_PORT_Y
+            val defaultX = sw - sizePx - dp(18f)
+            val defaultY = (sh * 0.62f).roundToInt()
+            p.width = sizePx
+            p.height = sizePx
+            p.x = prefs.getInt(posXKey, defaultX).coerceIn(dp(6f), max(dp(6f), sw - sizePx - dp(6f)))
+            p.y = prefs.getInt(posYKey, defaultY).coerceIn(dp(28f), max(dp(28f), sh - sizePx - dp(24f)))
+            try {
+                windowManager.updateViewLayout(v, p)
+            } catch (_: Exception) {}
+            wakeOrbAndScheduleFade(scheduleFade = toolbarView == null)
+        }
+
+        pinnedWindows.forEach { entry ->
+            val maxX = max(dp(8f), sw - dp(72f))
+            val maxY = max(dp(28f), sh - dp(72f))
+            entry.params.x = entry.params.x.coerceIn(dp(8f), maxX)
+            entry.params.y = entry.params.y.coerceIn(dp(28f), maxY)
+            try {
+                windowManager.updateViewLayout(entry.root, entry.params)
+            } catch (_: Exception) {}
+        }
+    }
+
     fun triggerToolbarOrCapture(directMode: String? = null) {
+        if (isCapturing || selectionRoot != null || previewRoot != null) return
         if (directMode != null) {
             startCaptureFlow(directMode)
             return
@@ -151,13 +220,13 @@ class SmartScreenshotController(
         cancelConsentWatchdog()
         cancelCaptureFallbackNotification()
         if (data == null) {
-            onHideServiceOverlays(false)
-            syncOrbVisibility(false)
-            Toast.makeText(context, "Screen capture cancelled", Toast.LENGTH_SHORT).show()
+            abortCaptureAndRestore("Screen capture cancelled")
             return
         }
+        isCapturing = true
         removeToolbarOnly()
         removeOrbOnly()
+        updatePinnedWindowsVisibility(true)
         onHideServiceOverlays(true)
         onEnsureMediaProjectionForeground(true)
         // Wait 420ms so the system MediaProjection consent popup finishes fading out over the outside app
@@ -167,7 +236,9 @@ class SmartScreenshotController(
     }
 
     fun destroy() {
+        isCapturing = false
         cancelConsentWatchdog()
+        cancelFrameTimeout()
         handler.removeCallbacks(orbAutoFadeRunnable)
         cancelCaptureFallbackNotification()
         cleanupMediaProjection()
@@ -177,13 +248,16 @@ class SmartScreenshotController(
         removeOrbOnly()
         val copy = pinnedWindows.toList()
         pinnedWindows.clear()
-        copy.forEach { v ->
+        copy.forEach { entry ->
+            entry.imageView.setImageDrawable(null)
             try {
-                windowManager.removeView(v)
+                windowManager.removeView(entry.root)
             } catch (_: Exception) {}
+            safeRecycleDeferred(entry.bitmap)
         }
-        frozenBitmap?.recycle()
+        val oldFrozen = frozenBitmap
         frozenBitmap = null
+        safeRecycleDeferred(oldFrozen)
     }
 
     private fun createOrbWindow() {
@@ -434,11 +508,14 @@ class SmartScreenshotController(
     }
 
     private fun startCaptureFlow(mode: String) {
+        if (isCapturing || selectionRoot != null || previewRoot != null) return
+        isCapturing = true
         currentMode = mode
         multiSubMode = MODE_RECT
         queuedShapes.clear()
         removeToolbarOnly()
         removeOrbOnly()
+        updatePinnedWindowsVisibility(true)
         onHideServiceOverlays(true)
 
         handler.postDelayed({
@@ -480,6 +557,23 @@ class SmartScreenshotController(
     private fun cancelConsentWatchdog() {
         consentWatchdogRunnable?.let { handler.removeCallbacks(it) }
         consentWatchdogRunnable = null
+    }
+
+    private fun cancelFrameTimeout() {
+        frameTimeoutRunnable?.let { handler.removeCallbacks(it) }
+        frameTimeoutRunnable = null
+    }
+
+    private fun abortCaptureAndRestore(toastMsg: String? = null) {
+        isCapturing = false
+        cancelConsentWatchdog()
+        cancelFrameTimeout()
+        cleanupMediaProjection()
+        onEnsureMediaProjectionForeground(false)
+        onHideServiceOverlays(false)
+        if (toastMsg != null) {
+            Toast.makeText(context, toastMsg, Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun cancelCaptureFallbackNotification() {
@@ -524,18 +618,18 @@ class SmartScreenshotController(
         }
 
         if (!startedDirectly) {
+            isCapturing = false
             postCaptureFallbackNotification(pendingIntent)
             onHideServiceOverlays(false)
-            syncOrbVisibility(false)
             return
         }
 
         // Watchdog for Android 14+ / OEM ROMs that silently drop background activity launches
         val watchdog = Runnable {
             if (!consentActivityOpened && selectionRoot == null && previewRoot == null) {
+                isCapturing = false
                 postCaptureFallbackNotification(pendingIntent)
                 onHideServiceOverlays(false)
-                syncOrbVisibility(false)
             }
         }
         consentWatchdogRunnable = watchdog
@@ -564,7 +658,6 @@ class SmartScreenshotController(
                 .setCategory(NotificationCompat.CATEGORY_STATUS)
                 .setAutoCancel(true)
                 .setContentIntent(pendingIntent)
-                .setFullScreenIntent(pendingIntent, true)
                 .build()
             nm.notify(CAPTURE_NOTIFICATION_ID, notif)
             Toast.makeText(context, "Tap notification to capture screen", Toast.LENGTH_SHORT).show()
@@ -578,6 +671,7 @@ class SmartScreenshotController(
     }
 
     private fun captureSingleFrameWithMediaProjection(resultCode: Int, data: Intent, mode: String) {
+        cancelFrameTimeout()
         cleanupMediaProjection()
         val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
         val projection = try {
@@ -586,9 +680,7 @@ class SmartScreenshotController(
             null
         }
         if (projection == null) {
-            onEnsureMediaProjectionForeground(false)
-            onHideServiceOverlays(false)
-            syncOrbVisibility(false)
+            abortCaptureAndRestore("Unable to start screen capture")
             return
         }
         mediaProjection = projection
@@ -611,10 +703,20 @@ class SmartScreenshotController(
         }
 
         var captured = false
+        val timeoutRunnable = Runnable {
+            if (!captured) {
+                captured = true
+                abortCaptureAndRestore("Capture timed out; tap Snap again")
+            }
+        }
+        frameTimeoutRunnable = timeoutRunnable
+        handler.postDelayed(timeoutRunnable, 2500L)
+
         reader.setOnImageAvailableListener({ r ->
             if (captured) return@setOnImageAvailableListener
             val img = try { r.acquireLatestImage() } catch (_: Exception) { null } ?: return@setOnImageAvailableListener
             captured = true
+            cancelFrameTimeout()
             try {
                 val plane = img.planes[0]
                 val buffer = plane.buffer
@@ -635,10 +737,7 @@ class SmartScreenshotController(
                 openSelectionWithBitmap(cropped, mode)
             } catch (_: Exception) {
                 try { img.close() } catch (_: Exception) {}
-                cleanupMediaProjection()
-                onEnsureMediaProjectionForeground(false)
-                onHideServiceOverlays(false)
-                syncOrbVisibility(false)
+                abortCaptureAndRestore("Unable to capture screen frame")
             }
         }, handler)
 
@@ -654,15 +753,14 @@ class SmartScreenshotController(
                 handler
             )
         } catch (_: Exception) {
-            cleanupMediaProjection()
-            onEnsureMediaProjectionForeground(false)
-            onHideServiceOverlays(false)
-            syncOrbVisibility(false)
+            captured = true
+            abortCaptureAndRestore("Unable to capture screen")
             null
         }
     }
 
     private fun cleanupMediaProjection() {
+        cancelFrameTimeout()
         try { virtualDisplay?.release() } catch (_: Exception) {}
         virtualDisplay = null
         try { imageReader?.close() } catch (_: Exception) {}
@@ -671,17 +769,47 @@ class SmartScreenshotController(
         mediaProjection = null
     }
 
+    private inner class BackInterceptFrameLayout(
+        ctx: Context,
+        private val onBackPressed: () -> Unit
+    ) : FrameLayout(ctx) {
+        init {
+            isFocusable = true
+            isFocusableInTouchMode = true
+        }
+
+        override fun dispatchKeyEvent(event: KeyEvent?): Boolean {
+            if (event?.keyCode == KeyEvent.KEYCODE_BACK) {
+                if (event.action == KeyEvent.ACTION_UP) {
+                    onBackPressed()
+                }
+                return true
+            }
+            return super.dispatchKeyEvent(event)
+        }
+    }
+
     private fun openSelectionWithBitmap(bitmap: Bitmap, mode: String) {
+        isCapturing = false
+        if (bitmap.isRecycled) {
+            exitAllCaptureOverlays()
+            return
+        }
         removeSelectionOverlay()
         removePreviewOverlay()
-        frozenBitmap?.recycle()
+        val previousFrozen = frozenBitmap
         frozenBitmap = bitmap
+        if (previousFrozen != null && previousFrozen !== bitmap) {
+            safeRecycleDeferred(previousFrozen)
+        }
         currentMode = mode
         if (mode != MODE_MULTI) {
             queuedShapes.clear()
         }
 
-        val root = FrameLayout(context).apply {
+        val root = BackInterceptFrameLayout(context) {
+            exitAllCaptureOverlays()
+        }.apply {
             setBackgroundColor(Color.BLACK)
         }
 
@@ -941,13 +1069,18 @@ class SmartScreenshotController(
         try {
             windowManager.addView(root, params)
             selectionRoot = root
+            root.requestFocus()
         } catch (_: Exception) {
             exitAllCaptureOverlays()
         }
     }
 
     private fun openPreviewPanel(shapes: List<CutoutShape>) {
-        val src = frozenBitmap ?: return
+        val src = frozenBitmap
+        if (src == null || src.isRecycled) {
+            exitAllCaptureOverlays()
+            return
+        }
         removeSelectionOverlay()
         removePreviewOverlay()
 
@@ -963,7 +1096,10 @@ class SmartScreenshotController(
         var selectedIndex = 0
         var renderedBitmaps: List<Bitmap> = emptyList()
 
-        val root = FrameLayout(context).apply {
+        var stepBackAction: () -> Unit = { exitAllCaptureOverlays() }
+        val root = BackInterceptFrameLayout(context) {
+            stepBackAction()
+        }.apply {
             setBackgroundColor(Color.parseColor("#EB020617"))
         }
 
@@ -1023,7 +1159,17 @@ class SmartScreenshotController(
             thumbRow.removeAllViews()
             val old = renderedBitmaps
             renderedBitmaps = emptyList()
-            old.forEach { if (!it.isRecycled) it.recycle() }
+            old.forEach { safeRecycleDeferred(it) }
+        }
+
+        stepBackAction = {
+            releasePreviewBitmaps()
+            val keepBmp = frozenBitmap
+            if (keepBmp != null && !keepBmp.isRecycled) {
+                openSelectionWithBitmap(keepBmp, currentMode)
+            } else {
+                exitAllCaptureOverlays()
+            }
         }
 
         fun rebuildPreviews() {
@@ -1105,13 +1251,7 @@ class SmartScreenshotController(
             shareCutoutBitmaps(renderedBitmaps)
         }
         val btnRedraw = makeActionIconButton("✕", Color.parseColor("#E2E8F0"), "Back") {
-            releasePreviewBitmaps()
-            val keepBmp = frozenBitmap
-            if (keepBmp != null) {
-                openSelectionWithBitmap(keepBmp, currentMode)
-            } else {
-                exitAllCaptureOverlays()
-            }
+            stepBackAction()
         }
         val btnPin = makeActionIconButton("❐", Color.parseColor("#60A5FA"), "Pin") {
             val toPin = if (renderedBitmaps.size > 1) {
@@ -1203,6 +1343,7 @@ class SmartScreenshotController(
         try {
             windowManager.addView(root, params)
             previewRoot = root
+            root.requestFocus()
         } catch (_: Exception) {
             releasePreviewBitmaps()
             exitAllCaptureOverlays()
@@ -1346,9 +1487,10 @@ class SmartScreenshotController(
             setTextColor(Color.parseColor("#F87171"))
             setPadding(dp(6f), dp(4f), dp(6f), dp(4f))
             setOnClickListener {
-                pinnedWindows.remove(wrapper)
+                img.setImageDrawable(null)
+                pinnedWindows.removeAll { it.root === wrapper }
                 try { windowManager.removeView(wrapper) } catch (_: Exception) {}
-                bitmap.recycle()
+                safeRecycleDeferred(bitmap)
             }
         }
         miniBar.addView(btnShrink)
@@ -1417,11 +1559,16 @@ class SmartScreenshotController(
             }
         }
 
+        if (lastForceHidden || isCapturing || selectionRoot != null || previewRoot != null) {
+            wrapper.visibility = View.GONE
+        }
+
         try {
             windowManager.addView(wrapper, params)
-            pinnedWindows.add(wrapper)
+            pinnedWindows.add(PinnedWindowEntry(wrapper, img, bitmap, params))
         } catch (_: Exception) {
-            bitmap.recycle()
+            img.setImageDrawable(null)
+            safeRecycleDeferred(bitmap)
         }
     }
 
@@ -1434,6 +1581,7 @@ class SmartScreenshotController(
         solidBg: Boolean,
         cornerRadiusPx: Float = 0f
     ): Bitmap? {
+        if (source.isRecycled) return null
         val bounds = computeShapeBounds(shape)
         if (bounds.width() < 8f || bounds.height() < 8f) return null
         val pad = (borderPx + 4f).roundToInt()
@@ -1642,13 +1790,17 @@ class SmartScreenshotController(
     }
 
     private fun exitAllCaptureOverlays() {
+        isCapturing = false
+        cancelConsentWatchdog()
+        cancelFrameTimeout()
         removeSelectionOverlay()
         removePreviewOverlay()
         queuedShapes.clear()
-        frozenBitmap?.recycle()
+        val oldFrozen = frozenBitmap
         frozenBitmap = null
+        safeRecycleDeferred(oldFrozen)
+        onEnsureMediaProjectionForeground(false)
         onHideServiceOverlays(false)
-        syncOrbVisibility(false)
     }
 
     private fun makeMiniSymbolButton(symbol: String, color: Int, onClick: () -> Unit): TextView =
@@ -2081,7 +2233,7 @@ class SmartScreenshotController(
         }
 
         private fun drawMagnifierLoupe(canvas: Canvas) {
-            if (!loupeVisible || width <= 0 || height <= 0) return
+            if (!loupeVisible || width <= 0 || height <= 0 || sourceBitmap.isRecycled) return
             if (!prefs.getBoolean(KEY_MAGNIFIER_ENABLED, DEFAULT_MAGNIFIER_ENABLED)) return
 
             val radius = dpF(44f)
@@ -2130,6 +2282,7 @@ class SmartScreenshotController(
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
+            if (sourceBitmap.isRecycled) return
             val destRect = RectF(0f, 0f, width.toFloat(), height.toFloat())
             canvas.drawBitmap(sourceBitmap, null, destRect, null)
             canvas.drawRect(destRect, scrimPaint)

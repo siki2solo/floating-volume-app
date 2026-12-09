@@ -14,6 +14,27 @@ import androidx.core.content.ContextCompat
 class ScreenCaptureConsentActivity : ComponentActivity() {
 
     private var requestedMode: String = SmartScreenshotController.MODE_RECT
+    private var resultDispatched: Boolean = false
+
+    private fun dispatchResultToService(resultCode: Int, data: Intent?) {
+        if (resultDispatched) return
+        resultDispatched = true
+        val serviceIntent = Intent(this, FloatingVolumeService::class.java).apply {
+            action = FloatingVolumeService.ACTION_MEDIA_PROJECTION_RESULT
+            putExtra(EXTRA_RESULT_CODE, resultCode)
+            putExtra(EXTRA_CAPTURE_MODE, requestedMode)
+            if (resultCode == Activity.RESULT_OK && data != null) {
+                putExtra(EXTRA_RESULT_DATA, data)
+            }
+        }
+        try {
+            ContextCompat.startForegroundService(this, serviceIntent)
+        } catch (_: Exception) {
+            try {
+                startService(serviceIntent)
+            } catch (_: Exception) {}
+        }
+    }
 
     private fun finishSilent() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
@@ -28,21 +49,10 @@ class ScreenCaptureConsentActivity : ComponentActivity() {
     private val projectionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        val serviceIntent = Intent(this, FloatingVolumeService::class.java).apply {
-            action = FloatingVolumeService.ACTION_MEDIA_PROJECTION_RESULT
-            putExtra(EXTRA_RESULT_CODE, result.resultCode)
-            putExtra(EXTRA_CAPTURE_MODE, requestedMode)
-            if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-                putExtra(EXTRA_RESULT_DATA, result.data)
-            }
-        }
-        try {
-            ContextCompat.startForegroundService(this, serviceIntent)
-        } catch (_: Exception) {
-            try {
-                startService(serviceIntent)
-            } catch (_: Exception) {}
-        }
+        dispatchResultToService(
+            result.resultCode,
+            if (result.resultCode == Activity.RESULT_OK) result.data else null
+        )
         finishSilent()
     }
 
@@ -58,14 +68,23 @@ class ScreenCaptureConsentActivity : ComponentActivity() {
             ?: SmartScreenshotController.MODE_RECT
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
         if (mpm == null) {
+            dispatchResultToService(Activity.RESULT_CANCELED, null)
             finishSilent()
             return
         }
         try {
             projectionLauncher.launch(mpm.createScreenCaptureIntent())
         } catch (_: Exception) {
+            dispatchResultToService(Activity.RESULT_CANCELED, null)
             finishSilent()
         }
+    }
+
+    override fun onDestroy() {
+        if (!resultDispatched) {
+            dispatchResultToService(Activity.RESULT_CANCELED, null)
+        }
+        super.onDestroy()
     }
 
     companion object {

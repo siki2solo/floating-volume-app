@@ -687,6 +687,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         if (lastAppliedLandscape != isLandscape) {
             moveOverlayToOrientationPosition(isLandscape, showNotice = true)
             smartScreenshotController?.syncOrbVisibility(isOverlayCurrentlyHidden())
+            smartScreenshotController?.repositionForOrientation()
         }
     }
 
@@ -1010,6 +1011,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         val isLandscape = isCurrentlyLandscape()
         if (lastAppliedLandscape != isLandscape) {
             moveOverlayToOrientationPosition(isLandscape, showNotice = showNotice)
+            smartScreenshotController?.syncOrbVisibility(isOverlayCurrentlyHidden())
+            smartScreenshotController?.repositionForOrientation()
         }
     }
 

@@ -682,8 +682,37 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                     syncPositionSlidersForSelectedTarget()
                 }
             }
+            FloatingVolumeService.KEY_POSITION_LOCKED -> {
+                if (!syncingViews) {
+                    syncingViews = true
+                    switchLockPosition.isChecked = prefs.getBoolean(FloatingVolumeService.KEY_POSITION_LOCKED, false)
+                    syncingViews = false
+                }
+            }
+            SmartScreenshotController.KEY_SMART_SHOT_ENABLED -> {
+                if (!syncingViews) {
+                    syncingViews = true
+                    switchSmartShotEnabled.isChecked = prefs.getBoolean(
+                        SmartScreenshotController.KEY_SMART_SHOT_ENABLED,
+                        SmartScreenshotController.DEFAULT_ENABLED
+                    )
+                    syncingViews = false
+                }
+            }
+            FloatingVolumeService.KEY_BRIGHTNESS_HANDLE_ENABLED -> {
+                if (!syncingViews) {
+                    syncingViews = true
+                    switchBrightnessHandle.isChecked = prefs.getBoolean(
+                        FloatingVolumeService.KEY_BRIGHTNESS_HANDLE_ENABLED,
+                        false
+                    )
+                    syncingViews = false
+                }
+                if (!updatingPositionSliders) {
+                    syncPositionSlidersForSelectedTarget()
+                }
+            }
             FloatingVolumeService.KEY_AVOID_SAFE_ZONES,
-            FloatingVolumeService.KEY_BRIGHTNESS_HANDLE_ENABLED,
             FloatingVolumeService.KEY_BRIGHTNESS_COLOR,
             FloatingVolumeService.KEY_BRIGHTNESS_POS_X_PORTRAIT,
             FloatingVolumeService.KEY_BRIGHTNESS_POS_Y_PORTRAIT,
