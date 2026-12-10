@@ -20,6 +20,7 @@ import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -27,6 +28,8 @@ import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.text.TextUtils
 import android.util.DisplayMetrics
 import android.view.Gravity
@@ -68,6 +71,7 @@ class LocalAiAgentController(
     private val handler = Handler(Looper.getMainLooper())
     private val modelManager = LocalModelManager(context, prefs)
     private val aiEngine = LocalAiEngine(context, prefs, modelManager)
+    private val lensClient = GoogleLensSearchClient(context, prefs)
 
     private var orbView: AiAgentOrbView? = null
     private var orbParams: WindowManager.LayoutParams? = null
@@ -87,11 +91,38 @@ class LocalAiAgentController(
     private var micButton: TextView? = null
     private var sendButton: TextView? = null
 
+    // v3.1 Circle-to-Search Orb Speech Card Views
+    private var visualHeroCard: LinearLayout? = null
+    private var visualCropThumbView: ImageView? = null
+    private var visualModeBadgeView: TextView? = null
+    private var visualSummaryView: TextView? = null
+    private var btnSpeakSummaryView: TextView? = null
+    private var btnExpandInfoView: TextView? = null
+    private var visualFullInfoView: TextView? = null
+    private var btnVerifyLensView: TextView? = null
+    private var btnReparseLensView: TextView? = null
+    private var btnOpenLensAppView: TextView? = null
+    private var relatedImagesSectionView: LinearLayout? = null
+    private var relatedImagesRowView: LinearLayout? = null
+    private var webViewHostContainer: FrameLayout? = null
+
     private val messages = mutableListOf<ChatEntry>()
     private var attachedOcrText: String = ""
     private var attachedUiNodes: List<String> = emptyList()
     private var attachedForegroundPkg: String = ""
     private var attachedCropBitmap: Bitmap? = null
+
+    private var latestVisualResult: GoogleLensSearchClient.VisualSearchResult? = null
+    private var lastVisualPrompt: String = ""
+    private var visualSessionSeq: Int = 0
+    private var isVisualLoading: Boolean = false
+    private var isFullInfoExpanded: Boolean = false
+    private var isLiveLensExpanded: Boolean = false
+
+    private var tts: TextToSpeech? = null
+    private var ttsReady: Boolean = false
+    private var isSpeakingTts: Boolean = false
+    private var pendingSpeakText: String? = null
 
     private var pendingSafetyActions: List<LocalAiEngine.PlannedAction> = emptyList()
     private var speechRecognizer: SpeechRecognizer? = null
@@ -158,6 +189,11 @@ class LocalAiAgentController(
         openFloatingCard()
     }
 
+    fun refreshLivePreferences() {
+        refreshHeaderStatus()
+        renderVisualHeroUi()
+    }
+
     fun unloadModelRam() {
         aiEngine.unloadModel()
         handler.postDelayed({ refreshHeaderStatus() }, 180L)
@@ -200,6 +236,11 @@ class LocalAiAgentController(
     fun destroy() {
         handler.removeCallbacks(orbAutoFadeRunnable)
         stopVoiceRecognition()
+        stopSpeakingTts()
+        try { tts?.shutdown() } catch (_: Exception) {}
+        tts = null
+        ttsReady = false
+        lensClient.destroy()
         aiEngine.destroy()
         closeFloatingCard(restoreOrb = false)
         removeOrbOnly()
@@ -239,7 +280,14 @@ class LocalAiAgentController(
         var startX = 0
         var startY = 0
         var moved = false
+        var longPressTriggered = false
         val slop = dpF(8f)
+        val longPressRunnable = Runnable {
+            if (!moved) {
+                longPressTriggered = true
+                openFloatingCard()
+            }
+        }
 
         view.setOnTouchListener { _, ev ->
             val locked = prefs.getBoolean(FloatingVolumeService.KEY_POSITION_LOCKED, false)
@@ -251,6 +299,8 @@ class LocalAiAgentController(
                     startX = params.x
                     startY = params.y
                     moved = false
+                    longPressTriggered = false
+                    handler.postDelayed(longPressRunnable, 460L)
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -258,6 +308,7 @@ class LocalAiAgentController(
                     val dy = ev.rawY - downRawY
                     if (!moved && hypot(dx.toDouble(), dy.toDouble()) > slop) {
                         moved = true
+                        handler.removeCallbacks(longPressRunnable)
                     }
                     if (moved && !locked) {
                         val (cw, ch) = screenSize()
@@ -267,14 +318,21 @@ class LocalAiAgentController(
                     }
                     true
                 }
-                MotionEvent.ACTION_UP -> {
-                    if (!moved) {
-                        openFloatingCard()
-                    } else if (!locked) {
-                        val pxKey = if (isLandscape()) KEY_AI_ORB_LAND_X else KEY_AI_ORB_PORT_X
-                        val pyKey = if (isLandscape()) KEY_AI_ORB_LAND_Y else KEY_AI_ORB_PORT_Y
-                        prefs.edit().putInt(pxKey, params.x).putInt(pyKey, params.y).apply()
-                        wakeOrbAndScheduleFade(scheduleFade = true)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    handler.removeCallbacks(longPressRunnable)
+                    if (ev.actionMasked == MotionEvent.ACTION_UP) {
+                        if (!moved && !longPressTriggered) {
+                            if (prefs.getBoolean(KEY_CIRCLE_TO_SEARCH_DEFAULT, DEFAULT_CIRCLE_TO_SEARCH)) {
+                                startCircleToSearchFlow()
+                            } else {
+                                openFloatingCard()
+                            }
+                        } else if (moved && !locked) {
+                            val pxKey = if (isLandscape()) KEY_AI_ORB_LAND_X else KEY_AI_ORB_PORT_X
+                            val pyKey = if (isLandscape()) KEY_AI_ORB_LAND_Y else KEY_AI_ORB_PORT_Y
+                            prefs.edit().putInt(pxKey, params.x).putInt(pyKey, params.y).apply()
+                            wakeOrbAndScheduleFade(scheduleFade = true)
+                        }
                     }
                     true
                 }
@@ -395,7 +453,7 @@ class LocalAiAgentController(
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val tvTitle = TextView(context).apply {
-            text = "✦ Offline AI Agent"
+            text = "✦ AI Search Orb"
             textSize = 13f
             setTextColor(Color.WHITE)
         }
@@ -408,6 +466,22 @@ class LocalAiAgentController(
         statusBadgeView = tvStatus
         titleCol.addView(tvTitle)
         titleCol.addView(tvStatus)
+
+        val btnCircleAgain = TextView(context).apply {
+            text = "Circle"
+            textSize = 10f
+            setTextColor(Color.parseColor("#DDD6FE"))
+            setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(Color.parseColor("#337C3AED"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(4f) }
+            setOnClickListener { startCircleToSearchFlow() }
+        }
 
         val btnUnload = TextView(context).apply {
             text = "Free RAM"
@@ -443,9 +517,19 @@ class LocalAiAgentController(
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { marginEnd = dp(4f) }
             setOnClickListener {
+                visualSessionSeq++
+                lensClient.cancelActiveSearch()
+                lensClient.setLiveLensVisible(false)
+                stopSpeakingTts()
                 messages.clear()
+                latestVisualResult = null
+                lastVisualPrompt = ""
+                isVisualLoading = false
+                isFullInfoExpanded = false
+                isLiveLensExpanded = false
                 clearAttachedContext()
                 hideSafetyBanner()
+                renderVisualHeroUi()
                 renderChatMessages()
             }
         }
@@ -464,6 +548,7 @@ class LocalAiAgentController(
         }
 
         header.addView(titleCol)
+        header.addView(btnCircleAgain)
         header.addView(btnUnload)
         header.addView(btnClear)
         header.addView(btnMinimize)
@@ -495,6 +580,261 @@ class LocalAiAgentController(
             }
         }
         root.addView(header)
+
+        // 1b. v3.1 Visual AI Search Hero Card (Short Summary + TTS + Expand Full Info + Related Images Carousel)
+        val heroCard = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(9f), dp(8f), dp(9f), dp(8f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(14f)
+                setColor(Color.parseColor("#111827"))
+                setStroke(dp(1f), Color.parseColor("#4D8B5CF6"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6f) }
+        }
+
+        val heroTopRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
+        }
+        val heroCropThumb = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(Color.parseColor("#1E293B"))
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(50f), dp(50f)).apply {
+                marginEnd = dp(8f)
+            }
+        }
+        val heroTextCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val heroModeRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val tvHeroMode = TextView(context).apply {
+            textSize = 9.5f
+            setTextColor(Color.parseColor("#38BDF8"))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnSpeak = TextView(context).apply {
+            text = "🔊 Speak"
+            textSize = 9.5f
+            setTextColor(Color.WHITE)
+            setPadding(dp(7f), dp(3f), dp(7f), dp(3f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(Color.parseColor("#3B2473"))
+            }
+            setOnClickListener {
+                if (isSpeakingTts) {
+                    stopSpeakingTts()
+                } else {
+                    val toRead = latestVisualResult?.shortSummary.orEmpty()
+                    if (toRead.isNotBlank()) speakSummaryText(toRead)
+                }
+            }
+        }
+        heroModeRow.addView(tvHeroMode)
+        heroModeRow.addView(btnSpeak)
+
+        val tvHeroSummary = TextView(context).apply {
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setPadding(0, dp(3f), 0, 0)
+        }
+        heroTextCol.addView(heroModeRow)
+        heroTextCol.addView(tvHeroSummary)
+        heroTopRow.addView(heroCropThumb)
+        heroTopRow.addView(heroTextCol)
+        heroCard.addView(heroTopRow)
+
+        val heroActionScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6f) }
+        }
+        val heroActionRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val btnExpandInfo = TextView(context).apply {
+            text = "▾ Expand Full Info"
+            textSize = 10f
+            setTextColor(Color.parseColor("#C4B5FD"))
+            setPadding(dp(8f), dp(5f), dp(8f), dp(5f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(Color.parseColor("#1E1B4B"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(5f) }
+            setOnClickListener {
+                isFullInfoExpanded = !isFullInfoExpanded
+                renderVisualHeroUi()
+            }
+        }
+        val btnVerifyLens = TextView(context).apply {
+            text = "Live Lens"
+            textSize = 10f
+            setTextColor(Color.parseColor("#FDE68A"))
+            setPadding(dp(8f), dp(5f), dp(8f), dp(5f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(Color.parseColor("#29F59E0B"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(5f) }
+            setOnClickListener {
+                isLiveLensExpanded = !isLiveLensExpanded
+                renderVisualHeroUi()
+            }
+        }
+        val btnReparseLens = TextView(context).apply {
+            text = "Re-Parse Now"
+            textSize = 10f
+            visibility = View.GONE
+            setTextColor(Color.parseColor("#CCFBF1"))
+            setPadding(dp(8f), dp(5f), dp(8f), dp(5f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(Color.parseColor("#0F766E"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(5f) }
+            setOnClickListener {
+                val reqSeq = ++visualSessionSeq
+                visualModeBadgeView?.text = "Re-parsing Live Lens DOM…"
+                lensClient.reparseCurrentPage(attachedOcrText, lastVisualPrompt) { result ->
+                    if (reqSeq != visualSessionSeq) return@reparseCurrentPage
+                    isVisualLoading = false
+                    latestVisualResult = result
+                    if (!result.needsVerification) {
+                        isLiveLensExpanded = false
+                    }
+                    renderVisualHeroUi()
+                    if (prefs.getBoolean(KEY_AUTO_SPEAK_SUMMARY, DEFAULT_AUTO_SPEAK_SUMMARY) && !result.needsVerification) {
+                        speakSummaryText(result.shortSummary)
+                    }
+                }
+            }
+        }
+        val btnOpenLensApp = TextView(context).apply {
+            text = "Lens App ↗"
+            textSize = 10f
+            setTextColor(Color.parseColor("#7DD3FC"))
+            setPadding(dp(8f), dp(5f), dp(8f), dp(5f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(Color.parseColor("#1E293B"))
+            }
+            setOnClickListener {
+                val bmp = attachedCropBitmap
+                if (bmp != null && !bmp.isRecycled) {
+                    lensClient.openInExternalGoogleLensApp(bmp)
+                }
+            }
+        }
+        heroActionRow.addView(btnExpandInfo)
+        heroActionRow.addView(btnVerifyLens)
+        heroActionRow.addView(btnReparseLens)
+        heroActionRow.addView(btnOpenLensApp)
+        heroActionScroll.addView(heroActionRow)
+        heroCard.addView(heroActionScroll)
+
+        val tvFullInfo = TextView(context).apply {
+            visibility = View.GONE
+            textSize = 10.5f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setPadding(dp(8f), dp(7f), dp(8f), dp(7f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(10f)
+                setColor(Color.parseColor("#0B1120"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6f) }
+            setOnClickListener {
+                val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cb?.setPrimaryClip(ClipData.newPlainText("Full AI Info", text))
+                Toast.makeText(context, "Copied full info", Toast.LENGTH_SHORT).show()
+            }
+        }
+        heroCard.addView(tvFullInfo)
+
+        // Horizontal Swipeable Related Images Carousel
+        val relSection = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(7f) }
+        }
+        val relHeading = TextView(context).apply {
+            text = "Related Images (Swipe →)"
+            textSize = 10f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(0, 0, 0, dp(4f))
+        }
+        val relScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+        }
+        val relRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        relScroll.addView(relRow)
+        relSection.addView(relHeading)
+        relSection.addView(relScroll)
+        heroCard.addView(relSection)
+
+        // Inline Live Lens WebView host (shown at 235dp when Live Lens is toggled on; silent scraping uses 360x640 offscreen host)
+        val wvHost = FrameLayout(context).apply {
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(235f)
+            ).apply { topMargin = dp(6f) }
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(10f)
+                setColor(Color.WHITE)
+            }
+        }
+        lensClient.attachHostContainer(wvHost)
+        heroCard.addView(wvHost)
+
+        visualHeroCard = heroCard
+        visualCropThumbView = heroCropThumb
+        visualModeBadgeView = tvHeroMode
+        visualSummaryView = tvHeroSummary
+        btnSpeakSummaryView = btnSpeak
+        btnExpandInfoView = btnExpandInfo
+        visualFullInfoView = tvFullInfo
+        btnVerifyLensView = btnVerifyLens
+        btnReparseLensView = btnReparseLens
+        btnOpenLensAppView = btnOpenLensApp
+        relatedImagesSectionView = relSection
+        relatedImagesRowView = relRow
+        webViewHostContainer = wvHost
+        root.addView(heroCard)
 
         // 2. Context Attachment Bar (Screen / Cropped Region preview + detach)
         val ctxBar = LinearLayout(context).apply {
@@ -613,7 +953,7 @@ class LocalAiAgentController(
         val scroll = ScrollView(context).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(196f)
+                dp(150f)
             ).apply { bottomMargin = dp(6f) }
         }
         val chatCol = LinearLayout(context).apply {
@@ -637,9 +977,9 @@ class LocalAiAgentController(
             orientation = LinearLayout.HORIZONTAL
         }
         val chips = listOf(
+            "Circle Search" to { startCircleToSearchFlow() },
             "Read Screen" to { triggerReadCurrentScreen(autoPrompt = "Summarize this screen") },
-            "Crop & Explain" to { triggerCropForAgent("Explain the selected area", SmartScreenshotController.MODE_LASSO) },
-            "Crop & Translate" to { triggerCropForAgent("Translate the selected text to English", SmartScreenshotController.MODE_RECT) },
+            "Box Translate" to { triggerCropForAgent("Translate the selected text to English", SmartScreenshotController.MODE_RECT) },
             "Extract Info" to { submitUserPrompt("Extract key links, emails, and numbers from the screen") },
             "Scroll Down" to { submitUserPrompt("Scroll down") }
         )
@@ -691,7 +1031,7 @@ class LocalAiAgentController(
         micButton = btnMic
 
         val edit = EditText(context).apply {
-            hint = "Ask offline AI or command phone…"
+            hint = "Ask follow-up or command phone…"
             setHintTextColor(Color.parseColor("#64748B"))
             setTextColor(Color.WHITE)
             textSize = 12f
@@ -735,17 +1075,18 @@ class LocalAiAgentController(
             cardRoot = root
             cardParams = params
             refreshHeaderStatus()
+            renderVisualHeroUi()
             updateContextBarUi()
             if (messages.isEmpty()) {
                 appendMessage(
                     isUser = false,
-                    text = "Offline AI Agent ready. Tap Read Screen, Crop & Explain, Mic, or type a phone command (e.g. \"open YouTube\", \"scroll down\").",
-                    badge = "100% On-Device"
+                    text = "Tap the Orb anytime to Circle-to-Search with Google AI Mode, or long-press the Orb for chat, voice & phone automation.",
+                    badge = "AI Search Orb"
                 )
             } else {
                 renderChatMessages()
             }
-            if (prefs.getBoolean(KEY_AUTO_READ_SCREEN, DEFAULT_AUTO_READ_SCREEN)) {
+            if (prefs.getBoolean(KEY_AUTO_READ_SCREEN, DEFAULT_AUTO_READ_SCREEN) && latestVisualResult == null && !isVisualLoading) {
                 handler.postDelayed({ triggerReadCurrentScreen(autoPrompt = null) }, 160L)
             }
         } catch (_: Exception) {
@@ -754,7 +1095,13 @@ class LocalAiAgentController(
     }
 
     private fun closeFloatingCard(restoreOrb: Boolean) {
+        visualSessionSeq++
+        lensClient.cancelActiveSearch()
+        isLiveLensExpanded = false
+        isVisualLoading = false
+        lensClient.setLiveLensVisible(false)
         stopVoiceRecognition()
+        stopSpeakingTts()
         hideKeyboard()
         cardRoot?.let {
             try { windowManager.removeView(it) } catch (_: Exception) {}
@@ -773,6 +1120,19 @@ class LocalAiAgentController(
         inputField = null
         micButton = null
         sendButton = null
+        visualHeroCard = null
+        visualCropThumbView = null
+        visualModeBadgeView = null
+        visualSummaryView = null
+        btnSpeakSummaryView = null
+        btnExpandInfoView = null
+        visualFullInfoView = null
+        btnVerifyLensView = null
+        btnReparseLensView = null
+        btnOpenLensAppView = null
+        relatedImagesSectionView = null
+        relatedImagesRowView = null
+        webViewHostContainer = null
         if (restoreOrb && !lastForceHidden && prefs.getBoolean(KEY_AI_ORB_ENABLED, DEFAULT_ORB_ENABLED)) {
             createOrbWindow()
         }
@@ -787,9 +1147,10 @@ class LocalAiAgentController(
     }
 
     private fun refreshHeaderStatus() {
+        val provider = prefs.getString(KEY_SEARCH_PROVIDER, DEFAULT_SEARCH_PROVIDER) ?: DEFAULT_SEARCH_PROVIDER
+        val providerLabel = if (provider == PROVIDER_GOOGLE_LENS) "Google AI Mode" else "Offline Mode"
         val badge = aiEngine.getStatusBadgeText()
-        val modelLabel = modelManager.getActiveModelName()
-        statusBadgeView?.text = "$badge · $modelLabel"
+        statusBadgeView?.text = "$providerLabel · $badge"
         unloadBtnView?.visibility = if (aiEngine.isModelLoadedInRam()) View.VISIBLE else View.GONE
     }
 
@@ -800,6 +1161,7 @@ class LocalAiAgentController(
         val oldBmp = attachedCropBitmap
         attachedCropBitmap = null
         contextThumbView?.setImageDrawable(null)
+        visualCropThumbView?.setImageDrawable(null)
         if (oldBmp != null && !oldBmp.isRecycled) {
             handler.post {
                 try { if (!oldBmp.isRecycled) oldBmp.recycle() } catch (_: Exception) {}
@@ -925,6 +1287,316 @@ class LocalAiAgentController(
         }
     }
 
+    private fun startCircleToSearchFlow() {
+        visualSessionSeq++
+        lensClient.cancelActiveSearch()
+        lensClient.setLiveLensVisible(false)
+        hideKeyboard()
+        stopSpeakingTts()
+        cardRoot?.visibility = View.GONE
+        removeOrbOnly()
+        onRequestHideAllOverlays(true)
+        handler.postDelayed({
+            val uiNodes = FloatingAccessibilityService.collectScreenUiSummary(24)
+            val fgPkg = FloatingAccessibilityService.getForegroundPackageName()
+            screenshotController.startVisualSearchCropForAgent(
+                mode = SmartScreenshotController.MODE_LASSO,
+                hintText = "Circle or box anything to AI Search"
+            ) { croppedBmp, optionalPrompt ->
+                handler.post {
+                    onRequestHideAllOverlays(false)
+                    if (croppedBmp == null || croppedBmp.isRecycled) {
+                        if (cardRoot != null) {
+                            cardRoot?.visibility = View.VISIBLE
+                        } else {
+                            syncVisibility(lastForceHidden)
+                        }
+                        return@post
+                    }
+
+                    val reqSeq = ++visualSessionSeq
+                    clearAttachedContext()
+                    attachedCropBitmap = croppedBmp
+                    attachedUiNodes = uiNodes
+                    attachedForegroundPkg = fgPkg
+                    latestVisualResult = null
+                    lastVisualPrompt = optionalPrompt.trim()
+                    isVisualLoading = true
+                    isFullInfoExpanded = false
+                    isLiveLensExpanded = false
+
+                    openFloatingCard()
+                    renderVisualHeroUi()
+
+                    if (optionalPrompt.isNotBlank()) {
+                        appendMessage(isUser = true, text = optionalPrompt, badge = "Circle Prompt")
+                    }
+
+                    aiEngine.extractTextOffline(croppedBmp) { ocr ->
+                        if (reqSeq != visualSessionSeq) return@extractTextOffline
+                        attachedOcrText = ocr
+                        updateContextBarUi()
+
+                        val provider = prefs.getString(KEY_SEARCH_PROVIDER, DEFAULT_SEARCH_PROVIDER) ?: DEFAULT_SEARCH_PROVIDER
+                        if (provider == PROVIDER_OFFLINE_ONLY) {
+                            val offlinePrompt = optionalPrompt.ifBlank { "Explain what is in this cropped area" }
+                            aiEngine.generateResponse(
+                                userPrompt = offlinePrompt,
+                                screenOcrText = ocr,
+                                uiNodes = uiNodes,
+                                foregroundPkg = fgPkg,
+                                allowAutomation = false,
+                                onTokenChunk = {},
+                                onComplete = { finalText, _ ->
+                                    if (reqSeq != visualSessionSeq) return@generateResponse
+                                    isVisualLoading = false
+                                    val shortText = finalText.lineSequence().take(3).joinToString(" ").take(220)
+                                    latestVisualResult = GoogleLensSearchClient.VisualSearchResult(
+                                        shortSummary = shortText,
+                                        fullInfo = finalText,
+                                        relatedImages = emptyList(),
+                                        sourceMode = "100% Offline Engine",
+                                        liveLensUrl = "",
+                                        needsVerification = false
+                                    )
+                                    renderVisualHeroUi()
+                                    if (prefs.getBoolean(KEY_AUTO_SPEAK_SUMMARY, DEFAULT_AUTO_SPEAK_SUMMARY)) {
+                                        speakSummaryText(shortText)
+                                    }
+                                }
+                            )
+                        } else {
+                            lensClient.searchVisualCrop(
+                                cropBitmap = croppedBmp,
+                                optionalPrompt = optionalPrompt,
+                                ocrFallbackText = ocr
+                            ) { result ->
+                                if (reqSeq != visualSessionSeq) return@searchVisualCrop
+                                isVisualLoading = false
+                                latestVisualResult = result
+                                renderVisualHeroUi()
+                                if (prefs.getBoolean(KEY_AUTO_SPEAK_SUMMARY, DEFAULT_AUTO_SPEAK_SUMMARY) && !result.needsVerification) {
+                                    speakSummaryText(result.shortSummary)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }, 120L)
+    }
+
+    private fun renderVisualHeroUi() {
+        val hero = visualHeroCard ?: return
+        val res = latestVisualResult
+        if (!isVisualLoading && res == null) {
+            hero.visibility = View.GONE
+            btnReparseLensView?.visibility = View.GONE
+            updateWebViewHostLayout(expanded = false, liveUrl = "")
+            return
+        }
+        hero.visibility = View.VISIBLE
+
+        val cropBmp = attachedCropBitmap
+        if (cropBmp != null && !cropBmp.isRecycled) {
+            visualCropThumbView?.visibility = View.VISIBLE
+            visualCropThumbView?.setImageBitmap(cropBmp)
+        } else {
+            visualCropThumbView?.visibility = View.GONE
+        }
+
+        if (isVisualLoading) {
+            visualModeBadgeView?.text = "Uploading crop to Google Lens & AI Mode…"
+            visualSummaryView?.text = "Analyzing visual match and generating short summary…"
+            btnSpeakSummaryView?.visibility = View.GONE
+            btnExpandInfoView?.visibility = View.GONE
+            btnVerifyLensView?.visibility = View.GONE
+            btnReparseLensView?.visibility = View.GONE
+            visualFullInfoView?.visibility = View.GONE
+            relatedImagesSectionView?.visibility = View.GONE
+            updateWebViewHostLayout(expanded = false, liveUrl = "")
+            return
+        }
+
+        if (res != null) {
+            visualModeBadgeView?.text = res.sourceMode
+            visualSummaryView?.text = res.shortSummary
+            btnSpeakSummaryView?.visibility = if (res.shortSummary.isNotBlank()) View.VISIBLE else View.GONE
+            updateSpeakButtonUi()
+
+            val hasFull = res.fullInfo.isNotBlank()
+            btnExpandInfoView?.visibility = if (hasFull) View.VISIBLE else View.GONE
+            btnExpandInfoView?.text = if (isFullInfoExpanded) "▴ Hide Full Info" else "▾ Expand Full Info"
+            visualFullInfoView?.visibility = if (hasFull && isFullInfoExpanded) View.VISIBLE else View.GONE
+            visualFullInfoView?.text = res.fullInfo
+
+            val hasLiveUrl = res.liveLensUrl.startsWith("http")
+            btnVerifyLensView?.visibility = if (hasLiveUrl) View.VISIBLE else View.GONE
+            btnVerifyLensView?.text = when {
+                isLiveLensExpanded -> "Hide Live Lens"
+                res.needsVerification -> "Sign In / Verify Once"
+                else -> "Live Lens"
+            }
+            btnReparseLensView?.visibility = if (isLiveLensExpanded && hasLiveUrl) View.VISIBLE else View.GONE
+            updateWebViewHostLayout(expanded = isLiveLensExpanded && hasLiveUrl, liveUrl = res.liveLensUrl)
+
+            val relRow = relatedImagesRowView
+            val relSection = relatedImagesSectionView
+            if (relRow != null && relSection != null) {
+                relRow.removeAllViews()
+                if (res.relatedImages.isEmpty()) {
+                    relSection.visibility = View.GONE
+                } else {
+                    relSection.visibility = View.VISIBLE
+                    res.relatedImages.forEach { item ->
+                        val card = LinearLayout(context).apply {
+                            orientation = LinearLayout.VERTICAL
+                            setPadding(dp(5f), dp(5f), dp(5f), dp(6f))
+                            background = GradientDrawable().apply {
+                                cornerRadius = dpF(10f)
+                                setColor(Color.parseColor("#0F172A"))
+                                setStroke(dp(1f), Color.parseColor("#334155"))
+                            }
+                            layoutParams = LinearLayout.LayoutParams(dp(106f), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                                marginEnd = dp(6f)
+                            }
+                            setOnClickListener {
+                                try {
+                                    val openIntent = Intent(Intent.ACTION_VIEW, Uri.parse(item.targetUrl)).apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    }
+                                    context.startActivity(openIntent)
+                                } catch (_: Exception) {
+                                    Toast.makeText(context, item.title, Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                        val ivThumb = ImageView(context).apply {
+                            scaleType = ImageView.ScaleType.CENTER_CROP
+                            background = GradientDrawable().apply {
+                                cornerRadius = dpF(7f)
+                                setColor(Color.parseColor("#1E293B"))
+                            }
+                            layoutParams = LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                dp(64f)
+                            ).apply { bottomMargin = dp(4f) }
+                        }
+                        lensClient.loadThumbnail(item.thumbnailUrl) { bmp ->
+                            if (bmp != null && !bmp.isRecycled) {
+                                ivThumb.setImageBitmap(bmp)
+                            }
+                        }
+                        val tvCardTitle = TextView(context).apply {
+                            text = item.title
+                            textSize = 10f
+                            maxLines = 2
+                            ellipsize = TextUtils.TruncateAt.END
+                            setTextColor(Color.parseColor("#F1F5F9"))
+                        }
+                        val tvCardMeta = TextView(context).apply {
+                            text = if (item.badge.isNotBlank()) "${item.badge} · ${item.sourceDomain}" else item.sourceDomain
+                            textSize = 9f
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                            setTextColor(Color.parseColor("#38BDF8"))
+                        }
+                        card.addView(ivThumb)
+                        card.addView(tvCardTitle)
+                        card.addView(tvCardMeta)
+                        relRow.addView(card)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun updateWebViewHostLayout(expanded: Boolean, liveUrl: String) {
+        val host = webViewHostContainer ?: return
+        if (expanded && liveUrl.startsWith("http")) {
+            host.visibility = View.VISIBLE
+            lensClient.setLiveLensVisible(visible = true, liveUrl = liveUrl)
+        } else {
+            host.visibility = View.GONE
+            lensClient.setLiveLensVisible(visible = false)
+        }
+    }
+
+    private fun ensureTtsInitialized(onReady: (() -> Unit)? = null) {
+        if (tts != null && ttsReady) {
+            onReady?.invoke()
+            return
+        }
+        try {
+            tts = TextToSpeech(context.applicationContext) { status ->
+                handler.post {
+                    ttsReady = (status == TextToSpeech.SUCCESS)
+                    if (ttsReady) {
+                        try { tts?.language = Locale.getDefault() } catch (_: Exception) {}
+                        tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                            override fun onStart(utteranceId: String?) {
+                                handler.post {
+                                    isSpeakingTts = true
+                                    updateSpeakButtonUi()
+                                }
+                            }
+                            override fun onDone(utteranceId: String?) {
+                                handler.post {
+                                    isSpeakingTts = false
+                                    updateSpeakButtonUi()
+                                }
+                            }
+                            @Deprecated("Deprecated in Java")
+                            override fun onError(utteranceId: String?) {
+                                handler.post {
+                                    isSpeakingTts = false
+                                    updateSpeakButtonUi()
+                                }
+                            }
+                        })
+                        val pending = pendingSpeakText
+                        pendingSpeakText = null
+                        if (!pending.isNullOrBlank()) {
+                            speakSummaryText(pending)
+                        } else {
+                            onReady?.invoke()
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun speakSummaryText(text: String) {
+        val clean = text.trim()
+        if (clean.isBlank()) return
+        if (!ttsReady) {
+            pendingSpeakText = clean
+            ensureTtsInitialized()
+            return
+        }
+        try {
+            val params = Bundle()
+            isSpeakingTts = true
+            updateSpeakButtonUi()
+            tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, params, "ferrite_orb_tts")
+        } catch (_: Exception) {
+            isSpeakingTts = false
+            updateSpeakButtonUi()
+        }
+    }
+
+    private fun stopSpeakingTts() {
+        pendingSpeakText = null
+        isSpeakingTts = false
+        try { tts?.stop() } catch (_: Exception) {}
+        updateSpeakButtonUi()
+    }
+
+    private fun updateSpeakButtonUi() {
+        btnSpeakSummaryView?.text = if (isSpeakingTts) "⏹ Stop" else "🔊 Speak"
+    }
+
     private fun triggerReadCurrentScreen(autoPrompt: String?) {
         hideKeyboard()
         cardRoot?.visibility = View.GONE
@@ -961,6 +1633,9 @@ class LocalAiAgentController(
     }
 
     private fun triggerCropForAgent(followUpPrompt: String, mode: String) {
+        visualSessionSeq++
+        lensClient.cancelActiveSearch()
+        lensClient.setLiveLensVisible(false)
         hideKeyboard()
         cardRoot?.visibility = View.GONE
         onRequestHideAllOverlays(true)
@@ -969,7 +1644,7 @@ class LocalAiAgentController(
             val fgPkg = FloatingAccessibilityService.getForegroundPackageName()
             screenshotController.startRegionCropForAgent(
                 mode = mode,
-                hintText = "Circle or drag region -> Offline AI"
+                hintText = "Circle or drag region -> AI Agent"
             ) { croppedBmp ->
                 handler.post {
                     onRequestHideAllOverlays(false)
@@ -977,15 +1652,35 @@ class LocalAiAgentController(
                     if (croppedBmp == null || croppedBmp.isRecycled) {
                         return@post
                     }
+                    val reqSeq = ++visualSessionSeq
                     clearAttachedContext()
                     attachedCropBitmap = croppedBmp
                     attachedUiNodes = uiNodes
                     attachedForegroundPkg = fgPkg
+                    lastVisualPrompt = followUpPrompt.trim()
+                    isLiveLensExpanded = false
                     updateContextBarUi()
                     aiEngine.extractTextOffline(croppedBmp) { ocr ->
+                        if (reqSeq != visualSessionSeq) return@extractTextOffline
                         attachedOcrText = ocr
                         updateContextBarUi()
-                        submitUserPrompt(followUpPrompt)
+                        val provider = prefs.getString(KEY_SEARCH_PROVIDER, DEFAULT_SEARCH_PROVIDER) ?: DEFAULT_SEARCH_PROVIDER
+                        if (provider == PROVIDER_GOOGLE_LENS) {
+                            latestVisualResult = null
+                            isVisualLoading = true
+                            renderVisualHeroUi()
+                            lensClient.searchVisualCrop(croppedBmp, followUpPrompt, ocr) { res ->
+                                if (reqSeq != visualSessionSeq) return@searchVisualCrop
+                                isVisualLoading = false
+                                latestVisualResult = res
+                                renderVisualHeroUi()
+                                if (prefs.getBoolean(KEY_AUTO_SPEAK_SUMMARY, DEFAULT_AUTO_SPEAK_SUMMARY) && !res.needsVerification) {
+                                    speakSummaryText(res.shortSummary)
+                                }
+                            }
+                        } else {
+                            submitUserPrompt(followUpPrompt)
+                        }
                     }
                 }
             }
@@ -995,6 +1690,33 @@ class LocalAiAgentController(
     private fun submitUserPrompt(prompt: String) {
         if (isRunningInference) return
         appendMessage(isUser = true, text = prompt)
+
+        val provider = prefs.getString(KEY_SEARCH_PROVIDER, DEFAULT_SEARCH_PROVIDER) ?: DEFAULT_SEARCH_PROVIDER
+        val lower = prompt.lowercase(Locale.US)
+        val looksLikeAutomation = listOf("open ", "launch ", "scroll ", "tap ", "click ", "volume", "mute", "flashlight", "torch", "back", "home").any {
+            lower.startsWith(it) || lower.contains(it)
+        }
+        val activeVisual = latestVisualResult
+        if (provider == PROVIDER_GOOGLE_LENS && activeVisual != null && !looksLikeAutomation && lensClient.isNetworkConnected()) {
+            val reqSeq = ++visualSessionSeq
+            lastVisualPrompt = prompt.trim()
+            isVisualLoading = true
+            renderVisualHeroUi()
+            val replyEntry = appendMessage(isUser = false, text = "Asking Google AI Mode…", badge = "AI Mode Follow-Up")
+            lensClient.askFollowUp(prompt, activeVisual.liveLensUrl, attachedOcrText) { res ->
+                if (reqSeq != visualSessionSeq) return@askFollowUp
+                isVisualLoading = false
+                latestVisualResult = res
+                renderVisualHeroUi()
+                replyEntry.text = res.shortSummary
+                renderChatMessages()
+                if (prefs.getBoolean(KEY_AUTO_SPEAK_SUMMARY, DEFAULT_AUTO_SPEAK_SUMMARY) && !res.needsVerification) {
+                    speakSummaryText(res.shortSummary)
+                }
+            }
+            return
+        }
+
         val replyEntry = appendMessage(isUser = false, text = "Thinking locally…", badge = aiEngine.getStatusBadgeText())
 
         isRunningInference = true
@@ -1300,6 +2022,12 @@ class LocalAiAgentController(
         const val KEY_AI_ORB_LAND_Y = "ai_agent_orb_land_y"
         const val KEY_AUTO_READ_SCREEN = "ai_agent_auto_read_screen"
         const val KEY_ALLOW_AUTOMATION = "ai_agent_allow_automation"
+        const val KEY_CIRCLE_TO_SEARCH_DEFAULT = "ai_agent_circle_to_search_default"
+        const val KEY_SEARCH_PROVIDER = "ai_agent_search_provider"
+        const val KEY_AUTO_SPEAK_SUMMARY = "ai_agent_auto_speak_summary"
+
+        const val PROVIDER_GOOGLE_LENS = "google_lens_web"
+        const val PROVIDER_OFFLINE_ONLY = "offline_only"
 
         const val DEFAULT_ORB_ENABLED = true
         const val DEFAULT_ORB_SIZE_DP = 50
@@ -1308,5 +2036,8 @@ class LocalAiAgentController(
         const val DEFAULT_ORB_AUTO_FADE = true
         const val DEFAULT_AUTO_READ_SCREEN = false
         const val DEFAULT_ALLOW_AUTOMATION = true
+        const val DEFAULT_CIRCLE_TO_SEARCH = true
+        const val DEFAULT_SEARCH_PROVIDER = "google_lens_web"
+        const val DEFAULT_AUTO_SPEAK_SUMMARY = false
     }
 }

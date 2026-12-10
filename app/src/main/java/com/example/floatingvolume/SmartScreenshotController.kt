@@ -36,6 +36,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.text.TextUtils
 import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.KeyEvent
@@ -43,6 +44,9 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
@@ -101,9 +105,10 @@ class SmartScreenshotController(
     private var projectionIdleStopRunnable: Runnable? = null
     private val orbAutoFadeRunnable = Runnable { applyOrbAutoFadeTuck() }
 
-    // v3.0 Offline AI Agent Bridge Callbacks (reuses Accessibility + 10m Keep-Alive pipeline)
+    // v3.0 / v3.1 AI Agent Bridge Callbacks (reuses Accessibility + 10m Keep-Alive pipeline)
     private var pendingAgentFullScreenCallback: ((Bitmap?) -> Unit)? = null
     private var pendingAgentRegionCropCallback: ((Bitmap?) -> Unit)? = null
+    private var pendingAgentVisualSearchCallback: ((Bitmap?, String) -> Unit)? = null
     private var pendingAgentCropHint: String? = null
 
     private data class PinnedWindowEntry(
@@ -281,6 +286,7 @@ class SmartScreenshotController(
             return
         }
         pendingAgentRegionCropCallback = null
+        pendingAgentVisualSearchCallback = null
         pendingAgentCropHint = null
         pendingAgentFullScreenCallback = onResult
         startCaptureFlow(MODE_AGENT_FULL)
@@ -296,12 +302,30 @@ class SmartScreenshotController(
             return
         }
         pendingAgentFullScreenCallback = null
+        pendingAgentVisualSearchCallback = null
         pendingAgentRegionCropCallback = onCropped
         pendingAgentCropHint = hintText
         val resolvedMode = when (mode) {
             MODE_RECT, MODE_OVAL, MODE_LASSO, MODE_POLYGON -> mode
             else -> MODE_LASSO
         }
+        startCaptureFlow(resolvedMode)
+    }
+
+    fun startVisualSearchCropForAgent(
+        mode: String = MODE_LASSO,
+        hintText: String = "Circle or box anything to AI Search",
+        onVisualReady: (Bitmap?, String) -> Unit
+    ) {
+        if (isCapturing || selectionRoot != null || previewRoot != null) {
+            onVisualReady(null, "")
+            return
+        }
+        pendingAgentFullScreenCallback = null
+        pendingAgentRegionCropCallback = null
+        pendingAgentVisualSearchCallback = onVisualReady
+        pendingAgentCropHint = hintText
+        val resolvedMode = if (mode == MODE_RECT) MODE_RECT else MODE_LASSO
         startCaptureFlow(resolvedMode)
     }
 
@@ -754,11 +778,14 @@ class SmartScreenshotController(
     private fun clearPendingAgentCallbacksWithNull() {
         val fullCb = pendingAgentFullScreenCallback
         val cropCb = pendingAgentRegionCropCallback
+        val visualCb = pendingAgentVisualSearchCallback
         pendingAgentFullScreenCallback = null
         pendingAgentRegionCropCallback = null
+        pendingAgentVisualSearchCallback = null
         pendingAgentCropHint = null
         fullCb?.invoke(null)
         cropCb?.invoke(null)
+        visualCb?.invoke(null, "")
     }
 
     private fun abortCaptureAndRestore(toastMsg: String? = null, releaseProjection: Boolean = true) {
@@ -1122,8 +1149,9 @@ class SmartScreenshotController(
             queuedShapes.clear()
         }
 
+        var handleSelectionBack: () -> Unit = { exitAllCaptureOverlays() }
         val root = BackInterceptFrameLayout(context) {
-            exitAllCaptureOverlays()
+            handleSelectionBack()
         }.apply {
             setBackgroundColor(Color.BLACK)
         }
@@ -1158,7 +1186,65 @@ class SmartScreenshotController(
         val tvHint = TextView(context).apply {
             setTextColor(Color.WHITE)
             textSize = 12f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val isVisualSearchSession = pendingAgentVisualSearchCallback != null
+        if (isVisualSearchSession) {
+            var activeVisualMode = if (mode == MODE_RECT) MODE_RECT else MODE_LASSO
+            val btnCircleMode = TextView(context).apply {
+                text = "Circle"
+                textSize = 11f
+                setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(4f) }
+            }
+            val btnBoxMode = TextView(context).apply {
+                text = "Box"
+                textSize = 11f
+                setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(6f) }
+            }
+            fun refreshVisualModeBtns() {
+                btnCircleMode.setTextColor(if (activeVisualMode == MODE_LASSO) Color.WHITE else Color.parseColor("#CBD5E1"))
+                btnCircleMode.background = GradientDrawable().apply {
+                    cornerRadius = dpF(8f)
+                    setColor(if (activeVisualMode == MODE_LASSO) Color.parseColor("#7C3AED") else Color.parseColor("#1E293B"))
+                }
+                btnBoxMode.setTextColor(if (activeVisualMode == MODE_RECT) Color.WHITE else Color.parseColor("#CBD5E1"))
+                btnBoxMode.background = GradientDrawable().apply {
+                    cornerRadius = dpF(8f)
+                    setColor(if (activeVisualMode == MODE_RECT) Color.parseColor("#7C3AED") else Color.parseColor("#1E293B"))
+                }
+            }
+            var onResetVisualPromptPill: (() -> Unit)? = null
+            btnCircleMode.setOnClickListener {
+                onResetVisualPromptPill?.invoke()
+                activeVisualMode = MODE_LASSO
+                currentMode = MODE_LASSO
+                canvasView.setSelectionKind(MODE_LASSO)
+                refreshVisualModeBtns()
+            }
+            btnBoxMode.setOnClickListener {
+                onResetVisualPromptPill?.invoke()
+                activeVisualMode = MODE_RECT
+                currentMode = MODE_RECT
+                canvasView.setSelectionKind(MODE_RECT)
+                refreshVisualModeBtns()
+            }
+            refreshVisualModeBtns()
+            topStrip.addView(tvHint)
+            topStrip.addView(btnCircleMode)
+            topStrip.addView(btnBoxMode)
+            topStrip.tag = { reset: () -> Unit -> onResetVisualPromptPill = reset }
+        } else {
+            topStrip.addView(tvHint)
         }
         val btnCancelTop = TextView(context).apply {
             text = "Cancel"
@@ -1173,7 +1259,6 @@ class SmartScreenshotController(
                 exitAllCaptureOverlays()
             }
         }
-        topStrip.addView(tvHint)
         topStrip.addView(btnCancelTop)
         root.addView(
             topStrip,
@@ -1359,10 +1444,228 @@ class SmartScreenshotController(
         }
         updateHintText(0)
 
+        // Floating Optional Prompt Pill over the highlighted crop (v3.1 Circle-to-Search)
+        var pendingVisualShape: CutoutShape? = null
+        val promptPillCard = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(10f), dp(9f), dp(10f), dp(9f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(16f)
+                setColor(Color.parseColor("#F50B1120"))
+                setStroke(dp(1.2f), Color.parseColor("#808B5CF6"))
+            }
+            elevation = dpF(14f)
+        }
+        val promptHeaderRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6f) }
+        }
+        val tvPromptTitle = TextView(context).apply {
+            text = "✦ AI Visual Search"
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnRecrop = TextView(context).apply {
+            text = "Re-crop"
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 11f
+            setPadding(dp(8f), dp(3f), dp(8f), dp(3f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(Color.parseColor("#1E293B"))
+            }
+        }
+        promptHeaderRow.addView(tvPromptTitle)
+        promptHeaderRow.addView(btnRecrop)
+        promptPillCard.addView(promptHeaderRow)
+
+        val promptInputRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4f), dp(3f), dp(4f), dp(3f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(11f)
+                setColor(Color.parseColor("#111827"))
+                setStroke(dp(1f), Color.parseColor("#334155"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(7f) }
+        }
+        val etVisualPrompt = EditText(context).apply {
+            hint = "Optional prompt (Identify, Explain, Price…)"
+            setHintTextColor(Color.parseColor("#64748B"))
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            background = null
+            maxLines = 2
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            setPadding(dp(8f), dp(6f), dp(8f), dp(6f))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnVisualSearchGo = TextView(context).apply {
+            text = "Search ✦"
+            setTextColor(Color.WHITE)
+            textSize = 11.5f
+            gravity = Gravity.CENTER
+            setPadding(dp(12f), dp(7f), dp(12f), dp(7f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(9f)
+                setColor(Color.parseColor("#7C3AED"))
+            }
+        }
+        promptInputRow.addView(etVisualPrompt)
+        promptInputRow.addView(btnVisualSearchGo)
+        promptPillCard.addView(promptInputRow)
+
+        val quickChipScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+        }
+        val quickChipRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        fun submitVisualCropWithPrompt(rawPrompt: String) {
+            val shape = pendingVisualShape ?: return
+            val visualCb = pendingAgentVisualSearchCallback ?: return
+            pendingAgentVisualSearchCallback = null
+            pendingAgentCropHint = null
+            try {
+                val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.hideSoftInputFromWindow(etVisualPrompt.windowToken, 0)
+            } catch (_: Exception) {}
+            val src = frozenBitmap
+            val croppedForAgent = if (src != null && !src.isRecycled) {
+                renderCutoutBitmap(
+                    source = src,
+                    shape = shape,
+                    opacity255 = 255,
+                    borderPx = 0f,
+                    borderColor = Color.TRANSPARENT,
+                    solidBg = true,
+                    cornerRadiusPx = 0f
+                )
+            } else {
+                null
+            }
+            exitAllCaptureOverlays()
+            visualCb.invoke(croppedForAgent, rawPrompt.trim())
+        }
+        listOf(
+            "Identify" to "Identify what is in this image",
+            "Explain" to "Explain this concisely",
+            "Translate" to "Translate the text to English",
+            "Price" to "Find product name and typical price",
+            "Summary" to "Summarize key facts"
+        ).forEach { (label, fullPrompt) ->
+            val chip = TextView(context).apply {
+                text = label
+                textSize = 10.5f
+                setTextColor(Color.parseColor("#E2E8F0"))
+                setPadding(dp(9f), dp(5f), dp(9f), dp(5f))
+                background = GradientDrawable().apply {
+                    cornerRadius = dpF(9f)
+                    setColor(Color.parseColor("#1E293B"))
+                    setStroke(dp(1f), Color.parseColor("#338B5CF6"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(5f) }
+                setOnClickListener { submitVisualCropWithPrompt(fullPrompt) }
+            }
+            quickChipRow.addView(chip)
+        }
+        quickChipScroll.addView(quickChipRow)
+        promptPillCard.addView(quickChipScroll)
+
+        fun hidePromptKeyboard() {
+            try {
+                val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.hideSoftInputFromWindow(etVisualPrompt.windowToken, 0)
+            } catch (_: Exception) {}
+        }
+
+        fun dismissPromptPillForRecrop() {
+            pendingVisualShape = null
+            etVisualPrompt.setText("")
+            promptPillCard.visibility = View.GONE
+            canvasView.inputLocked = false
+            canvasView.setCommittedHighlightShape(null)
+            hidePromptKeyboard()
+        }
+
+        handleSelectionBack = {
+            if (promptPillCard.visibility == View.VISIBLE) {
+                dismissPromptPillForRecrop()
+            } else {
+                exitAllCaptureOverlays()
+            }
+        }
+        canvasView.onLockedOutsideTap = {
+            hidePromptKeyboard()
+        }
+        @Suppress("UNCHECKED_CAST")
+        (topStrip.tag as? ((() -> Unit) -> Unit))?.invoke {
+            if (promptPillCard.visibility == View.VISIBLE) {
+                dismissPromptPillForRecrop()
+            }
+        }
+
+        btnRecrop.setOnClickListener {
+            dismissPromptPillForRecrop()
+        }
+        btnVisualSearchGo.setOnClickListener {
+            submitVisualCropWithPrompt(etVisualPrompt.text?.toString().orEmpty())
+        }
+        etVisualPrompt.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_SEARCH || actionId == EditorInfo.IME_ACTION_DONE) {
+                submitVisualCropWithPrompt(etVisualPrompt.text?.toString().orEmpty())
+                true
+            } else {
+                false
+            }
+        }
+        val promptPillParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM
+        ).apply {
+            setMargins(dp(14f), dp(12f), dp(14f), dp(22f))
+        }
+        root.addView(promptPillCard, promptPillParams)
+
         canvasView.onPinCountChanged = { count -> updateHintText(count) }
         canvasView.onShapeCompleted = { shape ->
+            val visualCb = pendingAgentVisualSearchCallback
             val agentCropCb = pendingAgentRegionCropCallback
-            if (agentCropCb != null) {
+            if (visualCb != null) {
+                pendingVisualShape = shape
+                canvasView.inputLocked = true
+                canvasView.setCommittedHighlightShape(shape)
+                val b = computeShapeBounds(shape)
+                val (_, sh) = screenSize()
+                val viewScaleY = if (canvasView.height > 0 && bitmap.height > 0) {
+                    canvasView.height.toFloat() / bitmap.height.toFloat()
+                } else {
+                    1f
+                }
+                val viewBottom = b.bottom * viewScaleY
+                val viewTop = b.top * viewScaleY
+                val placeAbove = viewBottom > sh * 0.62f && viewTop > dpF(210f)
+                promptPillParams.gravity = if (placeAbove) Gravity.TOP else Gravity.BOTTOM
+                promptPillParams.topMargin = if (placeAbove) max(dp(92f), (viewTop - dpF(164f)).roundToInt()) else dp(12f)
+                promptPillParams.bottomMargin = if (placeAbove) dp(12f) else max(dp(22f), (sh - viewBottom - dpF(156f)).roundToInt().coerceAtMost(dp(140f)))
+                promptPillCard.layoutParams = promptPillParams
+                tvPromptTitle.text = "✦ AI Visual Search · ${b.width().roundToInt()}×${b.height().roundToInt()}"
+                promptPillCard.visibility = View.VISIBLE
+            } else if (agentCropCb != null) {
                 pendingAgentRegionCropCallback = null
                 pendingAgentCropHint = null
                 val src = frozenBitmap
@@ -1399,6 +1702,7 @@ class SmartScreenshotController(
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
@@ -2337,6 +2641,8 @@ class SmartScreenshotController(
 
         var onShapeCompleted: ((CutoutShape) -> Unit)? = null
         var onPinCountChanged: ((Int) -> Unit)? = null
+        var onLockedOutsideTap: (() -> Unit)? = null
+        var inputLocked: Boolean = false
 
         private var subMode: String = initialSubMode
         private var startX = 0f
@@ -2405,7 +2711,31 @@ class SmartScreenshotController(
             strokeWidth = dpF(1.6f)
         }
 
-        private fun activeKind(): String = if (initialMode == MODE_MULTI) subMode else initialMode
+        private var modeOverride: String? = null
+        private var committedBitmapShape: CutoutShape? = null
+
+        private fun activeKind(): String = modeOverride ?: if (initialMode == MODE_MULTI) subMode else initialMode
+
+        fun setSelectionKind(kind: String) {
+            modeOverride = kind
+            subMode = kind
+            inputLocked = false
+            committedBitmapShape = null
+            polygonPins.clear()
+            draftRect = null
+            draftLasso.clear()
+            loupeVisible = false
+            onPinCountChanged?.invoke(0)
+            invalidate()
+        }
+
+        fun setCommittedHighlightShape(shape: CutoutShape?) {
+            committedBitmapShape = shape
+            draftRect = null
+            draftLasso.clear()
+            loupeVisible = false
+            invalidate()
+        }
 
         fun setActiveSubMode(mode: String) {
             subMode = mode
@@ -2472,6 +2802,12 @@ class SmartScreenshotController(
         }
 
         override fun onTouchEvent(event: MotionEvent): Boolean {
+            if (inputLocked || committedBitmapShape != null) {
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                    onLockedOutsideTap?.invoke()
+                }
+                return true
+            }
             val x = event.x.coerceIn(0f, width.toFloat())
             val y = event.y.coerceIn(0f, height.toFloat())
             val kind = activeKind()
@@ -2642,6 +2978,14 @@ class SmartScreenshotController(
                 val by = b.top + dpF(14f)
                 canvas.drawCircle(bx, by, dpF(11f), pinFillPaint)
                 canvas.drawText("${idx + 1}", bx, by + dpF(4f), badgeTextPaint)
+            }
+
+            // Highlighted frozen crop while visual search prompt pill is shown
+            committedBitmapShape?.let { rawCommitted ->
+                val viewShape = toViewShape(rawCommitted)
+                val p = buildShapePath(viewShape, 0f, 0f)
+                canvas.drawPath(p, fillHighlightPaint)
+                canvas.drawPath(p, outlinePaint)
             }
 
             // Active draft rect/oval

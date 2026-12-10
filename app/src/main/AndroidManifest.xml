@@ -38,11 +38,15 @@
     <!-- Optional: One-time download of local .task AI model weights (all inference runs 100% offline) -->
     <uses-permission android:name="android.permission.INTERNET" />
 
-    <!-- Required on Android 11+ so Offline AI Agent can launch installed apps by name -->
+    <!-- Required on Android 11+ so AI Agent can launch installed apps or external Lens URLs -->
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
         </intent>
     </queries>
 

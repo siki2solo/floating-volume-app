@@ -733,6 +733,11 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             LocalAiAgentController.KEY_AI_ORB_AUTO_FADE -> {
                 aiAgentController?.syncVisibility(isOverlayCurrentlyHidden())
             }
+            LocalAiAgentController.KEY_SEARCH_PROVIDER,
+            LocalAiAgentController.KEY_CIRCLE_TO_SEARCH_DEFAULT,
+            LocalAiAgentController.KEY_AUTO_SPEAK_SUMMARY -> {
+                aiAgentController?.refreshLivePreferences()
+            }
         }
     }
 
@@ -4630,7 +4635,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val DEFAULT_AVOID_SAFE_ZONES = true
         const val DEFAULT_PAUSE_IN_PROTECTED_APPS = true
         const val DEFAULT_HAPTIC_STRENGTH = "medium"
-        const val DEFAULT_AUDIO_DEVICE_MODE = "off"
+        const val DEFAULT_AUDIO_DEVICE_MODE = "toast_confirm"
         const val DEFAULT_HEADPHONE_PRESET_ID = "bedtime"
         const val DEFAULT_SPEAKER_PRESET_ID = "gaming"
         const val DEFAULT_VOLUME_PANEL_SKIN = "android14"

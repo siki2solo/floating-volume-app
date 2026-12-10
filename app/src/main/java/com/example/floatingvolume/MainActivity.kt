@@ -38,7 +38,12 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
+import android.webkit.CookieManager
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -223,6 +228,14 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var switchAiAutoReadScreen: Switch
     @SuppressLint("UseSwitchCompatOrMaterialCode")
     private lateinit var switchAiAllowAutomation: Switch
+    @SuppressLint("UseSwitchCompatOrMaterialCode")
+    private lateinit var switchAiCircleDefault: Switch
+    @SuppressLint("UseSwitchCompatOrMaterialCode")
+    private lateinit var switchAiAutoSpeak: Switch
+    private lateinit var spinnerAiSearchProvider: Spinner
+    private lateinit var tvAiGoogleSessionStatus: TextView
+    private lateinit var btnAiGoogleSignIn: Button
+    private lateinit var btnAiGoogleClearSession: Button
     private lateinit var spinnerAiBackend: Spinner
     private lateinit var tvAiActiveModelStatus: TextView
     private lateinit var btnImportAiModel: Button
@@ -231,6 +244,14 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var btnUnloadAiRam: Button
     private lateinit var aiInstalledModelsContainer: LinearLayout
     private lateinit var localModelManager: LocalModelManager
+    private val aiSearchProviderIds = listOf(
+        LocalAiAgentController.PROVIDER_GOOGLE_LENS,
+        LocalAiAgentController.PROVIDER_OFFLINE_ONLY
+    )
+    private val aiSearchProviderLabels = listOf(
+        "In-App Google Lens + AI Mode (No API Key)",
+        "Offline ML Kit OCR & Local LLM Only"
+    )
     private val aiBackendIds = listOf(LocalAiEngine.BACKEND_AUTO, LocalAiEngine.BACKEND_CPU)
     private val aiBackendLabels = listOf("Auto (GPU -> CPU Fallback)", "CPU Only (XNNPACK)")
     @SuppressLint("UseSwitchCompatOrMaterialCode")
@@ -1051,6 +1072,12 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         switchOrbAutoFade = findViewById(R.id.switchOrbAutoFade)
         switchAiAutoReadScreen = findViewById(R.id.switchAiAutoReadScreen)
         switchAiAllowAutomation = findViewById(R.id.switchAiAllowAutomation)
+        switchAiCircleDefault = findViewById(R.id.switchAiCircleDefault)
+        switchAiAutoSpeak = findViewById(R.id.switchAiAutoSpeak)
+        spinnerAiSearchProvider = findViewById(R.id.spinnerAiSearchProvider)
+        tvAiGoogleSessionStatus = findViewById(R.id.tvAiGoogleSessionStatus)
+        btnAiGoogleSignIn = findViewById(R.id.btnAiGoogleSignIn)
+        btnAiGoogleClearSession = findViewById(R.id.btnAiGoogleClearSession)
         spinnerAiBackend = findViewById(R.id.spinnerAiBackend)
         tvAiActiveModelStatus = findViewById(R.id.tvAiActiveModelStatus)
         btnImportAiModel = findViewById(R.id.btnImportAiModel)
@@ -2910,6 +2937,22 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             prefs.getBoolean(LocalAiAgentController.KEY_AUTO_READ_SCREEN, LocalAiAgentController.DEFAULT_AUTO_READ_SCREEN)
         switchAiAllowAutomation.isChecked =
             prefs.getBoolean(LocalAiAgentController.KEY_ALLOW_AUTOMATION, LocalAiAgentController.DEFAULT_ALLOW_AUTOMATION)
+        switchAiCircleDefault.isChecked =
+            prefs.getBoolean(LocalAiAgentController.KEY_CIRCLE_TO_SEARCH_DEFAULT, LocalAiAgentController.DEFAULT_CIRCLE_TO_SEARCH)
+        switchAiAutoSpeak.isChecked =
+            prefs.getBoolean(LocalAiAgentController.KEY_AUTO_SPEAK_SUMMARY, LocalAiAgentController.DEFAULT_AUTO_SPEAK_SUMMARY)
+        val aiSearchProviderAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, aiSearchProviderLabels).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+        spinnerAiSearchProvider.adapter = aiSearchProviderAdapter
+        val savedSearchProvider = prefs.getString(
+            LocalAiAgentController.KEY_SEARCH_PROVIDER,
+            LocalAiAgentController.DEFAULT_SEARCH_PROVIDER
+        ) ?: LocalAiAgentController.DEFAULT_SEARCH_PROVIDER
+        spinnerAiSearchProvider.setSelection(
+            aiSearchProviderIds.indexOf(savedSearchProvider).let { if (it >= 0) it else 0 },
+            false
+        )
         val aiBackendAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, aiBackendLabels).apply {
             setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
         }
@@ -3729,6 +3772,37 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         switchAiAllowAutomation.setOnCheckedChangeListener { _, isChecked ->
             if (syncingViews) return@setOnCheckedChangeListener
             prefs.edit().putBoolean(LocalAiAgentController.KEY_ALLOW_AUTOMATION, isChecked).apply()
+        }
+
+        switchAiCircleDefault.setOnCheckedChangeListener { _, isChecked ->
+            if (syncingViews) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(LocalAiAgentController.KEY_CIRCLE_TO_SEARCH_DEFAULT, isChecked).apply()
+        }
+
+        switchAiAutoSpeak.setOnCheckedChangeListener { _, isChecked ->
+            if (syncingViews) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(LocalAiAgentController.KEY_AUTO_SPEAK_SUMMARY, isChecked).apply()
+        }
+
+        spinnerAiSearchProvider.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (syncingViews || position !in aiSearchProviderIds.indices) return
+                prefs.edit().putString(LocalAiAgentController.KEY_SEARCH_PROVIDER, aiSearchProviderIds[position]).apply()
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+
+        btnAiGoogleSignIn.setOnClickListener {
+            showGoogleSignInHelperDialog()
+        }
+
+        btnAiGoogleClearSession.setOnClickListener {
+            GoogleLensSearchClient.clearGoogleSessionCookies {
+                runOnUiThread {
+                    refreshGoogleSessionStatusUi()
+                    Toast.makeText(this, "Cleared saved Google session cookies", Toast.LENGTH_SHORT).show()
+                }
+            }
         }
 
         spinnerAiBackend.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
@@ -5348,7 +5422,98 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
     }
 
+    private fun refreshGoogleSessionStatusUi() {
+        val verified = GoogleLensSearchClient.hasGoogleSessionCookies()
+        tvAiGoogleSessionStatus.text = if (verified) {
+            "Google AI Mode Session: Verified · Cookies saved"
+        } else {
+            "Google AI Mode Session: Not verified yet (sign in once for reliable AI Mode)"
+        }
+        tvAiGoogleSessionStatus.setTextColor(Color.parseColor(if (verified) "#10B981" else "#94A3B8"))
+    }
+
+    private fun showGoogleSignInHelperDialog() {
+        val density = resources.displayMetrics.density
+        val pad = (12 * density).toInt()
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad, pad, 0)
+        }
+        val tvNote = TextView(this).apply {
+            text = "Sign in or accept Google consent once. Cookies are shared with the floating AI Search Orb for silent background parsing."
+            textSize = 12f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(0, 0, 0, (8 * density).toInt())
+        }
+        val cm = CookieManager.getInstance()
+        cm.setAcceptCookie(true)
+        val wv = WebView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (430 * density).toInt()
+            )
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.databaseEnabled = true
+            settings.loadsImagesAutomatically = true
+            settings.useWideViewPort = true
+            settings.loadWithOverviewMode = true
+            settings.userAgentString = GoogleLensSearchClient.MOBILE_CHROME_UA
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                cm.setAcceptThirdPartyCookies(this, true)
+            }
+            webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    try { CookieManager.getInstance().flush() } catch (_: Exception) {}
+                    refreshGoogleSessionStatusUi()
+                }
+            }
+            loadUrl(GoogleLensSearchClient.GOOGLE_AI_MODE_SIGNIN_URL)
+        }
+        container.addView(tvNote)
+        container.addView(wv)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Google AI Mode Sign-In")
+            .setView(container)
+            .setPositiveButton("Done (Save Cookies)") { _, _ ->
+                try { CookieManager.getInstance().flush() } catch (_: Exception) {}
+                refreshGoogleSessionStatusUi()
+                Toast.makeText(this, "Google session cookies saved", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("Clear Session") { _, _ ->
+                GoogleLensSearchClient.clearGoogleSessionCookies {
+                    runOnUiThread {
+                        refreshGoogleSessionStatusUi()
+                        Toast.makeText(this, "Google session cleared", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            .setNegativeButton("Close", null)
+            .create()
+
+        dialog.setOnDismissListener {
+            try {
+                wv.stopLoading()
+                (wv.parent as? ViewGroup)?.removeView(wv)
+                wv.destroy()
+            } catch (_: Exception) {}
+            refreshGoogleSessionStatusUi()
+        }
+        dialog.show()
+        try {
+            dialog.window?.clearFlags(
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
+            )
+            dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        } catch (_: Exception) {}
+    }
+
     private fun refreshAiModelManagerUi() {
+        refreshGoogleSessionStatusUi()
         val activeName = localModelManager.getActiveModelName()
         val hasFile = localModelManager.hasActiveModelFile()
         tvAiActiveModelStatus.text = if (hasFile) {
