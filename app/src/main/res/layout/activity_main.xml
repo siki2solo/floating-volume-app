@@ -1429,11 +1429,11 @@
                     android:layout_marginBottom="16dp"
                     android:background="@color/divider_line" />
 
-                <!-- Smart Shape Screenshot Module (v2.3 — Right Below Brightness Edge Tab) -->
+                <!-- Offline On-Device AI Agent Orb & Local Model Manager (v3.0) -->
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Smart Shape Screenshot"
+                    android:text="Offline AI Agent Orb (100% On-Device)"
                     android:textColor="@color/text_primary"
                     android:textSize="15sp"
                     android:textStyle="bold" />
@@ -1444,7 +1444,7 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
                     android:checked="true"
-                    android:text="Floating Screenshot Orb (Smart Cutout)"
+                    android:text="Floating AI Agent Orb (Screen Q&amp;A, Crop, Voice &amp; Automate)"
                     android:textColor="@color/text_primary" />
 
                 <Switch
@@ -1453,16 +1453,25 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
                     android:checked="true"
-                    android:text="Auto-Fade &amp; Edge-Tuck Orb (3s Idle)"
+                    android:text="Auto-Fade &amp; Edge-Tuck AI Orb (3s Idle)"
                     android:textColor="@color/text_primary" />
 
                 <Switch
-                    android:id="@+id/switchShotMagnifier"
+                    android:id="@+id/switchAiAutoReadScreen"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:checked="false"
+                    android:text="Auto-Read Current Screen When Opening AI Card"
+                    android:textColor="@color/text_primary" />
+
+                <Switch
+                    android:id="@+id/switchAiAllowAutomation"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
                     android:checked="true"
-                    android:text="Live 2.5x Zoom Magnifier Loupe"
+                    android:text="Allow Accessibility Phone Automation (Safety Gated)"
                     android:textColor="@color/text_primary" />
 
                 <LinearLayout
@@ -1475,7 +1484,7 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:text="Orb Size (40 - 60 dp)"
+                        android:text="AI Orb Size (40 - 60 dp)"
                         android:textColor="@color/text_primary"
                         android:textSize="13sp" />
 
@@ -1483,7 +1492,7 @@
                         android:id="@+id/tvOrbSizeValue"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="48dp"
+                        android:text="50dp"
                         android:textColor="@color/text_secondary"
                         android:textSize="13sp" />
                 </LinearLayout>
@@ -1493,7 +1502,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:max="20"
-                    android:progress="8" />
+                    android:progress="10" />
 
                 <LinearLayout
                     android:layout_width="match_parent"
@@ -1505,7 +1514,7 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:text="Orb Opacity (25 - 100%)"
+                        android:text="AI Orb Opacity (25 - 100%)"
                         android:textColor="@color/text_primary"
                         android:textSize="13sp" />
 
@@ -1513,7 +1522,7 @@
                         android:id="@+id/tvOrbOpacityValue"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="88%"
+                        android:text="92%"
                         android:textColor="@color/text_secondary"
                         android:textSize="13sp" />
                 </LinearLayout>
@@ -1523,7 +1532,128 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:max="75"
-                    android:progress="63" />
+                    android:progress="67" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="Local LLM Hardware Backend"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp" />
+
+                <Spinner
+                    android:id="@+id/spinnerAiBackend"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp" />
+
+                <TextView
+                    android:id="@+id/tvAiActiveModelStatus"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="Active Engine: Built-In Instant Offline Engine (ML Kit OCR + Automation)"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="horizontal">
+
+                    <Button
+                        android:id="@+id/btnImportAiModel"
+                        style="?android:attr/borderlessButtonStyle"
+                        android:layout_width="0dp"
+                        android:layout_height="36dp"
+                        android:layout_weight="1"
+                        android:layout_marginEnd="6dp"
+                        android:backgroundTint="#7C3AED"
+                        android:text="Import .task"
+                        android:textAllCaps="false"
+                        android:textColor="#FFFFFF"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+
+                    <Button
+                        android:id="@+id/btnDownloadAiCatalog"
+                        style="?android:attr/borderlessButtonStyle"
+                        android:layout_width="0dp"
+                        android:layout_height="36dp"
+                        android:layout_weight="1"
+                        android:backgroundTint="#0284C7"
+                        android:text="Download Model"
+                        android:textAllCaps="false"
+                        android:textColor="#FFFFFF"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:orientation="horizontal">
+
+                    <Button
+                        android:id="@+id/btnRequestAiMic"
+                        style="?android:attr/borderlessButtonStyle"
+                        android:layout_width="0dp"
+                        android:layout_height="34dp"
+                        android:layout_weight="1"
+                        android:layout_marginEnd="6dp"
+                        android:backgroundTint="#334155"
+                        android:text="Voice Mic Perm"
+                        android:textAllCaps="false"
+                        android:textColor="#FFFFFF"
+                        android:textSize="11sp" />
+
+                    <Button
+                        android:id="@+id/btnUnloadAiRam"
+                        style="?android:attr/borderlessButtonStyle"
+                        android:layout_width="0dp"
+                        android:layout_height="34dp"
+                        android:layout_weight="1"
+                        android:backgroundTint="#B45309"
+                        android:text="Unload LLM RAM"
+                        android:textAllCaps="false"
+                        android:textColor="#FFFFFF"
+                        android:textSize="11sp" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:id="@+id/aiInstalledModelsContainer"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="vertical" />
+
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:layout_marginTop="14dp"
+                    android:layout_marginBottom="14dp"
+                    android:background="@color/divider_line" />
+
+                <!-- Smart Shape Screenshot (Moved to Edge Tab Snap 5-Tool Cutout Pill in v3.0) -->
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Smart Shape Screenshot (Edge Tab ✂ Snap)"
+                    android:textColor="@color/text_primary"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <Switch
+                    android:id="@+id/switchShotMagnifier"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:checked="true"
+                    android:text="Live 2.5x Zoom Magnifier Loupe"
+                    android:textColor="@color/text_primary" />
 
                 <TextView
                     android:layout_width="wrap_content"
@@ -2654,7 +2784,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:text="Portrait: (248, 184)  |  Landscape: (534, 223)"
+                    android:text="Portrait: (248, 354)  |  Landscape: (534, 223)"
                     android:textColor="@color/text_secondary"
                     android:textSize="12sp" />
 

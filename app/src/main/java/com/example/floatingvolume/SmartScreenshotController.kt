@@ -101,6 +101,11 @@ class SmartScreenshotController(
     private var projectionIdleStopRunnable: Runnable? = null
     private val orbAutoFadeRunnable = Runnable { applyOrbAutoFadeTuck() }
 
+    // v3.0 Offline AI Agent Bridge Callbacks (reuses Accessibility + 10m Keep-Alive pipeline)
+    private var pendingAgentFullScreenCallback: ((Bitmap?) -> Unit)? = null
+    private var pendingAgentRegionCropCallback: ((Bitmap?) -> Unit)? = null
+    private var pendingAgentCropHint: String? = null
+
     private data class PinnedWindowEntry(
         val root: View,
         val imageView: ImageView,
@@ -163,17 +168,12 @@ class SmartScreenshotController(
         val hidePinned = forceHidden || isCapturing || selectionRoot != null || previewRoot != null
         updatePinnedWindowsVisibility(hidePinned)
 
-        val enabled = prefs.getBoolean(KEY_SMART_SHOT_ENABLED, DEFAULT_ENABLED)
-        if (!enabled || hidePinned) {
+        // v3.0: The floating Orb is now owned exclusively by LocalAiAgentController.
+        // Smart Shape Screenshot opens its 5-tool cutout pill directly via Edge Tab "Snap".
+        if (hidePinned) {
             removeToolbarOnly()
-            removeOrbOnly()
-            return
         }
-        if (orbView == null) {
-            createOrbWindow()
-        } else {
-            updateOrbAppearance()
-        }
+        removeOrbOnly()
     }
 
     fun repositionForOrientation() {
@@ -266,20 +266,52 @@ class SmartScreenshotController(
         handler.postDelayed(idleStop, timeoutMs)
     }
 
+    fun openFiveToolPill() {
+        if (isCapturing || selectionRoot != null || previewRoot != null) return
+        if (toolbarView == null) {
+            showFiveToolPill()
+        } else {
+            removeToolbarOnly()
+        }
+    }
+
+    fun captureScreenForAgent(onResult: (Bitmap?) -> Unit) {
+        if (isCapturing || selectionRoot != null || previewRoot != null) {
+            onResult(null)
+            return
+        }
+        pendingAgentRegionCropCallback = null
+        pendingAgentCropHint = null
+        pendingAgentFullScreenCallback = onResult
+        startCaptureFlow(MODE_AGENT_FULL)
+    }
+
+    fun startRegionCropForAgent(
+        mode: String = MODE_LASSO,
+        hintText: String = "Circle or drag any area for Offline AI",
+        onCropped: (Bitmap?) -> Unit
+    ) {
+        if (isCapturing || selectionRoot != null || previewRoot != null) {
+            onCropped(null)
+            return
+        }
+        pendingAgentFullScreenCallback = null
+        pendingAgentRegionCropCallback = onCropped
+        pendingAgentCropHint = hintText
+        val resolvedMode = when (mode) {
+            MODE_RECT, MODE_OVAL, MODE_LASSO, MODE_POLYGON -> mode
+            else -> MODE_LASSO
+        }
+        startCaptureFlow(resolvedMode)
+    }
+
     fun triggerToolbarOrCapture(directMode: String? = null) {
         if (isCapturing || selectionRoot != null || previewRoot != null) return
         if (directMode != null) {
             startCaptureFlow(directMode)
             return
         }
-        if (orbView == null) {
-            createOrbWindow()
-        }
-        if (toolbarView == null) {
-            showFiveToolPill()
-        } else {
-            removeToolbarOnly()
-        }
+        openFiveToolPill()
     }
 
     fun handleMediaProjectionResult(resultCode: Int, data: Intent?, mode: String) {
@@ -303,6 +335,7 @@ class SmartScreenshotController(
 
     fun destroy() {
         isCapturing = false
+        clearPendingAgentCallbacksWithNull()
         cancelConsentWatchdog()
         cancelFrameTimeout()
         cancelFrameNudge()
@@ -497,20 +530,20 @@ class SmartScreenshotController(
         removeToolbarOnly()
         val (sw, sh) = screenSize()
         val oParams = orbParams
-        val pillW = dp(246f)
-        val pillH = dp(48f)
+        val pillW = dp(286f)
+        val pillH = dp(52f)
 
         val container = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(6f), dp(4f), dp(6f), dp(4f))
+            setPadding(dp(8f), dp(5f), dp(8f), dp(5f))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dpF(14f)
-                setColor(Color.parseColor("#EE0F172A"))
-                setStroke(dp(1f), Color.parseColor("#33FFFFFF"))
+                cornerRadius = dpF(16f)
+                setColor(Color.parseColor("#F20F172A"))
+                setStroke(dp(1f), Color.parseColor("#4038BDF8"))
             }
-            elevation = dpF(10f)
+            elevation = dpF(12f)
         }
 
         val tools = listOf(
@@ -537,17 +570,38 @@ class SmartScreenshotController(
             container.addView(btn)
         }
 
-        val anchorX = oParams?.x ?: (sw - dp(66f))
-        val anchorY = oParams?.y ?: (sh / 2)
-        val anchorW = oParams?.width ?: dp(48f)
-        val anchorH = oParams?.height ?: dp(48f)
-
-        val pillX = if (anchorX > sw / 2) {
-            (anchorX - pillW - dp(8f)).coerceAtLeast(dp(8f))
-        } else {
-            (anchorX + anchorW + dp(8f)).coerceAtMost(max(dp(8f), sw - pillW - dp(8f)))
+        val btnClosePill = TextView(context).apply {
+            text = "✕"
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#94A3B8"))
+            layoutParams = LinearLayout.LayoutParams(dp(34f), dp(36f)).apply {
+                marginStart = dp(4f)
+            }
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(10f)
+                setColor(Color.parseColor("#1E293B"))
+            }
+            setOnClickListener {
+                removeToolbarOnly()
+            }
         }
-        val pillY = (anchorY + (anchorH - pillH) / 2).coerceIn(dp(28f), max(dp(28f), sh - pillH - dp(24f)))
+        container.addView(btnClosePill)
+
+        val pillX = if (oParams != null) {
+            if (oParams.x > sw / 2) {
+                (oParams.x - pillW - dp(8f)).coerceAtLeast(dp(8f))
+            } else {
+                (oParams.x + oParams.width + dp(8f)).coerceAtMost(max(dp(8f), sw - pillW - dp(8f)))
+            }
+        } else {
+            ((sw - pillW) / 2).coerceIn(dp(8f), max(dp(8f), sw - pillW - dp(8f)))
+        }
+        val pillY = if (oParams != null) {
+            (oParams.y + (oParams.height - pillH) / 2).coerceIn(dp(28f), max(dp(28f), sh - pillH - dp(24f)))
+        } else {
+            (sh * 0.22f).roundToInt().coerceIn(dp(48f), max(dp(48f), sh - pillH - dp(48f)))
+        }
 
         val params = WindowManager.LayoutParams(
             pillW,
@@ -697,6 +751,16 @@ class SmartScreenshotController(
         handler.postDelayed(nudge, delayMs)
     }
 
+    private fun clearPendingAgentCallbacksWithNull() {
+        val fullCb = pendingAgentFullScreenCallback
+        val cropCb = pendingAgentRegionCropCallback
+        pendingAgentFullScreenCallback = null
+        pendingAgentRegionCropCallback = null
+        pendingAgentCropHint = null
+        fullCb?.invoke(null)
+        cropCb?.invoke(null)
+    }
+
     private fun abortCaptureAndRestore(toastMsg: String? = null, releaseProjection: Boolean = true) {
         isCapturing = false
         pendingProjectionCaptureMode = null
@@ -711,6 +775,7 @@ class SmartScreenshotController(
             onEnsureMediaProjectionForeground(false)
         }
         onHideServiceOverlays(false)
+        clearPendingAgentCallbacksWithNull()
         if (toastMsg != null) {
             Toast.makeText(context, toastMsg, Toast.LENGTH_SHORT).show()
         }
@@ -1030,6 +1095,21 @@ class SmartScreenshotController(
             exitAllCaptureOverlays()
             return
         }
+
+        // Fast-path for Offline AI Agent full-screen capture (no cutout UI needed)
+        val fullScreenCb = pendingAgentFullScreenCallback
+        if (mode == MODE_AGENT_FULL || fullScreenCb != null) {
+            pendingAgentFullScreenCallback = null
+            if (isProjectionSessionActive() && isKeepProjectionAliveEnabled()) {
+                scheduleProjectionIdleTimeout()
+            } else {
+                onEnsureMediaProjectionForeground(false)
+            }
+            onHideServiceOverlays(false)
+            fullScreenCb?.invoke(bitmap) ?: safeRecycleDeferred(bitmap)
+            return
+        }
+
         removeSelectionOverlay()
         removePreviewOverlay()
         val previousFrozen = frozenBitmap
@@ -1266,8 +1346,10 @@ class SmartScreenshotController(
         }
 
         fun updateHintText(pinCount: Int) {
+            val customAgentHint = pendingAgentCropHint
             val active = if (mode == MODE_MULTI) multiSubMode else mode
             tvHint.text = when {
+                customAgentHint != null -> customAgentHint
                 active == MODE_POLYGON -> "Cursor Polygon · Slide to move, tap to pin ($pinCount)"
                 mode == MODE_MULTI -> "Multi-Cutout Batch · ${queuedShapes.size} queued"
                 active == MODE_RECT -> "Drag to slice Rectangle / Square"
@@ -1279,7 +1361,27 @@ class SmartScreenshotController(
 
         canvasView.onPinCountChanged = { count -> updateHintText(count) }
         canvasView.onShapeCompleted = { shape ->
-            if (mode == MODE_MULTI) {
+            val agentCropCb = pendingAgentRegionCropCallback
+            if (agentCropCb != null) {
+                pendingAgentRegionCropCallback = null
+                pendingAgentCropHint = null
+                val src = frozenBitmap
+                val croppedForAgent = if (src != null && !src.isRecycled) {
+                    renderCutoutBitmap(
+                        source = src,
+                        shape = shape,
+                        opacity255 = 255,
+                        borderPx = 0f,
+                        borderColor = Color.TRANSPARENT,
+                        solidBg = true,
+                        cornerRadiusPx = 0f
+                    )
+                } else {
+                    null
+                }
+                exitAllCaptureOverlays()
+                agentCropCb.invoke(croppedForAgent)
+            } else if (mode == MODE_MULTI) {
                 queuedShapes.add(shape)
                 tvBatchCount?.text = "${queuedShapes.size} selected"
                 updateHintText(0)
@@ -2042,6 +2144,7 @@ class SmartScreenshotController(
             onEnsureMediaProjectionForeground(false)
         }
         onHideServiceOverlays(false)
+        clearPendingAgentCallbacksWithNull()
     }
 
     private fun makeMiniSymbolButton(symbol: String, color: Int, onClick: () -> Unit): TextView =
@@ -2627,6 +2730,7 @@ class SmartScreenshotController(
         const val MODE_LASSO = "lasso"
         const val MODE_POLYGON = "polygon"
         const val MODE_MULTI = "multi"
+        const val MODE_AGENT_FULL = "agent_full"
 
         const val FORMAT_PNG_TRANSPARENT = "png_transparent"
         const val FORMAT_PNG_SOLID = "png_solid"

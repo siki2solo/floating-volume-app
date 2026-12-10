@@ -20,8 +20,8 @@ android {
         applicationId = "com.example.floatingvolume"
         minSdk = 26
         targetSdk = 34
-        versionCode = 11
-        versionName = "2.5"
+        versionCode = 12
+        versionName = "3.0"
     }
 
     signingConfigs {
@@ -67,6 +67,10 @@ android {
         }
     }
 
+    androidResources {
+        noCompress += listOf("task", "bin", "tflite", "litertlm")
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -81,4 +85,7 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.activity:activity-ktx:1.9.1")
+    // 100% Offline On-Device LLM + Bundled Offline OCR (v3.0 AI Agent Orb)
+    implementation("com.google.mediapipe:tasks-genai:0.10.24")
+    implementation("com.google.mlkit:text-recognition:16.0.1")
 }

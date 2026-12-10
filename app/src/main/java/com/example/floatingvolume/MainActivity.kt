@@ -220,6 +220,20 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     @SuppressLint("UseSwitchCompatOrMaterialCode")
     private lateinit var switchOrbAutoFade: Switch
     @SuppressLint("UseSwitchCompatOrMaterialCode")
+    private lateinit var switchAiAutoReadScreen: Switch
+    @SuppressLint("UseSwitchCompatOrMaterialCode")
+    private lateinit var switchAiAllowAutomation: Switch
+    private lateinit var spinnerAiBackend: Spinner
+    private lateinit var tvAiActiveModelStatus: TextView
+    private lateinit var btnImportAiModel: Button
+    private lateinit var btnDownloadAiCatalog: Button
+    private lateinit var btnRequestAiMic: Button
+    private lateinit var btnUnloadAiRam: Button
+    private lateinit var aiInstalledModelsContainer: LinearLayout
+    private lateinit var localModelManager: LocalModelManager
+    private val aiBackendIds = listOf(LocalAiEngine.BACKEND_AUTO, LocalAiEngine.BACKEND_CPU)
+    private val aiBackendLabels = listOf("Auto (GPU -> CPU Fallback)", "CPU Only (XNNPACK)")
+    @SuppressLint("UseSwitchCompatOrMaterialCode")
     private lateinit var switchShotMagnifier: Switch
     private lateinit var tvOrbSizeValue: TextView
     private lateinit var seekBarOrbSize: SeekBar
@@ -506,6 +520,34 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
     }
 
+    private val importAiModelLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            tvAiActiveModelStatus.text = "Importing local .task model…"
+            localModelManager.importModelFromUri(
+                uri = uri,
+                onProgress = { pct ->
+                    tvAiActiveModelStatus.text = "Importing local model: $pct%"
+                },
+                onComplete = { ok, msg ->
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                    refreshAiModelManagerUi()
+                }
+            )
+        }
+    }
+
+    private val micPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        Toast.makeText(
+            this,
+            if (granted) "Offline Voice Mic permission granted" else "Microphone permission denied",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
     private val sleepUiTickRunnable = object : Runnable {
         override fun run() {
             updateToolHubHomeRowUi()
@@ -704,15 +746,19 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                     syncingViews = false
                 }
             }
-            SmartScreenshotController.KEY_SMART_SHOT_ENABLED -> {
+            LocalAiAgentController.KEY_AI_ORB_ENABLED -> {
                 if (!syncingViews) {
                     syncingViews = true
                     switchSmartShotEnabled.isChecked = prefs.getBoolean(
-                        SmartScreenshotController.KEY_SMART_SHOT_ENABLED,
-                        SmartScreenshotController.DEFAULT_ENABLED
+                        LocalAiAgentController.KEY_AI_ORB_ENABLED,
+                        LocalAiAgentController.DEFAULT_ORB_ENABLED
                     )
                     syncingViews = false
                 }
+            }
+            LocalModelManager.KEY_ACTIVE_MODEL_PATH,
+            LocalModelManager.KEY_ACTIVE_MODEL_NAME -> {
+                refreshAiModelManagerUi()
             }
             SmartScreenshotController.KEY_KEEP_PROJECTION_ALIVE,
             SmartScreenshotController.KEY_PROJECTION_TIMEOUT_MIN,
@@ -1003,6 +1049,16 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         switchShowAllStreamsInPanel = findViewById(R.id.switchShowAllStreamsInPanel)
         switchSmartShotEnabled = findViewById(R.id.switchSmartShotEnabled)
         switchOrbAutoFade = findViewById(R.id.switchOrbAutoFade)
+        switchAiAutoReadScreen = findViewById(R.id.switchAiAutoReadScreen)
+        switchAiAllowAutomation = findViewById(R.id.switchAiAllowAutomation)
+        spinnerAiBackend = findViewById(R.id.spinnerAiBackend)
+        tvAiActiveModelStatus = findViewById(R.id.tvAiActiveModelStatus)
+        btnImportAiModel = findViewById(R.id.btnImportAiModel)
+        btnDownloadAiCatalog = findViewById(R.id.btnDownloadAiCatalog)
+        btnRequestAiMic = findViewById(R.id.btnRequestAiMic)
+        btnUnloadAiRam = findViewById(R.id.btnUnloadAiRam)
+        aiInstalledModelsContainer = findViewById(R.id.aiInstalledModelsContainer)
+        localModelManager = LocalModelManager(this, prefs)
         switchShotMagnifier = findViewById(R.id.switchShotMagnifier)
         tvOrbSizeValue = findViewById(R.id.tvOrbSizeValue)
         seekBarOrbSize = findViewById(R.id.seekBarOrbSize)
@@ -2847,20 +2903,32 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
         spinnerSmartShotMode.adapter = shotModeAdapter
         switchSmartShotEnabled.isChecked =
-            prefs.getBoolean(SmartScreenshotController.KEY_SMART_SHOT_ENABLED, SmartScreenshotController.DEFAULT_ENABLED)
+            prefs.getBoolean(LocalAiAgentController.KEY_AI_ORB_ENABLED, LocalAiAgentController.DEFAULT_ORB_ENABLED)
         switchOrbAutoFade.isChecked =
-            prefs.getBoolean(SmartScreenshotController.KEY_ORB_AUTO_FADE, SmartScreenshotController.DEFAULT_ORB_AUTO_FADE)
+            prefs.getBoolean(LocalAiAgentController.KEY_AI_ORB_AUTO_FADE, LocalAiAgentController.DEFAULT_ORB_AUTO_FADE)
+        switchAiAutoReadScreen.isChecked =
+            prefs.getBoolean(LocalAiAgentController.KEY_AUTO_READ_SCREEN, LocalAiAgentController.DEFAULT_AUTO_READ_SCREEN)
+        switchAiAllowAutomation.isChecked =
+            prefs.getBoolean(LocalAiAgentController.KEY_ALLOW_AUTOMATION, LocalAiAgentController.DEFAULT_ALLOW_AUTOMATION)
+        val aiBackendAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, aiBackendLabels).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+        spinnerAiBackend.adapter = aiBackendAdapter
+        val savedAiBackend = prefs.getString(LocalAiEngine.KEY_BACKEND, LocalAiEngine.DEFAULT_BACKEND) ?: LocalAiEngine.DEFAULT_BACKEND
+        spinnerAiBackend.setSelection(aiBackendIds.indexOf(savedAiBackend).let { if (it >= 0) it else 0 }, false)
+        refreshAiModelManagerUi()
+
         switchShotMagnifier.isChecked =
             prefs.getBoolean(SmartScreenshotController.KEY_MAGNIFIER_ENABLED, SmartScreenshotController.DEFAULT_MAGNIFIER_ENABLED)
         val orbSizeDp = prefs.getInt(
-            SmartScreenshotController.KEY_ORB_SIZE_DP,
-            SmartScreenshotController.DEFAULT_ORB_SIZE_DP
+            LocalAiAgentController.KEY_AI_ORB_SIZE_DP,
+            LocalAiAgentController.DEFAULT_ORB_SIZE_DP
         ).coerceIn(40, 60)
         seekBarOrbSize.progress = orbSizeDp - 40
         tvOrbSizeValue.text = "${orbSizeDp}dp"
         val orbOpPct = prefs.getInt(
-            SmartScreenshotController.KEY_ORB_OPACITY,
-            SmartScreenshotController.DEFAULT_ORB_OPACITY
+            LocalAiAgentController.KEY_AI_ORB_OPACITY,
+            LocalAiAgentController.DEFAULT_ORB_OPACITY
         ).coerceIn(25, 100)
         seekBarOrbOpacity.progress = orbOpPct - 25
         tvOrbOpacityValue.text = "$orbOpPct%"
@@ -3645,12 +3713,52 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
         switchSmartShotEnabled.setOnCheckedChangeListener { _, isChecked ->
             if (syncingViews) return@setOnCheckedChangeListener
-            prefs.edit().putBoolean(SmartScreenshotController.KEY_SMART_SHOT_ENABLED, isChecked).apply()
+            prefs.edit().putBoolean(LocalAiAgentController.KEY_AI_ORB_ENABLED, isChecked).apply()
         }
 
         switchOrbAutoFade.setOnCheckedChangeListener { _, isChecked ->
             if (syncingViews) return@setOnCheckedChangeListener
-            prefs.edit().putBoolean(SmartScreenshotController.KEY_ORB_AUTO_FADE, isChecked).apply()
+            prefs.edit().putBoolean(LocalAiAgentController.KEY_AI_ORB_AUTO_FADE, isChecked).apply()
+        }
+
+        switchAiAutoReadScreen.setOnCheckedChangeListener { _, isChecked ->
+            if (syncingViews) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(LocalAiAgentController.KEY_AUTO_READ_SCREEN, isChecked).apply()
+        }
+
+        switchAiAllowAutomation.setOnCheckedChangeListener { _, isChecked ->
+            if (syncingViews) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(LocalAiAgentController.KEY_ALLOW_AUTOMATION, isChecked).apply()
+        }
+
+        spinnerAiBackend.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (syncingViews || position !in aiBackendIds.indices) return
+                prefs.edit().putString(LocalAiEngine.KEY_BACKEND, aiBackendIds[position]).apply()
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+
+        btnImportAiModel.setOnClickListener {
+            importAiModelLauncher.launch(arrayOf("*/*"))
+        }
+
+        btnDownloadAiCatalog.setOnClickListener {
+            showAiCatalogDownloadDialog()
+        }
+
+        btnRequestAiMic.setOnClickListener {
+            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+
+        btnUnloadAiRam.setOnClickListener {
+            val unloadIntent = Intent(this, FloatingVolumeService::class.java).apply {
+                action = FloatingVolumeService.ACTION_UNLOAD_AI_RAM
+            }
+            try {
+                ContextCompat.startForegroundService(this, unloadIntent)
+            } catch (_: Exception) {}
+            Toast.makeText(this, "Requested Local LLM RAM unload", Toast.LENGTH_SHORT).show()
         }
 
         switchShotMagnifier.setOnCheckedChangeListener { _, isChecked ->
@@ -3663,7 +3771,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 val dpVal = 40 + progress
                 tvOrbSizeValue.text = "${dpVal}dp"
                 if (fromUser) {
-                    prefs.edit().putInt(SmartScreenshotController.KEY_ORB_SIZE_DP, dpVal).apply()
+                    prefs.edit().putInt(LocalAiAgentController.KEY_AI_ORB_SIZE_DP, dpVal).apply()
                 }
             }
             override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
@@ -3675,7 +3783,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 val pct = 25 + progress
                 tvOrbOpacityValue.text = "$pct%"
                 if (fromUser) {
-                    prefs.edit().putInt(SmartScreenshotController.KEY_ORB_OPACITY, pct).apply()
+                    prefs.edit().putInt(LocalAiAgentController.KEY_AI_ORB_OPACITY, pct).apply()
                 }
             }
             override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
@@ -5238,6 +5346,137 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 btnStopCaptureSession.visibility = View.GONE
             }
         }
+    }
+
+    private fun refreshAiModelManagerUi() {
+        val activeName = localModelManager.getActiveModelName()
+        val hasFile = localModelManager.hasActiveModelFile()
+        tvAiActiveModelStatus.text = if (hasFile) {
+            "Active Local Model: $activeName (100% Offline MediaPipe)"
+        } else {
+            "Active Engine: Built-In Instant Offline Engine (Import or Download a .task LLM for full chat)"
+        }
+        tvAiActiveModelStatus.setTextColor(Color.parseColor(if (hasFile) "#10B981" else "#38BDF8"))
+
+        aiInstalledModelsContainer.removeAllViews()
+        val models = localModelManager.listInstalledModels()
+        if (models.isEmpty()) {
+            val tvEmpty = TextView(this).apply {
+                text = "No .task models imported yet. Tap Import .task or Download Model above."
+                textSize = 11.5f
+                setTextColor(Color.parseColor("#94A3B8"))
+            }
+            aiInstalledModelsContainer.addView(tvEmpty)
+            return
+        }
+        val padH = (8 * resources.displayMetrics.density).toInt()
+        val padV = (6 * resources.displayMetrics.density).toInt()
+        models.forEach { m ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(padH, padV, padH, padV)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = padV }
+                setBackgroundColor(Color.parseColor(if (m.isActive) "#1E1B4B" else "#1E293B"))
+            }
+            val tvName = TextView(this).apply {
+                text = "${if (m.isActive) "✓ " else ""}${m.name} (${LocalModelManager.formatSize(m.sizeBytes)})"
+                textSize = 11.5f
+                setTextColor(Color.WHITE)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val btnUse = Button(this).apply {
+                text = if (m.isActive) "Active" else "Use"
+                isEnabled = !m.isActive
+                isAllCaps = false
+                textSize = 10.5f
+                setOnClickListener {
+                    localModelManager.setActiveModel(m.path, m.name)
+                    refreshAiModelManagerUi()
+                    Toast.makeText(this@MainActivity, "Selected ${m.name}", Toast.LENGTH_SHORT).show()
+                }
+            }
+            val btnDel = Button(this).apply {
+                text = "Del"
+                isAllCaps = false
+                textSize = 10.5f
+                setOnClickListener {
+                    localModelManager.deleteModel(m.path)
+                    refreshAiModelManagerUi()
+                }
+            }
+            row.addView(tvName)
+            row.addView(btnUse)
+            row.addView(btnDel)
+            aiInstalledModelsContainer.addView(row)
+        }
+    }
+
+    private fun showAiCatalogDownloadDialog() {
+        if (localModelManager.isDownloading) {
+            AlertDialog.Builder(this)
+                .setTitle("Model Download In Progress")
+                .setMessage("A local .task model is currently downloading.")
+                .setNegativeButton("Cancel Download") { _, _ ->
+                    localModelManager.cancelActiveDownload()
+                }
+                .setPositiveButton("Keep Running", null)
+                .show()
+            return
+        }
+        val items = LocalModelManager.CURATED_CATALOG.map {
+            "${it.displayName} (${it.sizeLabel}) — ${it.ramHint}"
+        }.toMutableList()
+        items.add("Enter Custom https:// .task Model URL…")
+
+        AlertDialog.Builder(this)
+            .setTitle("Download Offline .task Model")
+            .setItems(items.toTypedArray()) { _, which ->
+                if (which < LocalModelManager.CURATED_CATALOG.size) {
+                    val model = LocalModelManager.CURATED_CATALOG[which]
+                    startCatalogModelDownload(model.fileName, model.downloadUrl)
+                } else {
+                    showCustomModelUrlDialog()
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showCustomModelUrlDialog() {
+        val input = EditText(this).apply {
+            hint = "https://huggingface.co/.../model.task"
+            inputType = InputType.TYPE_TEXT_VARIATION_URI
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Custom Local .task URL")
+            .setView(input)
+            .setPositiveButton("Download") { _, _ ->
+                val url = input.text?.toString()?.trim().orEmpty()
+                if (url.isNotBlank()) {
+                    val fileName = url.substringAfterLast('/').substringBefore('?').ifBlank { "custom_local_model.task" }
+                    startCatalogModelDownload(fileName, url)
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun startCatalogModelDownload(fileName: String, url: String) {
+        tvAiActiveModelStatus.text = "Downloading $fileName…"
+        localModelManager.downloadModelFromUrl(
+            fileName = fileName,
+            urlString = url,
+            onProgress = { _, label ->
+                tvAiActiveModelStatus.text = "Downloading $fileName: $label"
+            },
+            onComplete = { _, msg ->
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                refreshAiModelManagerUi()
+            }
+        )
     }
 
     companion object {

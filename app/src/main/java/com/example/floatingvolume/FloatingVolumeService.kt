@@ -96,6 +96,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
     private var brightnessFloatingView: FrameLayout? = null
     private var extraDimOverlayView: View? = null
     private var smartScreenshotController: SmartScreenshotController? = null
+    private var aiAgentController: LocalAiAgentController? = null
     private var isSmartCaptureHidingOverlays: Boolean = false
     private var drawerTab: String = "vol"
     private var sleepFadeInitialVol: Int? = null
@@ -411,6 +412,17 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             }
         )
         smartScreenshotController?.syncOrbVisibility(isOverlayCurrentlyHidden())
+        aiAgentController = LocalAiAgentController(
+            context = this,
+            windowManager = windowManager,
+            prefs = prefs,
+            screenshotController = smartScreenshotController!!,
+            onRequestHideAllOverlays = { hide ->
+                isSmartCaptureHidingOverlays = hide
+                updateOverlayVisibilityState()
+            }
+        )
+        aiAgentController?.syncVisibility(isOverlayCurrentlyHidden())
         syncSleepTimerLoop()
         syncOledShiftState()
         scheduleAutoDim()
@@ -514,12 +526,21 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 )
                 refreshForegroundNotification()
             }
+            ACTION_OPEN_AI_AGENT -> {
+                wakeFromIdleAndScheduleDim()
+                dismissMiniSlider()
+                aiAgentController?.openAgentCardFromExternalTrigger()
+            }
+            ACTION_UNLOAD_AI_RAM -> {
+                aiAgentController?.unloadModelRam()
+            }
             else -> {
                 enforceActiveStreamMaxCap()
                 applyAppearanceFromPrefs()
                 syncBrightnessOverlay()
                 syncExtraDimOverlay()
                 smartScreenshotController?.syncOrbVisibility(isOverlayCurrentlyHidden())
+                aiAgentController?.syncVisibility(isOverlayCurrentlyHidden())
                 syncSleepTimerLoop()
                 syncOledShiftState()
                 handleOrientationCheck(showNotice = false)
@@ -565,6 +586,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         dismissDeviceBanner()
         removeBrightnessOverlay()
         removeExtraDimOverlay()
+        aiAgentController?.destroy()
+        aiAgentController = null
         smartScreenshotController?.destroy()
         smartScreenshotController = null
         safeRemoveView(fullscreenSentinelView)
@@ -576,6 +599,13 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         innerBadgeView = null
         sideBadgeView = null
         mainHandler.removeCallbacksAndMessages(null)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            aiAgentController?.onLowMemoryTrim()
+        }
     }
 
     override fun onSharedPreferenceChanged(sharedPreferences: SharedPreferences?, key: String?) {
@@ -696,6 +726,13 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                     smartScreenshotController?.stopKeepAliveProjectionSession(showToast = false)
                 }
             }
+            LocalAiAgentController.KEY_AI_ORB_ENABLED,
+            LocalAiAgentController.KEY_AI_ORB_SIZE_DP,
+            LocalAiAgentController.KEY_AI_ORB_OPACITY,
+            LocalAiAgentController.KEY_AI_ORB_COLOR,
+            LocalAiAgentController.KEY_AI_ORB_AUTO_FADE -> {
+                aiAgentController?.syncVisibility(isOverlayCurrentlyHidden())
+            }
         }
     }
 
@@ -707,6 +744,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             moveOverlayToOrientationPosition(isLandscape, showNotice = true)
             smartScreenshotController?.syncOrbVisibility(isOverlayCurrentlyHidden())
             smartScreenshotController?.repositionForOrientation()
+            aiAgentController?.syncVisibility(isOverlayCurrentlyHidden())
+            aiAgentController?.repositionForOrientation()
         }
     }
 
@@ -1032,6 +1071,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             moveOverlayToOrientationPosition(isLandscape, showNotice = showNotice)
             smartScreenshotController?.syncOrbVisibility(isOverlayCurrentlyHidden())
             smartScreenshotController?.repositionForOrientation()
+            aiAgentController?.syncVisibility(isOverlayCurrentlyHidden())
+            aiAgentController?.repositionForOrientation()
         }
     }
 
@@ -1453,6 +1494,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             extraDimOverlayView?.visibility = targetVis
         }
         smartScreenshotController?.syncOrbVisibility(hide)
+        aiAgentController?.syncVisibility(hide)
         if (hide) {
             dismissMiniSlider()
             dismissDeviceBanner()
@@ -2063,7 +2105,11 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             }
             ACTION_ID_SMART_SCREENSHOT -> {
                 dismissMiniSlider()
-                smartScreenshotController?.triggerToolbarOrCapture(null)
+                smartScreenshotController?.openFiveToolPill()
+            }
+            ACTION_ID_AI_AGENT -> {
+                dismissMiniSlider()
+                aiAgentController?.openAgentCardFromExternalTrigger()
             }
             ACTION_ID_BACK,
             ACTION_ID_HOME,
@@ -2580,17 +2626,17 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             }
 
             val orbOn = prefs.getBoolean(
-                SmartScreenshotController.KEY_SMART_SHOT_ENABLED,
-                SmartScreenshotController.DEFAULT_ENABLED
+                LocalAiAgentController.KEY_AI_ORB_ENABLED,
+                LocalAiAgentController.DEFAULT_ORB_ENABLED
             )
-            btnSmartOrbToggle.text = if (orbOn) "◎ Orb ON" else "◎ Orb OFF"
+            btnSmartOrbToggle.text = if (orbOn) "✦ AI ON" else "✦ AI OFF"
             btnSmartOrbToggle.background = makeServicePill(
-                if (orbOn) "#172554" else pillFillHex,
-                if (orbOn) "#3B82F6" else pillStrokeHex,
+                if (orbOn) "#2E1065" else pillFillHex,
+                if (orbOn) "#8B5CF6" else pillStrokeHex,
                 8f
             )
             btnSmartOrbToggle.setTextColor(
-                Color.parseColor(if (orbOn) "#93C5FD" else textSecondaryHex)
+                Color.parseColor(if (orbOn) "#DDD6FE" else textSecondaryHex)
             )
         }
         syncMiniSliderCallback = { syncSliderUi() }
@@ -3012,8 +3058,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             gravity = Gravity.CENTER_VERTICAL
         }
         val tvSmartShotLabel = TextView(this).apply {
-            text = "◎ Smart Shot"
-            setTextColor(Color.parseColor("#60A5FA"))
+            text = "✦ AI Orb / Snap"
+            setTextColor(Color.parseColor("#A78BFA"))
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
             setSingleLine(true)
@@ -3029,12 +3075,12 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             setPadding(dpToPx(8), dpToPx(4), dpToPx(8), dpToPx(4))
             setOnClickListener {
                 val curOn = prefs.getBoolean(
-                    SmartScreenshotController.KEY_SMART_SHOT_ENABLED,
-                    SmartScreenshotController.DEFAULT_ENABLED
+                    LocalAiAgentController.KEY_AI_ORB_ENABLED,
+                    LocalAiAgentController.DEFAULT_ORB_ENABLED
                 )
                 val nextOn = !curOn
-                prefs.edit().putBoolean(SmartScreenshotController.KEY_SMART_SHOT_ENABLED, nextOn).apply()
-                smartScreenshotController?.syncOrbVisibility(isOverlayCurrentlyHidden())
+                prefs.edit().putBoolean(LocalAiAgentController.KEY_AI_ORB_ENABLED, nextOn).apply()
+                aiAgentController?.syncVisibility(isOverlayCurrentlyHidden())
                 syncSliderUi()
                 resetMiniSliderTimeout()
             }
@@ -3052,12 +3098,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             background = makeServicePill("#2563EB", "#60A5FA", 8f)
             setPadding(dpToPx(9), dpToPx(4), dpToPx(9), dpToPx(4))
             setOnClickListener {
-                val mode = prefs.getString(
-                    SmartScreenshotController.KEY_DEFAULT_MODE,
-                    SmartScreenshotController.DEFAULT_MODE
-                ) ?: SmartScreenshotController.DEFAULT_MODE
                 dismissMiniSlider()
-                smartScreenshotController?.triggerToolbarOrCapture(mode)
+                smartScreenshotController?.openFiveToolPill()
             }
         }
         smartShotRow.addView(tvSmartShotLabel, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -3095,6 +3137,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                     "flashlight" -> "🔦 Flashlight"
                     "lock_screen" -> "🔒 Lock Screen"
                     "smart_screenshot" -> "✂ Shape Shot"
+                    "ai_agent" -> "✦ AI Agent"
                     "screenshot" -> "📸 Screenshot"
                     "back" -> "◀ Back"
                     "home" -> "⌂ Home"
@@ -3121,7 +3164,11 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                             "mute" -> toggleMuteSelectedStream()
                             ACTION_ID_SMART_SCREENSHOT -> {
                                 dismissMiniSlider()
-                                smartScreenshotController?.triggerToolbarOrCapture(null)
+                                smartScreenshotController?.openFiveToolPill()
+                            }
+                            ACTION_ID_AI_AGENT -> {
+                                dismissMiniSlider()
+                                aiAgentController?.openAgentCardFromExternalTrigger()
                             }
                             "rotate_toggle" -> {
                                 if (!Settings.System.canWrite(this@FloatingVolumeService)) {
@@ -4555,6 +4602,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val ACTION_ID_LOCK_SCREEN = "lock_screen"
         const val ACTION_ID_SCREENSHOT = "screenshot"
         const val ACTION_ID_SMART_SCREENSHOT = "smart_screenshot"
+        const val ACTION_ID_AI_AGENT = "ai_agent"
 
         const val SINGLE_TAP_STEP = "step_volume"
         const val SINGLE_TAP_OPEN_PANEL = "open_panel"
@@ -4636,6 +4684,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val ACTION_SMART_SCREENSHOT = "com.example.floatingvolume.ACTION_SMART_SCREENSHOT"
         const val ACTION_MEDIA_PROJECTION_RESULT = "com.example.floatingvolume.ACTION_MEDIA_PROJECTION_RESULT"
         const val ACTION_STOP_CAPTURE_SESSION = "com.example.floatingvolume.ACTION_STOP_CAPTURE_SESSION"
+        const val ACTION_OPEN_AI_AGENT = "com.example.floatingvolume.ACTION_OPEN_AI_AGENT"
+        const val ACTION_UNLOAD_AI_RAM = "com.example.floatingvolume.ACTION_UNLOAD_AI_RAM"
         const val EXTRA_SMART_SHOT_MODE = "extra_smart_shot_mode"
         private const val VOLUME_CHANGED_ACTION = "android.media.VOLUME_CHANGED_ACTION"
 
