@@ -739,7 +739,7 @@ class LocalAiAgentController(
             if (messages.isEmpty()) {
                 appendMessage(
                     isUser = false,
-                    text = "Offline AI Agent ready. Tap Read Screen, Crop & Explain, Mic, or type a phone command (e.g. "open YouTube", "scroll down").",
+                    text = "Offline AI Agent ready. Tap Read Screen, Crop & Explain, Mic, or type a phone command (e.g. \"open YouTube\", \"scroll down\").",
                     badge = "100% On-Device"
                 )
             } else {
