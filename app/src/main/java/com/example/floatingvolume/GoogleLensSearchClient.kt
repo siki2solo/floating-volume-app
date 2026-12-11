@@ -510,6 +510,12 @@ class GoogleLensSearchClient(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 cm.setAcceptThirdPartyCookies(this, true)
             }
+            setOnTouchListener { v, _ ->
+                if (isLiveLensVisible) {
+                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                }
+                false
+            }
         }
 
         wv.webChromeClient = object : WebChromeClient() {
@@ -604,11 +610,11 @@ class GoogleLensSearchClient(
 
     private fun scheduleDomExtractionPolls(reqId: Int, currentUrl: String) {
         clearPollRunnables()
-        val delays = listOf(500L, 1450L, 2700L, 4300L)
+        val delays = listOf(650L, 1550L, 2700L, 4100L, 5600L)
         delays.forEachIndexed { idx, delay ->
             val r = Runnable {
                 if (activeRequestId != reqId || activeCallback == null) return@Runnable
-                if (!isLiveLensVisible && (idx == 1 || idx == 2)) {
+                if (!isLiveLensVisible && (idx == 2 || idx == 3)) {
                     try {
                         webView?.evaluateJavascript("window.scrollBy(0, 320);", null)
                     } catch (_: Exception) {}
@@ -637,26 +643,43 @@ class GoogleLensSearchClient(
                 return@evaluateJavascript
             }
 
-            val aiText = parsed.optString("aiSummary", "").trim()
-            val fullText = parsed.optString("fullInfo", "").trim()
+            val aiText = sanitizeAiModeText(parsed.optString("aiSummary", ""), activePrompt)
+            val fullText = sanitizeAiModeText(parsed.optString("fullInfo", ""), activePrompt)
             val imgArr = parsed.optJSONArray("images") ?: JSONArray()
             val images = mutableListOf<RelatedImageItem>()
+            val seenThumb = HashSet<String>()
+            val seenTarget = HashSet<String>()
+            val seenTitleDomain = HashSet<String>()
             for (i in 0 until imgArr.length()) {
                 val obj = imgArr.optJSONObject(i) ?: continue
                 val thumb = obj.optString("thumbnailUrl", "").trim()
-                if (thumb.isBlank()) continue
+                val rawTitle = obj.optString("title", "").trim()
+                val rawDomain = obj.optString("sourceDomain", "").trim().lowercase()
+                val targetUrl = obj.optString("targetUrl", "").trim()
+                if (thumb.isBlank() || targetUrl.isBlank()) continue
+                if (!isGenuineExternalMatch(rawTitle, rawDomain, thumb, targetUrl)) continue
+                val title = rawTitle.ifBlank { rawDomain.ifBlank { "Visual Match" } }
+                val domain = rawDomain.ifBlank { "web" }
+                val tdKey = "${title.lowercase()}|$domain"
+                if (!seenThumb.add(thumb) || !seenTarget.add(targetUrl) || !seenTitleDomain.add(tdKey)) continue
                 images.add(
                     RelatedImageItem(
-                        title = obj.optString("title", "Visual Match").ifBlank { "Visual Match" },
-                        sourceDomain = obj.optString("sourceDomain", "web").ifBlank { "web" },
+                        title = title,
+                        sourceDomain = domain,
                         thumbnailUrl = thumb,
-                        targetUrl = obj.optString("targetUrl", currentUrl).ifBlank { currentUrl },
-                        badge = obj.optString("badge", "")
+                        targetUrl = targetUrl,
+                        badge = obj.optString("badge", "").trim()
                     )
                 )
             }
 
-            val hasUsefulContent = aiText.length >= 28 || images.isNotEmpty() || fullText.length >= 40
+            val isAiModePage = currentUrl.contains("udm=50") || activePrompt.isNotBlank()
+            val hasCleanAiAnswer = aiText.length >= 36 || fullText.length >= 44
+            val hasUsefulContent = if (!finalAttempt && isAiModePage) {
+                hasCleanAiAnswer
+            } else {
+                aiText.length >= 24 || images.isNotEmpty() || fullText.length >= 32
+            }
             if (!hasUsefulContent && !finalAttempt) {
                 return@evaluateJavascript
             }
@@ -677,21 +700,20 @@ class GoogleLensSearchClient(
                 try { webView?.evaluateJavascript("window.scrollTo(0, 0);", null) } catch (_: Exception) {}
             }
 
-            val shortSummary = buildConciseSpeechSummary(aiText, images, activeOcrFallback, activePrompt)
-            val extended = buildString {
-                if (fullText.isNotBlank()) {
-                    append(fullText)
-                } else if (aiText.isNotBlank()) {
-                    append(aiText)
-                }
-                if (activeOcrFallback.isNotBlank()) {
-                    if (isNotEmpty()) append("\n\n")
-                    append("On-Device OCR:\n")
-                    append(activeOcrFallback.take(800))
-                }
+            val shortSummary = buildConciseSpeechSummary(
+                aiText = aiText.ifBlank { fullText },
+                images = images,
+                ocrText = activeOcrFallback,
+                prompt = activePrompt
+            )
+            // Keep Expand Full Info strictly clean AI Mode output (raw OCR stays behind its own toggle)
+            val extended = when {
+                fullText.isNotBlank() -> fullText
+                aiText.isNotBlank() -> aiText
+                else -> ""
             }.trim()
 
-            val modeLabel = if (activePrompt.isNotBlank() || currentUrl.contains("udm=50")) {
+            val modeLabel = if (isAiModePage) {
                 "Google AI Mode · Visual Search"
             } else {
                 "Google Lens · Visual Match"
@@ -956,32 +978,186 @@ class GoogleLensSearchClient(
         }
     }
 
+    private fun isGenuineExternalMatch(
+        title: String,
+        domain: String,
+        thumbUrl: String,
+        targetUrl: String
+    ): Boolean {
+        val lowTitle = title.trim().lowercase()
+        val lowDomain = domain.trim().lowercase()
+        val lowThumb = thumbUrl.trim().lowercase()
+        val lowTarget = targetUrl.trim().lowercase()
+
+        val blockedTitleTerms = listOf(
+            "visually searched image",
+            "uploaded image",
+            "your image",
+            "google logo",
+            "google account",
+            "profile picture",
+            "avatar"
+        )
+        if (blockedTitleTerms.any { lowTitle.contains(it) }) return false
+        if (lowTitle == "google" || lowTitle == "visual match" && (lowDomain.contains("google.") || lowDomain == "web")) {
+            return false
+        }
+
+        val blockedThumbTerms = listOf(
+            "gstatic.com/images/branding",
+            "gstatic.com/ui/",
+            "gstatic.com/gb/",
+            "google.com/images/",
+            "googlelogo",
+            "favicon",
+            "googleusercontent.com/ogw",
+            "googleusercontent.com/a/",
+            "data:image/svg",
+            "data:image/gif"
+        )
+        if (blockedThumbTerms.any { lowThumb.contains(it) }) return false
+
+        if (lowDomain.isBlank() || lowDomain == "web") return false
+        if (
+            lowDomain == "google.com" ||
+            lowDomain == "lens.google.com" ||
+            lowDomain == "accounts.google.com" ||
+            lowDomain == "search.google.com" ||
+            lowDomain.endsWith(".gstatic.com") ||
+            lowDomain.endsWith(".googleusercontent.com") ||
+            lowDomain.endsWith(".googleapis.com")
+        ) {
+            return false
+        }
+        if (lowDomain.contains("google.") && (lowTarget.contains("/search") || lowTarget.contains("/upload") || lowTarget.contains("/sorry"))) {
+            return false
+        }
+        return true
+    }
+
+    private fun sanitizeAiModeText(raw: String, prompt: String): String {
+        if (raw.isBlank()) return ""
+        var text = raw.replace("\r\n", "\n").replace("\r", "\n")
+        val detectedPrompt = if (prompt.isBlank()) {
+            Regex("(?i)AI\\s+Mode\\s+conversation\\s*:\\s*([^\\n]{2,110}?)\\s+(?:You\\s+sent:|AI\\s+Mode\\s+reply)")
+                .find(text)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+        } else {
+            ""
+        }
+        val effectivePrompt = prompt.trim().ifBlank { detectedPrompt }
+        val escapedPrompt = if (effectivePrompt.isNotBlank()) Regex.escape(effectivePrompt) else ""
+
+        val inlinePatterns = listOf(
+            Regex("(?i)AI\\s+Mode\\s+conversation\\s*:?\\s*" + (if (escapedPrompt.isNotBlank()) "(?:$escapedPrompt)?\\s*" else "[^\\n]{0,120}(?:\\n|\\s+(?=You\\s+sent:|AI\\s+Mode\\s+reply))")),
+            Regex("(?i)You\\s+sent\\s*:\\s*\\d+\\s+images?(?:\\s+and\\s+said\\s*:\\s*" + (if (escapedPrompt.isNotBlank()) "(?:$escapedPrompt)?" else "[^\\n]{0,120}") + ")?\\s*"),
+            Regex("(?i)AI\\s+Mode\\s+reply\\s+for\\s+\\d+\\s+images?(?:\\s+and\\s+" + (if (escapedPrompt.isNotBlank()) "(?:$escapedPrompt)?" else "") + ")?\\s*:?\\s*"),
+            Regex("(?i)^\\s*AI\\s+Mode\\s+reply\\s*:?\\s*")
+        )
+        inlinePatterns.forEach { rx ->
+            text = text.replace(rx, "\n")
+        }
+
+        if (effectivePrompt.length >= 4) {
+            val leadPrompt = Regex("(?i)^\\s*" + escapedPrompt + "\\s*[:\\-–—]?\\s*")
+            text = text.replace(leadPrompt, "")
+        }
+
+        val noiseExact = setOf(
+            "ai mode",
+            "ask anything",
+            "ask a follow-up",
+            "ask",
+            "sign in",
+            "filters and topics",
+            "visual matches",
+            "about this image",
+            "visually searched image",
+            "share",
+            "feedback",
+            "listen",
+            "more",
+            "show more",
+            "view all",
+            "search",
+            "images",
+            "all",
+            "products",
+            "homework",
+            "listening..."
+        )
+        val noisePrefixes = listOf(
+            "ai mode conversation",
+            "you sent:",
+            "ai mode reply",
+            "ai responses may include mistakes",
+            "generative ai is experimental",
+            "before you continue to google",
+            "sign in to continue",
+            "results for ",
+            "showing results for "
+        )
+
+        val keptLines = mutableListOf<String>()
+        val seenLines = HashSet<String>()
+        text.split("\n").forEach { rawLine ->
+            val line = rawLine.replace(Regex("\\s+"), " ").trim()
+            if (line.length < 3) return@forEach
+            val lower = line.lowercase()
+            if (lower in noiseExact) return@forEach
+            if (noisePrefixes.any { lower.startsWith(it) }) return@forEach
+            if (effectivePrompt.isNotBlank() && lower == effectivePrompt.lowercase()) return@forEach
+            if (seenLines.add(lower)) {
+                keptLines.add(line)
+            }
+        }
+        return keptLines.joinToString("\n\n").trim()
+    }
+
+    private fun truncateAtWordBoundary(text: String, maxChars: Int): String {
+        val clean = text.replace(Regex("\\s+"), " ").trim()
+        if (clean.length <= maxChars) return clean
+        val slice = clean.substring(0, maxChars)
+        val lastSentenceEnd = max(
+            slice.lastIndexOf(". "),
+            max(slice.lastIndexOf("! "), slice.lastIndexOf("? "))
+        )
+        if (lastSentenceEnd >= (maxChars * 0.45).toInt()) {
+            return slice.substring(0, lastSentenceEnd + 1).trim()
+        }
+        val lastSpace = slice.lastIndexOf(' ')
+        val cut = if (lastSpace >= (maxChars * 0.5).toInt()) slice.substring(0, lastSpace) else slice
+        return cut.trimEnd(',', ';', ':', '-', '(', '[', ' ') + "…"
+    }
+
     private fun buildConciseSpeechSummary(
         aiText: String,
         images: List<RelatedImageItem>,
         ocrText: String,
         prompt: String
     ): String {
-        val cleaned = aiText.replace(Regex("\\s+"), " ").trim()
+        val cleaned = sanitizeAiModeText(aiText, prompt).replace(Regex("\\s+"), " ").trim()
         if (cleaned.length >= 24) {
             val sentences = cleaned.split(Regex("(?<=[.!?])\\s+"))
             val top = sentences.take(2).joinToString(" ").trim()
-            return if (top.length > 235) top.take(232) + "…" else top
+            return truncateAtWordBoundary(top, 232)
         }
         val firstMatch = images.firstOrNull()
         if (firstMatch != null) {
             val badgeNote = if (firstMatch.badge.isNotBlank()) " (${firstMatch.badge})" else ""
-            return "Closest match: ${firstMatch.title}$badgeNote on ${firstMatch.sourceDomain}. Swipe Related Images or Expand Full Info for details."
+            return "Closest match: ${firstMatch.title}$badgeNote on ${firstMatch.sourceDomain}. Swipe Related Images or expand Full Info for details."
         }
         if (ocrText.isNotBlank()) {
-            val snippet = ocrText.lineSequence().take(2).joinToString(" · ").take(170)
+            val snippet = truncateAtWordBoundary(
+                ocrText.lineSequence().filter { it.isNotBlank() }.take(2).joinToString(" · "),
+                170
+            )
             return if (prompt.isNotBlank()) {
-                "Screen text (${prompt.take(28)}): $snippet"
+                "Screen text (${truncateAtWordBoundary(prompt, 28)}): $snippet"
             } else {
                 "Detected text: $snippet"
             }
         }
-        return "Visual search complete. Swipe Related Images or expand details below."
+        return "Visual search complete. Tap Full Info or Live Lens below for details."
     }
 
     private fun decodeSampledBitmap(bytes: ByteArray, maxDim: Int): Bitmap? {
@@ -1044,65 +1220,235 @@ class GoogleLensSearchClient(
                   return JSON.stringify({ needsVerification: true, aiSummary: '', fullInfo: '', images: [] });
                 }
 
+                function isSrOrHidden(el) {
+                  if (!el || el.nodeType !== 1) return false;
+                  var tag = (el.tagName || '').toUpperCase();
+                  if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'SVG' || tag === 'BUTTON' || tag === 'NAV' || tag === 'FOOTER') return true;
+                  if (el.getAttribute('aria-hidden') === 'true') return true;
+                  try {
+                    var cs = window.getComputedStyle(el);
+                    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return true;
+                    var r = el.getBoundingClientRect();
+                    if (r.width <= 2 && r.height <= 2) return true;
+                  } catch (e) {}
+                  return false;
+                }
+
+                function getVisibleText(root) {
+                  if (!root || isSrOrHidden(root)) return '';
+                  var parts = [];
+                  function walk(node) {
+                    if (!node) return;
+                    if (node.nodeType === 3) {
+                      var v = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
+                      if (v) parts.push(v);
+                      return;
+                    }
+                    if (node.nodeType !== 1) return;
+                    if (isSrOrHidden(node)) return;
+                    var ch = node.childNodes;
+                    for (var c = 0; c < ch.length; c++) {
+                      walk(ch[c]);
+                    }
+                  }
+                  walk(root);
+                  return parts.join(' ').replace(/\s+/g, ' ').trim();
+                }
+
+                function escapeRx(v) {
+                  return v.replace(/[.*+?^$()|[\]\\]/g, '\\$&').replace(/\{/g, '\\{').replace(/\}/g, '\\}');
+                }
+
+                function stripAiChrome(str) {
+                  if (!str) return '';
+                  var s = str.replace(/\s+/g, ' ').trim();
+                  var pMatch = s.match(/AI\s+Mode\s+conversation\s*:\s*([^\n]{2,110}?)\s+(?:You\s+sent:|AI\s+Mode\s+reply)/i) ||
+                    s.match(/You\s+sent\s*:\s*\d+\s+images?\s+and\s+said\s*:\s*([^\n]{2,110}?)\s+AI\s+Mode\s+reply/i);
+                  var detectedPrompt = pMatch ? pMatch[1].trim() : '';
+                  s = s.replace(/^AI\s+Mode\s+conversation\s*:?\s*.*?(?=You\s+sent:|AI\s+Mode\s+reply|$)/i, '');
+                  s = s.replace(/You\s+sent\s*:\s*\d+\s+images?(?:\s+and\s+said\s*:\s*.*?)?(?=AI\s+Mode\s+reply|$)/i, '');
+                  if (detectedPrompt) {
+                    s = s.replace(new RegExp('AI\\s+Mode\\s+reply\\s+for\\s+\\d+\\s+images?(?:\\s+and\\s+' + escapeRx(detectedPrompt) + ')?\\s*:?\\s*', 'i'), '');
+                  } else {
+                    s = s.replace(/AI\s+Mode\s+reply\s+for\s+\d+\s+images?\s*:?\s*/i, '');
+                  }
+                  s = s.replace(/^AI\s+Mode\s+reply\s*:?\s*/i, '');
+                  s = s.replace(/AI\s+responses\s+may\s+include\s+mistakes[^.]*\.?/gi, '');
+                  s = s.replace(/\s+/g, ' ').trim();
+                  var low = s.toLowerCase();
+                  if (
+                    low === 'ai mode' ||
+                    low === 'ask anything' ||
+                    low === 'filters and topics' ||
+                    low === 'visually searched image' ||
+                    low === 'sign in' ||
+                    low === 'visual matches' ||
+                    low.indexOf('ai mode reply for ') === 0 ||
+                    low.indexOf('you sent:') === 0 ||
+                    low.indexOf('ai mode conversation') === 0
+                  ) {
+                    return '';
+                  }
+                  return s;
+                }
+
                 var summaryCandidates = [];
-                var selectors = [
-                  '[data-al]',
-                  '[data-mcpr]',
-                  '.LT6XE',
+                function pushCandidate(raw) {
+                  var t = stripAiChrome(raw);
+                  if (t.length < 24 || t.length > 900) return;
+                  var low = t.toLowerCase();
+                  for (var idx = 0; idx < summaryCandidates.length; idx++) {
+                    var ex = summaryCandidates[idx].toLowerCase();
+                    if (ex === low || ex.indexOf(low) !== -1) return;
+                    if (low.indexOf(ex) !== -1) {
+                      summaryCandidates[idx] = t;
+                      return;
+                    }
+                  }
+                  summaryCandidates.push(t);
+                }
+
+                // Phase 1: Granular answer paragraphs & bullet items (avoids SR-only heading boilerplate)
+                var granularSelectors = [
+                  '[data-al] p',
+                  '[data-al] li',
+                  '[data-mcpr] p',
+                  '[data-mcpr] li',
+                  '.LT6XE p',
+                  '.LT6XE li',
+                  '.WaaZC',
+                  '.pWvJNd',
                   '[data-attrid="wa:/description"]',
                   '[data-md="50"] .kno-rdesc span',
                   '.kno-rdesc span',
-                  '.WaaZC',
-                  '.pWvJNd',
-                  '[data-sncf]',
                   '.VwiC3b',
                   '.hgKElc',
-                  '[role="heading"]'
+                  'main p',
+                  'article p'
                 ];
-                for (var s = 0; s < selectors.length; s++) {
-                  var els = document.querySelectorAll(selectors[s]);
-                  for (var i = 0; i < els.length; i++) {
-                    var t = (els[i].innerText || '').replace(/\s+/g, ' ').trim();
-                    if (t.length >= 26 && t.length <= 750) {
-                      if (summaryCandidates.indexOf(t) === -1) summaryCandidates.push(t);
+                for (var g = 0; g < granularSelectors.length; g++) {
+                  var gels = document.querySelectorAll(granularSelectors[g]);
+                  for (var gi = 0; gi < gels.length; gi++) {
+                    pushCandidate(getVisibleText(gels[gi]));
+                    if (summaryCandidates.length >= 8) break;
+                  }
+                  if (summaryCandidates.length >= 8) break;
+                }
+
+                // Phase 2: Broader AI Mode containers only if granular paragraphs were sparse
+                if (summaryCandidates.join(' ').length < 48) {
+                  var containerSelectors = ['[data-al]', '[data-mcpr]', '.LT6XE', '[data-sncf]'];
+                  for (var c = 0; c < containerSelectors.length; c++) {
+                    var cels = document.querySelectorAll(containerSelectors[c]);
+                    for (var ci = 0; ci < cels.length; ci++) {
+                      pushCandidate(getVisibleText(cels[ci]));
+                      if (summaryCandidates.length >= 6) break;
                     }
-                    if (summaryCandidates.length >= 6) break;
                   }
                 }
 
                 var aiSummary = summaryCandidates[0] || '';
-                var fullInfo = summaryCandidates.slice(0, 5).join('\n\n');
+                var fullInfo = summaryCandidates.slice(0, 7).join('\n\n');
                 if (!fullInfo && bodyText) {
-                  fullInfo = bodyText.split('\n').map(function(l){return l.trim();}).filter(function(l){return l.length > 24;}).slice(0, 8).join('\n');
-                  if (!aiSummary) aiSummary = fullInfo.slice(0, 220);
+                  var lines = bodyText.split('\n').map(function(l){ return stripAiChrome(l); }).filter(function(l){ return l.length >= 28; });
+                  fullInfo = lines.slice(0, 7).join('\n\n');
+                  if (!aiSummary && lines.length > 0) aiSummary = lines[0];
+                }
+
+                function unwrapGoogleRedirect(rawUrl) {
+                  if (!rawUrl) return '';
+                  try {
+                    var u = new URL(rawUrl, href);
+                    if (u.hostname.indexOf('google.') !== -1 && (u.pathname === '/url' || u.pathname === '/imgres')) {
+                      var unwrapped = u.searchParams.get('q') || u.searchParams.get('url') || u.searchParams.get('imgrefurl') || '';
+                      if (unwrapped.indexOf('http') === 0) return unwrapped;
+                    }
+                    return u.href;
+                  } catch (e) {
+                    return rawUrl;
+                  }
                 }
 
                 var images = [];
-                var seen = {};
+                var seenSrc = {};
+                var seenTarget = {};
+                var seenTitleDomain = {};
                 var imgs = document.querySelectorAll('img');
                 for (var k = 0; k < imgs.length; k++) {
                   var img = imgs[k];
                   var srcsetRaw = (img.getAttribute('srcset') || '').split(',')[0] || '';
                   var srcsetUrl = srcsetRaw.trim().split(' ')[0] || '';
                   var src = img.getAttribute('data-iurl') || img.getAttribute('data-src') || img.getAttribute('data-deferred') || img.getAttribute('src') || srcsetUrl || '';
-                  if (!src || src.indexOf('gstatic.com/images/branding') !== -1 || src.indexOf('favicon') !== -1 || src.indexOf('googlelogo') !== -1) continue;
-                  if (src.indexOf('http') !== 0 && src.indexOf('data:image') !== 0) continue;
-                  if (img.complete && img.naturalWidth > 0 && img.naturalHeight > 0 && img.naturalWidth < 40 && img.naturalHeight < 40) continue;
-                  if (seen[src]) continue;
-                  seen[src] = true;
+                  if (!src) continue;
+                  var lowSrc = src.toLowerCase();
+                  if (lowSrc.indexOf('http') !== 0 && lowSrc.indexOf('data:image') !== 0) continue;
+                  if (
+                    lowSrc.indexOf('gstatic.com/images/branding') !== -1 ||
+                    lowSrc.indexOf('gstatic.com/ui/') !== -1 ||
+                    lowSrc.indexOf('gstatic.com/gb/') !== -1 ||
+                    lowSrc.indexOf('google.com/images/') !== -1 ||
+                    lowSrc.indexOf('favicon') !== -1 ||
+                    lowSrc.indexOf('googlelogo') !== -1 ||
+                    lowSrc.indexOf('googleusercontent.com/ogw') !== -1 ||
+                    lowSrc.indexOf('googleusercontent.com/a/') !== -1 ||
+                    lowSrc.indexOf('data:image/svg') === 0 ||
+                    lowSrc.indexOf('data:image/gif') === 0
+                  ) continue;
 
-                  var anchor = img.closest('a');
-                  var card = img.closest('[data-ved], li, article, div');
-                  var cardText = card ? (card.innerText || '').replace(/\s+/g, ' ').trim() : '';
-                  var alt = (img.getAttribute('alt') || '').trim();
-                  var title = alt || cardText.slice(0, 56) || 'Visual Match';
-                  var targetUrl = anchor ? (anchor.href || href) : href;
-                  var domain = 'web';
+                  if (img.complete && img.naturalWidth > 0 && img.naturalHeight > 0 && (img.naturalWidth < 56 || img.naturalHeight < 56)) continue;
                   try {
-                    if (targetUrl.indexOf('http') === 0) {
-                      domain = new URL(targetUrl).hostname.replace(/^www\./, '');
-                    }
+                    var rect = img.getBoundingClientRect();
+                    if (rect.width > 0 && rect.height > 0 && (rect.width < 46 || rect.height < 46)) continue;
                   } catch (e) {}
+
+                  var alt = (img.getAttribute('alt') || '').trim();
+                  var altLow = alt.toLowerCase();
+                  if (
+                    altLow.indexOf('visually searched image') !== -1 ||
+                    altLow.indexOf('uploaded image') !== -1 ||
+                    altLow.indexOf('your image') !== -1 ||
+                    altLow.indexOf('google') !== -1 ||
+                    altLow.indexOf('avatar') !== -1 ||
+                    altLow.indexOf('profile') !== -1 ||
+                    altLow.indexOf('logo') !== -1 ||
+                    altLow.indexOf('icon') !== -1
+                  ) continue;
+
+                  var anchor = img.closest('a[href]');
+                  if (!anchor || !anchor.href) continue;
+                  var targetUrl = unwrapGoogleRedirect(anchor.href);
+                  if (!targetUrl || targetUrl.indexOf('http') !== 0) continue;
+
+                  var domain = '';
+                  var pathname = '';
+                  try {
+                    var parsedUrl = new URL(targetUrl);
+                    domain = parsedUrl.hostname.replace(/^www\./, '').toLowerCase();
+                    pathname = parsedUrl.pathname || '';
+                  } catch (e) {
+                    continue;
+                  }
+                  if (
+                    !domain ||
+                    domain === 'google.com' ||
+                    domain === 'lens.google.com' ||
+                    domain === 'accounts.google.com' ||
+                    domain === 'search.google.com' ||
+                    domain.indexOf('gstatic.com') !== -1 ||
+                    domain.indexOf('googleusercontent.com') !== -1 ||
+                    domain.indexOf('googleapis.com') !== -1 ||
+                    (domain.indexOf('google.') !== -1 && (pathname.indexOf('/search') === 0 || pathname.indexOf('/upload') === 0 || pathname.indexOf('/sorry') === 0))
+                  ) continue;
+
+                  var card = img.closest('[data-ved], li, article, a');
+                  var cardText = card ? getVisibleText(card) : '';
+                  var title = (alt || cardText.slice(0, 56) || domain).trim();
+                  var tdKey = title.toLowerCase() + '|' + domain;
+                  if (seenSrc[src] || seenTarget[targetUrl] || seenTitleDomain[tdKey]) continue;
+                  seenSrc[src] = true;
+                  seenTarget[targetUrl] = true;
+                  seenTitleDomain[tdKey] = true;
+
                   var priceMatch = cardText.match(/(\$\s?\d+(?:[.,]\d{2})?|€\s?\d+(?:[.,]\d{2})?|£\s?\d+(?:[.,]\d{2})?)/);
                   var badge = priceMatch ? priceMatch[1] : '';
 

@@ -80,8 +80,8 @@ class LocalAiAgentController(
 
     private var cardRoot: BackInterceptCardLayout? = null
     private var cardParams: WindowManager.LayoutParams? = null
+    private var bodyScrollView: MaxHeightScrollView? = null
     private var chatContainer: LinearLayout? = null
-    private var chatScrollView: ScrollView? = null
     private var statusBadgeView: TextView? = null
     private var unloadBtnView: TextView? = null
     private var contextBarView: LinearLayout? = null
@@ -93,14 +93,17 @@ class LocalAiAgentController(
     private var micButton: TextView? = null
     private var sendButton: TextView? = null
 
-    // v3.1 Circle-to-Search Orb Speech Card Views
+    // v3.4 Circle-to-Search Orb Speech Card Views
     private var visualHeroCard: LinearLayout? = null
     private var visualCropThumbView: ImageView? = null
     private var visualModeBadgeView: TextView? = null
+    private var visualPromptLabelView: TextView? = null
     private var visualSummaryView: TextView? = null
     private var btnSpeakSummaryView: TextView? = null
     private var btnExpandInfoView: TextView? = null
     private var visualFullInfoView: TextView? = null
+    private var btnToggleOcrView: TextView? = null
+    private var visualOcrBoxView: TextView? = null
     private var btnVerifyLensView: TextView? = null
     private var btnReparseLensView: TextView? = null
     private var btnOpenLensAppView: TextView? = null
@@ -119,6 +122,7 @@ class LocalAiAgentController(
     private var visualSessionSeq: Int = 0
     private var isVisualLoading: Boolean = false
     private var isFullInfoExpanded: Boolean = false
+    private var isOcrExpanded: Boolean = false
     private var isLiveLensExpanded: Boolean = false
 
     private var tts: TextToSpeech? = null
@@ -242,10 +246,13 @@ class LocalAiAgentController(
         val c = cardRoot
         val cp = cardParams
         if (c != null && cp != null) {
-            val cardW = min(dp(320f), sw - dp(20f))
+            val cardW = min(dp(324f), sw - dp(20f))
+            val maxBodyH = (sh * 0.58f).roundToInt().coerceIn(dp(180f), dp(520f))
+            bodyScrollView?.maxHeightPx = maxBodyH
+            bodyScrollView?.requestLayout()
             cp.width = cardW
             cp.x = cp.x.coerceIn(dp(8f), max(dp(8f), sw - cardW - dp(8f)))
-            cp.y = cp.y.coerceIn(dp(28f), max(dp(28f), sh - dp(320f)))
+            cp.y = cp.y.coerceIn(dp(26f), max(dp(26f), sh - dp(320f)))
             try { windowManager.updateViewLayout(c, cp) } catch (_: Exception) {}
         }
     }
@@ -452,7 +459,8 @@ class LocalAiAgentController(
         removeOrbOnly()
 
         val (sw, sh) = screenSize()
-        val cardW = min(dp(320f), sw - dp(20f))
+        val cardW = min(dp(324f), sw - dp(20f))
+        val maxBodyH = (sh * 0.58f).roundToInt().coerceIn(dp(220f), dp(520f))
 
         val root = BackInterceptCardLayout(context) {
             closeFloatingCard(restoreOrb = true)
@@ -477,7 +485,7 @@ class LocalAiAgentController(
         ).apply {
             gravity = Gravity.TOP or Gravity.START
             x = ((sw - cardW) / 2).coerceAtLeast(dp(10f))
-            y = (sh * 0.14f).roundToInt().coerceIn(dp(32f), max(dp(32f), sh - dp(380f)))
+            y = (sh * 0.08f).roundToInt().coerceIn(dp(26f), max(dp(26f), sh - dp(380f)))
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         }
 
@@ -566,6 +574,7 @@ class LocalAiAgentController(
                 lastVisualPrompt = ""
                 isVisualLoading = false
                 isFullInfoExpanded = false
+                isOcrExpanded = false
                 isLiveLensExpanded = false
                 clearAttachedContext()
                 hideSafetyBanner()
@@ -621,7 +630,23 @@ class LocalAiAgentController(
         }
         root.addView(header)
 
-        // 1b. v3.1 Visual AI Search Hero Card (Short Summary + TTS + Expand Full Info + Related Images Carousel)
+        // Bounded scrollable middle body so Header + Quick Actions + Input Bar stay pinned on screen
+        val bodyScroll = MaxHeightScrollView(context, maxBodyH).apply {
+            isVerticalScrollBarEnabled = true
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6f) }
+        }
+        val bodyCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        bodyScroll.addView(bodyCol)
+        bodyScrollView = bodyScroll
+        root.addView(bodyScroll)
+
+        // 1b. v3.4 Visual AI Search Hero Card (Short Summary + TTS + Full Info + Separate OCR Toggle + Related Images)
         val heroCard = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -670,7 +695,7 @@ class LocalAiAgentController(
             text = "🔊 Speak"
             textSize = 10f
             setTextColor(Color.WHITE)
-            setPadding(dp(9f), dp(6f), dp(9f), dp(6f))
+            setPadding(dp(9f), dp(5f), dp(9f), dp(5f))
             background = GradientDrawable().apply {
                 cornerRadius = dpF(9f)
                 setColor(Color.parseColor("#3B2473"))
@@ -687,12 +712,22 @@ class LocalAiAgentController(
         heroModeRow.addView(tvHeroMode)
         heroModeRow.addView(btnSpeak)
 
+        val tvHeroPrompt = TextView(context).apply {
+            visibility = View.GONE
+            textSize = 10f
+            setTextColor(Color.parseColor("#C4B5FD"))
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(2f), 0, 0)
+        }
+
         val tvHeroSummary = TextView(context).apply {
             textSize = 11.5f
             setTextColor(Color.parseColor("#F8FAFC"))
             setPadding(0, dp(3f), 0, 0)
         }
         heroTextCol.addView(heroModeRow)
+        heroTextCol.addView(tvHeroPrompt)
         heroTextCol.addView(tvHeroSummary)
         heroTopRow.addView(heroCropThumb)
         heroTopRow.addView(heroTextCol)
@@ -710,10 +745,10 @@ class LocalAiAgentController(
             gravity = Gravity.CENTER_VERTICAL
         }
         val btnExpandInfo = TextView(context).apply {
-            text = "▾ Expand Full Info"
-            textSize = 10.5f
+            text = "▾ Full Info"
+            textSize = 10f
             setTextColor(Color.parseColor("#C4B5FD"))
-            setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
+            setPadding(dp(9f), dp(6f), dp(9f), dp(6f))
             background = GradientDrawable().apply {
                 cornerRadius = dpF(9f)
                 setColor(Color.parseColor("#1E1B4B"))
@@ -721,17 +756,18 @@ class LocalAiAgentController(
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(6f) }
+            ).apply { marginEnd = dp(5f) }
             setOnClickListener {
                 isFullInfoExpanded = !isFullInfoExpanded
+                if (!isFullInfoExpanded) isOcrExpanded = false
                 renderVisualHeroUi()
             }
         }
         val btnVerifyLens = TextView(context).apply {
             text = "Live Lens"
-            textSize = 10.5f
+            textSize = 10f
             setTextColor(Color.parseColor("#FDE68A"))
-            setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
+            setPadding(dp(9f), dp(6f), dp(9f), dp(6f))
             background = GradientDrawable().apply {
                 cornerRadius = dpF(9f)
                 setColor(Color.parseColor("#29F59E0B"))
@@ -739,18 +775,18 @@ class LocalAiAgentController(
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(6f) }
+            ).apply { marginEnd = dp(5f) }
             setOnClickListener {
                 isLiveLensExpanded = !isLiveLensExpanded
                 renderVisualHeroUi()
             }
         }
         val btnReparseLens = TextView(context).apply {
-            text = "Re-Parse Now"
-            textSize = 10.5f
+            text = "Re-Parse"
+            textSize = 10f
             visibility = View.GONE
             setTextColor(Color.parseColor("#CCFBF1"))
-            setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
+            setPadding(dp(9f), dp(6f), dp(9f), dp(6f))
             background = GradientDrawable().apply {
                 cornerRadius = dpF(9f)
                 setColor(Color.parseColor("#0F766E"))
@@ -758,7 +794,7 @@ class LocalAiAgentController(
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(6f) }
+            ).apply { marginEnd = dp(5f) }
             setOnClickListener {
                 val reqSeq = ++visualSessionSeq
                 visualModeBadgeView?.text = "Re-parsing Live Lens DOM…"
@@ -777,10 +813,10 @@ class LocalAiAgentController(
             }
         }
         val btnOpenLensApp = TextView(context).apply {
-            text = "Lens App ↗"
-            textSize = 10.5f
+            text = "Lens ↗"
+            textSize = 10f
             setTextColor(Color.parseColor("#7DD3FC"))
-            setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
+            setPadding(dp(9f), dp(6f), dp(9f), dp(6f))
             background = GradientDrawable().apply {
                 cornerRadius = dpF(9f)
                 setColor(Color.parseColor("#1E293B"))
@@ -820,7 +856,51 @@ class LocalAiAgentController(
         }
         heroCard.addView(tvFullInfo)
 
-        // Horizontal Swipeable Related Images Carousel
+        // Separate collapsible On-Device OCR toggle (keeps Full Info focused on clean AI Mode text)
+        val btnToggleOcr = TextView(context).apply {
+            visibility = View.GONE
+            textSize = 10f
+            setTextColor(Color.parseColor("#7DD3FC"))
+            setPadding(dp(8f), dp(5f), dp(8f), dp(5f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(Color.parseColor("#0F172A"))
+                setStroke(dp(1f), Color.parseColor("#3338BDF8"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6f) }
+            setOnClickListener {
+                isOcrExpanded = !isOcrExpanded
+                renderVisualHeroUi()
+            }
+        }
+        heroCard.addView(btnToggleOcr)
+
+        val tvOcrBox = TextView(context).apply {
+            visibility = View.GONE
+            textSize = 10f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(dp(8f), dp(6f), dp(8f), dp(6f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(9f)
+                setColor(Color.parseColor("#070C18"))
+                setStroke(dp(1f), Color.parseColor("#1E293B"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(4f) }
+            setOnClickListener {
+                val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cb?.setPrimaryClip(ClipData.newPlainText("On-Device OCR", text))
+                Toast.makeText(context, "Copied OCR text", Toast.LENGTH_SHORT).show()
+            }
+        }
+        heroCard.addView(tvOcrBox)
+
+        // Horizontal Swipeable Related Images Carousel (auto-hidden when 0 genuine external matches)
         val relSection = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -864,17 +944,20 @@ class LocalAiAgentController(
         visualHeroCard = heroCard
         visualCropThumbView = heroCropThumb
         visualModeBadgeView = tvHeroMode
+        visualPromptLabelView = tvHeroPrompt
         visualSummaryView = tvHeroSummary
         btnSpeakSummaryView = btnSpeak
         btnExpandInfoView = btnExpandInfo
         visualFullInfoView = tvFullInfo
+        btnToggleOcrView = btnToggleOcr
+        visualOcrBoxView = tvOcrBox
         btnVerifyLensView = btnVerifyLens
         btnReparseLensView = btnReparseLens
         btnOpenLensAppView = btnOpenLensApp
         relatedImagesSectionView = relSection
         relatedImagesRowView = relRow
         webViewHostContainer = wvHost
-        root.addView(heroCard)
+        bodyCol.addView(heroCard)
 
         // 2. Context Attachment Bar (Screen / Cropped Region preview + detach)
         val ctxBar = LinearLayout(context).apply {
@@ -917,7 +1000,7 @@ class LocalAiAgentController(
         contextBarView = ctxBar
         contextThumbView = ctxThumb
         contextLabelView = ctxLabel
-        root.addView(ctxBar)
+        bodyCol.addView(ctxBar)
 
         // 3. Safety Confirmation Banner (for destructive / sensitive actions)
         val safetyBanner = LinearLayout(context).apply {
@@ -987,23 +1070,15 @@ class LocalAiAgentController(
         safetyBanner.addView(safetyBtnRow)
         safetyBannerView = safetyBanner
         safetyTextView = safetyText
-        root.addView(safetyBanner)
+        bodyCol.addView(safetyBanner)
 
-        // 4. Scrollable Chat List
-        val scroll = ScrollView(context).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(150f)
-            ).apply { bottomMargin = dp(6f) }
-        }
+        // 4. Follow-Up Chat Thread inside unified bounded bodyScroll
         val chatCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(2f), dp(2f), dp(2f), dp(4f))
+            setPadding(dp(2f), dp(2f), dp(2f), dp(2f))
         }
-        scroll.addView(chatCol)
-        chatScrollView = scroll
         chatContainer = chatCol
-        root.addView(scroll)
+        bodyCol.addView(chatCol)
 
         // 5. Horizontal Quick Prompt Chips
         val chipScroll = HorizontalScrollView(context).apply {
@@ -1127,7 +1202,7 @@ class LocalAiAgentController(
             refreshHeaderStatus()
             renderVisualHeroUi()
             updateContextBarUi()
-            if (messages.isEmpty()) {
+            if (messages.isEmpty() && !isVisualLoading && latestVisualResult == null) {
                 appendMessage(
                     isUser = false,
                     text = "Tap the Orb anytime to Circle-to-Search with Google AI Mode, or long-press the Orb for chat, voice & phone automation.",
@@ -1171,6 +1246,7 @@ class LocalAiAgentController(
         visualSessionSeq++
         lensClient.cancelActiveSearch()
         isLiveLensExpanded = false
+        isOcrExpanded = false
         isVisualLoading = false
         lensClient.setLiveLensVisible(false)
         stopVoiceRecognition()
@@ -1184,8 +1260,8 @@ class LocalAiAgentController(
         }
         cardRoot = null
         cardParams = null
+        bodyScrollView = null
         chatContainer = null
-        chatScrollView = null
         statusBadgeView = null
         unloadBtnView = null
         contextBarView = null
@@ -1199,10 +1275,13 @@ class LocalAiAgentController(
         visualHeroCard = null
         visualCropThumbView = null
         visualModeBadgeView = null
+        visualPromptLabelView = null
         visualSummaryView = null
         btnSpeakSummaryView = null
         btnExpandInfoView = null
         visualFullInfoView = null
+        btnToggleOcrView = null
+        visualOcrBoxView = null
         btnVerifyLensView = null
         btnReparseLensView = null
         btnOpenLensAppView = null
@@ -1284,11 +1363,11 @@ class LocalAiAgentController(
         if (messages.size > 30) {
             messages.removeAt(0)
         }
-        renderChatMessages()
+        renderChatMessages(scrollToBottom = true)
         return entry
     }
 
-    private fun renderChatMessages() {
+    private fun renderChatMessages(scrollToBottom: Boolean = false) {
         val container = chatContainer ?: return
         container.removeAllViews()
         messages.forEach { msg ->
@@ -1336,8 +1415,10 @@ class LocalAiAgentController(
             wrapper.addView(bubble)
             container.addView(wrapper)
         }
-        chatScrollView?.post {
-            chatScrollView?.fullScroll(View.FOCUS_DOWN)
+        if (scrollToBottom && messages.isNotEmpty()) {
+            bodyScrollView?.post {
+                bodyScrollView?.fullScroll(View.FOCUS_DOWN)
+            }
         }
     }
 
@@ -1399,19 +1480,19 @@ class LocalAiAgentController(
                     lastVisualPrompt = optionalPrompt.trim()
                     isVisualLoading = true
                     isFullInfoExpanded = false
+                    isOcrExpanded = false
                     isLiveLensExpanded = false
+                    messages.removeAll { it.badge == "AI Search Orb" }
 
                     openFloatingCard()
                     renderVisualHeroUi()
-
-                    if (optionalPrompt.isNotBlank()) {
-                        appendMessage(isUser = true, text = optionalPrompt, badge = "Circle Prompt")
-                    }
+                    renderChatMessages()
 
                     aiEngine.extractTextOffline(croppedBmp) { ocr ->
                         if (reqSeq != visualSessionSeq) return@extractTextOffline
                         attachedOcrText = ocr
                         updateContextBarUi()
+                        renderVisualHeroUi()
 
                         val provider = prefs.getString(KEY_SEARCH_PROVIDER, DEFAULT_SEARCH_PROVIDER) ?: DEFAULT_SEARCH_PROVIDER
                         if (provider == PROVIDER_OFFLINE_ONLY) {
@@ -1482,8 +1563,15 @@ class LocalAiAgentController(
             visualCropThumbView?.visibility = View.GONE
         }
 
+        if (lastVisualPrompt.isNotBlank()) {
+            visualPromptLabelView?.visibility = View.VISIBLE
+            visualPromptLabelView?.text = "Prompt: \"$lastVisualPrompt\""
+        } else {
+            visualPromptLabelView?.visibility = View.GONE
+        }
+
         if (isVisualLoading) {
-            visualModeBadgeView?.text = "Uploading crop to Google Lens & AI Mode…"
+            visualModeBadgeView?.text = "Searching Google Lens & AI Mode…"
             visualSummaryView?.text = "Analyzing visual match and generating short summary…"
             startLoadingPulse()
             btnSpeakSummaryView?.visibility = View.GONE
@@ -1491,6 +1579,8 @@ class LocalAiAgentController(
             btnVerifyLensView?.visibility = View.GONE
             btnReparseLensView?.visibility = View.GONE
             visualFullInfoView?.visibility = View.GONE
+            btnToggleOcrView?.visibility = View.GONE
+            visualOcrBoxView?.visibility = View.GONE
             relatedImagesSectionView?.visibility = View.GONE
             updateWebViewHostLayout(expanded = false, liveUrl = "")
             return
@@ -1504,16 +1594,27 @@ class LocalAiAgentController(
             updateSpeakButtonUi()
 
             val hasFull = res.fullInfo.isNotBlank()
-            btnExpandInfoView?.visibility = if (hasFull) View.VISIBLE else View.GONE
-            btnExpandInfoView?.text = if (isFullInfoExpanded) "▴ Hide Full Info" else "▾ Expand Full Info"
+            val hasOcr = attachedOcrText.isNotBlank()
+            btnExpandInfoView?.visibility = if (hasFull || hasOcr) View.VISIBLE else View.GONE
+            btnExpandInfoView?.text = if (isFullInfoExpanded) "▴ Hide Info" else "▾ Full Info"
             visualFullInfoView?.visibility = if (hasFull && isFullInfoExpanded) View.VISIBLE else View.GONE
             visualFullInfoView?.text = res.fullInfo
+
+            val ocrWordCount = if (hasOcr) attachedOcrText.split(Regex("\\s+")).count { it.isNotBlank() } else 0
+            btnToggleOcrView?.visibility = if (hasOcr && isFullInfoExpanded) View.VISIBLE else View.GONE
+            btnToggleOcrView?.text = if (isOcrExpanded) {
+                "▾ Hide On-Device OCR ($ocrWordCount words)"
+            } else {
+                "▸ Show On-Device OCR ($ocrWordCount words)"
+            }
+            visualOcrBoxView?.visibility = if (hasOcr && isFullInfoExpanded && isOcrExpanded) View.VISIBLE else View.GONE
+            visualOcrBoxView?.text = attachedOcrText
 
             val hasLiveUrl = res.liveLensUrl.startsWith("http")
             btnVerifyLensView?.visibility = if (hasLiveUrl) View.VISIBLE else View.GONE
             btnVerifyLensView?.text = when {
-                isLiveLensExpanded -> "Hide Live Lens"
-                res.needsVerification -> "Sign In / Verify Once"
+                isLiveLensExpanded -> "Hide Lens"
+                res.needsVerification -> "Verify Once"
                 else -> "Live Lens"
             }
             btnReparseLensView?.visibility = if (isLiveLensExpanded && hasLiveUrl) View.VISIBLE else View.GONE
@@ -1737,12 +1838,17 @@ class LocalAiAgentController(
                     attachedUiNodes = uiNodes
                     attachedForegroundPkg = fgPkg
                     lastVisualPrompt = followUpPrompt.trim()
+                    isFullInfoExpanded = false
+                    isOcrExpanded = false
                     isLiveLensExpanded = false
+                    messages.removeAll { it.badge == "AI Search Orb" }
+                    renderChatMessages()
                     updateContextBarUi()
                     aiEngine.extractTextOffline(croppedBmp) { ocr ->
                         if (reqSeq != visualSessionSeq) return@extractTextOffline
                         attachedOcrText = ocr
                         updateContextBarUi()
+                        renderVisualHeroUi()
                         val provider = prefs.getString(KEY_SEARCH_PROVIDER, DEFAULT_SEARCH_PROVIDER) ?: DEFAULT_SEARCH_PROVIDER
                         if (provider == PROVIDER_GOOGLE_LENS) {
                             latestVisualResult = null
@@ -1767,28 +1873,38 @@ class LocalAiAgentController(
     }
 
     private fun submitUserPrompt(prompt: String) {
-        if (isRunningInference) return
-        appendMessage(isUser = true, text = prompt)
+        val cleanPrompt = prompt.trim()
+        if (cleanPrompt.isBlank() || isRunningInference) return
+        if (isVisualLoading && cleanPrompt.equals(lastVisualPrompt, ignoreCase = true)) return
+
+        messages.removeAll { it.badge == "AI Search Orb" }
+        val lastMsg = messages.lastOrNull()
+        if (lastMsg == null || !lastMsg.isUser || !lastMsg.text.equals(cleanPrompt, ignoreCase = true)) {
+            appendMessage(isUser = true, text = cleanPrompt)
+        } else {
+            renderChatMessages(scrollToBottom = true)
+        }
 
         val provider = prefs.getString(KEY_SEARCH_PROVIDER, DEFAULT_SEARCH_PROVIDER) ?: DEFAULT_SEARCH_PROVIDER
-        val lower = prompt.lowercase(Locale.US)
+        val lower = cleanPrompt.lowercase(Locale.US)
         val looksLikeAutomation = listOf("open ", "launch ", "scroll ", "tap ", "click ", "volume", "mute", "flashlight", "torch", "back", "home").any {
             lower.startsWith(it) || lower.contains(it)
         }
         val activeVisual = latestVisualResult
         if (provider == PROVIDER_GOOGLE_LENS && activeVisual != null && !looksLikeAutomation && lensClient.isNetworkConnected()) {
             val reqSeq = ++visualSessionSeq
-            lastVisualPrompt = prompt.trim()
+            lastVisualPrompt = cleanPrompt
             isVisualLoading = true
+            isOcrExpanded = false
             renderVisualHeroUi()
             val replyEntry = appendMessage(isUser = false, text = "Asking Google AI Mode…", badge = "AI Mode Follow-Up")
-            lensClient.askFollowUp(prompt, activeVisual.liveLensUrl, attachedOcrText) { res ->
+            lensClient.askFollowUp(cleanPrompt, activeVisual.liveLensUrl, attachedOcrText) { res ->
                 if (reqSeq != visualSessionSeq) return@askFollowUp
                 isVisualLoading = false
                 latestVisualResult = res
                 renderVisualHeroUi()
                 replyEntry.text = res.shortSummary
-                renderChatMessages()
+                renderChatMessages(scrollToBottom = true)
                 if (prefs.getBoolean(KEY_AUTO_SPEAK_SUMMARY, DEFAULT_AUTO_SPEAK_SUMMARY) && !res.needsVerification) {
                     speakSummaryText(res.shortSummary)
                 }
@@ -2026,6 +2142,16 @@ class LocalAiAgentController(
             Color.parseColor(hex)
         } catch (_: Exception) {
             fallback
+        }
+    }
+
+    private inner class MaxHeightScrollView(
+        ctx: Context,
+        var maxHeightPx: Int
+    ) : ScrollView(ctx) {
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val boundedSpec = MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST)
+            super.onMeasure(widthMeasureSpec, boundedSpec)
         }
     }
 
