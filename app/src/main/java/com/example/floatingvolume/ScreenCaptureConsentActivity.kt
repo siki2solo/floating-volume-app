@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
@@ -73,7 +74,14 @@ class ScreenCaptureConsentActivity : ComponentActivity() {
             return
         }
         try {
-            projectionLauncher.launch(mpm.createScreenCaptureIntent())
+            val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                mpm.createScreenCaptureIntent(
+                    MediaProjectionConfig.createConfigForDefaultDisplay()
+                )
+            } else {
+                mpm.createScreenCaptureIntent()
+            }
+            projectionLauncher.launch(captureIntent)
         } catch (_: Exception) {
             dispatchResultToService(Activity.RESULT_CANCELED, null)
             finishSilent()

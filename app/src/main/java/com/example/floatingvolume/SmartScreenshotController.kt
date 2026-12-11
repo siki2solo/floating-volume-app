@@ -1,5 +1,6 @@
 package com.example.floatingvolume
 
+import android.animation.ValueAnimator
 import android.app.ActivityOptions
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -44,6 +45,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
@@ -1664,7 +1666,16 @@ class SmartScreenshotController(
                 promptPillParams.bottomMargin = if (placeAbove) dp(12f) else max(dp(22f), (sh - viewBottom - dpF(156f)).roundToInt().coerceAtMost(dp(140f)))
                 promptPillCard.layoutParams = promptPillParams
                 tvPromptTitle.text = "✦ AI Visual Search · ${b.width().roundToInt()}×${b.height().roundToInt()}"
+                promptPillCard.animate().cancel()
+                promptPillCard.alpha = 0f
+                promptPillCard.translationY = dpF(if (placeAbove) -14f else 18f)
                 promptPillCard.visibility = View.VISIBLE
+                promptPillCard.animate()
+                    .alpha(1f)
+                    .translationY(0f)
+                    .setDuration(190L)
+                    .setInterpolator(DecelerateInterpolator())
+                    .start()
             } else if (agentCropCb != null) {
                 pendingAgentRegionCropCallback = null
                 pendingAgentCropHint = null
@@ -1708,9 +1719,15 @@ class SmartScreenshotController(
             }
         }
         try {
+            root.alpha = 0f
             windowManager.addView(root, params)
             selectionRoot = root
             root.requestFocus()
+            root.animate()
+                .alpha(1f)
+                .setDuration(180L)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
         } catch (_: Exception) {
             exitAllCaptureOverlays()
         }
@@ -2684,6 +2701,25 @@ class SmartScreenshotController(
             style = Paint.Style.STROKE
             strokeWidth = dpF(2.2f)
             strokeJoin = Paint.Join.ROUND
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val glowFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#288B5CF6")
+            style = Paint.Style.FILL
+        }
+        private val glowOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#558B5CF6")
+            style = Paint.Style.STROKE
+            strokeWidth = dpF(11f)
+            strokeJoin = Paint.Join.ROUND
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val glowMidPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#9938BDF8")
+            style = Paint.Style.STROKE
+            strokeWidth = dpF(5f)
+            strokeJoin = Paint.Join.ROUND
+            strokeCap = Paint.Cap.ROUND
         }
         private val dashedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#60A5FA")
@@ -2713,14 +2749,44 @@ class SmartScreenshotController(
 
         private var modeOverride: String? = null
         private var committedBitmapShape: CutoutShape? = null
+        private var pulseFraction: Float = 0.5f
+        private var pulseAnimator: ValueAnimator? = null
 
         private fun activeKind(): String = modeOverride ?: if (initialMode == MODE_MULTI) subMode else initialMode
+
+        private fun isVisualSearchCanvas(): Boolean = pendingAgentVisualSearchCallback != null
+
+        private fun stopGlowPulse() {
+            pulseAnimator?.cancel()
+            pulseAnimator = null
+            pulseFraction = 0.5f
+        }
+
+        private fun startGlowPulse() {
+            stopGlowPulse()
+            pulseAnimator = ValueAnimator.ofFloat(0.25f, 1f).apply {
+                duration = 1100L
+                repeatCount = ValueAnimator.INFINITE
+                repeatMode = ValueAnimator.REVERSE
+                addUpdateListener { anim ->
+                    pulseFraction = (anim.animatedValue as? Float) ?: 0.5f
+                    invalidate()
+                }
+                start()
+            }
+        }
+
+        override fun onDetachedFromWindow() {
+            stopGlowPulse()
+            super.onDetachedFromWindow()
+        }
 
         fun setSelectionKind(kind: String) {
             modeOverride = kind
             subMode = kind
             inputLocked = false
             committedBitmapShape = null
+            stopGlowPulse()
             polygonPins.clear()
             draftRect = null
             draftLasso.clear()
@@ -2734,6 +2800,11 @@ class SmartScreenshotController(
             draftRect = null
             draftLasso.clear()
             loupeVisible = false
+            if (shape != null) {
+                startGlowPulse()
+            } else {
+                stopGlowPulse()
+            }
             invalidate()
         }
 
@@ -2980,21 +3051,38 @@ class SmartScreenshotController(
                 canvas.drawText("${idx + 1}", bx, by + dpF(4f), badgeTextPaint)
             }
 
-            // Highlighted frozen crop while visual search prompt pill is shown
+            // Highlighted frozen crop while visual search prompt pill is shown (luminous pulsing halo)
             committedBitmapShape?.let { rawCommitted ->
                 val viewShape = toViewShape(rawCommitted)
                 val p = buildShapePath(viewShape, 0f, 0f)
-                canvas.drawPath(p, fillHighlightPaint)
+                glowOuterPaint.alpha = (65 + (pulseFraction * 95f).roundToInt()).coerceIn(60, 170)
+                glowMidPaint.alpha = (115 + (pulseFraction * 95f).roundToInt()).coerceIn(110, 225)
+                canvas.drawPath(p, glowFillPaint)
+                canvas.drawPath(p, glowOuterPaint)
+                canvas.drawPath(p, glowMidPaint)
                 canvas.drawPath(p, outlinePaint)
             }
 
             // Active draft rect/oval
             draftRect?.let { r ->
+                val visualGlow = isVisualSearchCanvas()
                 if (activeKind() == MODE_OVAL) {
-                    canvas.drawOval(r, fillHighlightPaint)
+                    canvas.drawOval(r, if (visualGlow) glowFillPaint else fillHighlightPaint)
+                    if (visualGlow) {
+                        glowOuterPaint.alpha = 115
+                        glowMidPaint.alpha = 180
+                        canvas.drawOval(r, glowOuterPaint)
+                        canvas.drawOval(r, glowMidPaint)
+                    }
                     canvas.drawOval(r, outlinePaint)
                 } else {
-                    canvas.drawRect(r, fillHighlightPaint)
+                    canvas.drawRect(r, if (visualGlow) glowFillPaint else fillHighlightPaint)
+                    if (visualGlow) {
+                        glowOuterPaint.alpha = 115
+                        glowMidPaint.alpha = 180
+                        canvas.drawRect(r, glowOuterPaint)
+                        canvas.drawRect(r, glowMidPaint)
+                    }
                     canvas.drawRect(r, outlinePaint)
                 }
             }
@@ -3005,7 +3093,14 @@ class SmartScreenshotController(
                     moveTo(draftLasso[0].x, draftLasso[0].y)
                     for (i in 1 until draftLasso.size) lineTo(draftLasso[i].x, draftLasso[i].y)
                 }
-                canvas.drawPath(p, fillHighlightPaint)
+                val visualGlow = isVisualSearchCanvas()
+                canvas.drawPath(p, if (visualGlow) glowFillPaint else fillHighlightPaint)
+                if (visualGlow) {
+                    glowOuterPaint.alpha = 120
+                    glowMidPaint.alpha = 185
+                    canvas.drawPath(p, glowOuterPaint)
+                    canvas.drawPath(p, glowMidPaint)
+                }
                 canvas.drawPath(p, outlinePaint)
             }
 

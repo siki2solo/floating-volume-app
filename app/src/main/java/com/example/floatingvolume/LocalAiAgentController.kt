@@ -1,6 +1,7 @@
 package com.example.floatingvolume
 
 import android.Manifest
+import android.animation.ValueAnimator
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -38,6 +39,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
@@ -130,8 +132,12 @@ class LocalAiAgentController(
     private var isRunningInference: Boolean = false
     private var isTorchOn: Boolean = false
     private var lastForceHidden: Boolean = false
+    private var isHostAppForeground: Boolean = FloatingVolumeService.isHostAppInForeground
+    private var loadingPulseAnimator: ValueAnimator? = null
 
-    private val orbAutoFadeRunnable = Runnable { applyOrbAutoFadeTuck() }
+    private val orbAutoFadeRunnable = Runnable {
+        applyOrbSoftTuck(forHostApp = isHostAppForeground)
+    }
 
     private fun dp(value: Float): Int =
         (value * context.resources.displayMetrics.density).roundToInt()
@@ -177,6 +183,17 @@ class LocalAiAgentController(
             createOrbWindow()
         } else {
             updateOrbAppearance()
+        }
+    }
+
+    fun setHostAppForeground(inForeground: Boolean) {
+        isHostAppForeground = inForeground
+        if (cardRoot != null || orbView == null) return
+        if (inForeground) {
+            handler.removeCallbacks(orbAutoFadeRunnable)
+            applyOrbSoftTuck(forHostApp = true)
+        } else {
+            wakeOrbAndScheduleFade(scheduleFade = true)
         }
     }
 
@@ -294,6 +311,7 @@ class LocalAiAgentController(
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     wakeOrbAndScheduleFade(scheduleFade = false)
+                    view.animate().scaleX(0.91f).scaleY(0.91f).setDuration(90L).start()
                     downRawX = ev.rawX
                     downRawY = ev.rawY
                     startX = params.x
@@ -320,6 +338,7 @@ class LocalAiAgentController(
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     handler.removeCallbacks(longPressRunnable)
+                    view.animate().scaleX(1f).scaleY(1f).setDuration(110L).start()
                     if (ev.actionMasked == MotionEvent.ACTION_UP) {
                         if (!moved && !longPressTriggered) {
                             if (prefs.getBoolean(KEY_CIRCLE_TO_SEARCH_DEFAULT, DEFAULT_CIRCLE_TO_SEARCH)) {
@@ -332,7 +351,11 @@ class LocalAiAgentController(
                             val pyKey = if (isLandscape()) KEY_AI_ORB_LAND_Y else KEY_AI_ORB_PORT_Y
                             prefs.edit().putInt(pxKey, params.x).putInt(pyKey, params.y).apply()
                             wakeOrbAndScheduleFade(scheduleFade = true)
+                        } else if (isHostAppForeground) {
+                            wakeOrbAndScheduleFade(scheduleFade = true)
                         }
+                    } else if (isHostAppForeground) {
+                        wakeOrbAndScheduleFade(scheduleFade = true)
                     }
                     true
                 }
@@ -344,7 +367,11 @@ class LocalAiAgentController(
             windowManager.addView(view, params)
             orbView = view
             orbParams = params
-            wakeOrbAndScheduleFade(scheduleFade = true)
+            if (isHostAppForeground) {
+                applyOrbSoftTuck(forHostApp = true)
+            } else {
+                wakeOrbAndScheduleFade(scheduleFade = true)
+            }
         } catch (_: Exception) {}
     }
 
@@ -356,25 +383,34 @@ class LocalAiAgentController(
         v.animate()
             .alpha(fullAlpha)
             .translationX(0f)
+            .scaleX(1f)
+            .scaleY(1f)
             .setDuration(140L)
             .start()
-        if (scheduleFade && prefs.getBoolean(KEY_AI_ORB_AUTO_FADE, DEFAULT_ORB_AUTO_FADE)) {
-            handler.postDelayed(orbAutoFadeRunnable, 3000L)
+        if (scheduleFade) {
+            if (isHostAppForeground) {
+                handler.postDelayed(orbAutoFadeRunnable, 1600L)
+            } else if (prefs.getBoolean(KEY_AI_ORB_AUTO_FADE, DEFAULT_ORB_AUTO_FADE)) {
+                handler.postDelayed(orbAutoFadeRunnable, 3000L)
+            }
         }
     }
 
-    private fun applyOrbAutoFadeTuck() {
+    private fun applyOrbSoftTuck(forHostApp: Boolean = false) {
         val v = orbView ?: return
         val p = orbParams ?: return
-        if (!prefs.getBoolean(KEY_AI_ORB_AUTO_FADE, DEFAULT_ORB_AUTO_FADE)) return
+        if (!forHostApp && !prefs.getBoolean(KEY_AI_ORB_AUTO_FADE, DEFAULT_ORB_AUTO_FADE)) return
         val (sw, _) = screenSize()
         val isLeft = (p.x + p.width / 2) < (sw / 2)
-        val tuckPx = if (isLeft) -(p.width * 0.42f) else (p.width * 0.42f)
+        val tuckFactor = if (forHostApp) 0.54f else 0.42f
+        val tuckPx = if (isLeft) -(p.width * tuckFactor) else (p.width * tuckFactor)
+        val targetAlpha = if (forHostApp) 0.24f else 0.32f
         v.animate().cancel()
         v.animate()
-            .alpha(0.32f)
+            .alpha(targetAlpha)
             .translationX(tuckPx)
-            .setDuration(220L)
+            .setDuration(if (forHostApp) 190L else 220L)
+            .setInterpolator(DecelerateInterpolator())
             .start()
     }
 
@@ -388,7 +424,11 @@ class LocalAiAgentController(
         p.width = sizePx
         p.height = sizePx
         try { windowManager.updateViewLayout(v, p) } catch (_: Exception) {}
-        wakeOrbAndScheduleFade(scheduleFade = true)
+        if (isHostAppForeground) {
+            applyOrbSoftTuck(forHostApp = true)
+        } else {
+            wakeOrbAndScheduleFade(scheduleFade = true)
+        }
     }
 
     private fun removeOrbOnly() {
@@ -628,11 +668,11 @@ class LocalAiAgentController(
         }
         val btnSpeak = TextView(context).apply {
             text = "🔊 Speak"
-            textSize = 9.5f
+            textSize = 10f
             setTextColor(Color.WHITE)
-            setPadding(dp(7f), dp(3f), dp(7f), dp(3f))
+            setPadding(dp(9f), dp(6f), dp(9f), dp(6f))
             background = GradientDrawable().apply {
-                cornerRadius = dpF(8f)
+                cornerRadius = dpF(9f)
                 setColor(Color.parseColor("#3B2473"))
             }
             setOnClickListener {
@@ -663,7 +703,7 @@ class LocalAiAgentController(
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(6f) }
+            ).apply { topMargin = dp(7f) }
         }
         val heroActionRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -671,17 +711,17 @@ class LocalAiAgentController(
         }
         val btnExpandInfo = TextView(context).apply {
             text = "▾ Expand Full Info"
-            textSize = 10f
+            textSize = 10.5f
             setTextColor(Color.parseColor("#C4B5FD"))
-            setPadding(dp(8f), dp(5f), dp(8f), dp(5f))
+            setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
             background = GradientDrawable().apply {
-                cornerRadius = dpF(8f)
+                cornerRadius = dpF(9f)
                 setColor(Color.parseColor("#1E1B4B"))
             }
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(5f) }
+            ).apply { marginEnd = dp(6f) }
             setOnClickListener {
                 isFullInfoExpanded = !isFullInfoExpanded
                 renderVisualHeroUi()
@@ -689,17 +729,17 @@ class LocalAiAgentController(
         }
         val btnVerifyLens = TextView(context).apply {
             text = "Live Lens"
-            textSize = 10f
+            textSize = 10.5f
             setTextColor(Color.parseColor("#FDE68A"))
-            setPadding(dp(8f), dp(5f), dp(8f), dp(5f))
+            setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
             background = GradientDrawable().apply {
-                cornerRadius = dpF(8f)
+                cornerRadius = dpF(9f)
                 setColor(Color.parseColor("#29F59E0B"))
             }
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(5f) }
+            ).apply { marginEnd = dp(6f) }
             setOnClickListener {
                 isLiveLensExpanded = !isLiveLensExpanded
                 renderVisualHeroUi()
@@ -707,18 +747,18 @@ class LocalAiAgentController(
         }
         val btnReparseLens = TextView(context).apply {
             text = "Re-Parse Now"
-            textSize = 10f
+            textSize = 10.5f
             visibility = View.GONE
             setTextColor(Color.parseColor("#CCFBF1"))
-            setPadding(dp(8f), dp(5f), dp(8f), dp(5f))
+            setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
             background = GradientDrawable().apply {
-                cornerRadius = dpF(8f)
+                cornerRadius = dpF(9f)
                 setColor(Color.parseColor("#0F766E"))
             }
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(5f) }
+            ).apply { marginEnd = dp(6f) }
             setOnClickListener {
                 val reqSeq = ++visualSessionSeq
                 visualModeBadgeView?.text = "Re-parsing Live Lens DOM…"
@@ -738,11 +778,11 @@ class LocalAiAgentController(
         }
         val btnOpenLensApp = TextView(context).apply {
             text = "Lens App ↗"
-            textSize = 10f
+            textSize = 10.5f
             setTextColor(Color.parseColor("#7DD3FC"))
-            setPadding(dp(8f), dp(5f), dp(8f), dp(5f))
+            setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
             background = GradientDrawable().apply {
-                cornerRadius = dpF(8f)
+                cornerRadius = dpF(9f)
                 setColor(Color.parseColor("#1E293B"))
             }
             setOnClickListener {
@@ -1071,9 +1111,19 @@ class LocalAiAgentController(
         root.addView(inputRow)
 
         try {
+            root.alpha = 0f
+            root.scaleX = 0.94f
+            root.scaleY = 0.94f
             windowManager.addView(root, params)
             cardRoot = root
             cardParams = params
+            root.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(190L)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
             refreshHeaderStatus()
             renderVisualHeroUi()
             updateContextBarUi()
@@ -1094,7 +1144,30 @@ class LocalAiAgentController(
         }
     }
 
+    private fun stopLoadingPulse() {
+        loadingPulseAnimator?.cancel()
+        loadingPulseAnimator = null
+        visualModeBadgeView?.alpha = 1f
+        visualSummaryView?.alpha = 1f
+    }
+
+    private fun startLoadingPulse() {
+        stopLoadingPulse()
+        loadingPulseAnimator = ValueAnimator.ofFloat(0.52f, 1f).apply {
+            duration = 820L
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            addUpdateListener { anim ->
+                val a = (anim.animatedValue as? Float) ?: 1f
+                visualModeBadgeView?.alpha = a
+                visualSummaryView?.alpha = (0.72f + (a - 0.52f) * 0.55f).coerceIn(0.65f, 1f)
+            }
+            start()
+        }
+    }
+
     private fun closeFloatingCard(restoreOrb: Boolean) {
+        stopLoadingPulse()
         visualSessionSeq++
         lensClient.cancelActiveSearch()
         isLiveLensExpanded = false
@@ -1104,7 +1177,10 @@ class LocalAiAgentController(
         stopSpeakingTts()
         hideKeyboard()
         cardRoot?.let {
-            try { windowManager.removeView(it) } catch (_: Exception) {}
+            try {
+                it.animate().cancel()
+                windowManager.removeView(it)
+            } catch (_: Exception) {}
         }
         cardRoot = null
         cardParams = null
@@ -1390,6 +1466,7 @@ class LocalAiAgentController(
         val hero = visualHeroCard ?: return
         val res = latestVisualResult
         if (!isVisualLoading && res == null) {
+            stopLoadingPulse()
             hero.visibility = View.GONE
             btnReparseLensView?.visibility = View.GONE
             updateWebViewHostLayout(expanded = false, liveUrl = "")
@@ -1408,6 +1485,7 @@ class LocalAiAgentController(
         if (isVisualLoading) {
             visualModeBadgeView?.text = "Uploading crop to Google Lens & AI Mode…"
             visualSummaryView?.text = "Analyzing visual match and generating short summary…"
+            startLoadingPulse()
             btnSpeakSummaryView?.visibility = View.GONE
             btnExpandInfoView?.visibility = View.GONE
             btnVerifyLensView?.visibility = View.GONE
@@ -1418,6 +1496,7 @@ class LocalAiAgentController(
             return
         }
 
+        stopLoadingPulse()
         if (res != null) {
             visualModeBadgeView?.text = res.sourceMode
             visualSummaryView?.text = res.shortSummary

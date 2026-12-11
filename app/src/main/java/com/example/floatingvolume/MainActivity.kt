@@ -109,6 +109,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var viewPermDot: View
 
     private lateinit var tvHomeServiceHint: TextView
+    private lateinit var cardHomeAccessibilityTip: LinearLayout
+    private lateinit var tvHomeAccessibilityTipTitle: TextView
+    private lateinit var tvHomeAccessibilityTipBody: TextView
+    private lateinit var btnHomeEnableAccessibility: Button
     private lateinit var tvToolHubSleepStatus: TextView
     private lateinit var btnHomeSleepTimer: Button
     private lateinit var btnHomeExtraDimToggle: Button
@@ -675,8 +679,21 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         outState.putString(STATE_EDIT_PRESET_ID, selectedEditPresetId)
     }
 
+    private fun notifyServiceHostAppForeground(inForeground: Boolean) {
+        FloatingVolumeService.isHostAppInForeground = inForeground
+        if (!FloatingVolumeService.isInstanceRunning) return
+        val intent = Intent(this, FloatingVolumeService::class.java).apply {
+            action = FloatingVolumeService.ACTION_HOST_APP_FOREGROUND
+            putExtra(FloatingVolumeService.EXTRA_IN_APP_FOREGROUND, inForeground)
+        }
+        try {
+            startService(intent)
+        } catch (_: Exception) {}
+    }
+
     override fun onResume() {
         super.onResume()
+        notifyServiceHostAppForeground(true)
         if (prefs.getLong(FloatingVolumeService.KEY_TEMP_PAUSE_UNTIL_MS, 0L) > 0L) {
             prefs.edit().putLong(FloatingVolumeService.KEY_TEMP_PAUSE_UNTIL_MS, 0L).apply()
         }
@@ -698,6 +715,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
     override fun onPause() {
         super.onPause()
+        notifyServiceHostAppForeground(false)
         uiHandler.removeCallbacks(sleepUiTickRunnable)
         prefs.unregisterOnSharedPreferenceChangeListener(this)
         audioManager.unregisterAudioDeviceCallback(audioRouteCallback)
@@ -987,6 +1005,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         viewPermDot = findViewById(R.id.viewPermDot)
 
         tvHomeServiceHint = findViewById(R.id.tvHomeServiceHint)
+        cardHomeAccessibilityTip = findViewById(R.id.cardHomeAccessibilityTip)
+        tvHomeAccessibilityTipTitle = findViewById(R.id.tvHomeAccessibilityTipTitle)
+        tvHomeAccessibilityTipBody = findViewById(R.id.tvHomeAccessibilityTipBody)
+        btnHomeEnableAccessibility = findViewById(R.id.btnHomeEnableAccessibility)
         tvToolHubSleepStatus = findViewById(R.id.tvToolHubSleepStatus)
         btnHomeSleepTimer = findViewById(R.id.btnHomeSleepTimer)
         btnHomeExtraDimToggle = findViewById(R.id.btnHomeExtraDimToggle)
@@ -1188,6 +1210,18 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         val statusFill = if (dark) "#0F172A" else "#F8FAFC"
         val statusStroke = if (dark) "#1E293B" else "#E2E8F0"
         layoutPresetStatusRow.background = makePillDrawable(statusFill, statusStroke, radiusDp = 8f)
+
+        cardHomeAccessibilityTip.background = makePillDrawable(
+            fillHex = if (dark) "#0B162C" else "#ECFEFF",
+            strokeHex = if (dark) "#0891B2" else "#06B6D4",
+            radiusDp = 12f
+        )
+        btnHomeEnableAccessibility.background = makePillDrawable(
+            fillHex = "#0891B2",
+            strokeHex = "#22D3EE",
+            radiusDp = 9f
+        )
+        btnHomeEnableAccessibility.setTextColor(Color.WHITE)
 
         val editorCardFill = if (dark) "#0B1220" else "#F1F5F9"
         val editorCardStroke = if (dark) "#334155" else "#CBD5E1"
@@ -3203,6 +3237,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         btnHomeExtraDimToggle.setOnClickListener { toggleHomeExtraDim() }
         btnHomeTorchToggle.setOnClickListener { toggleHomeTorch() }
         btnHomeSmartShot.setOnClickListener { launchSmartShapeScreenshot() }
+        btnHomeEnableAccessibility.setOnClickListener { requestAccessibilityPermission() }
 
         btnThemeToggle.setOnClickListener {
             val nextDark = !isDarkModeActive()
@@ -5365,6 +5400,20 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
 
         tvHomeServiceHint.visibility = if (overlayOk) View.GONE else View.VISIBLE
+        val needsInstantCaptureTip =
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !(accOk && accConnected)
+        cardHomeAccessibilityTip.visibility = if (needsInstantCaptureTip) View.VISIBLE else View.GONE
+        if (accOk && !accConnected) {
+            tvHomeAccessibilityTipTitle.text = "Accessibility Disconnected"
+            tvHomeAccessibilityTipBody.text =
+                "Toggle Accessibility off and back on once to restore 0-popup instant Circle-to-Search."
+            btnHomeEnableAccessibility.text = "Fix Instant Capture"
+        } else {
+            tvHomeAccessibilityTipTitle.text = "Skip the Android Cast Popup"
+            tvHomeAccessibilityTipBody.text =
+                "Enable Accessibility once so Circle-to-Search captures in 1 tap with zero recording prompts."
+            btnHomeEnableAccessibility.text = "Enable Instant Capture"
+        }
         viewPermDot.visibility = if (overlayOk) View.GONE else View.VISIBLE
 
         btnOverlayPermission.isEnabled = !overlayOk

@@ -140,6 +140,51 @@
                     android:textSize="11sp"
                     android:visibility="gone" />
 
+                <!-- Instant Zero-Popup Circle-to-Search Guidance (Auto-hides once Accessibility is active) -->
+                <LinearLayout
+                    android:id="@+id/cardHomeAccessibilityTip"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:orientation="vertical"
+                    android:padding="12dp"
+                    android:visibility="gone">
+
+                    <TextView
+                        android:id="@+id/tvHomeAccessibilityTipTitle"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="Skip the Android Cast Popup"
+                        android:textColor="@color/text_primary"
+                        android:textSize="13sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/tvHomeAccessibilityTipBody"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="3dp"
+                        android:text="Enable Accessibility once so Circle-to-Search captures in 1 tap with zero recording prompts."
+                        android:textColor="@color/text_secondary"
+                        android:textSize="11.5sp" />
+
+                    <Button
+                        android:id="@+id/btnHomeEnableAccessibility"
+                        style="?android:attr/borderlessButtonStyle"
+                        android:layout_width="match_parent"
+                        android:layout_height="40dp"
+                        android:layout_marginTop="9dp"
+                        android:minWidth="0dp"
+                        android:minHeight="0dp"
+                        android:singleLine="true"
+                        android:ellipsize="end"
+                        android:text="Enable Instant Capture"
+                        android:textAllCaps="false"
+                        android:textSize="12sp"
+                        android:textStyle="bold"
+                        android:textColor="#FFFFFF" />
+                </LinearLayout>
+
                 <!-- Tool Hub Quick Controls -->
                 <LinearLayout
                     android:layout_width="match_parent"
@@ -221,12 +266,13 @@
                     android:id="@+id/btnHomeSmartShot"
                     style="?android:attr/borderlessButtonStyle"
                     android:layout_width="match_parent"
-                    android:layout_height="38dp"
+                    android:layout_height="40dp"
                     android:layout_marginTop="8dp"
                     android:minWidth="0dp"
                     android:minHeight="0dp"
                     android:singleLine="true"
-                    android:text="✂ Smart Shape Screenshot (Rect · Oval · Lasso · Pin · Multi)"
+                    android:ellipsize="end"
+                    android:text="✂ Smart Shape Cutout · 5 Tools"
                     android:textAllCaps="false"
                     android:textSize="12sp"
                     android:textStyle="bold" />

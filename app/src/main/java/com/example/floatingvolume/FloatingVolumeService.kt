@@ -149,6 +149,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
     private var receiversRegistered = false
     private var writeSettingsPromptedThisSession = false
     private var dndWarningShownThisSession = false
+    private var isHostAppForeground = isHostAppInForeground
+    private var hostForegroundTempWoken = false
 
     private var tapCount = 0
     private var tapUpperHalf = true
@@ -209,10 +211,19 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
     }
 
     private val autoDimRunnable = Runnable {
-        if (prefs.getInt(KEY_AUTO_DIM_SEC, DEFAULT_AUTO_DIM_SEC) <= 0) return@Runnable
-        isIdleDimmed = true
-        applyAppearanceFromPrefs()
-        applyBrightnessAppearance()
+        var changed = false
+        if (hostForegroundTempWoken) {
+            hostForegroundTempWoken = false
+            changed = true
+        }
+        if (prefs.getInt(KEY_AUTO_DIM_SEC, DEFAULT_AUTO_DIM_SEC) > 0 && !isIdleDimmed) {
+            isIdleDimmed = true
+            changed = true
+        }
+        if (changed) {
+            applyAppearanceFromPrefs()
+            applyBrightnessAppearance()
+        }
     }
 
     private val dismissSliderRunnable = Runnable {
@@ -533,6 +544,14 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             }
             ACTION_UNLOAD_AI_RAM -> {
                 aiAgentController?.unloadModelRam()
+            }
+            ACTION_HOST_APP_FOREGROUND -> {
+                val inApp = intent.getBooleanExtra(EXTRA_IN_APP_FOREGROUND, false)
+                isHostAppForeground = inApp
+                hostForegroundTempWoken = false
+                applyAppearanceFromPrefs(addIfMissing = false)
+                applyBrightnessAppearance()
+                aiAgentController?.setHostAppForeground(inApp)
             }
             else -> {
                 enforceActiveStreamMaxCap()
@@ -3575,8 +3594,16 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
 
     private fun wakeFromIdleAndScheduleDim() {
         mainHandler.removeCallbacks(autoDimRunnable)
+        var needsApply = false
         if (isIdleDimmed) {
             isIdleDimmed = false
+            needsApply = true
+        }
+        if (isHostAppForeground && !hostForegroundTempWoken) {
+            hostForegroundTempWoken = true
+            needsApply = true
+        }
+        if (needsApply) {
             applyAppearanceFromPrefs()
             applyBrightnessAppearance()
         }
@@ -3586,7 +3613,9 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
     private fun scheduleAutoDim() {
         mainHandler.removeCallbacks(autoDimRunnable)
         val dimSec = prefs.getInt(KEY_AUTO_DIM_SEC, DEFAULT_AUTO_DIM_SEC)
-        if (dimSec > 0) {
+        if (isHostAppForeground && hostForegroundTempWoken) {
+            mainHandler.postDelayed(autoDimRunnable, 2200L)
+        } else if (dimSec > 0) {
             mainHandler.postDelayed(autoDimRunnable, dimSec * 1000L)
         } else if (isIdleDimmed) {
             isIdleDimmed = false
@@ -3682,7 +3711,12 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             prefs.getInt(KEY_TRANSPARENCY_PCT, DEFAULT_TRANSPARENCY_PCT).coerceIn(0, 100)
         val dimPct =
             prefs.getInt(KEY_DIM_OPACITY_PCT, DEFAULT_DIM_OPACITY_PCT).coerceIn(0, 50)
-        val effectivePct = if (isIdleDimmed) min(basePct, dimPct) else basePct
+        val softHostTuck = isHostAppForeground && !hostForegroundTempWoken && !isDragging && !isScrubbing
+        val effectivePct = when {
+            softHostTuck -> min(basePct, 26)
+            isIdleDimmed -> min(basePct, dimPct)
+            else -> basePct
+        }
         val baseColor = prefs.getInt(KEY_OVERLAY_COLOR, DEFAULT_COLOR)
         val smoothFade = prefs.getBoolean(KEY_SMOOTH_FADE, true)
 
@@ -3729,11 +3763,29 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         reorderSideBadgeForScreenEdge()
         handleGlyphView?.invalidate()
 
-        if (addIfMissing && root.isAttachedToWindow) {
-            root.visibility = if (isOverlayCurrentlyHidden()) View.GONE else View.VISIBLE
-            safeUpdateViewLayout(root, layoutParams)
-            if (smoothFade && !isOverlayCurrentlyHidden()) {
-                root.animate().alpha(1f).setDuration(180).start()
+        val tuckTranslationX = if (softHostTuck) {
+            if (onRightSide) (widthPx * 0.42f) else -(widthPx * 0.42f)
+        } else {
+            0f
+        }
+        val targetRootAlpha = if (softHostTuck) 0.65f else 1f
+
+        if (root.isAttachedToWindow) {
+            if (addIfMissing) {
+                root.visibility = if (isOverlayCurrentlyHidden()) View.GONE else View.VISIBLE
+                safeUpdateViewLayout(root, layoutParams)
+            }
+            if (!isOverlayCurrentlyHidden()) {
+                if (smoothFade) {
+                    root.animate()
+                        .alpha(targetRootAlpha)
+                        .translationX(tuckTranslationX)
+                        .setDuration(180)
+                        .start()
+                } else {
+                    root.alpha = targetRootAlpha
+                    root.translationX = tuckTranslationX
+                }
             }
         }
     }
@@ -4490,6 +4542,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
     companion object {
         @Volatile
         var isInstanceRunning: Boolean = false
+        @Volatile
+        var isHostAppInForeground: Boolean = false
         const val PREFS_NAME = "FloatingVolumePrefs"
         const val KEY_PRESETS_JSON = "profile_presets_json"
         const val KEY_WIDTH_DP = "width_dp"
@@ -4691,6 +4745,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val ACTION_STOP_CAPTURE_SESSION = "com.example.floatingvolume.ACTION_STOP_CAPTURE_SESSION"
         const val ACTION_OPEN_AI_AGENT = "com.example.floatingvolume.ACTION_OPEN_AI_AGENT"
         const val ACTION_UNLOAD_AI_RAM = "com.example.floatingvolume.ACTION_UNLOAD_AI_RAM"
+        const val ACTION_HOST_APP_FOREGROUND = "com.example.floatingvolume.ACTION_HOST_APP_FOREGROUND"
+        const val EXTRA_IN_APP_FOREGROUND = "extra_in_app_foreground"
         const val EXTRA_SMART_SHOT_MODE = "extra_smart_shot_mode"
         private const val VOLUME_CHANGED_ACTION = "android.media.VOLUME_CHANGED_ACTION"
 
