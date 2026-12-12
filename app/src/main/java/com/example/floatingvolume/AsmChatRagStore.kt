@@ -165,7 +165,7 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
     }
 
     fun renameSessionIfDefault(sessionId: String, firstPrompt: String) {
-        val snippet = firstPrompt.trim().replace("\s+".toRegex(), " ").take(42)
+        val snippet = firstPrompt.trim().replace("\\s+".toRegex(), " ").take(42)
         if (snippet.isEmpty()) return
         val db = writableDatabase
         db.update(

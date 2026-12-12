@@ -124,7 +124,7 @@ class AsmChatPanelController(
     }
 
     private fun speakText(text: String) {
-        val clean = text.replace("\s+".toRegex(), " ").trim().take(1200)
+        val clean = text.replace("\\s+".toRegex(), " ").trim().take(1200)
         if (clean.isEmpty() || !ttsReady) return
         runCatching {
             tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "asm_chat_tts")
@@ -733,7 +733,7 @@ class AsmChatPanelController(
                 if (text.isEmpty()) {
                     Toast.makeText(context, "No readable text found in $label", Toast.LENGTH_SHORT).show()
                 } else {
-                    val words = text.split("\s+".toRegex()).size
+                    val words = text.split("\\s+".toRegex()).size
                     pendingOcrAttachment = "$label ($words words)" to text
                     tvAttachmentLabel.text = "Attached OCR: $label · $words words"
                     attachmentRow.visibility = View.VISIBLE
