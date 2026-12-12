@@ -128,6 +128,35 @@ inline void assignMtmdTextLen(T& t, size_t len) {
     }
 }
 
+// SFINAE helpers for llama_model_params (use_mmap / use_mlock / no_mmap across llama.cpp commits)
+template <typename T, typename = void>
+struct HasUseMmapField : std::false_type {};
+template <typename T>
+struct HasUseMmapField<T, std::void_t<decltype(std::declval<T>().use_mmap)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct HasUseMlockField : std::false_type {};
+template <typename T>
+struct HasUseMlockField<T, std::void_t<decltype(std::declval<T>().use_mlock)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct HasNoMmapField : std::false_type {};
+template <typename T>
+struct HasNoMmapField<T, std::void_t<decltype(std::declval<T>().no_mmap)>> : std::true_type {};
+
+template <typename T>
+inline void configureModelParamsCompat(T& mparams) {
+    if constexpr (HasUseMmapField<T>::value) {
+        mparams.use_mmap = true;
+    }
+    if constexpr (HasUseMlockField<T>::value) {
+        mparams.use_mlock = false;
+    }
+    if constexpr (HasNoMmapField<T>::value) {
+        mparams.no_mmap = false;
+    }
+}
+
 struct LlmAsmHandle {
     llama_model* model = nullptr;
     llama_context* ctx = nullptr;
@@ -215,6 +244,11 @@ static std::string buildFormattedPrompt(
     oss << "<|im_start|>assistant\n";
     return oss.str();
 }
+
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
 
 static int runInferenceLoop(
     JNIEnv* env,
@@ -435,6 +469,10 @@ static int runInferenceLoop(
     return generated;
 }
 
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
+
 #else
 
 struct LlmAsmHandle {
@@ -475,8 +513,7 @@ Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeLoadModel(
     });
 
     auto mparams = llama_model_default_params();
-    mparams.use_mmap = true;
-    mparams.use_mlock = false;
+    configureModelParamsCompat(mparams);
 
     handle->model = llama_model_load_from_file(modelPath.c_str(), mparams);
     if (handle->model == nullptr) {
@@ -633,25 +670,6 @@ Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeGenerate(
 }
 
 JNIEXPORT jint JNICALL
-Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeGenerateChat(
-    JNIEnv* env,
-    jobject thiz,
-    jlong handlePtr,
-    jstring jSystemPrompt,
-    jobjectArray jRoles,
-    jobjectArray jContents,
-    jint maxTokens,
-    jfloat temperature,
-    jfloat topP,
-    jobject callback
-) {
-    return Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeGenerateMultimodal(
-        env, thiz, handlePtr, jSystemPrompt, jRoles, jContents,
-        nullptr, 0, 0, maxTokens, temperature, topP, callback
-    );
-}
-
-JNIEXPORT jint JNICALL
 Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeGenerateMultimodal(
     JNIEnv* env,
     jobject /* thiz */,
@@ -723,6 +741,25 @@ Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeGenerateMulti
     (void)imageWidth; (void)imageHeight; (void)maxTokens; (void)temperature; (void)topP;
     return -1;
 #endif
+}
+
+JNIEXPORT jint JNICALL
+Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeGenerateChat(
+    JNIEnv* env,
+    jobject thiz,
+    jlong handlePtr,
+    jstring jSystemPrompt,
+    jobjectArray jRoles,
+    jobjectArray jContents,
+    jint maxTokens,
+    jfloat temperature,
+    jfloat topP,
+    jobject callback
+) {
+    return Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeGenerateMultimodal(
+        env, thiz, handlePtr, jSystemPrompt, jRoles, jContents,
+        nullptr, 0, 0, maxTokens, temperature, topP, callback
+    );
 }
 
 JNIEXPORT void JNICALL
