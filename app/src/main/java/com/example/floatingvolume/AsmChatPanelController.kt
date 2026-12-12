@@ -1190,10 +1190,11 @@ class AsmChatPanelController(
                 } else false
             }
         }
-        btnHfSearch = makeActionChip("Go", Color.WHITE).apply {
+        btnHfSearch = makeActionChip("Go", Color.WHITE) {
+            searchHuggingFaceGguf(etHfQuery.text.toString())
+        }.apply {
             background = makeRoundDrawable(COLOR_ACCENT, COLOR_ACCENT, 8)
             setPadding(dp(14), dp(9), dp(14), dp(9))
-            setOnClickListener { searchHuggingFaceGguf(etHfQuery.text.toString()) }
         }
         searchRow.addView(etHfQuery)
         searchRow.addView(btnHfSearch)

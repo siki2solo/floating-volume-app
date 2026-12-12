@@ -2812,7 +2812,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         val btnTabEq = Button(this)
         val btnTabClips = Button(this)
         val btnTabAssist = Button(this)
-        lateinit var scrollContainerRef: ScrollView
+        var scrollContainerRef: ScrollView? = null
 
         fun styleHubTab(btn: Button, selected: Boolean) {
             btn.textSize = 10f
@@ -2857,8 +2857,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 } else {
                     sLp.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                 }
-                if (::scrollContainerRef.isInitialized) {
-                    safeUpdateViewLayout(scrollContainerRef, sLp)
+                scrollContainerRef?.let { sc ->
+                    safeUpdateViewLayout(sc, sLp)
                 }
             }
 
