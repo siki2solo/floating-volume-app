@@ -44,9 +44,12 @@ class LocalAiEngine(
 
     fun isModelLoadedInRam(): Boolean = orchestrator.isModelLoaded()
 
+    fun isVisionCapable(): Boolean = orchestrator.hasVisionSupport()
+
     fun getStatusBadgeText(): String {
         val snap = orchestrator.getSnapshot()
         return when {
+            orchestrator.isModelLoaded() && snap.hasVision -> "ARM64 Vision · ${snap.activeModelName ?: "GGUF"}"
             orchestrator.isModelLoaded() -> "ARM64 NEON · ${snap.activeModelName ?: "GGUF"}"
             modelManager.hasActiveModelFile() -> "GGUF Ready (Idle)"
             else -> "Quick Offline"
@@ -108,6 +111,7 @@ class LocalAiEngine(
         uiNodes: List<String>,
         foregroundPkg: String,
         allowAutomation: Boolean,
+        attachedBitmap: Bitmap? = null,
         onTokenChunk: (String) -> Unit,
         onComplete: (String, List<PlannedAction>) -> Unit
     ) {
@@ -148,7 +152,8 @@ class LocalAiEngine(
                 try {
                     if (!orchestrator.isModelLoaded() && modelFile != null && modelFile.exists()) {
                         val preset = modelManager.findPresetForPath(modelFile.absolutePath)
-                        val loadRes = orchestrator.loadModelBlocking(preset, modelFile)
+                        val mmprojFile = modelManager.getMmprojFile(preset)
+                        val loadRes = orchestrator.loadModelBlocking(preset, modelFile, mmprojFile)
                         if (loadRes.isFailure) {
                             isGenerating = false
                             val fallback = buildInstantOfflineResponse(userPrompt, screenOcrText, uiNodes, foregroundPkg)
@@ -161,18 +166,21 @@ class LocalAiEngine(
                         }
                     }
 
+                    val hasVision = orchestrator.hasVisionSupport() && attachedBitmap != null && !attachedBitmap.isRecycled
                     val systemPrompt = buildLocalLlmPrompt(
                         userPrompt = "",
                         screenOcrText = screenOcrText,
                         uiNodes = uiNodes,
                         foregroundPkg = foregroundPkg,
-                        allowAutomation = allowAutomation
+                        allowAutomation = allowAutomation,
+                        hasAttachedImage = hasVision
                     )
                     val accumulated = StringBuilder()
                     val genRes = orchestrator.generateChatBlocking(
                         systemPrompt = systemPrompt,
                         history = listOf("user" to userPrompt.trim()),
-                        maxTokens = 384
+                        maxTokens = 384,
+                        imageBitmap = if (hasVision) attachedBitmap else null
                     ) { tokenPiece, _ ->
                         if (cancelRequested.get()) {
                             orchestrator.cancelGeneration()
@@ -242,10 +250,14 @@ class LocalAiEngine(
         screenOcrText: String,
         uiNodes: List<String>,
         foregroundPkg: String,
-        allowAutomation: Boolean
+        allowAutomation: Boolean,
+        hasAttachedImage: Boolean = false
     ): String {
         val sb = StringBuilder()
         sb.append("You are an offline on-device Android AI assistant. Be concise, accurate, and helpful.\n")
+        if (hasAttachedImage) {
+            sb.append("An image from the user's screen is attached natively to this request. Describe visual details accurately and combine with OCR text when helpful.\n")
+        }
         if (allowAutomation) {
             sb.append("If the user asks to automate phone actions, emit one tag per step:\n")
             sb.append("[ACTION: OPEN_APP | AppName] [ACTION: TAP_TEXT | Label] [ACTION: SCROLL | down|up|left|right] [ACTION: TYPE | text] [ACTION: BACK] [ACTION: HOME] [ACTION: RECENTS] [ACTION: VOLUME | 0-100] [ACTION: TORCH | toggle]\n")

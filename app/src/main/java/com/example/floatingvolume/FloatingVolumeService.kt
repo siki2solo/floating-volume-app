@@ -801,8 +801,12 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             LocalAiAgentController.KEY_AI_ORB_SIZE_DP,
             LocalAiAgentController.KEY_AI_ORB_OPACITY,
             LocalAiAgentController.KEY_AI_ORB_COLOR,
+            LocalAiAgentController.KEY_AI_ORB_SKIN,
+            LocalAiAgentController.KEY_AI_ORB_COLOR_MODE,
+            LocalAiAgentController.KEY_AI_ORB_ANIM_AWAKE,
             LocalAiAgentController.KEY_AI_ORB_AUTO_FADE -> {
                 aiAgentController?.syncVisibility(isOverlayCurrentlyHidden())
+                aiAgentController?.refreshLivePreferences()
             }
             LocalAiAgentController.KEY_SEARCH_PROVIDER,
             LocalAiAgentController.KEY_CIRCLE_TO_SEARCH_DEFAULT,

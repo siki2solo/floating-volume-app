@@ -53,6 +53,10 @@ class LocalModelManager(
         val contextWindow: Int,
         val capabilities: String,
         val mirrorUrls: List<String>,
+        val mmprojFileName: String? = null,
+        val mmprojSizeLabel: String? = null,
+        val mmprojMirrorUrls: List<String> = emptyList(),
+        val supportsVision: Boolean = false,
         val isByom: Boolean = false
     )
 
@@ -72,6 +76,33 @@ class LocalModelManager(
 
     fun getModelFile(preset: ModelPreset): File = File(getModelsDir(), preset.fileName)
 
+    fun getMmprojFile(preset: ModelPreset): File? {
+        val dir = getModelsDir()
+        val explicit = preset.mmprojFileName?.trim()
+        if (!explicit.isNullOrEmpty()) {
+            val f = File(dir, explicit)
+            if (f.exists() && f.length() > 4096L && hasValidGgufMagic(f)) {
+                return f
+            }
+        }
+        val baseHint = preset.fileName
+            .removeSuffix(".gguf")
+            .substringBefore("-Q")
+            .substringBefore("-q")
+            .lowercase()
+        val files = dir.listFiles()?.filter { f ->
+            f.isFile &&
+                f.name.endsWith(".gguf", ignoreCase = true) &&
+                f.name.contains("mmproj", ignoreCase = true) &&
+                f.length() > 4096L &&
+                hasValidGgufMagic(f)
+        }.orEmpty()
+        return files.firstOrNull { baseHint.length >= 4 && it.name.lowercase().contains(baseHint) }
+            ?: if (preset.supportsVision || preset.isByom && files.size == 1) files.firstOrNull() else null
+    }
+
+    fun isMmprojInstalled(preset: ModelPreset): Boolean = getMmprojFile(preset) != null
+
     fun isModelInstalled(preset: ModelPreset): Boolean {
         val f = getModelFile(preset)
         return f.exists() && f.length() > 4096L && hasValidGgufMagic(f)
@@ -79,19 +110,28 @@ class LocalModelManager(
 
     fun getAllModelsIncludingByom(): List<ModelPreset> {
         val curatedNames = CURATED_PRESETS.map { it.fileName }.toSet()
+        val curatedMmprojNames = CURATED_PRESETS.mapNotNull { it.mmprojFileName }.toSet()
         val byomList = getModelsDir().listFiles()?.filter { f ->
-            f.isFile && f.name.endsWith(".gguf", ignoreCase = true) && !curatedNames.contains(f.name)
+            f.isFile &&
+                f.name.endsWith(".gguf", ignoreCase = true) &&
+                !curatedNames.contains(f.name) &&
+                !curatedMmprojNames.contains(f.name) &&
+                !f.name.contains("mmproj", ignoreCase = true)
         }?.sortedByDescending { it.lastModified() }?.map { f ->
             val mb = (f.length() / (1024L * 1024L)).toInt().coerceAtLeast(1)
+            val isVisionHint = f.name.contains("qwen3.5", ignoreCase = true) ||
+                f.name.contains("internvl", ignoreCase = true) ||
+                f.name.contains("vl", ignoreCase = true)
             ModelPreset(
                 id = "byom_${f.name.hashCode()}",
                 title = f.name.removeSuffix(".gguf"),
                 fileName = f.name,
                 sizeLabel = formatSize(f.length()),
                 estimatedRamMb = (mb * 1.25).toInt().coerceAtLeast(180),
-                contextWindow = 1536,
-                capabilities = "Local BYOM · GGUF",
+                contextWindow = 2048,
+                capabilities = if (isVisionHint) "Local BYOM · Vision + GGUF" else "Local BYOM · GGUF",
                 mirrorUrls = emptyList(),
+                supportsVision = isVisionHint,
                 isByom = true
             )
         }.orEmpty()
@@ -170,6 +210,13 @@ class LocalModelManager(
         val file = getModelFile(preset)
         val part = File(getModelsDir(), "${preset.fileName}.part")
         if (part.exists()) runCatching { part.delete() }
+        val mmName = preset.mmprojFileName
+        if (!mmName.isNullOrBlank()) {
+            val mmFile = File(getModelsDir(), mmName)
+            val mmPart = File(getModelsDir(), "${mmName}.part")
+            if (mmFile.exists()) runCatching { mmFile.delete() }
+            if (mmPart.exists()) runCatching { mmPart.delete() }
+        }
         return deleteModel(file.absolutePath)
     }
 
@@ -282,7 +329,57 @@ class LocalModelManager(
             mainHandler.post { onComplete(false, "No download mirror configured for ${preset.title}") }
             return
         }
-        downloadFromMirrors(preset.fileName, preset.mirrorUrls, onProgress, onComplete)
+        if (isDownloading) {
+            mainHandler.post { onComplete(false, "A GGUF model download is already active") }
+            return
+        }
+        val mmName = preset.mmprojFileName
+        val hasVisionPair = preset.supportsVision && !mmName.isNullOrBlank() && preset.mmprojMirrorUrls.isNotEmpty()
+        isDownloading = true
+        cancelDownloadFlag.set(false)
+
+        ioExecutor.execute {
+            val weightsSpan = if (hasVisionPair) 76 else 100
+            val (weightsFile, weightsErr) = downloadFileFromMirrorsSync(
+                fileName = preset.fileName,
+                mirrors = preset.mirrorUrls,
+                progressBase = 0,
+                progressSpan = weightsSpan,
+                stageLabel = "Model",
+                onProgress = onProgress
+            )
+            if (weightsFile == null) {
+                isDownloading = false
+                mainHandler.post { onComplete(false, weightsErr) }
+                return@execute
+            }
+
+            if (hasVisionPair && mmName != null) {
+                val (mmFile, mmErr) = downloadFileFromMirrorsSync(
+                    fileName = mmName,
+                    mirrors = preset.mmprojMirrorUrls,
+                    progressBase = weightsSpan,
+                    progressSpan = 100 - weightsSpan,
+                    stageLabel = "Vision mmproj",
+                    onProgress = onProgress
+                )
+                if (mmFile == null) {
+                    setActiveModel(weightsFile.absolutePath, weightsFile.name)
+                    isDownloading = false
+                    mainHandler.post {
+                        onComplete(true, "Model ready (vision projector skipped: $mmErr)")
+                    }
+                    return@execute
+                }
+            }
+
+            setActiveModel(weightsFile.absolutePath, weightsFile.name)
+            isDownloading = false
+            mainHandler.post {
+                onProgress(100, if (hasVisionPair) "Verified GGUF + Vision mmproj" else "Verified GGUF (${formatSize(weightsFile.length())})")
+                onComplete(true, if (hasVisionPair) "Downloaded ${preset.title} + Vision mmproj" else "Downloaded ${weightsFile.name}")
+            }
+        }
     }
 
     fun downloadModelFromUrl(
@@ -313,111 +410,136 @@ class LocalModelManager(
         cancelDownloadFlag.set(false)
 
         ioExecutor.execute {
-            val safeName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-            val targetFile = File(getModelsDir(), safeName)
-            val partFile = File(getModelsDir(), "$safeName.part")
-            var lastError = "Network unavailable"
-
-            for ((mirrorIdx, mirrorUrl) in mirrors.withIndex()) {
-                if (cancelDownloadFlag.get()) {
-                    isDownloading = false
-                    mainHandler.post { onComplete(false, "Download paused (partial file kept for resume)") }
-                    return@execute
-                }
-                var connection: HttpURLConnection? = null
-                try {
-                    val existingBytes = if (partFile.exists()) partFile.length() else 0L
-                    val mirrorTag = if (mirrorUrl.contains("hf-mirror")) "Mirror" else "HF"
-                    mainHandler.post {
-                        onProgress(0, "Connecting $mirrorTag (${mirrorIdx + 1}/${mirrors.size})...")
-                    }
-                    connection = (URL(mirrorUrl).openConnection() as HttpURLConnection).apply {
-                        connectTimeout = 20_000
-                        readTimeout = 35_000
-                        instanceFollowRedirects = true
-                        setRequestProperty("User-Agent", "FloatingVolume-ARM64-GGUF/4.0")
-                        if (existingBytes > 0L) {
-                            setRequestProperty("Range", "bytes=$existingBytes-")
-                        }
-                    }
-
-                    val code = connection.responseCode
-                    if (code !in 200..299 && code != 206) {
-                        lastError = "HTTP $code from $mirrorTag"
-                        continue
-                    }
-
-                    val appendMode = (code == 206 && existingBytes > 0L)
-                    val contentLength = connection.contentLengthLong
-                    val totalExpected = if (contentLength > 0L) {
-                        if (appendMode) existingBytes + contentLength else contentLength
-                    } else {
-                        -1L
-                    }
-
-                    var downloaded = if (appendMode) existingBytes else 0L
-                    var lastPct = -1
-
-                    connection.inputStream.use { input ->
-                        FileOutputStream(partFile, appendMode).use { output ->
-                            val buffer = ByteArray(64 * 1024)
-                            while (true) {
-                                if (cancelDownloadFlag.get()) {
-                                    isDownloading = false
-                                    mainHandler.post { onComplete(false, "Download paused (resumable)") }
-                                    return@execute
-                                }
-                                val read = input.read(buffer)
-                                if (read <= 0) break
-                                output.write(buffer, 0, read)
-                                downloaded += read
-                                val pct = if (totalExpected > 0L) {
-                                    ((downloaded * 100L) / totalExpected).toInt().coerceIn(0, 100)
-                                } else 0
-                                if (pct != lastPct || totalExpected <= 0L) {
-                                    lastPct = pct
-                                    val label = if (totalExpected > 0L) {
-                                        "$pct% · ${formatSize(downloaded)} / ${formatSize(totalExpected)} ($mirrorTag)"
-                                    } else {
-                                        "${formatSize(downloaded)} ($mirrorTag)"
-                                    }
-                                    mainHandler.post { onProgress(pct, label) }
-                                }
-                            }
-                            output.flush()
-                        }
-                    }
-
-                    if (!hasValidGgufMagic(partFile)) {
-                        partFile.delete()
-                        lastError = "Mirror returned non-GGUF payload"
-                        continue
-                    }
-
-                    if (targetFile.exists()) targetFile.delete()
-                    if (!partFile.renameTo(targetFile)) {
-                        partFile.copyTo(targetFile, overwrite = true)
-                        partFile.delete()
-                    }
-                    setActiveModel(targetFile.absolutePath, targetFile.name)
-                    isDownloading = false
-                    mainHandler.post {
-                        onProgress(100, "Verified GGUF (${formatSize(targetFile.length())})")
-                        onComplete(true, "Downloaded ${targetFile.name}")
-                    }
-                    return@execute
-                } catch (e: Exception) {
-                    lastError = e.message ?: "network interrupted"
-                } finally {
-                    try { connection?.disconnect() } catch (_: Exception) {}
-                }
-            }
-
+            val (targetFile, err) = downloadFileFromMirrorsSync(
+                fileName = fileName,
+                mirrors = mirrors,
+                progressBase = 0,
+                progressSpan = 100,
+                stageLabel = "GGUF",
+                onProgress = onProgress
+            )
             isDownloading = false
-            mainHandler.post {
-                onComplete(false, "Download failed: $lastError")
+            if (targetFile != null) {
+                if (!targetFile.name.contains("mmproj", ignoreCase = true)) {
+                    setActiveModel(targetFile.absolutePath, targetFile.name)
+                }
+                mainHandler.post {
+                    onProgress(100, "Verified GGUF (${formatSize(targetFile.length())})")
+                    onComplete(true, "Downloaded ${targetFile.name}")
+                }
+            } else {
+                mainHandler.post { onComplete(false, err) }
             }
         }
+    }
+
+    private fun downloadFileFromMirrorsSync(
+        fileName: String,
+        mirrors: List<String>,
+        progressBase: Int,
+        progressSpan: Int,
+        stageLabel: String,
+        onProgress: (Int, String) -> Unit
+    ): Pair<File?, String> {
+        val safeName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val targetFile = File(getModelsDir(), safeName)
+        if (targetFile.exists() && targetFile.length() > 4096L && hasValidGgufMagic(targetFile)) {
+            mainHandler.post {
+                onProgress((progressBase + progressSpan).coerceIn(0, 100), "$stageLabel already installed")
+            }
+            return targetFile to ""
+        }
+
+        val partFile = File(getModelsDir(), "$safeName.part")
+        var lastError = "Network unavailable"
+
+        for ((mirrorIdx, mirrorUrl) in mirrors.withIndex()) {
+            if (cancelDownloadFlag.get()) {
+                return null to "Download paused (partial file kept for resume)"
+            }
+            var connection: HttpURLConnection? = null
+            try {
+                val existingBytes = if (partFile.exists()) partFile.length() else 0L
+                val mirrorTag = if (mirrorUrl.contains("hf-mirror")) "Mirror" else "HF"
+                mainHandler.post {
+                    onProgress(progressBase, "$stageLabel: Connecting $mirrorTag (${mirrorIdx + 1}/${mirrors.size})...")
+                }
+                connection = (URL(mirrorUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 20_000
+                    readTimeout = 35_000
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", "FloatingVolume-ARM64-GGUF/5.0")
+                    if (existingBytes > 0L) {
+                        setRequestProperty("Range", "bytes=$existingBytes-")
+                    }
+                }
+
+                val code = connection.responseCode
+                if (code !in 200..299 && code != 206) {
+                    lastError = "HTTP $code from $mirrorTag"
+                    continue
+                }
+
+                val appendMode = (code == 206 && existingBytes > 0L)
+                val contentLength = connection.contentLengthLong
+                val totalExpected = if (contentLength > 0L) {
+                    if (appendMode) existingBytes + contentLength else contentLength
+                } else {
+                    -1L
+                }
+
+                var downloaded = if (appendMode) existingBytes else 0L
+                var lastPct = -1
+
+                connection.inputStream.use { input ->
+                    FileOutputStream(partFile, appendMode).use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            if (cancelDownloadFlag.get()) {
+                                return null to "Download paused (resumable)"
+                            }
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            output.write(buffer, 0, read)
+                            downloaded += read
+                            val localPct = if (totalExpected > 0L) {
+                                ((downloaded * 100L) / totalExpected).toInt().coerceIn(0, 100)
+                            } else 0
+                            val mappedPct = (progressBase + ((localPct * progressSpan) / 100)).coerceIn(0, 100)
+                            if (mappedPct != lastPct || totalExpected <= 0L) {
+                                lastPct = mappedPct
+                                val label = if (totalExpected > 0L) {
+                                    "$stageLabel ${localPct}% · ${formatSize(downloaded)} / ${formatSize(totalExpected)} ($mirrorTag)"
+                                } else {
+                                    "$stageLabel · ${formatSize(downloaded)} ($mirrorTag)"
+                                }
+                                mainHandler.post { onProgress(mappedPct, label) }
+                            }
+                        }
+                        output.flush()
+                    }
+                }
+
+                if (!hasValidGgufMagic(partFile)) {
+                    partFile.delete()
+                    lastError = "Mirror returned non-GGUF payload"
+                    continue
+                }
+
+                if (targetFile.exists()) targetFile.delete()
+                if (!partFile.renameTo(targetFile)) {
+                    partFile.copyTo(targetFile, overwrite = true)
+                    partFile.delete()
+                }
+                return targetFile to ""
+            } catch (e: Exception) {
+                lastError = e.message ?: "network interrupted"
+            } finally {
+                try { connection?.disconnect() } catch (_: Exception) {}
+            }
+        }
+
+        return null to "Download failed: $lastError"
     }
 
     private fun hasValidGgufMagic(file: File): Boolean {
@@ -463,6 +585,48 @@ class LocalModelManager(
         const val KEY_ACTIVE_MODEL_NAME = "ai_agent_active_model_name"
 
         val CURATED_PRESETS: List<ModelPreset> = listOf(
+            ModelPreset(
+                id = "qwen3_5_0_8b_q4_k_m_asm",
+                title = "Qwen3.5 0.8B Multimodal (Q4_K_M + Vision)",
+                fileName = "Qwen3.5-0.8B-Q4_K_M.gguf",
+                sizeLabel = "540 MB",
+                estimatedRamMb = 760,
+                contextWindow = 2048,
+                capabilities = "Best General + OCR · DeltaNet · Vision",
+                mirrorUrls = listOf(
+                    "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf",
+                    "https://hf-mirror.com/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf"
+                ),
+                mmprojFileName = "Qwen3.5-0.8B-mmproj-BF16.gguf",
+                mmprojSizeLabel = "175 MB",
+                mmprojMirrorUrls = listOf(
+                    "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/mmproj-BF16.gguf",
+                    "https://hf-mirror.com/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/mmproj-BF16.gguf",
+                    "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/mmproj-F16.gguf"
+                ),
+                supportsVision = true
+            ),
+            ModelPreset(
+                id = "internvl3_5_1b_q4_k_m_asm",
+                title = "InternVL3.5 1B Vision/Doc (Q4_K_M)",
+                fileName = "OpenGVLab_InternVL3_5-1B-Q4_K_M.gguf",
+                sizeLabel = "690 MB",
+                estimatedRamMb = 920,
+                contextWindow = 2048,
+                capabilities = "Vision/Doc Heavy · High-Res OCR · VLM",
+                mirrorUrls = listOf(
+                    "https://huggingface.co/bartowski/OpenGVLab_InternVL3_5-1B-GGUF/resolve/main/OpenGVLab_InternVL3_5-1B-Q4_K_M.gguf",
+                    "https://hf-mirror.com/bartowski/OpenGVLab_InternVL3_5-1B-GGUF/resolve/main/OpenGVLab_InternVL3_5-1B-Q4_K_M.gguf"
+                ),
+                mmprojFileName = "mmproj-OpenGVLab_InternVL3_5-1B-f16.gguf",
+                mmprojSizeLabel = "280 MB",
+                mmprojMirrorUrls = listOf(
+                    "https://huggingface.co/bartowski/OpenGVLab_InternVL3_5-1B-GGUF/resolve/main/mmproj-OpenGVLab_InternVL3_5-1B-f16.gguf",
+                    "https://hf-mirror.com/bartowski/OpenGVLab_InternVL3_5-1B-GGUF/resolve/main/mmproj-OpenGVLab_InternVL3_5-1B-f16.gguf",
+                    "https://huggingface.co/bartowski/OpenGVLab_InternVL3_5-1B-GGUF/resolve/main/mmproj-OpenGVLab_InternVL3_5-1B-bf16.gguf"
+                ),
+                supportsVision = true
+            ),
             ModelPreset(
                 id = "smollm2_135m_q4_k_m_asm",
                 title = "SmolLM2 135M (Q4_K_M · Ultra-Fast)",

@@ -290,6 +290,36 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var seekBarOrbSize: SeekBar
     private lateinit var tvOrbOpacityValue: TextView
     private lateinit var seekBarOrbOpacity: SeekBar
+    private lateinit var spinnerAiOrbSkin: Spinner
+    private lateinit var spinnerAiOrbColorMode: Spinner
+    private lateinit var tvOrbColorHexValue: TextView
+    private lateinit var btnOrbColorSky: Button
+    private lateinit var btnOrbColorViolet: Button
+    private lateinit var btnOrbColorEmerald: Button
+    private lateinit var btnOrbColorRose: Button
+    private lateinit var btnOrbColorAmber: Button
+    @SuppressLint("UseSwitchCompatOrMaterialCode")
+    private lateinit var switchOrbAnimAwake: Switch
+    private val aiOrbSkinIds = listOf(
+        LocalAiAgentController.SKIN_SLIME,
+        LocalAiAgentController.SKIN_CLASSIC,
+        LocalAiAgentController.SKIN_CYBER_RING,
+        LocalAiAgentController.SKIN_PLASMA
+    )
+    private val aiOrbSkinLabels = listOf(
+        "Bouncy Slime (Eyes &amp; Squish)",
+        "Classic Sparkle Orb",
+        "Cyber Ring HUD",
+        "Plasma Blob"
+    )
+    private val aiOrbColorModeIds = listOf(
+        LocalAiAgentController.COLOR_MODE_SINGLE,
+        LocalAiAgentController.COLOR_MODE_RGB
+    )
+    private val aiOrbColorModeLabels = listOf(
+        "Single Color",
+        "RGB Rainbow Cycle"
+    )
     private lateinit var spinnerSmartShotMode: Spinner
     private lateinit var tvShotBorderWidthValue: TextView
     private lateinit var seekBarShotBorderWidth: SeekBar
@@ -1218,6 +1248,15 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         seekBarOrbSize = findViewById(R.id.seekBarOrbSize)
         tvOrbOpacityValue = findViewById(R.id.tvOrbOpacityValue)
         seekBarOrbOpacity = findViewById(R.id.seekBarOrbOpacity)
+        spinnerAiOrbSkin = findViewById(R.id.spinnerAiOrbSkin)
+        spinnerAiOrbColorMode = findViewById(R.id.spinnerAiOrbColorMode)
+        tvOrbColorHexValue = findViewById(R.id.tvOrbColorHexValue)
+        btnOrbColorSky = findViewById(R.id.btnOrbColorSky)
+        btnOrbColorViolet = findViewById(R.id.btnOrbColorViolet)
+        btnOrbColorEmerald = findViewById(R.id.btnOrbColorEmerald)
+        btnOrbColorRose = findViewById(R.id.btnOrbColorRose)
+        btnOrbColorAmber = findViewById(R.id.btnOrbColorAmber)
+        switchOrbAnimAwake = findViewById(R.id.switchOrbAnimAwake)
         spinnerSmartShotMode = findViewById(R.id.spinnerSmartShotMode)
         tvShotBorderWidthValue = findViewById(R.id.tvShotBorderWidthValue)
         seekBarShotBorderWidth = findViewById(R.id.seekBarShotBorderWidth)
@@ -3298,6 +3337,36 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         ).coerceIn(25, 100)
         seekBarOrbOpacity.progress = orbOpPct - 25
         tvOrbOpacityValue.text = "$orbOpPct%"
+
+        val orbSkinAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, aiOrbSkinLabels).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+        spinnerAiOrbSkin.adapter = orbSkinAdapter
+        val savedOrbSkin = prefs.getString(
+            LocalAiAgentController.KEY_AI_ORB_SKIN,
+            LocalAiAgentController.DEFAULT_ORB_SKIN
+        ) ?: LocalAiAgentController.DEFAULT_ORB_SKIN
+        spinnerAiOrbSkin.setSelection(aiOrbSkinIds.indexOf(savedOrbSkin).let { if (it >= 0) it else 0 }, false)
+
+        val orbColorModeAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, aiOrbColorModeLabels).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+        spinnerAiOrbColorMode.adapter = orbColorModeAdapter
+        val savedColorMode = prefs.getString(
+            LocalAiAgentController.KEY_AI_ORB_COLOR_MODE,
+            LocalAiAgentController.DEFAULT_ORB_COLOR_MODE
+        ) ?: LocalAiAgentController.DEFAULT_ORB_COLOR_MODE
+        spinnerAiOrbColorMode.setSelection(aiOrbColorModeIds.indexOf(savedColorMode).let { if (it >= 0) it else 0 }, false)
+
+        tvOrbColorHexValue.text = (prefs.getString(
+            LocalAiAgentController.KEY_AI_ORB_COLOR,
+            LocalAiAgentController.DEFAULT_ORB_COLOR
+        ) ?: LocalAiAgentController.DEFAULT_ORB_COLOR).uppercase()
+
+        switchOrbAnimAwake.isChecked = prefs.getBoolean(
+            LocalAiAgentController.KEY_AI_ORB_ANIM_AWAKE,
+            LocalAiAgentController.DEFAULT_ORB_ANIM_AWAKE
+        )
         val savedShotMode = prefs.getString(
             SmartScreenshotController.KEY_DEFAULT_MODE,
             SmartScreenshotController.DEFAULT_MODE
@@ -4208,6 +4277,43 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
         })
 
+        spinnerAiOrbSkin.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (syncingViews || position !in aiOrbSkinIds.indices) return
+                prefs.edit().putString(LocalAiAgentController.KEY_AI_ORB_SKIN, aiOrbSkinIds[position]).apply()
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+
+        spinnerAiOrbColorMode.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (syncingViews || position !in aiOrbColorModeIds.indices) return
+                prefs.edit().putString(LocalAiAgentController.KEY_AI_ORB_COLOR_MODE, aiOrbColorModeIds[position]).apply()
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+
+        fun applyOrbAccentSwatch(hex: String) {
+            tvOrbColorHexValue.text = hex
+            prefs.edit()
+                .putString(LocalAiAgentController.KEY_AI_ORB_COLOR, hex)
+                .putString(LocalAiAgentController.KEY_AI_ORB_COLOR_MODE, LocalAiAgentController.COLOR_MODE_SINGLE)
+                .apply()
+            syncingViews = true
+            spinnerAiOrbColorMode.setSelection(0, false)
+            syncingViews = false
+        }
+        btnOrbColorSky.setOnClickListener { applyOrbAccentSwatch("#38BDF8") }
+        btnOrbColorViolet.setOnClickListener { applyOrbAccentSwatch("#8B5CF6") }
+        btnOrbColorEmerald.setOnClickListener { applyOrbAccentSwatch("#10B981") }
+        btnOrbColorRose.setOnClickListener { applyOrbAccentSwatch("#F43F5E") }
+        btnOrbColorAmber.setOnClickListener { applyOrbAccentSwatch("#F59E0B") }
+
+        switchOrbAnimAwake.setOnCheckedChangeListener { _, isChecked ->
+            if (syncingViews) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(LocalAiAgentController.KEY_AI_ORB_ANIM_AWAKE, isChecked).apply()
+        }
+
         spinnerSmartShotMode.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 if (syncingViews || position !in smartShotModeIds.indices) return
@@ -4675,6 +4781,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 put("screenshotDefaultMode", prefs.getString(SmartScreenshotController.KEY_DEFAULT_MODE, SmartScreenshotController.DEFAULT_MODE))
                 put("screenshotDefaultBorderWidthDp", prefs.getInt(SmartScreenshotController.KEY_DEFAULT_BORDER_DP, SmartScreenshotController.DEFAULT_BORDER_WIDTH_DP))
                 put("screenshotSaveFormat", prefs.getString(SmartScreenshotController.KEY_SAVE_FORMAT, SmartScreenshotController.DEFAULT_SAVE_FORMAT))
+                put("aiAgentOrbSkin", prefs.getString(LocalAiAgentController.KEY_AI_ORB_SKIN, LocalAiAgentController.DEFAULT_ORB_SKIN))
+                put("aiAgentOrbColorMode", prefs.getString(LocalAiAgentController.KEY_AI_ORB_COLOR_MODE, LocalAiAgentController.DEFAULT_ORB_COLOR_MODE))
+                put("aiAgentOrbColorHex", prefs.getString(LocalAiAgentController.KEY_AI_ORB_COLOR, LocalAiAgentController.DEFAULT_ORB_COLOR))
+                put("aiAgentOrbAnimWhileAwake", prefs.getBoolean(LocalAiAgentController.KEY_AI_ORB_ANIM_AWAKE, LocalAiAgentController.DEFAULT_ORB_ANIM_AWAKE))
             }
             val root = JSONObject().apply {
                 put("schemaVersion", 11)
@@ -4742,6 +4852,16 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                     editor.putString(SmartScreenshotController.KEY_SAVE_FORMAT, fmtVal)
                 }
             }
+            if (s.has("aiAgentOrbSkin")) {
+                val skinVal = s.optString("aiAgentOrbSkin")
+                if (skinVal in aiOrbSkinIds) editor.putString(LocalAiAgentController.KEY_AI_ORB_SKIN, skinVal)
+            }
+            if (s.has("aiAgentOrbColorMode")) {
+                val cmVal = s.optString("aiAgentOrbColorMode")
+                if (cmVal in aiOrbColorModeIds) editor.putString(LocalAiAgentController.KEY_AI_ORB_COLOR_MODE, cmVal)
+            }
+            if (s.has("aiAgentOrbColorHex")) editor.putString(LocalAiAgentController.KEY_AI_ORB_COLOR, s.optString("aiAgentOrbColorHex", LocalAiAgentController.DEFAULT_ORB_COLOR))
+            if (s.has("aiAgentOrbAnimWhileAwake")) editor.putBoolean(LocalAiAgentController.KEY_AI_ORB_ANIM_AWAKE, s.optBoolean("aiAgentOrbAnimWhileAwake", LocalAiAgentController.DEFAULT_ORB_ANIM_AWAKE))
             if (s.has("hapticStrength")) {
                 val strength = s.optString("hapticStrength")
                 if (strength in validHaptics) {

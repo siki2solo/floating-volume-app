@@ -27,6 +27,12 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.0.13004108" "cmake;3.22.1"
 
+      - name: Clone llama.cpp (Native Multimodal + Qwen3.5 DeltaNet)
+        run: |
+          mkdir -p app/src/main/cpp
+          rm -rf app/src/main/cpp/llama.cpp
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/llama.cpp
+
       - name: Set up Gradle 8.7
         uses: gradle/actions/setup-gradle@v6
         with:

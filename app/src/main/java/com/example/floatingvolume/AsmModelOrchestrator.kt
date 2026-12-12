@@ -3,6 +3,7 @@ package com.example.floatingvolume
 import android.app.ActivityManager
 import android.content.ComponentCallbacks2
 import android.content.Context
+import android.graphics.Bitmap
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -26,6 +27,8 @@ data class AsmRuntimeSnapshot(
     val activeModelId: String? = null,
     val activeModelName: String? = null,
     val activeFileName: String? = null,
+    val activeMmprojFileName: String? = null,
+    val hasVision: Boolean = false,
     val backendLabel: String = "Standby · ARM64 NEON",
     val ramUsedMb: Int = 64,
     val ramCeilingMb: Int = 1200,
@@ -93,20 +96,27 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
 
     fun isModelLoaded(): Boolean = engine.isLoaded() && snapshot.activeFileName != null
 
+    fun hasVisionSupport(): Boolean = engine.hasVisionSupport()
+
     fun loadModelAsync(
         spec: LocalModelManager.ModelPreset,
         modelFile: File,
+        mmprojFile: File? = null,
         onDone: ((Result<Unit>) -> Unit)? = null
     ) {
         worker.execute {
-            val res = loadModelBlocking(spec, modelFile)
+            val res = loadModelBlocking(spec, modelFile, mmprojFile)
             if (onDone != null) {
                 mainHandler.post { onDone(res) }
             }
         }
     }
 
-    fun loadModelBlocking(spec: LocalModelManager.ModelPreset, modelFile: File): Result<Unit> {
+    fun loadModelBlocking(
+        spec: LocalModelManager.ModelPreset,
+        modelFile: File,
+        mmprojFile: File? = null
+    ): Result<Unit> {
         return slotLock.withLock {
             val availMb = readAvailableRamMb()
             if (availMb in 1..420) {
@@ -115,7 +125,9 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
                 return@withLock Result.failure(IllegalStateException(msg))
             }
 
-            val requiredRamMb = 64 + spec.estimatedRamMb
+            val resolvedMmproj = (mmprojFile ?: LocalModelManager(appContext).getMmprojFile(spec))
+                ?.takeIf { it.exists() && it.length() > 64L }
+            val requiredRamMb = 64 + spec.estimatedRamMb + if (resolvedMmproj != null) 140 else 0
             val ceilingMb = maxOf(1200, requiredRamMb + 128)
             val (effectiveCtx, fitTag) = computeAutoFitContext(spec, availMb)
             lastAutoFitSummary = "${effectiveCtx} ctx ($fitTag, osFree=${availMb}MB)"
@@ -126,7 +138,13 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
                     activeModelId = spec.id,
                     activeModelName = spec.title,
                     activeFileName = modelFile.name,
-                    backendLabel = "Mapping GGUF (${effectiveCtx} ctx)...",
+                    activeMmprojFileName = resolvedMmproj?.name,
+                    hasVision = false,
+                    backendLabel = if (resolvedMmproj != null) {
+                        "Mapping GGUF + Vision (${effectiveCtx} ctx)..."
+                    } else {
+                        "Mapping GGUF (${effectiveCtx} ctx)..."
+                    },
                     ramCeilingMb = ceilingMb,
                     freeOsRamMb = availMb,
                     effectiveContext = effectiveCtx,
@@ -135,16 +153,19 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
                 )
             )
 
-            val result = engine.loadModelBlocking(modelFile, effectiveCtx, configuredThreads)
+            val result = engine.loadModelBlocking(modelFile, resolvedMmproj, effectiveCtx, configuredThreads)
             result.fold(
                 onSuccess = {
                     val ctxLabel = if (fitTag.startsWith("auto")) "${effectiveCtx} ctx (auto)" else "${effectiveCtx} ctx"
+                    val visOk = engine.hasVisionSupport()
                     publish(
                         snapshot.copy(
                             status = AsmRuntimeStatus.READY,
                             activeModelId = spec.id,
                             activeModelName = spec.title,
                             activeFileName = modelFile.name,
+                            activeMmprojFileName = if (visOk) resolvedMmproj?.name else null,
+                            hasVision = visOk,
                             backendLabel = "${engine.backendLabel} · $ctxLabel",
                             ramUsedMb = requiredRamMb.coerceAtMost(ceilingMb),
                             ramCeilingMb = ceilingMb,
@@ -164,6 +185,8 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
                             activeModelId = null,
                             activeModelName = null,
                             activeFileName = null,
+                            activeMmprojFileName = null,
+                            hasVision = false,
                             backendLabel = "Standby · ARM64 NEON",
                             ramUsedMb = 64,
                             freeOsRamMb = readAvailableRamMb(),
@@ -183,12 +206,20 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
         maxTokens: Int = 768,
         temperature: Float = 0.45f,
         topP: Float = 0.90f,
+        imageBitmap: Bitmap? = null,
         onToken: (String, Float) -> Unit,
         onComplete: (String, Float) -> Unit,
         onError: (String) -> Unit
     ) {
         worker.execute {
-            val result = generateChatBlocking(systemPrompt, history, maxTokens, temperature, topP) { tok, tps ->
+            val result = generateChatBlocking(
+                systemPrompt = systemPrompt,
+                history = history,
+                maxTokens = maxTokens,
+                temperature = temperature,
+                topP = topP,
+                imageBitmap = imageBitmap
+            ) { tok, tps ->
                 mainHandler.post { onToken(tok, tps) }
             }
             result.fold(
@@ -208,11 +239,17 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
         maxTokens: Int = 768,
         temperature: Float = 0.45f,
         topP: Float = 0.90f,
+        imageBitmap: Bitmap? = null,
         onToken: ((String, Float) -> Unit)? = null
     ): Result<Pair<String, Float>> {
         return slotLock.withLock {
             if (!engine.isLoaded()) {
                 return@withLock Result.failure(IllegalStateException("No GGUF model loaded. Open the Models tab to load one."))
+            }
+            val rgbTriple = if (imageBitmap != null && !imageBitmap.isRecycled && engine.hasVisionSupport()) {
+                LlmAsmEngineImpl.bitmapToRgbBytes(imageBitmap, 672)
+            } else {
+                null
             }
             val sb = StringBuilder()
             var firstTokenNs = 0L
@@ -220,7 +257,16 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
             var currentTps = 0f
             publish(snapshot.copy(status = AsmRuntimeStatus.GENERATING, tokensPerSec = 0f, lastError = null))
             try {
-                engine.generateChatBlocking(systemPrompt, history, maxTokens, temperature, topP) { piece ->
+                engine.generateChatBlocking(
+                    systemPrompt = systemPrompt,
+                    history = history,
+                    maxTokens = maxTokens,
+                    temperature = temperature,
+                    topP = topP,
+                    imageRgb = rgbTriple?.first,
+                    imageWidth = rgbTriple?.second ?: 0,
+                    imageHeight = rgbTriple?.third ?: 0
+                ) { piece ->
                     val now = System.nanoTime()
                     if (firstTokenNs == 0L) firstTokenNs = now
                     decodeCount++
@@ -275,6 +321,8 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
                     activeModelId = null,
                     activeModelName = null,
                     activeFileName = null,
+                    activeMmprojFileName = null,
+                    hasVision = false,
                     backendLabel = "Standby · ARM64 NEON",
                     ramUsedMb = 64,
                     ramCeilingMb = 1200,
@@ -302,6 +350,7 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
             appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, SDK ${Build.VERSION.SDK_INT})")
             appendLine("ABIs: $abi | libllm_asm_jni loaded=${LlmAsmEngineImpl.nativeLibLoaded}")
             appendLine("Status: ${snap.status} | Active: ${snap.activeModelName ?: "None"} (${snap.activeFileName ?: "-"})")
+            appendLine("Vision mmproj: ${snap.activeMmprojFileName ?: "None"} | hasVision=${snap.hasVision}")
             appendLine("Backend: ${snap.backendLabel} | Threads: ${snap.threadCount} | Auto-Fit: $lastAutoFitSummary")
             appendLine("RAM: ~${snap.ramUsedMb} MB est / Ceiling ${snap.ramCeilingMb} MB | OS Free: ${snap.freeOsRamMb} MB")
             if (!snap.lastError.isNullOrBlank()) {

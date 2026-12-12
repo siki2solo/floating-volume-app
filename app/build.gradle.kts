@@ -33,7 +33,12 @@ android {
                 cppFlags += listOf("-std=c++17", "-O3", "-DNDEBUG")
                 arguments += listOf(
                     "-DANDROID_STL=c++_shared",
-                    "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
+                    "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
+                    "-DGGML_OPENMP=OFF",
+                    "-DGGML_LLAMAFILE=OFF",
+                    "-DGGML_NATIVE=OFF",
+                    "-DLLAMA_CURL=OFF",
+                    "-DGGML_BACKEND_DL=OFF"
                 )
             }
         }

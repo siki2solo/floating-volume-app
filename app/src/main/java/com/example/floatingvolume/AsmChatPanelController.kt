@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -25,6 +26,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -42,6 +45,8 @@ import java.net.URLEncoder
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 /**
  * Controls the AMOLED Pitch-Black (#000000) Offline AI Chat tab and GGUF Models tab
@@ -80,6 +85,8 @@ class AsmChatPanelController(
     private var activeSession: AsmChatSession = store.ensureDefaultSession()
     private var messages: MutableList<AsmChatMessageRecord> = store.getMessages(activeSession.id).toMutableList()
     private var pendingOcrAttachment: Pair<String, String>? = null
+    private var pendingOcrBitmap: Bitmap? = null
+    private var inFlightImageBitmap: Bitmap? = null
     private var ragEnabled: Boolean = true
     private var ttsAutoRead: Boolean = false
     private var isGenerating: Boolean = false
@@ -109,6 +116,7 @@ class AsmChatPanelController(
     private lateinit var chatScroll: ScrollView
     private lateinit var chatList: LinearLayout
     private lateinit var attachmentRow: LinearLayout
+    private lateinit var ivAttachmentThumb: ImageView
     private lateinit var tvAttachmentLabel: TextView
     private lateinit var etPrompt: EditText
     private lateinit var btnSendStop: TextView
@@ -158,6 +166,7 @@ class AsmChatPanelController(
 
     fun detach() {
         orchestrator.removeListener(this)
+        clearPendingImageAttachment()
         runCatching { speechRecognizer?.destroy() }
         speechRecognizer = null
         runCatching { tts?.stop(); tts?.shutdown() }
@@ -473,11 +482,19 @@ class AsmChatPanelController(
         chatScroll.addView(chatList)
         chatHost.addView(chatScroll)
 
-        // 4. Pending OCR Attachment Strip
+        // 4. Pending Vision + OCR Attachment Strip
         attachmentRow = makeCardContainer(padH = 10, padV = 6).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
+        }
+        ivAttachmentThumb = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            visibility = View.GONE
+            background = makeRoundDrawable(COLOR_BG, COLOR_BORDER, 6)
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply {
+                marginEnd = dp(8)
+            }
         }
         tvAttachmentLabel = TextView(context).apply {
             setTextColor(COLOR_REASONING)
@@ -485,9 +502,9 @@ class AsmChatPanelController(
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val btnClearAttach = makeActionChip("Clear", COLOR_MUTED_BRIGHT) {
-            pendingOcrAttachment = null
-            attachmentRow.visibility = View.GONE
+            clearPendingImageAttachment()
         }
+        attachmentRow.addView(ivAttachmentThumb)
         attachmentRow.addView(tvAttachmentLabel)
         attachmentRow.addView(btnClearAttach)
         chatHost.addView(attachmentRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -779,30 +796,62 @@ class AsmChatPanelController(
         return wrapper
     }
 
+    private fun clearPendingImageAttachment() {
+        pendingOcrAttachment = null
+        val old = pendingOcrBitmap
+        pendingOcrBitmap = null
+        if (::ivAttachmentThumb.isInitialized) {
+            ivAttachmentThumb.setImageDrawable(null)
+            ivAttachmentThumb.visibility = View.GONE
+        }
+        if (::attachmentRow.isInitialized) {
+            attachmentRow.visibility = View.GONE
+        }
+        if (old != null && old != inFlightImageBitmap && !old.isRecycled) {
+            runCatching { old.recycle() }
+        }
+    }
+
     private fun handleSendOrStop() {
         if (isGenerating) {
             orchestrator.cancelGeneration()
             return
         }
         val prompt = etPrompt.text.toString().trim()
-        if (prompt.isEmpty() && pendingOcrAttachment == null) return
+        if (prompt.isEmpty() && pendingOcrAttachment == null && pendingOcrBitmap == null) return
         if (!orchestrator.isModelLoaded()) {
             Toast.makeText(context, "Load a GGUF model in the Models tab first.", Toast.LENGTH_LONG).show()
             return
         }
 
         val ocrData = pendingOcrAttachment
+        val attachedBmp = pendingOcrBitmap
         pendingOcrAttachment = null
+        pendingOcrBitmap = null
+        inFlightImageBitmap = attachedBmp
+        ivAttachmentThumb.setImageDrawable(null)
+        ivAttachmentThumb.visibility = View.GONE
         attachmentRow.visibility = View.GONE
         etPrompt.setText("")
 
         val effectivePrompt = buildString {
             if (ocrData != null) {
-                appendLine("[Attached OCR Text from ${ocrData.first}]")
-                appendLine(ocrData.second.take(1800))
-                appendLine()
+                if (ocrData.second.isNotBlank()) {
+                    appendLine("[Attached OCR Text from ${ocrData.first}]")
+                    appendLine(ocrData.second.take(1800))
+                    appendLine()
+                } else if (attachedBmp != null) {
+                    appendLine("[Attached Visual Image: ${ocrData.first}]")
+                    appendLine()
+                }
             }
-            append(prompt.ifEmpty { "Summarize the attached OCR text concisely." })
+            append(prompt.ifEmpty {
+                if (orchestrator.hasVisionSupport()) {
+                    "Analyze the attached image and answer clearly."
+                } else {
+                    "Summarize the attached OCR text concisely."
+                }
+            })
             if (!thinkingEnabled) {
                 append(" /no_think")
             }
@@ -815,7 +864,7 @@ class AsmChatPanelController(
             id = UUID.randomUUID().toString(),
             sessionId = activeSession.id,
             role = "user",
-            content = prompt.ifEmpty { "Analyze attached OCR image" },
+            content = prompt.ifEmpty { if (attachedBmp != null) "Analyze attached image" else "Analyze attached OCR image" },
             attachmentLabel = ocrData?.first,
             ragSources = ragSources
         )
@@ -846,7 +895,7 @@ class AsmChatPanelController(
         }
         streamingThinkBox?.addView(streamingThinkText)
         streamingBubbleText = TextView(context).apply {
-            text = "Generating..."
+            text = if (attachedBmp != null && orchestrator.hasVisionSupport()) "Encoding image tokens..." else "Generating..."
             setTextColor(COLOR_TEXT)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setPadding(0, dp(4), 0, 0)
@@ -878,6 +927,7 @@ class AsmChatPanelController(
             maxTokens = maxTokens,
             temperature = temperature,
             topP = topP,
+            imageBitmap = attachedBmp,
             onToken = { piece, _ ->
                 rawAccumulator.append(piece)
                 val parsed = AsmModelOrchestrator.parseThinkingOutput(rawAccumulator.toString())
@@ -901,6 +951,11 @@ class AsmChatPanelController(
 
     private fun finishGeneration(fullRaw: String, finalTps: Float, ragSources: List<String>) {
         isGenerating = false
+        val doneBmp = inFlightImageBitmap
+        inFlightImageBitmap = null
+        if (doneBmp != null && doneBmp != pendingOcrBitmap && !doneBmp.isRecycled) {
+            runCatching { doneBmp.recycle() }
+        }
         btnSendStop.text = "Send"
         btnSendStop.background = makeRoundDrawable(COLOR_ACCENT, COLOR_ACCENT, 10)
         streamingBubbleText = null
@@ -1020,35 +1075,117 @@ class AsmChatPanelController(
     }
 
     fun handleOcrImageUri(uri: Uri) {
-        try {
-            val image = InputImage.fromFilePath(context, uri)
-            runOcrOnInputImage(image, uri.lastPathSegment?.substringAfterLast('/') ?: "Gallery Image")
-        } catch (t: Throwable) {
-            Toast.makeText(context, "Could not open image: ${t.message}", Toast.LENGTH_SHORT).show()
+        val label = uri.lastPathSegment?.substringAfterLast('/') ?: "Gallery Image"
+        Toast.makeText(context, "Loading image & running offline OCR...", Toast.LENGTH_SHORT).show()
+        netExecutor.execute {
+            val decoded = decodeScaledBitmapFromUri(uri, maxEdge = 1024)
+            mainHandler.post {
+                if (decoded != null) {
+                    val prev = pendingOcrBitmap
+                    pendingOcrBitmap = decoded
+                    if (prev != null && prev != inFlightImageBitmap && !prev.isRecycled) {
+                        runCatching { prev.recycle() }
+                    }
+                    ivAttachmentThumb.setImageBitmap(decoded)
+                    ivAttachmentThumb.visibility = View.VISIBLE
+                    val input = InputImage.fromBitmap(decoded, 0)
+                    runOcrOnInputImage(input, label, hasBitmap = true)
+                } else {
+                    try {
+                        val image = InputImage.fromFilePath(context, uri)
+                        runOcrOnInputImage(image, label, hasBitmap = false)
+                    } catch (t: Throwable) {
+                        Toast.makeText(context, "Could not open image: ${t.message}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
         }
     }
 
     fun handleOcrBitmap(bitmap: Bitmap) {
-        val image = InputImage.fromBitmap(bitmap, 0)
-        runOcrOnInputImage(image, "Camera Capture")
+        val scaled = scaleBitmapIfNeeded(bitmap, maxEdge = 1024)
+        val prev = pendingOcrBitmap
+        pendingOcrBitmap = scaled
+        if (prev != null && prev != inFlightImageBitmap && !prev.isRecycled) {
+            runCatching { prev.recycle() }
+        }
+        ivAttachmentThumb.setImageBitmap(scaled)
+        ivAttachmentThumb.visibility = View.VISIBLE
+        val image = InputImage.fromBitmap(scaled, 0)
+        runOcrOnInputImage(image, "Camera Capture", hasBitmap = true)
     }
 
-    private fun runOcrOnInputImage(image: InputImage, label: String) {
-        Toast.makeText(context, "Running offline ML Kit OCR...", Toast.LENGTH_SHORT).show()
+    private fun decodeScaledBitmapFromUri(uri: Uri, maxEdge: Int): Bitmap? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, bounds)
+            }
+            var sample = 1
+            val longest = max(bounds.outWidth, bounds.outHeight)
+            while (longest > 0 && longest / sample > maxEdge * 2) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val raw = context.contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, opts)
+            } ?: return null
+            val out = scaleBitmapIfNeeded(raw, maxEdge)
+            if (out != raw && !raw.isRecycled) runCatching { raw.recycle() }
+            out
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun scaleBitmapIfNeeded(src: Bitmap, maxEdge: Int): Bitmap {
+        val longest = max(src.width, src.height)
+        if (longest <= maxEdge || longest <= 0) {
+            return if (src.config == Bitmap.Config.ARGB_8888) src else src.copy(Bitmap.Config.ARGB_8888, false)
+        }
+        val scale = maxEdge.toFloat() / longest.toFloat()
+        val w = (src.width * scale).roundToInt().coerceAtLeast(16)
+        val h = (src.height * scale).roundToInt().coerceAtLeast(16)
+        return Bitmap.createScaledBitmap(src, w, h, true)
+    }
+
+    private fun runOcrOnInputImage(image: InputImage, label: String, hasBitmap: Boolean) {
         ocrRecognizer.process(image)
             .addOnSuccessListener { result ->
                 val text = result.text.trim()
-                if (text.isEmpty()) {
+                val visionReady = orchestrator.hasVisionSupport()
+                if (text.isEmpty() && !hasBitmap) {
                     Toast.makeText(context, "No readable text found in $label", Toast.LENGTH_SHORT).show()
+                } else if (text.isEmpty()) {
+                    pendingOcrAttachment = label to ""
+                    tvAttachmentLabel.text = if (visionReady) {
+                        "Vision Photo: $label (native pixels)"
+                    } else {
+                        "Image attached: $label (no OCR text · load Vision GGUF)"
+                    }
+                    attachmentRow.visibility = View.VISIBLE
                 } else {
                     val words = text.split("\\s+".toRegex()).size
                     pendingOcrAttachment = "$label ($words words)" to text
-                    tvAttachmentLabel.text = "Attached OCR: $label · $words words"
+                    tvAttachmentLabel.text = if (visionReady) {
+                        "Vision + OCR: $label · $words words"
+                    } else {
+                        "Attached OCR: $label · $words words"
+                    }
                     attachmentRow.visibility = View.VISIBLE
                 }
             }
             .addOnFailureListener { err ->
-                Toast.makeText(context, "OCR failed: ${err.message}", Toast.LENGTH_SHORT).show()
+                if (hasBitmap) {
+                    pendingOcrAttachment = label to ""
+                    tvAttachmentLabel.text = "Image attached: $label"
+                    attachmentRow.visibility = View.VISIBLE
+                } else {
+                    Toast.makeText(context, "OCR failed: ${err.message}", Toast.LENGTH_SHORT).show()
+                }
             }
     }
 
@@ -1200,16 +1337,20 @@ class AsmChatPanelController(
         searchRow.addView(btnHfSearch)
         hfCard.addView(searchRow)
 
+        val quickChipScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+        }
         val quickChipRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
         }
-        listOf("Qwen3 0.6B", "SmolLM2", "Llama-3.2 1B", "Gemma 3").forEach { tag ->
+        listOf("Qwen3.5", "InternVL3.5", "Qwen3 0.6B", "SmolLM2", "Llama-3.2 1B").forEach { tag ->
             quickChipRow.addView(makeActionChip(tag, COLOR_MUTED_BRIGHT) {
                 etHfQuery.setText(tag)
                 searchHuggingFaceGguf(tag)
             }, wrapMarginEnd(6))
         }
-        hfCard.addView(quickChipRow)
+        quickChipScroll.addView(quickChipRow)
+        hfCard.addView(quickChipScroll)
 
         tvHfStatus = TextView(context).apply {
             setTextColor(COLOR_MUTED)
@@ -1486,16 +1627,26 @@ class AsmChatPanelController(
                             orientation = LinearLayout.VERTICAL
                             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                         }
+                        val isMmproj = blob.rfilename.contains("mmproj", ignoreCase = true)
                         infoCol.addView(TextView(context).apply {
-                            text = "${blob.quantLabel} · $sizeLabel"
-                            setTextColor(COLOR_TEXT)
+                            text = if (isMmproj) {
+                                "Vision mmproj (${blob.quantLabel}) · $sizeLabel"
+                            } else {
+                                "${blob.quantLabel} · $sizeLabel"
+                            }
+                            setTextColor(if (isMmproj) COLOR_REASONING else COLOR_TEXT)
                             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                             typeface = Typeface.MONOSPACE
                         })
                         infoCol.addView(TextView(context).apply {
-                            text = (if (fits) "Fits RAM" else if (tight) "Tight RAM" else "Exceeds Free RAM") + " (~${estRam}MB)"
+                            text = if (isMmproj) {
+                                "Vision projector · pairs with model"
+                            } else {
+                                (if (fits) "Fits RAM" else if (tight) "Tight RAM" else "Exceeds Free RAM") + " (~${estRam}MB)"
+                            }
                             setTextColor(
                                 when {
+                                    isMmproj -> COLOR_REASONING
                                     fits -> COLOR_SUCCESS
                                     tight -> 0xFFFBBF24.toInt()
                                     else -> 0xFFEF4444.toInt()
@@ -1590,6 +1741,8 @@ class AsmChatPanelController(
 
         for (preset in allPresets) {
             val file = modelManager.getModelFile(preset)
+            val mmprojFile = modelManager.getMmprojFile(preset)
+            val mmprojReady = mmprojFile != null
             val installed = modelManager.isModelInstalled(preset)
             val isActive = snap.activeFileName == preset.fileName && snap.status != AsmRuntimeStatus.IDLE
             val dlPct = downloadProgressMap[preset.id]
@@ -1607,8 +1760,13 @@ class AsmChatPanelController(
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                 typeface = Typeface.DEFAULT_BOLD
             })
+            val visionTag = when {
+                mmprojReady -> " · Vision mmproj READY"
+                preset.supportsVision -> " · Includes Vision mmproj (${preset.mmprojSizeLabel ?: "mmproj"})"
+                else -> ""
+            }
             card.addView(TextView(context).apply {
-                text = "${preset.sizeLabel} · ~${preset.estimatedRamMb}MB RAM · ${preset.contextWindow} ctx · ${preset.capabilities}"
+                text = "${preset.sizeLabel} · ~${preset.estimatedRamMb}MB RAM · ${preset.contextWindow} ctx · ${preset.capabilities}$visionTag"
                 setTextColor(COLOR_MUTED)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                 typeface = Typeface.MONOSPACE
@@ -1648,9 +1806,14 @@ class AsmChatPanelController(
                 } else {
                     btnRow.addView(makeActionChip("Load Model", COLOR_ACCENT) {
                         Toast.makeText(context, "Mapping ${preset.title}...", Toast.LENGTH_SHORT).show()
-                        orchestrator.loadModelAsync(preset, file) { res ->
+                        orchestrator.loadModelAsync(preset, file, mmprojFile) { res ->
                             res.onSuccess {
-                                Toast.makeText(context, "Loaded ${preset.title}", Toast.LENGTH_SHORT).show()
+                                val msg = if (orchestrator.hasVisionSupport()) {
+                                    "Loaded ${preset.title} (+ Vision)"
+                                } else {
+                                    "Loaded ${preset.title}"
+                                }
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                             }.onFailure { err ->
                                 Toast.makeText(context, err.message ?: "Load failed", Toast.LENGTH_LONG).show()
                             }
@@ -1664,7 +1827,7 @@ class AsmChatPanelController(
                     renderModelsList()
                 })
             } else {
-                btnRow.addView(makeActionChip("Download GGUF", COLOR_ACCENT) {
+                btnRow.addView(makeActionChip(if (preset.supportsVision) "Download Model + Vision" else "Download GGUF", COLOR_ACCENT) {
                     startModelDownload(preset)
                 })
             }

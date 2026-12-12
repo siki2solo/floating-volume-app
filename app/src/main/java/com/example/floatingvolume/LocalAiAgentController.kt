@@ -16,6 +16,8 @@ import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.RadialGradient
+import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CameraCharacteristics
@@ -26,6 +28,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -52,10 +55,14 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 class LocalAiAgentController(
     private val context: Context,
@@ -211,6 +218,7 @@ class LocalAiAgentController(
     }
 
     fun refreshLivePreferences() {
+        updateOrbAppearance()
         refreshHeaderStatus()
         renderVisualHeroUi()
     }
@@ -282,7 +290,10 @@ class LocalAiAgentController(
         val initY = prefs.getInt(yKey, defaultY).coerceIn(dp(28f), max(dp(28f), sh - sizePx - dp(24f)))
 
         val view = AiAgentOrbView(context).apply {
-            accentColor = parseColorSafe(prefs.getString(KEY_AI_ORB_COLOR, DEFAULT_ORB_COLOR), Color.parseColor("#8B5CF6"))
+            skin = prefs.getString(KEY_AI_ORB_SKIN, DEFAULT_ORB_SKIN) ?: DEFAULT_ORB_SKIN
+            colorMode = prefs.getString(KEY_AI_ORB_COLOR_MODE, DEFAULT_ORB_COLOR_MODE) ?: DEFAULT_ORB_COLOR_MODE
+            animWhileAwake = prefs.getBoolean(KEY_AI_ORB_ANIM_AWAKE, DEFAULT_ORB_ANIM_AWAKE)
+            accentColor = parseColorSafe(prefs.getString(KEY_AI_ORB_COLOR, DEFAULT_ORB_COLOR), Color.parseColor("#38BDF8"))
             alpha = prefs.getInt(KEY_AI_ORB_OPACITY, DEFAULT_ORB_OPACITY).coerceIn(25, 100) / 100f
         }
 
@@ -303,6 +314,8 @@ class LocalAiAgentController(
         var downRawY = 0f
         var startX = 0
         var startY = 0
+        var lastMoveX = 0f
+        var lastMoveY = 0f
         var moved = false
         var longPressTriggered = false
         val slop = dpF(8f)
@@ -318,9 +331,12 @@ class LocalAiAgentController(
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     wakeOrbAndScheduleFade(scheduleFade = false)
-                    view.animate().scaleX(0.91f).scaleY(0.91f).setDuration(90L).start()
+                    view.setDraggingState(true, 0f, 0f)
+                    view.triggerBounceTap(pressed = true)
                     downRawX = ev.rawX
                     downRawY = ev.rawY
+                    lastMoveX = ev.rawX
+                    lastMoveY = ev.rawY
                     startX = params.x
                     startY = params.y
                     moved = false
@@ -331,11 +347,16 @@ class LocalAiAgentController(
                 MotionEvent.ACTION_MOVE -> {
                     val dx = ev.rawX - downRawX
                     val dy = ev.rawY - downRawY
+                    val stepDx = ev.rawX - lastMoveX
+                    val stepDy = ev.rawY - lastMoveY
+                    lastMoveX = ev.rawX
+                    lastMoveY = ev.rawY
                     if (!moved && hypot(dx.toDouble(), dy.toDouble()) > slop) {
                         moved = true
                         handler.removeCallbacks(longPressRunnable)
                     }
                     if (moved && !locked) {
+                        view.setDraggingState(true, stepDx, stepDy)
                         val (cw, ch) = screenSize()
                         params.x = (startX + dx).roundToInt().coerceIn(dp(6f), max(dp(6f), cw - params.width - dp(6f)))
                         params.y = (startY + dy).roundToInt().coerceIn(dp(28f), max(dp(28f), ch - params.height - dp(24f)))
@@ -345,7 +366,8 @@ class LocalAiAgentController(
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     handler.removeCallbacks(longPressRunnable)
-                    view.animate().scaleX(1f).scaleY(1f).setDuration(110L).start()
+                    view.setDraggingState(false, 0f, 0f)
+                    view.triggerBounceTap(pressed = false)
                     if (ev.actionMasked == MotionEvent.ACTION_UP) {
                         if (!moved && !longPressTriggered) {
                             if (prefs.getBoolean(KEY_CIRCLE_TO_SEARCH_DEFAULT, DEFAULT_CIRCLE_TO_SEARCH)) {
@@ -385,6 +407,8 @@ class LocalAiAgentController(
     private fun wakeOrbAndScheduleFade(scheduleFade: Boolean = true) {
         handler.removeCallbacks(orbAutoFadeRunnable)
         val v = orbView ?: return
+        v.setSleepTucked(false)
+        v.setAwakeState(true)
         val fullAlpha = prefs.getInt(KEY_AI_ORB_OPACITY, DEFAULT_ORB_OPACITY).coerceIn(25, 100) / 100f
         v.animate().cancel()
         v.animate()
@@ -407,6 +431,9 @@ class LocalAiAgentController(
         val v = orbView ?: return
         val p = orbParams ?: return
         if (!forHostApp && !prefs.getBoolean(KEY_AI_ORB_AUTO_FADE, DEFAULT_ORB_AUTO_FADE)) return
+        // Zero-drain: pause all orb canvas animations immediately when tucked
+        v.setAwakeState(false)
+        v.setSleepTucked(true)
         val (sw, _) = screenSize()
         val isLeft = (p.x + p.width / 2) < (sw / 2)
         val tuckFactor = if (forHostApp) 0.54f else 0.42f
@@ -425,7 +452,10 @@ class LocalAiAgentController(
         val v = orbView ?: return
         val p = orbParams ?: return
         val sizePx = dp(prefs.getInt(KEY_AI_ORB_SIZE_DP, DEFAULT_ORB_SIZE_DP).coerceIn(40, 60).toFloat())
-        v.accentColor = parseColorSafe(prefs.getString(KEY_AI_ORB_COLOR, DEFAULT_ORB_COLOR), Color.parseColor("#8B5CF6"))
+        v.skin = prefs.getString(KEY_AI_ORB_SKIN, DEFAULT_ORB_SKIN) ?: DEFAULT_ORB_SKIN
+        v.colorMode = prefs.getString(KEY_AI_ORB_COLOR_MODE, DEFAULT_ORB_COLOR_MODE) ?: DEFAULT_ORB_COLOR_MODE
+        v.animWhileAwake = prefs.getBoolean(KEY_AI_ORB_ANIM_AWAKE, DEFAULT_ORB_ANIM_AWAKE)
+        v.accentColor = parseColorSafe(prefs.getString(KEY_AI_ORB_COLOR, DEFAULT_ORB_COLOR), Color.parseColor("#38BDF8"))
         v.alpha = prefs.getInt(KEY_AI_ORB_OPACITY, DEFAULT_ORB_OPACITY).coerceIn(25, 100) / 100f
         v.invalidate()
         p.width = sizePx
@@ -442,6 +472,7 @@ class LocalAiAgentController(
         handler.removeCallbacks(orbAutoFadeRunnable)
         orbView?.let {
             try {
+                it.setSleepTucked(true)
                 it.animate().cancel()
                 windowManager.removeView(it)
             } catch (_: Exception) {}
@@ -1503,6 +1534,7 @@ class LocalAiAgentController(
                                 uiNodes = uiNodes,
                                 foregroundPkg = fgPkg,
                                 allowAutomation = false,
+                                attachedBitmap = croppedBmp,
                                 onTokenChunk = {},
                                 onComplete = { finalText, _ ->
                                     if (reqSeq != visualSessionSeq) return@generateResponse
@@ -1790,7 +1822,7 @@ class LocalAiAgentController(
                     cardRoot?.visibility = View.VISIBLE
                     attachedUiNodes = uiNodes
                     attachedForegroundPkg = fgPkg
-                    if (bmp == null) {
+                    if (bmp == null || bmp.isRecycled) {
                         updateContextBarUi()
                         if (uiNodes.isNotEmpty() && autoPrompt != null) {
                             submitUserPrompt(autoPrompt)
@@ -1799,8 +1831,26 @@ class LocalAiAgentController(
                         }
                         return@post
                     }
-                    aiEngine.extractTextOffline(bmp) { ocr ->
+                    // Retain scaled bitmap so Vision models (Qwen3.5 / InternVL3.5) can read pixels directly
+                    val longest = max(bmp.width, bmp.height)
+                    val storedBmp = if (longest > 896) {
+                        val s = 896f / longest.toFloat()
+                        val scaled = Bitmap.createScaledBitmap(
+                            bmp,
+                            (bmp.width * s).roundToInt().coerceAtLeast(32),
+                            (bmp.height * s).roundToInt().coerceAtLeast(32),
+                            true
+                        )
                         try { if (!bmp.isRecycled) bmp.recycle() } catch (_: Exception) {}
+                        scaled
+                    } else {
+                        bmp
+                    }
+                    clearAttachedContext()
+                    attachedCropBitmap = storedBmp
+                    attachedUiNodes = uiNodes
+                    attachedForegroundPkg = fgPkg
+                    aiEngine.extractTextOffline(storedBmp) { ocr ->
                         attachedOcrText = ocr
                         updateContextBarUi()
                         if (autoPrompt != null) {
@@ -1915,6 +1965,7 @@ class LocalAiAgentController(
         val replyEntry = appendMessage(isUser = false, text = "Thinking locally…", badge = aiEngine.getStatusBadgeText())
 
         isRunningInference = true
+        orbView?.setThinkingState(true)
         updateSendButtonState()
 
         val allowAutomation = prefs.getBoolean(KEY_ALLOW_AUTOMATION, DEFAULT_ALLOW_AUTOMATION)
@@ -1927,12 +1978,14 @@ class LocalAiAgentController(
             uiNodes = nodes,
             foregroundPkg = fgPkg,
             allowAutomation = allowAutomation,
+            attachedBitmap = attachedCropBitmap,
             onTokenChunk = { partial ->
                 replyEntry.text = partial
                 renderChatMessages()
             },
             onComplete = { finalText, actions ->
                 isRunningInference = false
+                orbView?.setThinkingState(false)
                 updateSendButtonState()
                 replyEntry.text = finalText
                 renderChatMessages()
@@ -2171,47 +2224,421 @@ class LocalAiAgentController(
     }
 
     private inner class AiAgentOrbView(ctx: Context) : View(ctx) {
-        var accentColor: Int = Color.parseColor("#8B5CF6")
-        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-        private val starPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        var accentColor: Int = Color.parseColor("#38BDF8")
+        var skin: String = DEFAULT_ORB_SKIN
+        var colorMode: String = DEFAULT_ORB_COLOR_MODE
+        var animWhileAwake: Boolean = DEFAULT_ORB_ANIM_AWAKE
+
+        private var isAwake: Boolean = true
+        private var isSleepingTucked: Boolean = false
+        private var isDragging: Boolean = false
+        private var isThinking: Boolean = false
+        private var isPressed: Boolean = false
+        private var dragTiltX: Float = 0f
+        private var dragTiltY: Float = 0f
+        private var happyBounceUntilMs: Long = 0L
+        private var awakeAnimator: ValueAnimator? = null
+        private var animTickMs: Long = SystemClock.uptimeMillis()
+
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+        private val whitePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
             color = Color.WHITE
+        }
+        private val eyePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.parseColor("#0F172A")
+        }
+        private val blushPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.parseColor("#66FB7185")
+        }
+        private val rectTmp = RectF()
+        private val slimePath = Path()
+        private val starPath = Path()
+
+        fun setAwakeState(awake: Boolean) {
+            isAwake = awake
+            refreshAnimationLoop()
+            invalidate()
+        }
+
+        fun setSleepTucked(tucked: Boolean) {
+            isSleepingTucked = tucked
+            if (tucked) {
+                isDragging = false
+                isPressed = false
+                dragTiltX = 0f
+                dragTiltY = 0f
+            }
+            refreshAnimationLoop()
+            invalidate()
+        }
+
+        fun setThinkingState(thinking: Boolean) {
+            isThinking = thinking
+            refreshAnimationLoop()
+            invalidate()
+        }
+
+        fun setDraggingState(dragging: Boolean, stepDx: Float, stepDy: Float) {
+            isDragging = dragging
+            if (dragging) {
+                dragTiltX = (dragTiltX * 0.6f + stepDx * 0.4f).coerceIn(-16f, 16f)
+                dragTiltY = (dragTiltY * 0.6f + stepDy * 0.4f).coerceIn(-16f, 16f)
+            } else {
+                dragTiltX = 0f
+                dragTiltY = 0f
+            }
+            refreshAnimationLoop()
+            invalidate()
+        }
+
+        fun triggerBounceTap(pressed: Boolean) {
+            isPressed = pressed
+            if (!pressed && animWhileAwake && !isSleepingTucked) {
+                happyBounceUntilMs = SystemClock.uptimeMillis() + 620L
+            }
+            refreshAnimationLoop()
+            invalidate()
+        }
+
+        private fun shouldRunAnimator(): Boolean {
+            if (!isAttachedToWindow || isSleepingTucked || !animWhileAwake) return false
+            val bouncing = SystemClock.uptimeMillis() < happyBounceUntilMs
+            return isAwake || isDragging || isThinking || isPressed || bouncing
+        }
+
+        private fun refreshAnimationLoop() {
+            if (shouldRunAnimator()) {
+                if (awakeAnimator == null) {
+                    animTickMs = SystemClock.uptimeMillis()
+                    awakeAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                        duration = 1200L
+                        repeatCount = ValueAnimator.INFINITE
+                        addUpdateListener {
+                            if (!shouldRunAnimator()) {
+                                cancel()
+                                awakeAnimator = null
+                                invalidate()
+                                return@addUpdateListener
+                            }
+                            animTickMs = SystemClock.uptimeMillis()
+                            invalidate()
+                        }
+                        start()
+                    }
+                }
+            } else {
+                awakeAnimator?.cancel()
+                awakeAnimator = null
+            }
+        }
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            refreshAnimationLoop()
+        }
+
+        override fun onDetachedFromWindow() {
+            awakeAnimator?.cancel()
+            awakeAnimator = null
+            super.onDetachedFromWindow()
+        }
+
+        private fun resolvePrimaryAndSecondaryColors(nowMs: Long): Pair<Int, Int> {
+            val animating = shouldRunAnimator()
+            if (colorMode == COLOR_MODE_RGB) {
+                val hue = if (animating) ((nowMs * 0.065f) % 360f) else 200f
+                val c1 = Color.HSVToColor(floatArrayOf(hue, 0.80f, 0.98f))
+                val c2 = Color.HSVToColor(floatArrayOf((hue + 52f) % 360f, 0.85f, 0.82f))
+                return c1 to c2
+            }
+            val hsv = FloatArray(3)
+            Color.colorToHSV(accentColor, hsv)
+            val secondary = Color.HSVToColor(floatArrayOf((hsv[0] + 18f) % 360f, min(1f, hsv[1] * 1.15f), max(0.32f, hsv[2] * 0.65f)))
+            return accentColor to secondary
         }
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
+            val nowMs = if (shouldRunAnimator()) animTickMs else 0L
+            val (c1, c2) = resolvePrimaryAndSecondaryColors(nowMs)
             val cx = width / 2f
             val cy = height / 2f
-            val radius = min(width, height) / 2f - dpF(2.5f)
+            val radius = min(width, height) / 2f - dpF(3f)
+            if (radius <= 2f) return
 
-            bgPaint.shader = LinearGradient(
-                0f, 0f, width.toFloat(), height.toFloat(),
-                intArrayOf(accentColor, Color.parseColor("#06B6D4")),
+            when (skin) {
+                SKIN_SLIME -> drawBouncySlime(canvas, cx, cy, radius, c1, c2, nowMs)
+                SKIN_CYBER_RING -> drawCyberRing(canvas, cx, cy, radius, c1, c2, nowMs)
+                SKIN_PLASMA -> drawPlasmaBlob(canvas, cx, cy, radius, c1, c2, nowMs)
+                else -> drawClassicOrb(canvas, cx, cy, radius, c1, c2, nowMs)
+            }
+        }
+
+        private fun drawBouncySlime(
+            canvas: Canvas,
+            cx: Float,
+            cy: Float,
+            radius: Float,
+            c1: Int,
+            c2: Int,
+            nowMs: Long
+        ) {
+            val animating = shouldRunAnimator()
+            val phase = if (animating) (nowMs % 1500L) / 1500f * (2f * PI.toFloat()) else 0f
+            val bounceRemaining = if (animating) (happyBounceUntilMs - nowMs).coerceAtLeast(0L) else 0L
+            val bounceProgress = if (bounceRemaining > 0L) 1f - (bounceRemaining / 620f) else 0f
+            val dampedBounce = if (bounceRemaining > 0L) {
+                (sin(bounceProgress * PI * 3.0) * (1f - bounceProgress)).toFloat()
+            } else 0f
+
+            // Squish & bounce factors (zero-motion static friendly shape when tucked/paused)
+            val idleBreath = if (animating) sin(phase) * 0.045f else 0f
+            val pressFactor = if (isPressed) -0.14f else 0f
+            val sx = 1f + idleBreath - pressFactor * 0.9f - dampedBounce * 0.14f
+            val sy = 1f - idleBreath + pressFactor + dampedBounce * 0.16f
+            val hopOffsetY = if (bounceRemaining > 0L) {
+                -abs(sin(bounceProgress * PI * 2.0)).toFloat() * radius * 0.14f * (1f - bounceProgress)
+            } else if (animating) {
+                -abs(sin(phase)) * radius * 0.05f
+            } else 0f
+
+            val baseY = cy + radius * 0.88f + hopOffsetY
+            val tiltSkew = (dragTiltX / 16f) * 0.12f
+
+            // Outer translucent aura
+            fillPaint.shader = RadialGradient(
+                cx, cy + hopOffsetY, radius * 1.06f,
+                intArrayOf((c1 and 0x00FFFFFF) or 0x55000000, Color.TRANSPARENT),
+                floatArrayOf(0.55f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(cx, cy + hopOffsetY, radius * 1.04f, fillPaint)
+            fillPaint.shader = null
+
+            canvas.save()
+            canvas.translate(cx, baseY)
+            canvas.scale(sx, sy)
+            canvas.skew(tiltSkew, 0f)
+            canvas.translate(-cx, -baseY)
+
+            // Classic plump anime slime dome silhouette
+            val topY = cy - radius * 0.80f
+            val bottomY = cy + radius * 0.82f
+            val wHalf = radius * 0.94f
+            slimePath.reset()
+            slimePath.moveTo(cx, topY)
+            slimePath.cubicTo(
+                cx + wHalf * 0.62f, topY,
+                cx + wHalf, cy - radius * 0.05f,
+                cx + wHalf * 0.96f, cy + radius * 0.44f
+            )
+            slimePath.cubicTo(
+                cx + wHalf * 0.92f, bottomY + radius * 0.06f,
+                cx + wHalf * 0.44f, bottomY,
+                cx, bottomY
+            )
+            slimePath.cubicTo(
+                cx - wHalf * 0.44f, bottomY,
+                cx - wHalf * 0.92f, bottomY + radius * 0.06f,
+                cx - wHalf * 0.96f, cy + radius * 0.44f
+            )
+            slimePath.cubicTo(
+                cx - wHalf, cy - radius * 0.05f,
+                cx - wHalf * 0.62f, topY,
+                cx, topY
+            )
+            slimePath.close()
+
+            // Glossy jelly radial gradient body
+            fillPaint.shader = RadialGradient(
+                cx - radius * 0.24f, cy - radius * 0.30f, radius * 1.25f,
+                intArrayOf(
+                    (c1 and 0x00FFFFFF) or 0xEB000000.toInt(),
+                    (c1 and 0x00FFFFFF) or 0xD8000000.toInt(),
+                    (c2 and 0x00FFFFFF) or 0xEE000000.toInt()
+                ),
+                floatArrayOf(0f, 0.58f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawPath(slimePath, fillPaint)
+            fillPaint.shader = null
+
+            // Rim jelly specular border
+            strokePaint.shader = null
+            strokePaint.color = Color.parseColor("#B8FFFFFF")
+            strokePaint.strokeWidth = dpF(1.4f)
+            canvas.drawPath(slimePath, strokePaint)
+
+            // Soft curved top-left jelly highlight crescent + droplet dot
+            strokePaint.color = Color.parseColor("#CCFFFFFF")
+            strokePaint.strokeWidth = max(dpF(2.1f), radius * 0.11f)
+            strokePaint.strokeCap = Paint.Cap.ROUND
+            rectTmp.set(cx - wHalf * 0.60f, topY + radius * 0.16f, cx + wHalf * 0.45f, cy + radius * 0.35f)
+            canvas.drawArc(rectTmp, 206f, 58f, false, strokePaint)
+            strokePaint.strokeCap = Paint.Cap.BUTT
+
+            whitePaint.alpha = 215
+            canvas.drawCircle(cx - wHalf * 0.48f, cy - radius * 0.04f, max(dpF(1.4f), radius * 0.065f), whitePaint)
+            whitePaint.alpha = 255
+
+            // Cute rosy cheek blush
+            canvas.drawCircle(cx - radius * 0.40f, cy + radius * 0.24f, radius * 0.11f, blushPaint)
+            canvas.drawCircle(cx + radius * 0.40f, cy + radius * 0.24f, radius * 0.11f, blushPaint)
+
+            // Anime slime eyes: happy ^ ^ on tap bounce, periodic blink when awake, crisp eyes when static
+            val blinkCycle = if (animating) (nowMs % 3600L) else 9999L
+            val isBlinking = animating && blinkCycle in 0L..150L
+            val eyeY = cy + radius * 0.06f
+            val eyeSep = radius * 0.28f
+            val eyeW = radius * 0.11f
+            val eyeH = radius * 0.19f
+            val isHappy = bounceRemaining > 0L
+
+            if (isHappy) {
+                // Happy ^ ^ squint arcs + cute tiny smile
+                strokePaint.color = Color.parseColor("#0F172A")
+                strokePaint.strokeWidth = max(dpF(1.7f), radius * 0.085f)
+                strokePaint.strokeCap = Paint.Cap.ROUND
+                rectTmp.set(cx - eyeSep - eyeW, eyeY - eyeW * 0.5f, cx - eyeSep + eyeW, eyeY + eyeW * 1.1f)
+                canvas.drawArc(rectTmp, 200f, 140f, false, strokePaint)
+                rectTmp.set(cx + eyeSep - eyeW, eyeY - eyeW * 0.5f, cx + eyeSep + eyeW, eyeY + eyeW * 1.1f)
+                canvas.drawArc(rectTmp, 200f, 140f, false, strokePaint)
+                rectTmp.set(cx - radius * 0.11f, cy + radius * 0.20f, cx + radius * 0.11f, cy + radius * 0.34f)
+                canvas.drawArc(rectTmp, 20f, 140f, false, strokePaint)
+                strokePaint.strokeCap = Paint.Cap.BUTT
+            } else if (isBlinking || isSleepingTucked) {
+                strokePaint.color = Color.parseColor("#0F172A")
+                strokePaint.strokeWidth = max(dpF(1.6f), radius * 0.075f)
+                strokePaint.strokeCap = Paint.Cap.ROUND
+                canvas.drawLine(cx - eyeSep - eyeW, eyeY, cx - eyeSep + eyeW, eyeY, strokePaint)
+                canvas.drawLine(cx + eyeSep - eyeW, eyeY, cx + eyeSep + eyeW, eyeY, strokePaint)
+                strokePaint.strokeCap = Paint.Cap.BUTT
+            } else {
+                val glanceX = if (isThinking && animating) cos(phase * 1.8f) * radius * 0.04f else 0f
+                val glanceY = if (isThinking && animating) -radius * 0.03f else 0f
+                rectTmp.set(cx - eyeSep - eyeW + glanceX, eyeY - eyeH + glanceY, cx - eyeSep + eyeW + glanceX, eyeY + eyeH + glanceY)
+                canvas.drawOval(rectTmp, eyePaint)
+                rectTmp.set(cx + eyeSep - eyeW + glanceX, eyeY - eyeH + glanceY, cx + eyeSep + eyeW + glanceX, eyeY + eyeH + glanceY)
+                canvas.drawOval(rectTmp, eyePaint)
+                // Glossy eye catchlights
+                val sparkleR = max(dpF(1.3f), radius * 0.045f)
+                canvas.drawCircle(cx - eyeSep - eyeW * 0.25f + glanceX, eyeY - eyeH * 0.35f + glanceY, sparkleR, whitePaint)
+                canvas.drawCircle(cx + eyeSep - eyeW * 0.25f + glanceX, eyeY - eyeH * 0.35f + glanceY, sparkleR, whitePaint)
+            }
+
+            canvas.restore()
+        }
+
+        private fun drawCyberRing(
+            canvas: Canvas,
+            cx: Float,
+            cy: Float,
+            radius: Float,
+            c1: Int,
+            c2: Int,
+            nowMs: Long
+        ) {
+            val animating = shouldRunAnimator()
+            val angle = if (animating) (nowMs * 0.14f) % 360f else 0f
+            fillPaint.shader = RadialGradient(
+                cx, cy, radius,
+                intArrayOf(Color.parseColor("#111827"), Color.parseColor("#05080F")),
                 null,
                 Shader.TileMode.CLAMP
             )
-            canvas.drawCircle(cx, cy, radius, bgPaint)
+            canvas.drawCircle(cx, cy, radius * 0.92f, fillPaint)
+            fillPaint.shader = null
 
-            ringPaint.color = Color.parseColor("#B3FFFFFF")
-            ringPaint.strokeWidth = dpF(1.6f)
-            canvas.drawCircle(cx, cy, radius - dpF(1f), ringPaint)
+            strokePaint.strokeCap = Paint.Cap.ROUND
+            strokePaint.strokeWidth = dpF(2.4f)
+            strokePaint.color = c1
+            rectTmp.set(cx - radius * 0.92f, cy - radius * 0.92f, cx + radius * 0.92f, cy + radius * 0.92f)
+            canvas.drawArc(rectTmp, angle, 110f, false, strokePaint)
+            canvas.drawArc(rectTmp, angle + 180f, 110f, false, strokePaint)
 
-            // Draw crisp 4-point AI sparkle star at center
-            val rOuter = radius * 0.44f
-            val rInner = radius * 0.16f
-            val path = Path().apply {
-                moveTo(cx, cy - rOuter)
-                lineTo(cx + rInner, cy - rInner)
-                lineTo(cx + rOuter, cy)
-                lineTo(cx + rInner, cy + rInner)
-                lineTo(cx, cy + rOuter)
-                lineTo(cx - rInner, cy + rInner)
-                lineTo(cx - rOuter, cy)
-                lineTo(cx - rInner, cy - rInner)
-                close()
-            }
-            canvas.drawPath(path, starPaint)
+            strokePaint.strokeWidth = dpF(1.6f)
+            strokePaint.color = c2
+            rectTmp.set(cx - radius * 0.64f, cy - radius * 0.64f, cx + radius * 0.64f, cy + radius * 0.64f)
+            canvas.drawArc(rectTmp, -angle * 1.4f, 140f, false, strokePaint)
+            canvas.drawArc(rectTmp, -angle * 1.4f + 200f, 80f, false, strokePaint)
+            strokePaint.strokeCap = Paint.Cap.BUTT
+
+            fillPaint.color = c1
+            canvas.drawCircle(cx, cy, radius * 0.24f, fillPaint)
+            canvas.drawCircle(cx, cy, radius * 0.11f, whitePaint)
+        }
+
+        private fun drawPlasmaBlob(
+            canvas: Canvas,
+            cx: Float,
+            cy: Float,
+            radius: Float,
+            c1: Int,
+            c2: Int,
+            nowMs: Long
+        ) {
+            val animating = shouldRunAnimator()
+            val phase = if (animating) (nowMs % 2000L) / 2000f * (2f * PI.toFloat()) else 0f
+            fillPaint.shader = RadialGradient(
+                cx, cy, radius,
+                intArrayOf(Color.WHITE, c1, c2, Color.TRANSPARENT),
+                floatArrayOf(0f, 0.35f, 0.78f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(
+                cx + (if (animating) cos(phase) * radius * 0.08f else 0f),
+                cy + (if (animating) sin(phase * 1.3f) * radius * 0.08f else 0f),
+                radius * (0.94f + if (animating) sin(phase * 2f) * 0.05f else 0f),
+                fillPaint
+            )
+            fillPaint.shader = null
+            strokePaint.color = Color.parseColor("#88FFFFFF")
+            strokePaint.strokeWidth = dpF(1.2f)
+            canvas.drawCircle(cx, cy, radius * 0.86f, strokePaint)
+        }
+
+        private fun drawClassicOrb(
+            canvas: Canvas,
+            cx: Float,
+            cy: Float,
+            radius: Float,
+            c1: Int,
+            c2: Int,
+            nowMs: Long
+        ) {
+            val animating = shouldRunAnimator()
+            val pulse = if (animating) 1f + sin((nowMs % 1400L) / 1400f * 2f * PI.toFloat()) * 0.035f else 1f
+            val r = radius * pulse
+            fillPaint.shader = LinearGradient(
+                0f, 0f, width.toFloat(), height.toFloat(),
+                intArrayOf(c1, c2),
+                null,
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(cx, cy, r, fillPaint)
+            fillPaint.shader = null
+
+            strokePaint.color = Color.parseColor("#B3FFFFFF")
+            strokePaint.strokeWidth = dpF(1.6f)
+            canvas.drawCircle(cx, cy, r - dpF(1f), strokePaint)
+
+            val rOuter = r * 0.44f
+            val rInner = r * 0.16f
+            starPath.reset()
+            starPath.moveTo(cx, cy - rOuter)
+            starPath.lineTo(cx + rInner, cy - rInner)
+            starPath.lineTo(cx + rOuter, cy)
+            starPath.lineTo(cx + rInner, cy + rInner)
+            starPath.lineTo(cx, cy + rOuter)
+            starPath.lineTo(cx - rInner, cy + rInner)
+            starPath.lineTo(cx - rOuter, cy)
+            starPath.lineTo(cx - rInner, cy - rInner)
+            starPath.close()
+            canvas.drawPath(starPath, whitePaint)
         }
     }
 
@@ -2220,6 +2647,9 @@ class LocalAiAgentController(
         const val KEY_AI_ORB_SIZE_DP = "ai_agent_orb_size_dp"
         const val KEY_AI_ORB_OPACITY = "ai_agent_orb_opacity_pct"
         const val KEY_AI_ORB_COLOR = "ai_agent_orb_color_hex"
+        const val KEY_AI_ORB_SKIN = "ai_agent_orb_skin"
+        const val KEY_AI_ORB_COLOR_MODE = "ai_agent_orb_color_mode"
+        const val KEY_AI_ORB_ANIM_AWAKE = "ai_agent_orb_anim_awake"
         const val KEY_AI_ORB_AUTO_FADE = "ai_agent_orb_auto_fade"
         const val KEY_AI_ORB_PORT_X = "ai_agent_orb_port_x"
         const val KEY_AI_ORB_PORT_Y = "ai_agent_orb_port_y"
@@ -2231,18 +2661,29 @@ class LocalAiAgentController(
         const val KEY_SEARCH_PROVIDER = "ai_agent_search_provider"
         const val KEY_AUTO_SPEAK_SUMMARY = "ai_agent_auto_speak_summary"
 
+        const val SKIN_CLASSIC = "classic"
+        const val SKIN_SLIME = "slime"
+        const val SKIN_CYBER_RING = "cyber_ring"
+        const val SKIN_PLASMA = "plasma"
+
+        const val COLOR_MODE_SINGLE = "single"
+        const val COLOR_MODE_RGB = "rgb"
+
         const val PROVIDER_GOOGLE_LENS = "google_lens_web"
         const val PROVIDER_OFFLINE_ONLY = "offline_only"
 
         const val DEFAULT_ORB_ENABLED = true
-        const val DEFAULT_ORB_SIZE_DP = 50
-        const val DEFAULT_ORB_OPACITY = 92
-        const val DEFAULT_ORB_COLOR = "#8B5CF6"
+        const val DEFAULT_ORB_SIZE_DP = 42
+        const val DEFAULT_ORB_OPACITY = 57
+        const val DEFAULT_ORB_COLOR = "#38BDF8"
+        const val DEFAULT_ORB_SKIN = "slime"
+        const val DEFAULT_ORB_COLOR_MODE = "single"
+        const val DEFAULT_ORB_ANIM_AWAKE = true
         const val DEFAULT_ORB_AUTO_FADE = true
         const val DEFAULT_AUTO_READ_SCREEN = false
         const val DEFAULT_ALLOW_AUTOMATION = true
         const val DEFAULT_CIRCLE_TO_SEARCH = true
-        const val DEFAULT_SEARCH_PROVIDER = "google_lens_web"
+        const val DEFAULT_SEARCH_PROVIDER = "offline_only"
         const val DEFAULT_AUTO_SPEAK_SUMMARY = false
     }
 }
