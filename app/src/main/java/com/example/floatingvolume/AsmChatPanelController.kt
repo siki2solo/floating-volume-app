@@ -17,12 +17,13 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.text.Editable
+import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
-import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -33,8 +34,14 @@ import android.widget.Toast
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.Executors
 
 /**
  * Controls the AMOLED Pitch-Black (#000000) Offline AI Chat tab and GGUF Models tab
@@ -50,10 +57,24 @@ class AsmChatPanelController(
     private val onCaptureCameraImage: () -> Unit
 ) : AsmModelOrchestrator.StateListener {
 
+    private data class HfRepoSummary(
+        val id: String,
+        val downloads: Long,
+        val likes: Int
+    )
+
+    private data class HfGgufBlob(
+        val rfilename: String,
+        val sizeBytes: Long,
+        val quantLabel: String
+    )
+
+    private val prefs = context.applicationContext.getSharedPreferences("floating_volume_prefs", Context.MODE_PRIVATE)
     private val orchestrator = AsmModelOrchestrator.getInstance(context)
     private val modelManager = LocalModelManager(context)
     private val store = AsmChatRagStore(context)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val netExecutor = Executors.newSingleThreadExecutor()
     private val ocrRecognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
 
     private var activeSession: AsmChatSession = store.ensureDefaultSession()
@@ -66,6 +87,16 @@ class AsmChatPanelController(
     private var currentCtx: Int = 1536
     private var currentThreads: Int = 4
 
+    // Thinking & AI Sampling Tuning state
+    private var thinkingEnabled: Boolean = prefs.getBoolean("asm_thinking_enabled", true)
+    private var tuningPreset: String = prefs.getString("asm_tuning_preset", "balanced") ?: "balanced"
+    private var temperature: Float = prefs.getFloat("asm_temperature", 0.45f).coerceIn(0.05f, 1.50f)
+    private var topP: Float = prefs.getFloat("asm_top_p", 0.90f).coerceIn(0.40f, 1.00f)
+    private var maxTokens: Int = prefs.getInt("asm_max_tokens", 512).coerceIn(128, 2048)
+    private var systemPromptPreset: String = prefs.getString("asm_system_prompt_preset", "assistant") ?: "assistant"
+    private var systemPromptCustom: String = prefs.getString("asm_system_prompt_custom", "You are Ferrite ASM, a concise offline assistant.") ?: "You are Ferrite ASM, a concise offline assistant."
+    private var tuningPanelOpen: Boolean = false
+
     private var tts: TextToSpeech? = null
     private var ttsReady: Boolean = false
     private var speechRecognizer: SpeechRecognizer? = null
@@ -74,7 +105,6 @@ class AsmChatPanelController(
     private lateinit var tvRamStatus: TextView
     private lateinit var tvRamMetrics: TextView
     private lateinit var btnUnloadRam: TextView
-    private lateinit var btnCopyDiag: TextView
     private lateinit var tvSessionTitle: TextView
     private lateinit var chatScroll: ScrollView
     private lateinit var chatList: LinearLayout
@@ -83,17 +113,37 @@ class AsmChatPanelController(
     private lateinit var etPrompt: EditText
     private lateinit var btnSendStop: TextView
     private lateinit var btnMic: TextView
+    private lateinit var btnThinkToggle: TextView
+    private lateinit var btnTuneToggle: TextView
     private lateinit var btnRagToggle: TextView
     private lateinit var btnTtsToggle: TextView
+    private lateinit var tuningPanel: LinearLayout
+    private lateinit var tvTempLabel: TextView
+    private lateinit var tvTopPLabel: TextView
+    private lateinit var tvMaxTokLabel: TextView
+    private lateinit var seekTemp: SeekBar
+    private lateinit var seekTopP: SeekBar
+    private lateinit var seekMaxTok: SeekBar
+    private lateinit var etCustomSysPrompt: EditText
+    private val presetChips = mutableMapOf<String, TextView>()
+    private val sysChips = mutableMapOf<String, TextView>()
     private var streamingBubbleText: TextView? = null
     private var streamingThinkText: TextView? = null
     private var streamingThinkBox: LinearLayout? = null
 
-    // Models views
+    // Models & Hugging Face GGUF Search views
     private lateinit var tvModelsRamBar: TextView
     private lateinit var tvCtxValue: TextView
     private lateinit var tvThreadsValue: TextView
+    private lateinit var etHfQuery: EditText
+    private lateinit var btnHfSearch: TextView
+    private lateinit var tvHfStatus: TextView
+    private lateinit var hfResultsContainer: LinearLayout
     private lateinit var modelsListContainer: LinearLayout
+    private var hfSearching: Boolean = false
+    private var hfRepos: List<HfRepoSummary> = emptyList()
+    private var expandedRepoId: String? = null
+    private val repoFilesMap = mutableMapOf<String, List<HfGgufBlob>>()
     private val downloadProgressMap = mutableMapOf<String, Int>()
     private val downloadDetailMap = mutableMapOf<String, String>()
 
@@ -112,6 +162,16 @@ class AsmChatPanelController(
         speechRecognizer = null
         runCatching { tts?.stop(); tts?.shutdown() }
         tts = null
+    }
+
+    fun prefillPrompt(text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        if (::etPrompt.isInitialized) {
+            etPrompt.setText(clean)
+            etPrompt.setSelection(clean.length)
+            etPrompt.requestFocus()
+        }
     }
 
     private fun initTts() {
@@ -142,7 +202,20 @@ class AsmChatPanelController(
         if (::tvModelsRamBar.isInitialized) {
             tvModelsRamBar.text = "Active: $modelTag | Free OS RAM: ${snapshot.freeOsRamMb} MB"
             renderModelsList()
+            renderHfResults()
         }
+    }
+
+    private fun saveTuningPrefs() {
+        prefs.edit()
+            .putBoolean("asm_thinking_enabled", thinkingEnabled)
+            .putString("asm_tuning_preset", tuningPreset)
+            .putFloat("asm_temperature", temperature)
+            .putFloat("asm_top_p", topP)
+            .putInt("asm_max_tokens", maxTokens)
+            .putString("asm_system_prompt_preset", systemPromptPreset)
+            .putString("asm_system_prompt_custom", systemPromptCustom)
+            .apply()
     }
 
     private fun buildChatUi() {
@@ -150,7 +223,7 @@ class AsmChatPanelController(
         chatHost.orientation = LinearLayout.VERTICAL
         chatHost.setBackgroundColor(COLOR_BG)
 
-        // 1. Live RAM Telemetry Strip
+        // 1. Clean Live RAM Strip (Zero clutter)
         val telemetryCard = makeCardContainer(padH = 12, padV = 10).apply {
             orientation = LinearLayout.VERTICAL
         }
@@ -184,20 +257,14 @@ class AsmChatPanelController(
             Toast.makeText(context, "GGUF RAM released", Toast.LENGTH_SHORT).show()
         }.apply { visibility = View.GONE }
 
-        btnCopyDiag = makeActionChip("Diag", COLOR_ACCENT) {
-            copyToClipboard("ARM64 Diagnostics", orchestrator.buildDiagnosticsReport())
-            Toast.makeText(context, "Diagnostics copied", Toast.LENGTH_SHORT).show()
-        }
-
         topRow.addView(leftInfo)
-        topRow.addView(btnUnloadRam, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) })
-        topRow.addView(btnCopyDiag)
+        topRow.addView(btnUnloadRam)
         telemetryCard.addView(topRow)
         chatHost.addView(telemetryCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dp(8)
         })
 
-        // 2. Session & Tool Bar (History Drawer, New Chat, RAG Docs, TTS)
+        // 2. Session, Think & Tuning Bar
         val toolbar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -213,7 +280,17 @@ class AsmChatPanelController(
         }
         val btnHistory = makeActionChip("Chats", COLOR_MUTED_BRIGHT) { openHistoryDrawer() }
         val btnNewChat = makeActionChip("+ New", COLOR_ACCENT) { startNewSession() }
-        btnRagToggle = makeActionChip(if (ragEnabled) "RAG On" else "RAG Off", if (ragEnabled) COLOR_REASONING else COLOR_MUTED_BRIGHT) {
+        btnThinkToggle = makeActionChip(if (thinkingEnabled) "Think" else "Fast", if (thinkingEnabled) COLOR_REASONING else COLOR_MUTED_BRIGHT) {
+            thinkingEnabled = !thinkingEnabled
+            saveTuningPrefs()
+            updateToggleLabels()
+        }
+        btnTuneToggle = makeActionChip("Tune", if (tuningPreset != "balanced") COLOR_ACCENT else COLOR_MUTED_BRIGHT) {
+            tuningPanelOpen = !tuningPanelOpen
+            tuningPanel.visibility = if (tuningPanelOpen) View.VISIBLE else View.GONE
+            updateToggleLabels()
+        }
+        btnRagToggle = makeActionChip(if (ragEnabled) "RAG" else "RAG Off", if (ragEnabled) COLOR_SUCCESS else COLOR_MUTED_BRIGHT) {
             openRagManagerDialog()
         }
         btnTtsToggle = makeActionChip(if (ttsAutoRead) "TTS On" else "TTS", if (ttsAutoRead) COLOR_SUCCESS else COLOR_MUTED_BRIGHT) {
@@ -221,13 +298,167 @@ class AsmChatPanelController(
             updateToggleLabels()
         }
         toolbar.addView(tvSessionTitle)
-        toolbar.addView(btnHistory, wrapMarginEnd(6))
-        toolbar.addView(btnNewChat, wrapMarginEnd(6))
-        toolbar.addView(btnRagToggle, wrapMarginEnd(6))
+        toolbar.addView(btnHistory, wrapMarginEnd(4))
+        toolbar.addView(btnNewChat, wrapMarginEnd(4))
+        toolbar.addView(btnThinkToggle, wrapMarginEnd(4))
+        toolbar.addView(btnTuneToggle, wrapMarginEnd(4))
+        toolbar.addView(btnRagToggle, wrapMarginEnd(4))
         toolbar.addView(btnTtsToggle)
         chatHost.addView(toolbar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dp(8)
         })
+
+        // 2b. Collapsible AI Sampling & System Prompt Drawer
+        tuningPanel = makeCardContainer(padH = 12, padV = 10).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (tuningPanelOpen) View.VISIBLE else View.GONE
+        }
+        tuningPanel.addView(TextView(context).apply {
+            text = "AI Sampling & System Prompt"
+            setTextColor(COLOR_ACCENT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 0, 0, dp(6))
+        })
+
+        val presetRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        presetChips.clear()
+        listOf(
+            "focused" to "Focused",
+            "balanced" to "Balanced",
+            "creative" to "Creative"
+        ).forEach { (id, label) ->
+            val chip = makeActionChip(label, COLOR_MUTED_BRIGHT) {
+                applyTuningPreset(id)
+            }
+            presetChips[id] = chip
+            presetRow.addView(chip, wrapMarginEnd(6))
+        }
+        tuningPanel.addView(presetRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(8)
+        })
+
+        tvTempLabel = TextView(context).apply {
+            setTextColor(COLOR_MUTED_BRIGHT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.MONOSPACE
+        }
+        seekTemp = SeekBar(context).apply {
+            max = 29 // 0.05..1.50 step 0.05
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    temperature = (0.05f + p * 0.05f).coerceIn(0.05f, 1.50f)
+                    tuningPreset = "custom"
+                    saveTuningPrefs()
+                    refreshTuningUi()
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+
+        tvTopPLabel = TextView(context).apply {
+            setTextColor(COLOR_MUTED_BRIGHT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.MONOSPACE
+        }
+        seekTopP = SeekBar(context).apply {
+            max = 12 // 0.40..1.00 step 0.05
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    topP = (0.40f + p * 0.05f).coerceIn(0.40f, 1.00f)
+                    tuningPreset = "custom"
+                    saveTuningPrefs()
+                    refreshTuningUi()
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+
+        tvMaxTokLabel = TextView(context).apply {
+            setTextColor(COLOR_MUTED_BRIGHT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.MONOSPACE
+        }
+        seekMaxTok = SeekBar(context).apply {
+            max = 30 // 128..2048 step 64
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    maxTokens = (128 + p * 64).coerceIn(128, 2048)
+                    tuningPreset = "custom"
+                    saveTuningPrefs()
+                    refreshTuningUi()
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
+            })
+        }
+
+        tuningPanel.addView(tvTempLabel)
+        tuningPanel.addView(seekTemp)
+        tuningPanel.addView(tvTopPLabel)
+        tuningPanel.addView(seekTopP)
+        tuningPanel.addView(tvMaxTokLabel)
+        tuningPanel.addView(seekMaxTok)
+
+        tuningPanel.addView(TextView(context).apply {
+            text = "System Prompt Preset"
+            setTextColor(COLOR_MUTED_BRIGHT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(0, dp(6), 0, dp(4))
+        })
+        val sysRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        sysChips.clear()
+        listOf(
+            "assistant" to "Assistant",
+            "concise" to "Concise",
+            "coder" to "Coder",
+            "custom" to "Custom"
+        ).forEach { (id, label) ->
+            val chip = makeActionChip(label, COLOR_MUTED_BRIGHT) {
+                systemPromptPreset = id
+                saveTuningPrefs()
+                refreshTuningUi()
+            }
+            sysChips[id] = chip
+            sysRow.addView(chip, wrapMarginEnd(5))
+        }
+        tuningPanel.addView(sysRow)
+
+        etCustomSysPrompt = EditText(context).apply {
+            hint = "Custom system instruction..."
+            setText(systemPromptCustom)
+            setHintTextColor(COLOR_MUTED)
+            setTextColor(COLOR_TEXT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            background = makeRoundDrawable(COLOR_BG, COLOR_BORDER, 8)
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    systemPromptCustom = s?.toString().orEmpty()
+                    saveTuningPrefs()
+                }
+                override fun afterTextChanged(s: Editable?) {}
+            })
+        }
+        tuningPanel.addView(etCustomSysPrompt, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(6)
+        })
+        chatHost.addView(tuningPanel, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(8)
+        })
+        refreshTuningUi()
 
         // 3. Messages Scroll Area
         chatScroll = ScrollView(context).apply {
@@ -323,11 +554,78 @@ class AsmChatPanelController(
         })
     }
 
+    private fun applyTuningPreset(presetId: String) {
+        tuningPreset = presetId
+        when (presetId) {
+            "focused" -> {
+                temperature = 0.15f
+                topP = 0.85f
+                maxTokens = 512
+            }
+            "creative" -> {
+                temperature = 0.85f
+                topP = 0.95f
+                maxTokens = 1024
+            }
+            else -> {
+                tuningPreset = "balanced"
+                temperature = 0.45f
+                topP = 0.90f
+                maxTokens = 768
+            }
+        }
+        saveTuningPrefs()
+        refreshTuningUi()
+        updateToggleLabels()
+    }
+
+    private fun refreshTuningUi() {
+        if (!::tvTempLabel.isInitialized) return
+        tvTempLabel.text = String.format(Locale.US, "Temperature: %.2f", temperature)
+        tvTopPLabel.text = String.format(Locale.US, "Top-P: %.2f", topP)
+        tvMaxTokLabel.text = "Max Tokens: $maxTokens"
+        seekTemp.progress = (((temperature - 0.05f) / 0.05f).toInt()).coerceIn(0, 29)
+        seekTopP.progress = (((topP - 0.40f) / 0.05f).toInt()).coerceIn(0, 12)
+        seekMaxTok.progress = ((maxTokens - 128) / 64).coerceIn(0, 30)
+
+        presetChips.forEach { (id, chip) ->
+            val active = tuningPreset == id
+            chip.setTextColor(if (active) Color.WHITE else COLOR_MUTED_BRIGHT)
+            chip.background = makeRoundDrawable(
+                if (active) COLOR_ACCENT else 0xFF141418.toInt(),
+                if (active) COLOR_ACCENT else COLOR_BORDER,
+                8
+            )
+        }
+        sysChips.forEach { (id, chip) ->
+            val active = systemPromptPreset == id
+            chip.setTextColor(if (active) Color.WHITE else COLOR_MUTED_BRIGHT)
+            chip.background = makeRoundDrawable(
+                if (active) COLOR_REASONING else 0xFF141418.toInt(),
+                if (active) COLOR_REASONING else COLOR_BORDER,
+                8
+            )
+        }
+        etCustomSysPrompt.visibility = if (systemPromptPreset == "custom") View.VISIBLE else View.GONE
+    }
+
+    private fun resolveSystemBasePrompt(): String {
+        return when (systemPromptPreset) {
+            "concise" -> "Answer directly in short bullet points or 2 sentences max."
+            "coder" -> "Provide concise, production-ready code and minimal prose."
+            "custom" -> systemPromptCustom.trim().ifEmpty { "You are a helpful, accurate on-device assistant." }
+            else -> "You are a helpful, accurate on-device assistant."
+        }
+    }
+
     private fun updateToggleLabels() {
         if (!::btnRagToggle.isInitialized) return
         val docCount = store.listRagDocuments().size
+        btnThinkToggle.text = if (thinkingEnabled) "Think" else "Fast"
+        btnThinkToggle.setTextColor(if (thinkingEnabled) COLOR_REASONING else COLOR_MUTED_BRIGHT)
+        btnTuneToggle.setTextColor(if (tuningPanelOpen || tuningPreset != "balanced") COLOR_ACCENT else COLOR_MUTED_BRIGHT)
         btnRagToggle.text = if (ragEnabled) "RAG ($docCount)" else "RAG Off"
-        btnRagToggle.setTextColor(if (ragEnabled) COLOR_REASONING else COLOR_MUTED_BRIGHT)
+        btnRagToggle.setTextColor(if (ragEnabled) COLOR_SUCCESS else COLOR_MUTED_BRIGHT)
         btnTtsToggle.text = if (ttsAutoRead) "TTS On" else "TTS"
         btnTtsToggle.setTextColor(if (ttsAutoRead) COLOR_SUCCESS else COLOR_MUTED_BRIGHT)
     }
@@ -348,7 +646,7 @@ class AsmChatPanelController(
                 typeface = Typeface.DEFAULT_BOLD
             })
             emptyCard.addView(TextView(context).apply {
-                text = "100% private GGUF inference directly on your CPU via libllm_asm_jni.so. Load any model in the Models tab, attach Camera/Gallery OCR or .txt RAG notes, and chat completely offline."
+                text = "100% private GGUF inference directly on your CPU via libllm_asm_jni.so. Load any model in Models, toggle Think/Fast or Tune sampling presets, and chat completely offline."
                 setTextColor(COLOR_MUTED)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                 setPadding(0, dp(6), 0, 0)
@@ -383,7 +681,7 @@ class AsmChatPanelController(
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
 
-        // Header line (Role / Model / tok/s / Speak button)
+        // Header line (Role / Model / tok/s / Speak / Copy)
         val metaRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -505,6 +803,9 @@ class AsmChatPanelController(
                 appendLine()
             }
             append(prompt.ifEmpty { "Summarize the attached OCR text concisely." })
+            if (!thinkingEnabled) {
+                append(" /no_think")
+            }
         }
 
         val ragHits = if (ragEnabled) store.searchTopChunks(effectivePrompt, topK = 3) else emptyList()
@@ -556,7 +857,10 @@ class AsmChatPanelController(
         scrollToBottom()
 
         val systemPrompt = buildString {
-            append("You are an offline ARM64 NEON AI assistant built into Floating Volume. Be accurate, concise, and helpful.")
+            append(resolveSystemBasePrompt())
+            if (!thinkingEnabled) {
+                append(" Respond directly without chain-of-thought reasoning blocks. /no_think")
+            }
             if (ragHits.isNotEmpty()) {
                 append("\n\nUse these retrieved local document excerpts if relevant:\n")
                 ragHits.forEachIndexed { i, hit ->
@@ -571,15 +875,19 @@ class AsmChatPanelController(
         orchestrator.generateChatAsync(
             systemPrompt = systemPrompt,
             history = recentTurns,
-            maxTokens = 512,
+            maxTokens = maxTokens,
+            temperature = temperature,
+            topP = topP,
             onToken = { piece, _ ->
                 rawAccumulator.append(piece)
                 val parsed = AsmModelOrchestrator.parseThinkingOutput(rawAccumulator.toString())
-                if (!parsed.thinking.isNullOrBlank()) {
+                if (thinkingEnabled && !parsed.thinking.isNullOrBlank()) {
                     streamingThinkBox?.visibility = View.VISIBLE
                     streamingThinkText?.text = "Thinking: ${parsed.thinking.takeLast(450)}"
+                } else {
+                    streamingThinkBox?.visibility = View.GONE
                 }
-                streamingBubbleText?.text = parsed.answer.ifBlank { "Reasoning..." }
+                streamingBubbleText?.text = parsed.answer.ifBlank { if (thinkingEnabled) "Reasoning..." else "Generating..." }
                 scrollToBottom()
             },
             onComplete = { fullRaw, finalTps ->
@@ -606,7 +914,7 @@ class AsmChatPanelController(
             sessionId = activeSession.id,
             role = "assistant",
             content = parsed.answer.ifBlank { fullRaw.trim().ifEmpty { "(Empty response)" } },
-            thinking = parsed.thinking,
+            thinking = if (thinkingEnabled) parsed.thinking else null,
             ragSources = ragSources,
             modelLabel = snap.activeModelName ?: "ARM64 NEON",
             tokensPerSec = finalTps
@@ -795,7 +1103,7 @@ class AsmChatPanelController(
     }
 
     // -------------------------------------------------------------------------
-    // MODELS TAB (5 Curated Public-Mirror GGUF Models + BYOM + Engine Tuning)
+    // MODELS TAB (Curated + Live Hugging Face GGUF Search + BYOM + Engine Tuning)
     // -------------------------------------------------------------------------
 
     private fun buildModelsUi() {
@@ -807,7 +1115,7 @@ class AsmChatPanelController(
             orientation = LinearLayout.VERTICAL
         }
         headerCard.addView(TextView(context).apply {
-            text = "ARM64 NEON GGUF Models"
+            text = "ARM64 NEON GGUF Hub"
             setTextColor(COLOR_TEXT)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             typeface = Typeface.DEFAULT_BOLD
@@ -832,6 +1140,90 @@ class AsmChatPanelController(
         actionRow.addView(btnUnloadTop)
         headerCard.addView(actionRow)
         modelsHost.addView(headerCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(10)
+        })
+
+        // On-Demand Live Hugging Face GGUF Search Card
+        val hfCard = makeCardContainer(padH = 14, padV = 12).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val hfTitleRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        hfTitleRow.addView(TextView(context).apply {
+            text = "Search Hugging Face GGUF"
+            setTextColor(COLOR_TEXT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        hfTitleRow.addView(TextView(context).apply {
+            text = "On-demand"
+            setTextColor(COLOR_MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.MONOSPACE
+        })
+        hfCard.addView(hfTitleRow)
+
+        val searchRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, dp(6))
+        }
+        etHfQuery = EditText(context).apply {
+            hint = "e.g. Qwen3 0.6B, SmolLM2, Llama-3.2..."
+            setHintTextColor(COLOR_MUTED)
+            setTextColor(COLOR_TEXT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            setSingleLine(true)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = makeRoundDrawable(COLOR_BG, COLOR_BORDER, 8)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                    searchHuggingFaceGguf(text.toString())
+                    true
+                } else false
+            }
+        }
+        btnHfSearch = makeActionChip("Go", Color.WHITE).apply {
+            background = makeRoundDrawable(COLOR_ACCENT, COLOR_ACCENT, 8)
+            setPadding(dp(14), dp(9), dp(14), dp(9))
+            setOnClickListener { searchHuggingFaceGguf(etHfQuery.text.toString()) }
+        }
+        searchRow.addView(etHfQuery)
+        searchRow.addView(btnHfSearch)
+        hfCard.addView(searchRow)
+
+        val quickChipRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        listOf("Qwen3 0.6B", "SmolLM2", "Llama-3.2 1B", "Gemma 3").forEach { tag ->
+            quickChipRow.addView(makeActionChip(tag, COLOR_MUTED_BRIGHT) {
+                etHfQuery.setText(tag)
+                searchHuggingFaceGguf(tag)
+            }, wrapMarginEnd(6))
+        }
+        hfCard.addView(quickChipRow)
+
+        tvHfStatus = TextView(context).apply {
+            setTextColor(COLOR_MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            visibility = View.GONE
+            setPadding(0, dp(6), 0, 0)
+        }
+        hfCard.addView(tvHfStatus)
+
+        hfResultsContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        hfCard.addView(hfResultsContainer)
+
+        modelsHost.addView(hfCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dp(10)
         })
 
@@ -892,11 +1284,308 @@ class AsmChatPanelController(
         modelsHost.addView(modelsListContainer)
     }
 
+    private fun extractQuantFromName(filename: String): String {
+        val m = Regex("(IQ[1-4]_[A-Z0-9_]+|Q[2-8]_[A-Z0-9_]+|F16|BF16)", RegexOption.IGNORE_CASE).find(filename)
+        return m?.value?.uppercase(Locale.US) ?: "GGUF"
+    }
+
+    private fun searchHuggingFaceGguf(rawQuery: String) {
+        val q = rawQuery.trim()
+        if (q.isEmpty() || hfSearching) return
+        hfSearching = true
+        expandedRepoId = null
+        tvHfStatus.visibility = View.VISIBLE
+        tvHfStatus.setTextColor(COLOR_ACCENT)
+        tvHfStatus.text = "Searching huggingface.co for $q GGUF..."
+        hfResultsContainer.removeAllViews()
+
+        netExecutor.execute {
+            var conn: HttpURLConnection? = null
+            try {
+                val encoded = URLEncoder.encode(q, "UTF-8")
+                val url = URL("https://huggingface.co/api/models?search=$encoded&filter=gguf&sort=downloads&direction=-1&limit=8")
+                conn = (url.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 12_000
+                    readTimeout = 15_000
+                    setRequestProperty("User-Agent", "Ferrite-ARM64-Studio/5.0")
+                }
+                val code = conn.responseCode
+                if (code !in 200..299) throw IllegalStateException("HTTP $code")
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                val arr = JSONArray(body)
+                val parsed = mutableListOf<HfRepoSummary>()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id", "").trim()
+                    if (id.isNotEmpty()) {
+                        parsed.add(
+                            HfRepoSummary(
+                                id = id,
+                                downloads = obj.optLong("downloads", 0L),
+                                likes = obj.optInt("likes", 0)
+                            )
+                        )
+                    }
+                }
+                mainHandler.post {
+                    hfSearching = false
+                    hfRepos = parsed
+                    if (parsed.isEmpty()) {
+                        tvHfStatus.setTextColor(COLOR_MUTED_BRIGHT)
+                        tvHfStatus.text = "No public GGUF repos matched '$q'."
+                    } else {
+                        tvHfStatus.visibility = View.GONE
+                    }
+                    renderHfResults()
+                }
+            } catch (t: Throwable) {
+                mainHandler.post {
+                    hfSearching = false
+                    tvHfStatus.setTextColor(0xFFFBBF24.toInt())
+                    tvHfStatus.text = "Could not query huggingface.co: ${t.message ?: "network error"}"
+                }
+            } finally {
+                runCatching { conn?.disconnect() }
+            }
+        }
+    }
+
+    private fun inspectHfRepoFiles(repoId: String) {
+        if (expandedRepoId == repoId) {
+            expandedRepoId = null
+            renderHfResults()
+            return
+        }
+        expandedRepoId = repoId
+        if (repoFilesMap.containsKey(repoId)) {
+            renderHfResults()
+            return
+        }
+        renderHfResults()
+
+        netExecutor.execute {
+            var conn: HttpURLConnection? = null
+            try {
+                val url = URL("https://huggingface.co/api/models/$repoId?blobs=true")
+                conn = (url.openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 12_000
+                    readTimeout = 15_000
+                    setRequestProperty("User-Agent", "Ferrite-ARM64-Studio/5.0")
+                }
+                val code = conn.responseCode
+                if (code !in 200..299) throw IllegalStateException("HTTP $code")
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                val root = JSONObject(body)
+                val siblings = root.optJSONArray("siblings") ?: JSONArray()
+                val ggufs = mutableListOf<HfGgufBlob>()
+                for (i in 0 until siblings.length()) {
+                    val s = siblings.optJSONObject(i) ?: continue
+                    val rf = s.optString("rfilename", "")
+                    if (rf.endsWith(".gguf", ignoreCase = true)) {
+                        val lfsObj = s.optJSONObject("lfs")
+                        val sizeBytes = lfsObj?.optLong("size", 0L)?.takeIf { it > 0L } ?: s.optLong("size", 0L)
+                        ggufs.add(
+                            HfGgufBlob(
+                                rfilename = rf,
+                                sizeBytes = sizeBytes,
+                                quantLabel = extractQuantFromName(rf)
+                            )
+                        )
+                    }
+                }
+                ggufs.sortBy { it.sizeBytes }
+                mainHandler.post {
+                    repoFilesMap[repoId] = ggufs
+                    renderHfResults()
+                }
+            } catch (t: Throwable) {
+                mainHandler.post {
+                    tvHfStatus.visibility = View.VISIBLE
+                    tvHfStatus.setTextColor(0xFFFBBF24.toInt())
+                    tvHfStatus.text = "Failed to inspect $repoId: ${t.message ?: "error"}"
+                }
+            } finally {
+                runCatching { conn?.disconnect() }
+            }
+        }
+    }
+
+    private fun renderHfResults() {
+        if (!::hfResultsContainer.isInitialized) return
+        hfResultsContainer.removeAllViews()
+        if (hfRepos.isEmpty()) return
+
+        val freeRamMb = orchestrator.readAvailableRamMb().coerceAtLeast(512)
+        for (repo in hfRepos) {
+            val box = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                background = makeRoundDrawable(COLOR_BG, COLOR_BORDER, 10)
+            }
+            val headerRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setOnClickListener { inspectHfRepoFiles(repo.id) }
+            }
+            val leftCol = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            leftCol.addView(TextView(context).apply {
+                text = repo.id
+                setTextColor(0xFF93C5FD.toInt())
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                typeface = Typeface.DEFAULT_BOLD
+            })
+            leftCol.addView(TextView(context).apply {
+                text = "${repo.downloads} downloads · ${repo.likes} likes"
+                setTextColor(COLOR_MUTED)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                typeface = Typeface.MONOSPACE
+            })
+            headerRow.addView(leftCol)
+            headerRow.addView(TextView(context).apply {
+                text = if (expandedRepoId == repo.id) "▾" else "▸"
+                setTextColor(COLOR_MUTED_BRIGHT)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            })
+            box.addView(headerRow)
+
+            if (expandedRepoId == repo.id) {
+                val blobs = repoFilesMap[repo.id]
+                if (blobs == null) {
+                    box.addView(TextView(context).apply {
+                        text = "Loading .gguf files..."
+                        setTextColor(COLOR_MUTED_BRIGHT)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                        setPadding(0, dp(6), 0, 0)
+                    })
+                } else if (blobs.isEmpty()) {
+                    box.addView(TextView(context).apply {
+                        text = "No standalone .gguf files in this repo."
+                        setTextColor(COLOR_MUTED)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                        setPadding(0, dp(6), 0, 0)
+                    })
+                } else {
+                    for (blob in blobs.take(6)) {
+                        val mb = (blob.sizeBytes / (1024L * 1024L)).toInt().coerceAtLeast(1)
+                        val estRam = (mb * 1.22).toInt().coerceAtLeast(160)
+                        val fits = estRam <= (freeRamMb * 0.72f)
+                        val tight = !fits && estRam <= freeRamMb
+                        val sizeLabel = if (mb >= 1024) String.format(Locale.US, "%.2f GB", mb / 1024f) else "${mb} MB"
+
+                        val row = LinearLayout(context).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            setPadding(dp(8), dp(6), dp(8), dp(6))
+                            background = makeRoundDrawable(COLOR_CARD, COLOR_BORDER, 8)
+                        }
+                        val infoCol = LinearLayout(context).apply {
+                            orientation = LinearLayout.VERTICAL
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                        }
+                        infoCol.addView(TextView(context).apply {
+                            text = "${blob.quantLabel} · $sizeLabel"
+                            setTextColor(COLOR_TEXT)
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                            typeface = Typeface.MONOSPACE
+                        })
+                        infoCol.addView(TextView(context).apply {
+                            text = (if (fits) "Fits RAM" else if (tight) "Tight RAM" else "Exceeds Free RAM") + " (~${estRam}MB)"
+                            setTextColor(
+                                when {
+                                    fits -> COLOR_SUCCESS
+                                    tight -> 0xFFFBBF24.toInt()
+                                    else -> 0xFFEF4444.toInt()
+                                }
+                            )
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                        })
+                        row.addView(infoCol)
+                        row.addView(makeActionChip("Get", COLOR_ACCENT) {
+                            val fileName = blob.rfilename.substringAfterLast('/')
+                            val url = "https://huggingface.co/${repo.id}/resolve/main/${blob.rfilename}"
+                            startUrlDownload(fileName, url)
+                        })
+                        box.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                            topMargin = dp(6)
+                        })
+                    }
+                }
+            }
+
+            hfResultsContainer.addView(box, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(8)
+            })
+        }
+    }
+
+    private fun startUrlDownload(fileName: String, url: String) {
+        val dlKey = "url_$fileName"
+        downloadProgressMap[dlKey] = 1
+        downloadDetailMap[dlKey] = "Connecting to Hugging Face..."
+        Toast.makeText(context, "Downloading $fileName...", Toast.LENGTH_SHORT).show()
+        renderModelsList()
+        modelManager.downloadModelFromUrl(
+            fileName = fileName,
+            urlString = url,
+            onProgress = { pct, detail ->
+                mainHandler.post {
+                    downloadProgressMap[dlKey] = pct
+                    downloadDetailMap[dlKey] = detail
+                    renderModelsList()
+                }
+            },
+            onComplete = { _, msg ->
+                mainHandler.post {
+                    downloadProgressMap.remove(dlKey)
+                    downloadDetailMap.remove(dlKey)
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    renderModelsList()
+                }
+            }
+        )
+    }
+
     fun renderModelsList() {
         if (!::modelsListContainer.isInitialized) return
         modelsListContainer.removeAllViews()
         val snap = orchestrator.getSnapshot()
         val allPresets = modelManager.getAllModelsIncludingByom()
+
+        // Active Hugging Face custom URL downloads (if any)
+        downloadProgressMap.filterKeys { it.startsWith("url_") }.forEach { (key, pct) ->
+            val card = makeCardContainer(padH = 14, padV = 12).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            card.addView(TextView(context).apply {
+                text = key.removePrefix("url_")
+                setTextColor(COLOR_TEXT)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                typeface = Typeface.DEFAULT_BOLD
+            })
+            card.addView(ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 100
+                progress = pct
+            })
+            card.addView(TextView(context).apply {
+                text = downloadDetailMap[key] ?: "Downloading ${pct}%..."
+                setTextColor(COLOR_ACCENT)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.MONOSPACE
+                setPadding(0, dp(3), 0, dp(6))
+            })
+            card.addView(makeActionChip("Pause / Cancel", 0xFFEF4444.toInt()) {
+                modelManager.cancelDownload()
+                downloadProgressMap.remove(key)
+                downloadDetailMap.remove(key)
+                renderModelsList()
+            })
+            modelsListContainer.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            })
+        }
 
         for (preset in allPresets) {
             val file = modelManager.getModelFile(preset)
@@ -998,7 +1687,7 @@ class AsmChatPanelController(
                     renderModelsList()
                 }
             },
-            onComplete = { ok, msg ->
+            onComplete = { _, msg ->
                 mainHandler.post {
                     downloadProgressMap.remove(preset.id)
                     downloadDetailMap.remove(preset.id)
@@ -1011,7 +1700,7 @@ class AsmChatPanelController(
 
     fun handleByomGgufUri(uri: Uri) {
         Toast.makeText(context, "Verifying GGUF magic header & importing...", Toast.LENGTH_SHORT).show()
-        modelManager.importByomGgufAsync(uri) { ok, msg ->
+        modelManager.importByomGgufAsync(uri) { _, msg ->
             mainHandler.post {
                 Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                 renderModelsList()
@@ -1035,7 +1724,7 @@ class AsmChatPanelController(
     private fun makeCardContainer(padH: Int, padV: Int): LinearLayout {
         return LinearLayout(context).apply {
             setPadding(dp(padH), dp(padV), dp(padH), dp(padV))
-            background = makeRoundDrawable(COLOR_CARD, COLOR_BORDER, 12)
+            background = makeRoundDrawable(COLOR_CARD, COLOR_BORDER, 16)
         }
     }
 
@@ -1069,13 +1758,13 @@ class AsmChatPanelController(
 
     companion object {
         private const val COLOR_BG = 0xFF000000.toInt()
-        private const val COLOR_CARD = 0xFF0C0C0E.toInt()
-        private const val COLOR_BORDER = 0xFF1F1F24.toInt()
+        private const val COLOR_CARD = 0xFF0D0D10.toInt()
+        private const val COLOR_BORDER = 0xFF1F1F26.toInt()
         private const val COLOR_TEXT = 0xFFF4F4F5.toInt()
         private const val COLOR_MUTED = 0xFF71717A.toInt()
         private const val COLOR_MUTED_BRIGHT = 0xFFA1A1AA.toInt()
         private const val COLOR_ACCENT = 0xFF3B82F6.toInt()
         private const val COLOR_REASONING = 0xFFA78BFA.toInt()
-        private const val COLOR_SUCCESS = 0xFF22C55E.toInt()
+        private const val COLOR_SUCCESS = 0xFF10B981.toInt()
     }
 }

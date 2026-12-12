@@ -38,6 +38,8 @@ class LlmAsmEngineImpl : Closeable {
         systemPrompt: String,
         userPrompt: String,
         maxTokens: Int,
+        temperature: Float,
+        topP: Float,
         callback: NativeTokenCallback
     ): Int
     private external fun nativeGenerateChat(
@@ -46,6 +48,8 @@ class LlmAsmEngineImpl : Closeable {
         roles: Array<String>,
         contents: Array<String>,
         maxTokens: Int,
+        temperature: Float,
+        topP: Float,
         callback: NativeTokenCallback
     ): Int
     private external fun nativeCancel(handlePtr: Long)
@@ -78,7 +82,9 @@ class LlmAsmEngineImpl : Closeable {
     fun generateChatBlocking(
         systemPrompt: String,
         history: List<Pair<String, String>>,
-        maxTokens: Int,
+        maxTokens: Int = 768,
+        temperature: Float = 0.45f,
+        topP: Float = 0.90f,
         onToken: (String) -> Unit
     ): Int {
         val ptr = nativeHandle.get()
@@ -93,7 +99,9 @@ class LlmAsmEngineImpl : Closeable {
             systemPrompt,
             roles,
             contents,
-            maxTokens,
+            maxTokens.coerceIn(64, 4096),
+            temperature.coerceIn(0.05f, 1.50f),
+            topP.coerceIn(0.40f, 1.00f),
             object : NativeTokenCallback {
                 override fun onToken(token: String) {
                     onToken(token)

@@ -36,6 +36,9 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.CAMERA" />
 
+    <!-- Optional Android 12+: read connected Bluetooth headset name for Per-Device BT Volume & EQ rules -->
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+
     <!-- Optional: One-time download of local .gguf AI model weights (all inference runs 100% offline) -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -141,16 +144,27 @@
             </intent-filter>
         </service>
 
-        <receiver
-            android:name=".FloatingControlWidgetProvider"
-            android:exported="true">
+        <service
+            android:name=".ExtraDimTileService"
+            android:exported="true"
+            android:icon="@android:drawable/ic_menu_view"
+            android:label="@string/tile_extra_dim"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
-                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
             </intent-filter>
-            <meta-data
-                android:name="android.appwidget.provider"
-                android:resource="@xml/widget_floating_control_info" />
-        </receiver>
+        </service>
+
+        <service
+            android:name=".SleepTimerTileService"
+            android:exported="true"
+            android:icon="@android:drawable/ic_lock_idle_alarm"
+            android:label="@string/tile_sleep_timer"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
 
         <receiver
             android:name=".BootReceiver"

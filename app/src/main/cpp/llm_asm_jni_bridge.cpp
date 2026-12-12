@@ -2579,6 +2579,8 @@ int executePromptTokensAsm(
     LlmAsmHandle* handle,
     const std::vector<int>& promptTokens,
     jint maxTokens,
+    jfloat temperature,
+    jfloat topP,
     jobject callback,
     jmethodID onTokenMethod
 ) {
@@ -2605,21 +2607,26 @@ int executePromptTokensAsm(
     std::mt19937 rng(rd() ^ (static_cast<uint32_t>(pos) * 2654435761u));
     std::vector<int> recentTokens(promptTokens.begin(), promptTokens.end());
     std::string pendingUtf8;
-    const int limit = std::min(static_cast<int>(maxTokens > 0 ? maxTokens : 512), handle->nCtx - pos - 1);
+    const int limit = std::min(static_cast<int>(maxTokens > 0 ? maxTokens : 768), handle->nCtx - pos - 1);
+    const float clampedTemp = std::max(0.05f, std::min(1.50f, static_cast<float>(temperature)));
+    const float clampedTopP = std::max(0.40f, std::min(1.00f, static_cast<float>(topP)));
     const bool useSpm = isSentencePieceModel(handle);
     int generated = 0;
 
+    char samplerBuf[64];
+    std::snprintf(samplerBuf, sizeof(samplerBuf), " temp=%.2f topP=%.2f", clampedTemp, clampedTopP);
     std::string turnDiag =
         "lastTurn: promptToks=" + std::to_string(promptTokens.size()) +
         " kvReuse=" + std::to_string(reuseLen) +
         " ctxCap=" + std::to_string(handle->nCtx) +
+        std::string(samplerBuf) +
         " " + formatTopLogitsDiag(handle, useSpm);
     handle->lastGenDiag = turnDiag;
 
     for (int step = 0; step < limit; ++step) {
         if (handle->cancelRequested.load()) break;
 
-        const int nextToken = sampleTokenAsm(handle->logits, recentTokens, rng, 0.45f, 40, 0.90f, 1.12f);
+        const int nextToken = sampleTokenAsm(handle->logits, recentTokens, rng, clampedTemp, 40, clampedTopP, 1.12f);
         if ((handle->eosTokenId >= 0 && nextToken == handle->eosTokenId) ||
             (handle->imEndTokenId >= 0 && nextToken == handle->imEndTokenId) ||
             (handle->eotTokenId >= 0 && nextToken == handle->eotTokenId) ||
@@ -2736,6 +2743,8 @@ Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeGenerate(
     jstring jSystemPrompt,
     jstring jUserPrompt,
     jint maxTokens,
+    jfloat temperature,
+    jfloat topP,
     jobject callback
 ) {
     if (handlePtr == 0L || callback == nullptr) return -1;
@@ -2765,9 +2774,9 @@ Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeGenerate(
         handle,
         sysPrompt,
         turns,
-        static_cast<int>(maxTokens > 0 ? maxTokens : 512)
+        static_cast<int>(maxTokens > 0 ? maxTokens : 768)
     );
-    return executePromptTokensAsm(env, handle, promptTokens, maxTokens, callback, onTokenMethod);
+    return executePromptTokensAsm(env, handle, promptTokens, maxTokens, temperature, topP, callback, onTokenMethod);
 }
 
 JNIEXPORT jint JNICALL
@@ -2779,6 +2788,8 @@ Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeGenerateChat(
     jobjectArray jRoles,
     jobjectArray jContents,
     jint maxTokens,
+    jfloat temperature,
+    jfloat topP,
     jobject callback
 ) {
     if (handlePtr == 0L || callback == nullptr) return -1;
@@ -2832,9 +2843,9 @@ Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeGenerateChat(
         handle,
         sysPrompt,
         turns,
-        static_cast<int>(maxTokens > 0 ? maxTokens : 512)
+        static_cast<int>(maxTokens > 0 ? maxTokens : 768)
     );
-    return executePromptTokensAsm(env, handle, promptTokens, maxTokens, callback, onTokenMethod);
+    return executePromptTokensAsm(env, handle, promptTokens, maxTokens, temperature, topP, callback, onTokenMethod);
 }
 
 JNIEXPORT void JNICALL

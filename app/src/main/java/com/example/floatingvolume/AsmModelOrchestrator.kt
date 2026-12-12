@@ -180,13 +180,15 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
     fun generateChatAsync(
         systemPrompt: String,
         history: List<Pair<String, String>>,
-        maxTokens: Int = 512,
+        maxTokens: Int = 768,
+        temperature: Float = 0.45f,
+        topP: Float = 0.90f,
         onToken: (String, Float) -> Unit,
         onComplete: (String, Float) -> Unit,
         onError: (String) -> Unit
     ) {
         worker.execute {
-            val result = generateChatBlocking(systemPrompt, history, maxTokens) { tok, tps ->
+            val result = generateChatBlocking(systemPrompt, history, maxTokens, temperature, topP) { tok, tps ->
                 mainHandler.post { onToken(tok, tps) }
             }
             result.fold(
@@ -203,7 +205,9 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
     fun generateChatBlocking(
         systemPrompt: String,
         history: List<Pair<String, String>>,
-        maxTokens: Int = 512,
+        maxTokens: Int = 768,
+        temperature: Float = 0.45f,
+        topP: Float = 0.90f,
         onToken: ((String, Float) -> Unit)? = null
     ): Result<Pair<String, Float>> {
         return slotLock.withLock {
@@ -216,7 +220,7 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
             var currentTps = 0f
             publish(snapshot.copy(status = AsmRuntimeStatus.GENERATING, tokensPerSec = 0f, lastError = null))
             try {
-                engine.generateChatBlocking(systemPrompt, history, maxTokens) { piece ->
+                engine.generateChatBlocking(systemPrompt, history, maxTokens, temperature, topP) { piece ->
                     val now = System.nanoTime()
                     if (firstTokenNs == 0L) firstTokenNs = now
                     decodeCount++

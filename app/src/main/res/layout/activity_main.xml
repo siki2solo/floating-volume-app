@@ -185,98 +185,6 @@
                         android:textColor="#FFFFFF" />
                 </LinearLayout>
 
-                <!-- Tool Hub Quick Controls -->
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal">
-
-                    <TextView
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="Tool Hub Quick Actions"
-                        android:textColor="@color/text_primary"
-                        android:textSize="13sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:id="@+id/tvToolHubSleepStatus"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="Sleep: Off"
-                        android:textColor="@color/text_secondary"
-                        android:textSize="11sp" />
-                </LinearLayout>
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:orientation="horizontal">
-
-                    <Button
-                        android:id="@+id/btnHomeSleepTimer"
-                        style="?android:attr/borderlessButtonStyle"
-                        android:layout_width="0dp"
-                        android:layout_height="34dp"
-                        android:layout_marginEnd="6dp"
-                        android:layout_weight="1.15"
-                        android:minWidth="0dp"
-                        android:minHeight="0dp"
-                        android:singleLine="true"
-                        android:text="⏱ Sleep 15m"
-                        android:textAllCaps="false"
-                        android:textSize="11sp"
-                        android:textStyle="bold" />
-
-                    <Button
-                        android:id="@+id/btnHomeExtraDimToggle"
-                        style="?android:attr/borderlessButtonStyle"
-                        android:layout_width="0dp"
-                        android:layout_height="34dp"
-                        android:layout_marginEnd="6dp"
-                        android:layout_weight="1"
-                        android:minWidth="0dp"
-                        android:minHeight="0dp"
-                        android:singleLine="true"
-                        android:text="☾ Extra Dim"
-                        android:textAllCaps="false"
-                        android:textSize="11sp"
-                        android:textStyle="bold" />
-
-                    <Button
-                        android:id="@+id/btnHomeTorchToggle"
-                        style="?android:attr/borderlessButtonStyle"
-                        android:layout_width="0dp"
-                        android:layout_height="34dp"
-                        android:layout_weight="0.95"
-                        android:minWidth="0dp"
-                        android:minHeight="0dp"
-                        android:singleLine="true"
-                        android:text="🔦 Torch"
-                        android:textAllCaps="false"
-                        android:textSize="11sp"
-                        android:textStyle="bold" />
-                </LinearLayout>
-
-                <Button
-                    android:id="@+id/btnHomeSmartShot"
-                    style="?android:attr/borderlessButtonStyle"
-                    android:layout_width="match_parent"
-                    android:layout_height="40dp"
-                    android:layout_marginTop="8dp"
-                    android:minWidth="0dp"
-                    android:minHeight="0dp"
-                    android:singleLine="true"
-                    android:ellipsize="end"
-                    android:text="✂ Smart Shape Cutout · 5 Tools"
-                    android:textAllCaps="false"
-                    android:textSize="12sp"
-                    android:textStyle="bold" />
-
                 <View
                     android:layout_width="match_parent"
                     android:layout_height="1dp"
@@ -792,6 +700,61 @@
                         android:layout_height="wrap_content"
                         android:layout_marginTop="4dp" />
                 </LinearLayout>
+
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:layout_marginTop="16dp"
+                    android:layout_marginBottom="14dp"
+                    android:background="@color/divider_line" />
+
+                <!-- Per-Device Bluetooth Headset Rules -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="Per-Device Bluetooth Rules"
+                        android:textColor="@color/text_primary"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+
+                    <Button
+                        android:id="@+id/btnAddBtDeviceRule"
+                        style="?android:attr/borderlessButtonStyle"
+                        android:layout_width="wrap_content"
+                        android:layout_height="30dp"
+                        android:minWidth="0dp"
+                        android:paddingStart="10dp"
+                        android:paddingEnd="10dp"
+                        android:singleLine="true"
+                        android:text="+ Add BT Device"
+                        android:textAllCaps="false"
+                        android:textColor="#FFFFFF"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <Switch
+                    android:id="@+id/switchBtDeviceRules"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:checked="true"
+                    android:text="Auto-Apply Volume, Preset &amp; EQ Per BT Headset"
+                    android:textColor="@color/text_primary" />
+
+                <LinearLayout
+                    android:id="@+id/btDeviceRulesContainer"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="vertical" />
 
             </LinearLayout>
         </ScrollView>
@@ -1710,13 +1673,6 @@
                     android:layout_marginTop="4dp"
                     android:max="100" />
 
-                <Button
-                    android:id="@+id/btnTestRotate"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
-                    android:text="Test Orientation Switch (Rotate Screen)" />
-
             </LinearLayout>
         </ScrollView>
 
@@ -2130,68 +2086,122 @@
                     android:textSize="15sp"
                     android:textStyle="bold" />
 
-                <RadioGroup
-                    android:id="@+id/radioGroupPanelSkin"
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:orientation="horizontal">
+
+                    <Button
+                        android:id="@+id/btnSkinAndroid14"
+                        style="?android:attr/borderlessButtonStyle"
+                        android:layout_width="0dp"
+                        android:layout_height="34dp"
+                        android:layout_marginEnd="6dp"
+                        android:layout_weight="1"
+                        android:minWidth="0dp"
+                        android:minHeight="0dp"
+                        android:singleLine="true"
+                        android:text="A14"
+                        android:textAllCaps="false"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+
+                    <Button
+                        android:id="@+id/btnSkinIos"
+                        style="?android:attr/borderlessButtonStyle"
+                        android:layout_width="0dp"
+                        android:layout_height="34dp"
+                        android:layout_marginEnd="6dp"
+                        android:layout_weight="1"
+                        android:minWidth="0dp"
+                        android:minHeight="0dp"
+                        android:singleLine="true"
+                        android:text="iOS"
+                        android:textAllCaps="false"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+
+                    <Button
+                        android:id="@+id/btnSkinMiui"
+                        style="?android:attr/borderlessButtonStyle"
+                        android:layout_width="0dp"
+                        android:layout_height="34dp"
+                        android:layout_marginEnd="6dp"
+                        android:layout_weight="1"
+                        android:minWidth="0dp"
+                        android:minHeight="0dp"
+                        android:singleLine="true"
+                        android:text="MIUI"
+                        android:textAllCaps="false"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+
+                    <Button
+                        android:id="@+id/btnSkinOneUi"
+                        style="?android:attr/borderlessButtonStyle"
+                        android:layout_width="0dp"
+                        android:layout_height="34dp"
+                        android:layout_weight="1"
+                        android:minWidth="0dp"
+                        android:minHeight="0dp"
+                        android:singleLine="true"
+                        android:text="OneUI"
+                        android:textAllCaps="false"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
                     android:orientation="horizontal">
 
-                    <RadioButton
-                        android:id="@+id/radioSkinAndroid14"
+                    <Button
+                        android:id="@+id/btnSkinWave"
+                        style="?android:attr/borderlessButtonStyle"
                         android:layout_width="0dp"
-                        android:layout_height="wrap_content"
+                        android:layout_height="34dp"
+                        android:layout_marginEnd="6dp"
                         android:layout_weight="1"
+                        android:minWidth="0dp"
+                        android:minHeight="0dp"
                         android:singleLine="true"
-                        android:textSize="11sp"
-                        android:checked="true"
-                        android:text="A14"
-                        android:textColor="@color/text_primary" />
-
-                    <RadioButton
-                        android:id="@+id/radioSkinIos"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="0.9"
-                        android:singleLine="true"
-                        android:textSize="11sp"
-                        android:checked="false"
-                        android:text="iOS"
-                        android:textColor="@color/text_primary" />
-
-                    <RadioButton
-                        android:id="@+id/radioSkinMiui"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:singleLine="true"
-                        android:textSize="11sp"
-                        android:checked="false"
-                        android:text="MIUI"
-                        android:textColor="@color/text_primary" />
-
-                    <RadioButton
-                        android:id="@+id/radioSkinOneUi"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1.1"
-                        android:singleLine="true"
-                        android:textSize="11sp"
-                        android:checked="false"
-                        android:text="OneUI"
-                        android:textColor="@color/text_primary" />
-
-                    <RadioButton
-                        android:id="@+id/radioSkinWave"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:singleLine="true"
-                        android:textSize="11sp"
-                        android:checked="false"
                         android:text="Wave"
-                        android:textColor="@color/text_primary" />
-                </RadioGroup>
+                        android:textAllCaps="false"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+
+                    <Button
+                        android:id="@+id/btnSkinLiquidGlass"
+                        style="?android:attr/borderlessButtonStyle"
+                        android:layout_width="0dp"
+                        android:layout_height="34dp"
+                        android:layout_marginEnd="6dp"
+                        android:layout_weight="1.25"
+                        android:minWidth="0dp"
+                        android:minHeight="0dp"
+                        android:singleLine="true"
+                        android:text="Liquid Glass"
+                        android:textAllCaps="false"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+
+                    <Button
+                        android:id="@+id/btnSkinNothingDot"
+                        style="?android:attr/borderlessButtonStyle"
+                        android:layout_width="0dp"
+                        android:layout_height="34dp"
+                        android:layout_weight="1.25"
+                        android:minWidth="0dp"
+                        android:minHeight="0dp"
+                        android:singleLine="true"
+                        android:text="Nothing Dot"
+                        android:textAllCaps="false"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
 
                 <Switch
                     android:id="@+id/switchShowAllStreamsInPanel"
@@ -2373,53 +2383,88 @@
                     android:layout_marginBottom="16dp"
                     android:background="@color/divider_line" />
 
-                <!-- Edge App Dock & Quick Launcher -->
+                <!-- 5-Band Equalizer & Bass Boost (Lazy Hardware Binding) -->
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="5-Band Equalizer &amp; Bass Boost"
+                    android:textColor="@color/text_primary"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <Switch
+                    android:id="@+id/switchEqEnabled"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:checked="true"
+                    android:text="Enable Lazy 5-Band Equalizer (EQ Tab in Tool Hub)"
+                    android:textColor="@color/text_primary" />
+
+                <TextView
+                    android:id="@+id/tvEqPresetSummary"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="Curve: Flat · Activates hardware only when EQ opens or BT rule requests"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
+
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:gravity="center_vertical"
+                    android:layout_marginTop="8dp"
                     android:orientation="horizontal">
 
                     <TextView
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:text="Edge App Dock &amp; Launcher"
+                        android:text="Bass Boost Intensity (0 - 100%)"
                         android:textColor="@color/text_primary"
-                        android:textSize="15sp"
-                        android:textStyle="bold" />
+                        android:textSize="13sp" />
 
-                    <Button
-                        android:id="@+id/btnAddEdgeDockApp"
-                        style="?android:attr/borderlessButtonStyle"
+                    <TextView
+                        android:id="@+id/tvEqBassValue"
                         android:layout_width="wrap_content"
-                        android:layout_height="30dp"
-                        android:minWidth="0dp"
-                        android:paddingStart="10dp"
-                        android:paddingEnd="10dp"
-                        android:singleLine="true"
-                        android:text="+ Add App"
-                        android:textAllCaps="false"
-                        android:textColor="#FFFFFF"
-                        android:textSize="11sp"
-                        android:textStyle="bold" />
+                        android:layout_height="wrap_content"
+                        android:text="20%"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="13sp" />
                 </LinearLayout>
 
+                <SeekBar
+                    android:id="@+id/seekBarEqBassBoost"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:max="100"
+                    android:progress="20" />
+
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:layout_marginTop="16dp"
+                    android:layout_marginBottom="16dp"
+                    android:background="@color/divider_line" />
+
+                <!-- Focus-Safe Clipboard Vault -->
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Clipboard Vault (Focus-Safe)"
+                    android:textColor="@color/text_primary"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
                 <Switch
-                    android:id="@+id/switchEdgeDock"
+                    android:id="@+id/switchClipboardVaultEnabled"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
                     android:checked="true"
-                    android:text="Show Dock Tab inside Floating Drawer"
+                    android:text="Enable Clips Tab in Tool Hub (Tap + Cap to Save &amp; Ask AI)"
                     android:textColor="@color/text_primary" />
-
-                <LinearLayout
-                    android:id="@+id/edgeDockAppsContainer"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:orientation="vertical" />
 
                 <View
                     android:layout_width="match_parent"
@@ -2973,46 +3018,11 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="2dp" />
 
-                <View
-                    android:layout_width="match_parent"
-                    android:layout_height="1dp"
-                    android:layout_marginTop="16dp"
-                    android:layout_marginBottom="16dp"
-                    android:background="@color/divider_line" />
-
-                <!-- Home Screen Widget & Shortcuts -->
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="Home Screen Widget &amp; App Shortcuts"
-                    android:textColor="@color/text_primary"
-                    android:textSize="15sp"
-                    android:textStyle="bold" />
-
-                <Switch
-                    android:id="@+id/switchWidgetEnabled"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
-                    android:checked="true"
-                    android:text="Enable Live Widget Sync &amp; Quick Controls"
-                    android:textColor="@color/text_primary" />
-
-                <Switch
-                    android:id="@+id/switchWidgetShowPresetRow"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp"
-                    android:checked="true"
-                    android:text="Show Preset Cycle Row on Home Screen Widget"
-                    android:textColor="@color/text_primary" />
-
-                <View
-                    android:layout_width="match_parent"
-                    android:layout_height="1dp"
-                    android:layout_marginTop="16dp"
-                    android:layout_marginBottom="16dp"
-                    android:background="@color/divider_line" />
+                <SeekBar
+                    android:id="@+id/spinnerGestureSwipeDownDiagonal_spacer_guard"
+                    android:layout_width="0dp"
+                    android:layout_height="0dp"
+                    android:visibility="gone" />
 
                 <!-- Scheduled Quiet Hours -->
                 <TextView
@@ -3424,277 +3434,77 @@
                     android:textStyle="bold"
                     android:textColor="#FFFFFF" />
 
+                <TextView
+                    android:id="@+id/tvBtPermissionStatus"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="14dp"
+                    android:text="Bluetooth Connect (BT Headset Rules): Optional"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnBtPermission"
+                    style="?android:attr/borderlessButtonStyle"
+                    android:layout_width="match_parent"
+                    android:layout_height="42dp"
+                    android:layout_marginTop="6dp"
+                    android:text="Grant Bluetooth Connect Permission"
+                    android:textAllCaps="false"
+                    android:textSize="12sp"
+                    android:textStyle="bold"
+                    android:textColor="#FFFFFF" />
+
                 <View
                     android:layout_width="match_parent"
                     android:layout_height="1dp"
                     android:layout_marginTop="20dp"
-                    android:layout_marginBottom="16dp"
+                    android:layout_marginBottom="14dp"
                     android:background="@color/divider_line" />
 
-                <!-- Illustrated Permission Toggle User Manual -->
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="Permission Toggle User Manual"
-                    android:textColor="@color/text_primary"
-                    android:textSize="16sp"
+                <!-- Collapsible OEM Battery & Restricted Settings Tips -->
+                <Button
+                    android:id="@+id/btnToggleOemTips"
+                    style="?android:attr/borderlessButtonStyle"
+                    android:layout_width="match_parent"
+                    android:layout_height="40dp"
+                    android:text="OEM Battery &amp; Restricted Settings Tips ▾"
+                    android:textAllCaps="false"
+                    android:textSize="12sp"
                     android:textStyle="bold" />
 
-                <TextView
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
-                    android:text="Follow these visual system-settings screens if Android stops your overlay in background."
-                    android:textColor="@color/text_secondary"
-                    android:textSize="12sp" />
-
-                <!-- Manual Card 1: Display over other apps -->
                 <LinearLayout
+                    android:id="@+id/layoutOemTipsBody"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
-                    android:background="#090D16"
+                    android:layout_marginTop="8dp"
                     android:orientation="vertical"
-                    android:padding="14dp">
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="1 · Display over other apps"
-                        android:textColor="#38BDF8"
-                        android:textSize="12sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="6dp"
-                        android:text="←  Display over other apps"
-                        android:textColor="#F8FAFC"
-                        android:textSize="14sp"
-                        android:textStyle="bold" />
-
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="10dp"
-                        android:background="#111827"
-                        android:gravity="center_vertical"
-                        android:orientation="horizontal"
-                        android:padding="10dp">
-
-                        <View
-                            android:layout_width="22dp"
-                            android:layout_height="22dp"
-                            android:background="#2563EB" />
-
-                        <TextView
-                            android:layout_width="0dp"
-                            android:layout_height="wrap_content"
-                            android:layout_marginStart="10dp"
-                            android:layout_weight="1"
-                            android:text="Floating Volume"
-                            android:textColor="#F8FAFC"
-                            android:textSize="13sp"
-                            android:textStyle="bold" />
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="›"
-                            android:textColor="#94A3B8"
-                            android:textSize="18sp" />
-                    </LinearLayout>
-
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="8dp"
-                        android:background="#111827"
-                        android:gravity="center_vertical"
-                        android:orientation="horizontal"
-                        android:padding="10dp">
-
-                        <TextView
-                            android:layout_width="0dp"
-                            android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:text="Allow display over other apps"
-                            android:textColor="#F8FAFC"
-                            android:textSize="13sp" />
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:background="#2563EB"
-                            android:paddingStart="10dp"
-                            android:paddingTop="3dp"
-                            android:paddingEnd="10dp"
-                            android:paddingBottom="3dp"
-                            android:text="ON ●"
-                            android:textColor="#FFFFFF"
-                            android:textSize="11sp"
-                            android:textStyle="bold" />
-                    </LinearLayout>
+                    android:padding="12dp"
+                    android:visibility="gone">
 
                     <TextView
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="8dp"
-                        android:text="Android 13/14+ sideload tip: If toggle is greyed out, open App info → ⋮ (top right) → Allow restricted settings."
-                        android:textColor="#94A3B8"
-                        android:textSize="11sp" />
-                </LinearLayout>
-
-                <!-- Manual Card 2: Battery saver / No restrictions -->
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
-                    android:background="#090D16"
-                    android:orientation="vertical"
-                    android:padding="14dp">
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="2 · Battery details (Prevent 10-min kill)"
-                        android:textColor="#34D399"
-                        android:textSize="12sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="6dp"
-                        android:text="←  Battery details · Battery saver"
-                        android:textColor="#F8FAFC"
-                        android:textSize="14sp"
-                        android:textStyle="bold" />
-
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="10dp"
-                        android:background="#172554"
-                        android:gravity="center_vertical"
-                        android:orientation="horizontal"
-                        android:padding="10dp">
-
-                        <LinearLayout
-                            android:layout_width="0dp"
-                            android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:orientation="vertical">
-
-                            <TextView
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:text="No restrictions"
-                                android:textColor="#60A5FA"
-                                android:textSize="13sp"
-                                android:textStyle="bold" />
-
-                            <TextView
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:layout_marginTop="2dp"
-                                android:text="Battery saver doesn't restrict app's activity"
-                                android:textColor="#93C5FD"
-                                android:textSize="11sp" />
-                        </LinearLayout>
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="✓"
-                            android:textColor="#3B82F6"
-                            android:textSize="18sp"
-                            android:textStyle="bold" />
-                    </LinearLayout>
-
-                    <TextView
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="6dp"
-                        android:background="#111827"
-                        android:padding="9dp"
-                        android:text="Avoid: Battery saver (recommended) or Close apps after 10 minutes of background activity"
-                        android:textColor="#64748B"
-                        android:textSize="11sp" />
-                </LinearLayout>
-
-                <!-- Manual Card 3: Background autostart -->
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="12dp"
-                    android:background="#090D16"
-                    android:orientation="vertical"
-                    android:padding="14dp">
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="3 · Background autostart (Reboot &amp; keep-alive)"
-                        android:textColor="#FBBF24"
-                        android:textSize="12sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="6dp"
-                        android:text="←  Background autostart"
-                        android:textColor="#F8FAFC"
-                        android:textSize="14sp"
-                        android:textStyle="bold" />
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="4dp"
-                        android:text="1 app can start in the background"
-                        android:textColor="#94A3B8"
+                        android:text="• Restricted Settings (Android 13–16): App Info → ⋮ (top right) → Allow restricted settings, then enable Accessibility or Overlay."
+                        android:textColor="@color/text_secondary"
                         android:textSize="11sp" />
 
-                    <LinearLayout
+                    <TextView
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="8dp"
-                        android:background="#111827"
-                        android:gravity="center_vertical"
-                        android:orientation="horizontal"
-                        android:padding="10dp">
+                        android:layout_marginTop="6dp"
+                        android:text="• Prevent 10-min Background Kill: Set Battery Usage to Unrestricted / No restrictions and disable 'Pause app activity if unused'."
+                        android:textColor="@color/text_secondary"
+                        android:textSize="11sp" />
 
-                        <View
-                            android:layout_width="22dp"
-                            android:layout_height="22dp"
-                            android:background="#2563EB" />
-
-                        <TextView
-                            android:layout_width="0dp"
-                            android:layout_height="wrap_content"
-                            android:layout_marginStart="10dp"
-                            android:layout_weight="1"
-                            android:text="Floating Volume"
-                            android:textColor="#F8FAFC"
-                            android:textSize="13sp"
-                            android:textStyle="bold" />
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:background="#2563EB"
-                            android:paddingStart="10dp"
-                            android:paddingTop="3dp"
-                            android:paddingEnd="10dp"
-                            android:paddingBottom="3dp"
-                            android:text="ON ●"
-                            android:textColor="#FFFFFF"
-                            android:textSize="11sp"
-                            android:textStyle="bold" />
-                    </LinearLayout>
+                    <TextView
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:text="• Xiaomi / OPPO / Vivo / Samsung: Enable Background Autostart so the floating handle and Bluetooth rules recover cleanly after reboot."
+                        android:textColor="@color/text_secondary"
+                        android:textSize="11sp" />
                 </LinearLayout>
 
             </LinearLayout>
