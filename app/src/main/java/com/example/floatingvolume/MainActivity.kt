@@ -85,27 +85,39 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
     private lateinit var slideViewport: FrameLayout
     private lateinit var slideHome: ScrollView
+    private lateinit var slideChat: LinearLayout
+    private lateinit var slideModels: ScrollView
+    private lateinit var modelsHostContainer: LinearLayout
     private lateinit var slideCustomize: ScrollView
+    private lateinit var slideMore: LinearLayout
+    private lateinit var btnMoreSettings: Button
+    private lateinit var btnMorePermissions: Button
     private lateinit var slideSettings: ScrollView
     private lateinit var slidePermissions: ScrollView
+    private var moreSubTabIndex: Int = 0
+    private var asmPanelController: AsmChatPanelController? = null
 
     private lateinit var bottomNavBar: LinearLayout
     private lateinit var tabHome: LinearLayout
+    private lateinit var tabChat: LinearLayout
+    private lateinit var tabModels: LinearLayout
     private lateinit var tabCustomize: LinearLayout
-    private lateinit var tabSettings: LinearLayout
-    private lateinit var tabPermissions: LinearLayout
+    private lateinit var tabMore: LinearLayout
     private lateinit var tabIndicatorHome: View
+    private lateinit var tabIndicatorChat: View
+    private lateinit var tabIndicatorModels: View
     private lateinit var tabIndicatorCustomize: View
-    private lateinit var tabIndicatorSettings: View
-    private lateinit var tabIndicatorPermissions: View
+    private lateinit var tabIndicatorMore: View
     private lateinit var ivTabHome: ImageView
+    private lateinit var ivTabChat: ImageView
+    private lateinit var ivTabModels: ImageView
     private lateinit var ivTabCustomize: ImageView
-    private lateinit var ivTabSettings: ImageView
-    private lateinit var ivTabPermissions: ImageView
+    private lateinit var ivTabMore: ImageView
     private lateinit var tvTabHome: TextView
+    private lateinit var tvTabChat: TextView
+    private lateinit var tvTabModels: TextView
     private lateinit var tvTabCustomize: TextView
-    private lateinit var tvTabSettings: TextView
-    private lateinit var tvTabPermissions: TextView
+    private lateinit var tvTabMore: TextView
     private lateinit var viewPermDot: View
 
     private lateinit var tvHomeServiceHint: TextView
@@ -257,7 +269,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         "Offline ML Kit OCR & Local LLM Only"
     )
     private val aiBackendIds = listOf(LocalAiEngine.BACKEND_AUTO, LocalAiEngine.BACKEND_CPU)
-    private val aiBackendLabels = listOf("Auto (GPU -> CPU Fallback)", "CPU Only (XNNPACK)")
+    private val aiBackendLabels = listOf("ARM64 NEON Auto-Fit", "ARM64 NEON Compact")
     @SuppressLint("UseSwitchCompatOrMaterialCode")
     private lateinit var switchShotMagnifier: Switch
     private lateinit var tvOrbSizeValue: TextView
@@ -549,17 +561,60 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            tvAiActiveModelStatus.text = "Importing local .task model…"
+            tvAiActiveModelStatus.text = "Importing local .gguf model…"
             localModelManager.importModelFromUri(
                 uri = uri,
                 onProgress = { pct ->
-                    tvAiActiveModelStatus.text = "Importing local model: $pct%"
+                    tvAiActiveModelStatus.text = "Importing local GGUF: $pct%"
                 },
-                onComplete = { ok, msg ->
+                onComplete = { _, msg ->
                     Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                     refreshAiModelManagerUi()
+                    asmPanelController?.renderModelsList()
                 }
             )
+        }
+    }
+
+    private val pickByomGgufLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            asmPanelController?.handleByomGgufUri(uri)
+        }
+    }
+
+    private val pickRagTxtLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            asmPanelController?.handleRagTxtUri(uri)
+        }
+    }
+
+    private val pickGalleryOcrLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            asmPanelController?.handleOcrImageUri(uri)
+        }
+    }
+
+    private val captureCameraOcrLauncher = registerForActivityResult(
+        ActivityResultContracts.TakePicturePreview()
+    ) { bitmap ->
+        if (bitmap != null) {
+            asmPanelController?.handleOcrBitmap(bitmap)
+        }
+    }
+
+    private val cameraPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            captureCameraOcrLauncher.launch(null)
+        } else {
+            Toast.makeText(this, "Camera permission denied", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -667,7 +722,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         val botPad = dpI(if (isLand) 7 else 12)
         layoutActivityHeader.setPadding(hPad, topPad, hPad, botPad)
         val navBotPad = dpI(if (isLand) 4 else 8)
-        listOf(tabHome, tabCustomize, tabSettings, tabPermissions).forEach { tab ->
+        listOf(tabHome, tabChat, tabModels, tabCustomize, tabMore).forEach { tab ->
             tab.setPadding(0, 0, 0, navBotPad)
         }
     }
@@ -899,7 +954,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
                     val minSwipePx = dpF(42f).coerceAtLeast(touchSlopPx * 1.8f)
                     if (ev.actionMasked == MotionEvent.ACTION_UP && abs(dx) >= minSwipePx) {
-                        if (dx < 0 && currentSlideIndex < 3) {
+                        if (dx < 0 && currentSlideIndex < 4) {
                             selectSlide(currentSlideIndex + 1, direction = 1)
                         } else if (dx > 0 && currentSlideIndex > 0) {
                             selectSlide(currentSlideIndex - 1, direction = -1)
@@ -942,9 +997,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
     private fun slideViewForIndex(idx: Int): View {
         return when (idx) {
-            1 -> slideCustomize
-            2 -> slideSettings
-            3 -> slidePermissions
+            1 -> slideChat
+            2 -> slideModels
+            3 -> slideCustomize
+            4 -> slideMore
             else -> slideHome
         }
     }
@@ -981,28 +1037,54 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
         slideViewport = findViewById(R.id.slideViewport)
         slideHome = findViewById(R.id.slideHome)
+        slideChat = findViewById(R.id.slideChat)
+        slideModels = findViewById(R.id.slideModels)
+        modelsHostContainer = findViewById(R.id.modelsHostContainer)
         slideCustomize = findViewById(R.id.slideCustomize)
+        slideMore = findViewById(R.id.slideMore)
+        btnMoreSettings = findViewById(R.id.btnMoreSettings)
+        btnMorePermissions = findViewById(R.id.btnMorePermissions)
         slideSettings = findViewById(R.id.slideSettings)
         slidePermissions = findViewById(R.id.slidePermissions)
 
         bottomNavBar = findViewById(R.id.bottomNavBar)
         tabHome = findViewById(R.id.tabHome)
+        tabChat = findViewById(R.id.tabChat)
+        tabModels = findViewById(R.id.tabModels)
         tabCustomize = findViewById(R.id.tabCustomize)
-        tabSettings = findViewById(R.id.tabSettings)
-        tabPermissions = findViewById(R.id.tabPermissions)
+        tabMore = findViewById(R.id.tabMore)
         tabIndicatorHome = findViewById(R.id.tabIndicatorHome)
+        tabIndicatorChat = findViewById(R.id.tabIndicatorChat)
+        tabIndicatorModels = findViewById(R.id.tabIndicatorModels)
         tabIndicatorCustomize = findViewById(R.id.tabIndicatorCustomize)
-        tabIndicatorSettings = findViewById(R.id.tabIndicatorSettings)
-        tabIndicatorPermissions = findViewById(R.id.tabIndicatorPermissions)
+        tabIndicatorMore = findViewById(R.id.tabIndicatorMore)
         ivTabHome = findViewById(R.id.ivTabHome)
+        ivTabChat = findViewById(R.id.ivTabChat)
+        ivTabModels = findViewById(R.id.ivTabModels)
         ivTabCustomize = findViewById(R.id.ivTabCustomize)
-        ivTabSettings = findViewById(R.id.ivTabSettings)
-        ivTabPermissions = findViewById(R.id.ivTabPermissions)
+        ivTabMore = findViewById(R.id.ivTabMore)
         tvTabHome = findViewById(R.id.tvTabHome)
+        tvTabChat = findViewById(R.id.tvTabChat)
+        tvTabModels = findViewById(R.id.tvTabModels)
         tvTabCustomize = findViewById(R.id.tvTabCustomize)
-        tvTabSettings = findViewById(R.id.tvTabSettings)
-        tvTabPermissions = findViewById(R.id.tvTabPermissions)
+        tvTabMore = findViewById(R.id.tvTabMore)
         viewPermDot = findViewById(R.id.viewPermDot)
+
+        asmPanelController = AsmChatPanelController(
+            context = this,
+            chatHost = slideChat,
+            modelsHost = modelsHostContainer,
+            onPickByomGguf = { pickByomGgufLauncher.launch(arrayOf("*/*")) },
+            onPickRagTxt = { pickRagTxtLauncher.launch(arrayOf("text/plain", "text/*", "*/*")) },
+            onPickGalleryImage = { pickGalleryOcrLauncher.launch(arrayOf("image/*")) },
+            onCaptureCameraImage = {
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                    captureCameraOcrLauncher.launch(null)
+                } else {
+                    cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                }
+            }
+        ).also { it.attach() }
 
         tvHomeServiceHint = findViewById(R.id.tvHomeServiceHint)
         cardHomeAccessibilityTip = findViewById(R.id.cardHomeAccessibilityTip)
@@ -1309,11 +1391,40 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         renderEdgeDockApps()
     }
 
+    private fun selectMoreSubTab(subIndex: Int) {
+        moreSubTabIndex = subIndex.coerceIn(0, 1)
+        slideSettings.visibility = if (moreSubTabIndex == 0) View.VISIBLE else View.GONE
+        slidePermissions.visibility = if (moreSubTabIndex == 1) View.VISIBLE else View.GONE
+        val dark = isDarkModeActive()
+        val settingsSelected = moreSubTabIndex == 0
+        btnMoreSettings.background = makePillDrawable(
+            fillHex = if (settingsSelected) "#172554" else (if (dark) "#0C0C0E" else "#FFFFFF"),
+            strokeHex = if (settingsSelected) "#3B82F6" else (if (dark) "#1F1F24" else "#CBD5E1"),
+            radiusDp = 8f
+        )
+        btnMoreSettings.setTextColor(
+            Color.parseColor(if (settingsSelected) "#93C5FD" else (if (dark) "#A1A1AA" else "#334155"))
+        )
+        btnMorePermissions.background = makePillDrawable(
+            fillHex = if (!settingsSelected) "#172554" else (if (dark) "#0C0C0E" else "#FFFFFF"),
+            strokeHex = if (!settingsSelected) "#3B82F6" else (if (dark) "#1F1F24" else "#CBD5E1"),
+            radiusDp = 8f
+        )
+        btnMorePermissions.setTextColor(
+            Color.parseColor(if (!settingsSelected) "#93C5FD" else (if (dark) "#A1A1AA" else "#334155"))
+        )
+    }
+
+    private fun openMorePermissions() {
+        selectSlide(4)
+        selectMoreSubTab(1)
+    }
+
     private fun selectSlide(index: Int, animate: Boolean = true, direction: Int = 0) {
         val prevIndex = currentSlideIndex
-        currentSlideIndex = index.coerceIn(0, 3)
+        currentSlideIndex = index.coerceIn(0, 4)
 
-        val slides = listOf(slideHome, slideCustomize, slideSettings, slidePermissions)
+        val slides: List<View> = listOf(slideHome, slideChat, slideModels, slideCustomize, slideMore)
         slides.forEachIndexed { idx, view ->
             if (idx == currentSlideIndex) {
                 view.visibility = View.VISIBLE
@@ -1330,16 +1441,19 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 view.visibility = View.GONE
             }
         }
+        if (currentSlideIndex == 4) {
+            selectMoreSubTab(moreSubTabIndex)
+        }
 
         val dark = isDarkModeActive()
         val activeColor = Color.parseColor("#3B82F6")
-        val inactiveColor = Color.parseColor(if (dark) "#94A3B8" else "#64748B")
+        val inactiveColor = Color.parseColor(if (dark) "#71717A" else "#64748B")
 
-        val indicators = listOf(tabIndicatorHome, tabIndicatorCustomize, tabIndicatorSettings, tabIndicatorPermissions)
-        val icons = listOf(ivTabHome, ivTabCustomize, ivTabSettings, ivTabPermissions)
-        val labels = listOf(tvTabHome, tvTabCustomize, tvTabSettings, tvTabPermissions)
+        val indicators = listOf(tabIndicatorHome, tabIndicatorChat, tabIndicatorModels, tabIndicatorCustomize, tabIndicatorMore)
+        val icons = listOf(ivTabHome, ivTabChat, ivTabModels, ivTabCustomize, ivTabMore)
+        val labels = listOf(tvTabHome, tvTabChat, tvTabModels, tvTabCustomize, tvTabMore)
 
-        for (i in 0..3) {
+        for (i in 0..4) {
             val selected = i == currentSlideIndex
             indicators[i].setBackgroundColor(if (selected) activeColor else Color.TRANSPARENT)
             val tint = if (selected) activeColor else inactiveColor
@@ -3228,10 +3342,13 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
     private fun setupListeners() {
         tabHome.setOnClickListener { selectSlide(0) }
-        tabCustomize.setOnClickListener { selectSlide(1) }
-        tabSettings.setOnClickListener { selectSlide(2) }
-        tabPermissions.setOnClickListener { selectSlide(3) }
-        layoutHeaderInfo.setOnClickListener { selectSlide(3) }
+        tabChat.setOnClickListener { selectSlide(1) }
+        tabModels.setOnClickListener { selectSlide(2) }
+        tabCustomize.setOnClickListener { selectSlide(3) }
+        tabMore.setOnClickListener { selectSlide(4) }
+        btnMoreSettings.setOnClickListener { selectMoreSubTab(0) }
+        btnMorePermissions.setOnClickListener { selectMoreSubTab(1) }
+        layoutHeaderInfo.setOnClickListener { openMorePermissions() }
 
         btnHomeSleepTimer.setOnClickListener { toggleHomeSleepTimer() }
         btnHomeExtraDimToggle.setOnClickListener { toggleHomeExtraDim() }
@@ -3688,7 +3805,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             prefs.edit().putBoolean(FloatingVolumeService.KEY_BRIGHTNESS_HANDLE_ENABLED, isChecked).apply()
             if (isChecked && !Settings.System.canWrite(this)) {
                 Toast.makeText(this, "Grant Modify System Settings to control brightness", Toast.LENGTH_LONG).show()
-                selectSlide(3)
+                openMorePermissions()
             }
         }
 
@@ -4077,7 +4194,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             prefs.edit().putBoolean(FloatingVolumeService.KEY_PER_APP_RULES_ENABLED, isChecked).apply()
             if (isChecked && !isUsageAccessGranted()) {
                 Toast.makeText(this, "Grant Usage Access on Permissions tab for per-app detection", Toast.LENGTH_LONG).show()
-                selectSlide(3)
+                openMorePermissions()
             }
         }
         btnAddPerAppRule.setOnClickListener {
@@ -4094,7 +4211,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                     "Grant Display Over Other Apps permission first",
                     Toast.LENGTH_SHORT
                 ).show()
-                selectSlide(3)
+                openMorePermissions()
                 requestOverlayPermissionIfNeeded()
                 return@setOnClickListener
             }
@@ -5156,7 +5273,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private fun launchSmartShapeScreenshot() {
         if (!Settings.canDrawOverlays(this)) {
             Toast.makeText(this, "Grant Display Over Other Apps permission first", Toast.LENGTH_LONG).show()
-            selectSlide(3)
+            openMorePermissions()
             return
         }
         prefs.edit().putBoolean(SmartScreenshotController.KEY_SMART_SHOT_ENABLED, true).apply()
@@ -5566,9 +5683,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         val activeName = localModelManager.getActiveModelName()
         val hasFile = localModelManager.hasActiveModelFile()
         tvAiActiveModelStatus.text = if (hasFile) {
-            "Active Local Model: $activeName (100% Offline MediaPipe)"
+            "Active Local Model: $activeName (100% Offline ARM64 NEON GGUF)"
         } else {
-            "Active Engine: Built-In Instant Offline Engine (Import or Download a .task LLM for full chat)"
+            "Active Engine: Built-In Instant Offline Engine (Import or Download a .gguf model in the Models tab)"
         }
         tvAiActiveModelStatus.setTextColor(Color.parseColor(if (hasFile) "#10B981" else "#38BDF8"))
 
@@ -5576,7 +5693,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         val models = localModelManager.listInstalledModels()
         if (models.isEmpty()) {
             val tvEmpty = TextView(this).apply {
-                text = "No .task models imported yet. Tap Import .task or Download Model above."
+                text = "No .gguf models imported yet. Tap Import .gguf, Download Model, or open the Models tab."
                 textSize = 11.5f
                 setTextColor(Color.parseColor("#94A3B8"))
             }
@@ -5632,7 +5749,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         if (localModelManager.isDownloading) {
             AlertDialog.Builder(this)
                 .setTitle("Model Download In Progress")
-                .setMessage("A local .task model is currently downloading.")
+                .setMessage("A local .gguf model is currently downloading.")
                 .setNegativeButton("Cancel Download") { _, _ ->
                     localModelManager.cancelActiveDownload()
                 }
@@ -5643,10 +5760,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         val items = LocalModelManager.CURATED_CATALOG.map {
             "${it.displayName} (${it.sizeLabel}) — ${it.ramHint}"
         }.toMutableList()
-        items.add("Enter Custom https:// .task Model URL…")
+        items.add("Enter Custom https:// .gguf Model URL…")
 
         AlertDialog.Builder(this)
-            .setTitle("Download Offline .task Model")
+            .setTitle("Download Offline .gguf Model")
             .setItems(items.toTypedArray()) { _, which ->
                 if (which < LocalModelManager.CURATED_CATALOG.size) {
                     val model = LocalModelManager.CURATED_CATALOG[which]
@@ -5661,16 +5778,16 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
     private fun showCustomModelUrlDialog() {
         val input = EditText(this).apply {
-            hint = "https://huggingface.co/.../model.task"
+            hint = "https://huggingface.co/.../model.gguf"
             inputType = InputType.TYPE_TEXT_VARIATION_URI
         }
         AlertDialog.Builder(this)
-            .setTitle("Custom Local .task URL")
+            .setTitle("Custom Local .gguf URL")
             .setView(input)
             .setPositiveButton("Download") { _, _ ->
                 val url = input.text?.toString()?.trim().orEmpty()
                 if (url.isNotBlank()) {
-                    val fileName = url.substringAfterLast('/').substringBefore('?').ifBlank { "custom_local_model.task" }
+                    val fileName = url.substringAfterLast('/').substringBefore('?').ifBlank { "custom_local_model.gguf" }
                     startCatalogModelDownload(fileName, url)
                 }
             }
@@ -5691,6 +5808,17 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 refreshAiModelManagerUi()
             }
         )
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        AsmModelOrchestrator.getInstance(this).onTrimMemory(level)
+    }
+
+    override fun onDestroy() {
+        asmPanelController?.detach()
+        asmPanelController = null
+        super.onDestroy()
     }
 
     companion object {

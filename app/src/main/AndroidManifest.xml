@@ -32,13 +32,18 @@
     <!-- Optional: customizable haptic vibration feedback on tap/scrub -->
     <uses-permission android:name="android.permission.VIBRATE" />
 
-    <!-- Optional: Offline on-device voice prompt input for AI Agent Orb -->
+    <!-- Optional: Offline on-device voice prompt input & Camera OCR for AI Chat / Agent Orb -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.CAMERA" />
 
-    <!-- Optional: One-time download of local .task AI model weights (all inference runs 100% offline) -->
+    <!-- Optional: One-time download of local .gguf AI model weights (all inference runs 100% offline) -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
-    <!-- Required on Android 11+ so AI Agent can launch installed apps or external Lens URLs -->
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+
+    <!-- Required on Android 11+ so AI Agent & Offline Chat can launch apps, speech recognition, TTS, or Lens URLs -->
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />
@@ -47,6 +52,12 @@
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
         </intent>
     </queries>
 
@@ -59,7 +70,7 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.AppCompat.DayNight.NoActionBar">
 
-        <!-- Optional OpenCL library access for MediaPipe Local LLM GPU acceleration -->
+        <!-- Optional native driver access for high-throughput on-device compute -->
         <uses-native-library
             android:name="libOpenCL.so"
             android:required="false" />

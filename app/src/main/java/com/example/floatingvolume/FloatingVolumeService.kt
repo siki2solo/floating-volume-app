@@ -624,6 +624,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         super.onTrimMemory(level)
         if (level >= TRIM_MEMORY_RUNNING_LOW) {
             aiAgentController?.onLowMemoryTrim()
+            AsmModelOrchestrator.getInstance(this).onTrimMemory(level)
         }
     }
 

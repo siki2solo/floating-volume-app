@@ -78,7 +78,7 @@
         android:layout_height="0dp"
         android:layout_weight="1">
 
-        <!-- SLIDE 1: HOME (Service Toggle, Presets, Headphone / Bluetooth Routing) -->
+        <!-- SLIDE 0: HOME (Service Toggle, Presets, Headphone / Bluetooth Routing) -->
         <ScrollView
             android:id="@+id/slideHome"
             android:layout_width="match_parent"
@@ -1683,7 +1683,7 @@
                         android:layout_weight="1"
                         android:layout_marginEnd="6dp"
                         android:backgroundTint="#7C3AED"
-                        android:text="Import .task"
+                        android:text="Import .gguf"
                         android:textAllCaps="false"
                         android:textColor="#FFFFFF"
                         android:textSize="11sp"
@@ -2138,13 +2138,87 @@
             </LinearLayout>
         </ScrollView>
 
-        <!-- SLIDE 3: SETTINGS (Stream, Step, Cap, Gestures, Haptics, Positions, Backup) -->
+        <!-- SLIDE 1: OFFLINE AI CHAT (ARM64 NEON GGUF + BM25 RAG + OCR + Mic/TTS + History) -->
+        <LinearLayout
+            android:id="@+id/slideChat"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:orientation="vertical"
+            android:padding="12dp"
+            android:background="@color/bg_screen"
+            android:visibility="gone" />
+
+        <!-- SLIDE 2: GGUF MODELS (5 Curated Public-Mirror Models + BYOM + Context/Threads) -->
+        <ScrollView
+            android:id="@+id/slideModels"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:fillViewport="true"
+            android:background="@color/bg_screen"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:id="@+id/modelsHostContainer"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="14dp" />
+        </ScrollView>
+
+        <!-- SLIDE 4: MORE (Segmented Switcher: Settings | Permissions) -->
+        <LinearLayout
+            android:id="@+id/slideMore"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:orientation="vertical"
+            android:background="@color/bg_screen"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:paddingStart="16dp"
+                android:paddingEnd="16dp"
+                android:paddingTop="12dp"
+                android:paddingBottom="8dp">
+
+                <Button
+                    android:id="@+id/btnMoreSettings"
+                    style="?android:attr/borderlessButtonStyle"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_weight="1"
+                    android:layout_marginEnd="8dp"
+                    android:text="Settings"
+                    android:textAllCaps="false"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnMorePermissions"
+                    style="?android:attr/borderlessButtonStyle"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_weight="1"
+                    android:text="Permissions"
+                    android:textAllCaps="false"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
+            <FrameLayout
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1">
+
+        <!-- MORE SUB-TAB 0: SETTINGS (Stream, Step, Cap, Gestures, Haptics, Positions, Backup) -->
         <ScrollView
             android:id="@+id/slideSettings"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:fillViewport="true"
-            android:visibility="gone">
+            android:visibility="visible">
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -3560,6 +3634,8 @@
 
             </LinearLayout>
         </ScrollView>
+            </FrameLayout>
+        </LinearLayout>
 
     </FrameLayout>
 
@@ -3568,7 +3644,7 @@
         android:layout_height="1dp"
         android:background="@color/divider_line" />
 
-    <!-- Bottom Navigation Bar (4 Slides with Icons, Active Top Bar & Amber Permission Dot) -->
+    <!-- Bottom Navigation Bar (5 Ergonomic AMOLED Tabs: Home, Chat, Models, Customize, More) -->
     <LinearLayout
         android:id="@+id/bottomNavBar"
         android:layout_width="match_parent"
@@ -3576,7 +3652,7 @@
         android:orientation="horizontal"
         android:background="@color/bg_screen">
 
-        <!-- Tab 1: Home -->
+        <!-- Tab 0: Home -->
         <LinearLayout
             android:id="@+id/tabHome"
             android:layout_width="0dp"
@@ -3590,7 +3666,7 @@
 
             <View
                 android:id="@+id/tabIndicatorHome"
-                android:layout_width="40dp"
+                android:layout_width="32dp"
                 android:layout_height="2dp"
                 android:background="#3B82F6" />
 
@@ -3609,11 +3685,83 @@
                 android:layout_marginTop="3dp"
                 android:singleLine="true"
                 android:text="Home"
-                android:textSize="11sp"
+                android:textSize="10.5sp"
                 android:textStyle="bold" />
         </LinearLayout>
 
-        <!-- Tab 2: Customize -->
+        <!-- Tab 1: Offline AI Chat -->
+        <LinearLayout
+            android:id="@+id/tabChat"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical"
+            android:gravity="center_horizontal"
+            android:clickable="true"
+            android:focusable="true"
+            android:paddingBottom="8dp">
+
+            <View
+                android:id="@+id/tabIndicatorChat"
+                android:layout_width="32dp"
+                android:layout_height="2dp"
+                android:background="@android:color/transparent" />
+
+            <ImageView
+                android:id="@+id/ivTabChat"
+                android:layout_width="18dp"
+                android:layout_height="18dp"
+                android:layout_marginTop="7dp"
+                android:src="@drawable/ic_nav_chat"
+                android:contentDescription="Chat" />
+
+            <TextView
+                android:id="@+id/tvTabChat"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="3dp"
+                android:singleLine="true"
+                android:text="Chat"
+                android:textSize="10.5sp" />
+        </LinearLayout>
+
+        <!-- Tab 2: GGUF Models -->
+        <LinearLayout
+            android:id="@+id/tabModels"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical"
+            android:gravity="center_horizontal"
+            android:clickable="true"
+            android:focusable="true"
+            android:paddingBottom="8dp">
+
+            <View
+                android:id="@+id/tabIndicatorModels"
+                android:layout_width="32dp"
+                android:layout_height="2dp"
+                android:background="@android:color/transparent" />
+
+            <ImageView
+                android:id="@+id/ivTabModels"
+                android:layout_width="18dp"
+                android:layout_height="18dp"
+                android:layout_marginTop="7dp"
+                android:src="@drawable/ic_nav_models"
+                android:contentDescription="Models" />
+
+            <TextView
+                android:id="@+id/tvTabModels"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="3dp"
+                android:singleLine="true"
+                android:text="Models"
+                android:textSize="10.5sp" />
+        </LinearLayout>
+
+        <!-- Tab 3: Customize -->
         <LinearLayout
             android:id="@+id/tabCustomize"
             android:layout_width="0dp"
@@ -3627,7 +3775,7 @@
 
             <View
                 android:id="@+id/tabIndicatorCustomize"
-                android:layout_width="40dp"
+                android:layout_width="32dp"
                 android:layout_height="2dp"
                 android:background="@android:color/transparent" />
 
@@ -3646,12 +3794,12 @@
                 android:layout_marginTop="3dp"
                 android:singleLine="true"
                 android:text="Customize"
-                android:textSize="11sp" />
+                android:textSize="10.5sp" />
         </LinearLayout>
 
-        <!-- Tab 3: Settings -->
+        <!-- Tab 4: More (Settings + Permissions) -->
         <LinearLayout
-            android:id="@+id/tabSettings"
+            android:id="@+id/tabMore"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
@@ -3662,44 +3810,8 @@
             android:paddingBottom="8dp">
 
             <View
-                android:id="@+id/tabIndicatorSettings"
-                android:layout_width="40dp"
-                android:layout_height="2dp"
-                android:background="@android:color/transparent" />
-
-            <ImageView
-                android:id="@+id/ivTabSettings"
-                android:layout_width="18dp"
-                android:layout_height="18dp"
-                android:layout_marginTop="7dp"
-                android:src="@drawable/ic_nav_settings"
-                android:contentDescription="Settings" />
-
-            <TextView
-                android:id="@+id/tvTabSettings"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="3dp"
-                android:singleLine="true"
-                android:text="Settings"
-                android:textSize="11sp" />
-        </LinearLayout>
-
-        <!-- Tab 4: Permissions -->
-        <LinearLayout
-            android:id="@+id/tabPermissions"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:orientation="vertical"
-            android:gravity="center_horizontal"
-            android:clickable="true"
-            android:focusable="true"
-            android:paddingBottom="8dp">
-
-            <View
-                android:id="@+id/tabIndicatorPermissions"
-                android:layout_width="40dp"
+                android:id="@+id/tabIndicatorMore"
+                android:layout_width="32dp"
                 android:layout_height="2dp"
                 android:background="@android:color/transparent" />
 
@@ -3709,12 +3821,12 @@
                 android:layout_marginTop="6dp">
 
                 <ImageView
-                    android:id="@+id/ivTabPermissions"
+                    android:id="@+id/ivTabMore"
                     android:layout_width="18dp"
                     android:layout_height="18dp"
                     android:layout_gravity="center"
-                    android:src="@drawable/ic_nav_permissions"
-                    android:contentDescription="Permissions" />
+                    android:src="@drawable/ic_nav_more"
+                    android:contentDescription="More" />
 
                 <View
                     android:id="@+id/viewPermDot"
@@ -3725,13 +3837,13 @@
             </FrameLayout>
 
             <TextView
-                android:id="@+id/tvTabPermissions"
+                android:id="@+id/tvTabMore"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="2dp"
                 android:singleLine="true"
-                android:text="Permissions"
-                android:textSize="11sp" />
+                android:text="More"
+                android:textSize="10.5sp" />
         </LinearLayout>
     </LinearLayout>
 

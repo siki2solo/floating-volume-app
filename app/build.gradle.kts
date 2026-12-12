@@ -15,13 +15,35 @@ if (keystorePropsFile.exists()) {
 android {
     namespace = "com.example.floatingvolume"
     compileSdk = 34
+    ndkVersion = "28.0.13004108"
 
     defaultConfig {
         applicationId = "com.example.floatingvolume"
         minSdk = 26
         targetSdk = 34
-        versionCode = 16
-        versionName = "3.4"
+        versionCode = 17
+        versionName = "4.0"
+
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+
+        externalNativeBuild {
+            cmake {
+                cppFlags += listOf("-std=c++17", "-O3", "-DNDEBUG")
+                arguments += listOf(
+                    "-DANDROID_STL=c++_shared",
+                    "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
+                )
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
 
     signingConfigs {
@@ -68,7 +90,17 @@ android {
     }
 
     androidResources {
-        noCompress += listOf("task", "bin", "tflite", "litertlm")
+        noCompress += listOf("gguf", "bin", "tflite")
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
+            excludes += listOf("lib/armeabi-v7a/**", "lib/x86/**", "lib/x86_64/**")
+        }
+        resources {
+            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
     }
 
     compileOptions {
@@ -85,7 +117,6 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.activity:activity-ktx:1.9.1")
-    // 100% Offline On-Device LLM + Bundled Offline OCR (v3.0 AI Agent Orb)
-    implementation("com.google.mediapipe:tasks-genai:0.10.24")
+    // Bundled 100% Offline OCR (LLM runs via standalone ~120 KB ARM64 NEON libllm_asm_jni.so — zero MediaPipe)
     implementation("com.google.mlkit:text-recognition:16.0.1")
 }

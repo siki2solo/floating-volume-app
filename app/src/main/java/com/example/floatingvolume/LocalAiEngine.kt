@@ -5,8 +5,6 @@ import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
-import com.google.mediapipe.tasks.genai.llminference.LlmInference
-import com.google.mediapipe.tasks.genai.llminference.LlmInferenceSession
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
@@ -15,6 +13,10 @@ import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
+/**
+ * Floating AI Search Orb offline engine backed by the shared ARM64 NEON GGUF
+ * AsmModelOrchestrator (zero MediaPipe SDK) + bundled offline ML Kit OCR.
+ */
 class LocalAiEngine(
     private val context: Context,
     private val prefs: SharedPreferences,
@@ -27,6 +29,7 @@ class LocalAiEngine(
         val requiresConfirmation: Boolean
     )
 
+    private val orchestrator = AsmModelOrchestrator.getInstance(context)
     private val inferenceExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val cancelRequested = AtomicBoolean(false)
@@ -35,25 +38,17 @@ class LocalAiEngine(
     }
 
     @Volatile
-    private var llmInference: LlmInference? = null
-
-    @Volatile
-    private var loadedModelPath: String? = null
-
-    @Volatile
-    private var activeBackendLabel: String = "Quick Offline"
-
-    @Volatile
     private var isGenerating: Boolean = false
 
     private var idleUnloadRunnable: Runnable? = null
 
-    fun isModelLoadedInRam(): Boolean = llmInference != null
+    fun isModelLoadedInRam(): Boolean = orchestrator.isModelLoaded()
 
     fun getStatusBadgeText(): String {
+        val snap = orchestrator.getSnapshot()
         return when {
-            llmInference != null -> "Local LLM · $activeBackendLabel"
-            modelManager.hasActiveModelFile() -> "Model Ready (Idle)"
+            orchestrator.isModelLoaded() -> "ARM64 NEON · ${snap.activeModelName ?: "GGUF"}"
+            modelManager.hasActiveModelFile() -> "GGUF Ready (Idle)"
             else -> "Quick Offline"
         }
     }
@@ -80,31 +75,18 @@ class LocalAiEngine(
 
     fun cancelGeneration() {
         cancelRequested.set(true)
+        orchestrator.cancelGeneration()
     }
 
     fun unloadModel() {
         cancelIdleUnload()
-        inferenceExecutor.execute {
-            closeEngineInternal()
-        }
+        orchestrator.unloadModelAsync("Unloaded from AI Search Orb")
     }
 
     fun destroy() {
         cancelRequested.set(true)
         cancelIdleUnload()
         try { ocrRecognizer.close() } catch (_: Exception) {}
-        inferenceExecutor.execute {
-            closeEngineInternal()
-        }
-    }
-
-    private fun closeEngineInternal() {
-        try {
-            llmInference?.close()
-        } catch (_: Exception) {}
-        llmInference = null
-        loadedModelPath = null
-        activeBackendLabel = "Quick Offline"
     }
 
     private fun cancelIdleUnload() {
@@ -134,7 +116,7 @@ class LocalAiEngine(
             return
         }
 
-        // 1. Check direct instant phone automation commands first for crisp zero-latency control
+        // 1. Direct instant phone automation commands for crisp zero-latency control
         if (allowAutomation) {
             val directActions = detectDirectAutomationCommands(userPrompt, foregroundPkg)
             if (directActions.isNotEmpty()) {
@@ -154,70 +136,67 @@ class LocalAiEngine(
             }
         }
 
-        // 2. If a local MediaPipe .task/.bin model is installed, run on-device LLM inference
+        // 2. Run on-device ARM64 NEON GGUF inference via shared AsmModelOrchestrator
         val modelPath = modelManager.getActiveModelPath()
-        if (modelPath.isNotBlank() && File(modelPath).exists()) {
+        val modelFile = if (modelPath.isNotBlank()) File(modelPath) else null
+        if (orchestrator.isModelLoaded() || (modelFile != null && modelFile.exists())) {
             isGenerating = true
             cancelRequested.set(false)
             cancelIdleUnload()
 
             inferenceExecutor.execute {
-                var session: LlmInferenceSession? = null
                 try {
-                    val engine = ensureLlmLoaded(modelPath)
-                    if (engine == null) {
-                        isGenerating = false
-                        val fallback = buildInstantOfflineResponse(userPrompt, screenOcrText, uiNodes, foregroundPkg)
-                        mainHandler.post {
-                            onTokenChunk(fallback)
-                            onComplete(fallback, emptyList())
+                    if (!orchestrator.isModelLoaded() && modelFile != null && modelFile.exists()) {
+                        val preset = modelManager.findPresetForPath(modelFile.absolutePath)
+                        val loadRes = orchestrator.loadModelBlocking(preset, modelFile)
+                        if (loadRes.isFailure) {
+                            isGenerating = false
+                            val fallback = buildInstantOfflineResponse(userPrompt, screenOcrText, uiNodes, foregroundPkg)
+                            val msg = "ARM64 NEON load notice (${loadRes.exceptionOrNull()?.message ?: "low RAM"}):\n\n$fallback"
+                            mainHandler.post {
+                                onTokenChunk(msg)
+                                onComplete(msg, emptyList())
+                            }
+                            return@execute
                         }
-                        return@execute
                     }
 
-                    val sessionOptions = LlmInferenceSession.LlmInferenceSessionOptions.builder()
-                        .setTemperature(0.65f)
-                        .setTopK(40)
-                        .setTopP(0.92f)
-                        .build()
-                    session = LlmInferenceSession.createFromOptions(engine, sessionOptions)
-
-                    val composedPrompt = buildLocalLlmPrompt(
-                        userPrompt = userPrompt,
+                    val systemPrompt = buildLocalLlmPrompt(
+                        userPrompt = "",
                         screenOcrText = screenOcrText,
                         uiNodes = uiNodes,
                         foregroundPkg = foregroundPkg,
                         allowAutomation = allowAutomation
                     )
-                    session.addQueryChunk(composedPrompt)
-
                     val accumulated = StringBuilder()
-                    val finished = AtomicBoolean(false)
-                    session.generateResponseAsync { partialResult, done ->
+                    val genRes = orchestrator.generateChatBlocking(
+                        systemPrompt = systemPrompt,
+                        history = listOf("user" to userPrompt.trim()),
+                        maxTokens = 384
+                    ) { tokenPiece, _ ->
                         if (cancelRequested.get()) {
-                            if (finished.compareAndSet(false, true)) {
-                                isGenerating = false
-                                scheduleIdleUnload()
-                                val text = accumulated.toString().ifBlank { "Stopped." }
-                                mainHandler.post { onComplete(text, emptyList()) }
-                            }
-                            return@generateResponseAsync
+                            orchestrator.cancelGeneration()
+                            return@generateChatBlocking
                         }
-                        if (!partialResult.isNullOrEmpty()) {
-                            accumulated.append(partialResult)
-                            val snapshot = stripActionTagsForDisplay(accumulated.toString())
-                            mainHandler.post { onTokenChunk(snapshot) }
-                        }
-                        if (done && finished.compareAndSet(false, true)) {
-                            isGenerating = false
-                            scheduleIdleUnload()
-                            val rawText = accumulated.toString().trim()
+                        accumulated.append(tokenPiece)
+                        val parsed = AsmModelOrchestrator.parseThinkingOutput(accumulated.toString())
+                        val live = stripActionTagsForDisplay(parsed.answer.ifBlank { "Thinking..." })
+                        mainHandler.post { onTokenChunk(live) }
+                    }
+
+                    isGenerating = false
+                    scheduleIdleUnload()
+
+                    genRes.fold(
+                        onSuccess = { (rawOut, _) ->
+                            val parsed = AsmModelOrchestrator.parseThinkingOutput(rawOut)
+                            val cleanRaw = parsed.answer.ifBlank { rawOut.trim() }
                             val parsedActions = if (allowAutomation) {
-                                parseActionTags(rawText, foregroundPkg)
+                                parseActionTags(cleanRaw, foregroundPkg)
                             } else {
                                 emptyList()
                             }
-                            val displayText = stripActionTagsForDisplay(rawText)
+                            val displayText = stripActionTagsForDisplay(cleanRaw)
                                 .ifBlank {
                                     if (parsedActions.isNotEmpty()) {
                                         "Executing ${parsedActions.size} on-device action(s)…"
@@ -225,16 +204,22 @@ class LocalAiEngine(
                                         "Done."
                                     }
                                 }
-                            try { session?.close() } catch (_: Exception) {}
                             mainHandler.post { onComplete(displayText, parsedActions) }
+                        },
+                        onFailure = { err ->
+                            val fallback = buildInstantOfflineResponse(userPrompt, screenOcrText, uiNodes, foregroundPkg)
+                            val msg = "ARM64 NEON fallback (${err.message ?: "interrupted"}):\n\n$fallback"
+                            mainHandler.post {
+                                onTokenChunk(msg)
+                                onComplete(msg, emptyList())
+                            }
                         }
-                    }
+                    )
                 } catch (e: Exception) {
-                    try { session?.close() } catch (_: Exception) {}
                     isGenerating = false
                     scheduleIdleUnload()
                     val fallback = buildInstantOfflineResponse(userPrompt, screenOcrText, uiNodes, foregroundPkg)
-                    val msg = "Local LLM fallback (${e.message ?: "runtime error"}):\n\n$fallback"
+                    val msg = "ARM64 NEON fallback (${e.message ?: "runtime error"}):\n\n$fallback"
                     mainHandler.post {
                         onTokenChunk(msg)
                         onComplete(msg, emptyList())
@@ -249,48 +234,6 @@ class LocalAiEngine(
         mainHandler.post {
             onTokenChunk(instant)
             onComplete(instant, emptyList())
-        }
-    }
-
-    private fun ensureLlmLoaded(modelPath: String): LlmInference? {
-        if (llmInference != null && loadedModelPath == modelPath) {
-            return llmInference
-        }
-        closeEngineInternal()
-
-        val preferredPref = prefs.getString(KEY_BACKEND, DEFAULT_BACKEND) ?: DEFAULT_BACKEND
-        val tryGpuFirst = preferredPref != BACKEND_CPU
-
-        if (tryGpuFirst) {
-            try {
-                val gpuOpts = LlmInference.LlmInferenceOptions.builder()
-                    .setModelPath(modelPath)
-                    .setMaxTokens(768)
-                    .setPreferredBackend(LlmInference.Backend.GPU)
-                    .build()
-                val created = LlmInference.createFromOptions(context, gpuOpts)
-                llmInference = created
-                loadedModelPath = modelPath
-                activeBackendLabel = "GPU"
-                return created
-            } catch (_: Exception) {
-                // Fall back seamlessly to CPU XNNPACK
-            }
-        }
-
-        return try {
-            val cpuOpts = LlmInference.LlmInferenceOptions.builder()
-                .setModelPath(modelPath)
-                .setMaxTokens(768)
-                .setPreferredBackend(LlmInference.Backend.CPU)
-                .build()
-            val created = LlmInference.createFromOptions(context, cpuOpts)
-            llmInference = created
-            loadedModelPath = modelPath
-            activeBackendLabel = "CPU"
-            created
-        } catch (_: Exception) {
-            null
         }
     }
 
@@ -484,10 +427,10 @@ class LocalAiEngine(
 
         if (cleanOcr.isBlank() && uiNodes.isEmpty()) {
             return buildString {
-                append("Instant Offline Mode active (no .task LLM loaded yet).\n")
+                append("Instant Offline Mode active (no .gguf model loaded yet).\n")
                 append("• Tap \"Read Screen\" or \"Crop & Explain\" to scan text offline with bundled ML Kit OCR.\n")
                 append("• Try direct commands: \"open YouTube\", \"scroll down\", \"tap Search\", \"volume 40%\", or \"go back\".\n")
-                append("• For full conversational AI & translation, import or download a compact .task model in Settings -> Offline AI.")
+                append("• For full ARM64 NEON conversational AI & translation, download or import a .gguf model in the Models tab.")
             }
         }
 
@@ -514,7 +457,7 @@ class LocalAiEngine(
                 buildString {
                     append("Captured Text (Offline OCR · ${words.size} words):\n")
                     append(lines.take(8).joinToString("\n"))
-                    append("\n\nTip: Import a local Qwen2.5/Gemma .task model in Settings -> Offline AI for full offline neural translation into any language.")
+                    append("\n\nTip: Load a local Qwen3 or Gemma 4 .gguf model in the Models tab for full offline ARM64 NEON neural translation.")
                 }
             }
             lower.contains("summarize") || lower.contains("explain") || lower.contains("read") -> {
@@ -530,7 +473,7 @@ class LocalAiEngine(
                     } else {
                         append("• Visible controls: ${uiNodes.take(8).joinToString(", ")}")
                     }
-                    append("\n\n(Load a local .task model in Settings -> Offline AI for deeper reasoning & Q&A.)")
+                    append("\n\n(Load a local .gguf model in the Models tab for deeper ARM64 NEON reasoning & Q&A.)")
                 }
             }
             else -> {
@@ -547,7 +490,7 @@ class LocalAiEngine(
                         append("On-screen text (${words.size} words):\n")
                         lines.take(5).forEach { append("• $it\n") }
                     }
-                    append("\nImport a .task LLM in Settings -> Offline AI for full conversational answers.")
+                    append("\nLoad a .gguf model in the Models tab for full ARM64 NEON conversational answers.")
                 }.trim()
             }
         }
