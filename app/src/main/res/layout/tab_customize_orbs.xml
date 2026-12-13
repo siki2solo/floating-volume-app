@@ -17,6 +17,101 @@
         android:paddingTop="12dp"
         android:paddingBottom="16dp">
 
+        <!-- Orbs Master Switch + 88dp Live Interactive Slime Preview Strip -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="16dp"
+            android:background="@drawable/bg_card_amoled"
+            android:orientation="vertical"
+            android:padding="16dp"
+            android:tag="amoled_card">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:minHeight="48dp"
+                android:orientation="horizontal">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Floating AI &amp; Capture Orbs"
+                        android:textColor="@color/text_primary"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="Live preview reflects skin, color, size &amp; Slime form"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="12sp" />
+                </LinearLayout>
+
+                <Switch
+                    android:id="@+id/switchMasterOrbs"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:checked="true"
+                    android:minHeight="48dp"
+                    android:text="" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/tvMasterOrbsHint"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="Floating Orbs are off. Toggle ON above to customize Slime companion &amp; capture orb."
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp"
+                android:visibility="gone" />
+
+            <!-- 88dp Tap-Only Live SlimeOrbCanvasView Strip (Zero ScrollView Drag Intercept, Zero XP) -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="88dp"
+                android:layout_marginTop="10dp"
+                android:background="@drawable/bg_subcard_amoled"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="12dp"
+                android:paddingEnd="14dp">
+
+                <FrameLayout
+                    android:id="@+id/previewOrbsHost"
+                    android:layout_width="76dp"
+                    android:layout_height="76dp" />
+
+                <TextView
+                    android:id="@+id/tvPreviewOrbsMeta"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:layout_marginStart="10dp"
+                    android:fontFamily="monospace"
+                    android:text="Tap to squish · Lv.1 Playful"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="11.5sp" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- Collapsible Orbs Customization Cards -->
+        <LinearLayout
+            android:id="@+id/layoutCustomizeOrbsBody"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
+
         <!-- Agent Card 1: Floating AI Agent Core -->
         <LinearLayout
             android:layout_width="match_parent"
@@ -1698,6 +1793,22 @@
                     android:textStyle="bold"
                     android:visibility="gone" />
             </LinearLayout>
+        </LinearLayout>
+
+        <!-- Scoped Reset This Tab (Orbs) -->
+        <Button
+            android:id="@+id/btnResetCustomizeOrbs"
+            style="?android:attr/borderlessButtonStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:layout_marginBottom="16dp"
+            android:minHeight="48dp"
+            android:tag="muted_destructive"
+            android:text="Reset Orbs Tab"
+            android:textAllCaps="false"
+            android:textSize="12.5sp"
+            android:textStyle="bold" />
         </LinearLayout>
     </LinearLayout>
 </ScrollView>

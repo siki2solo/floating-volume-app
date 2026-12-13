@@ -561,6 +561,18 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
         db.delete("rag_documents", "id = ?", arrayOf(docId))
     }
 
+    fun getDocumentCount(): Int {
+        readableDatabase.rawQuery("SELECT COUNT(*) FROM rag_documents", null).use { c ->
+            return if (c.moveToFirst()) c.getInt(0) else 0
+        }
+    }
+
+    fun clearAllRagDocuments() {
+        val db = writableDatabase
+        db.delete("rag_chunks", null, null)
+        db.delete("rag_documents", null, null)
+    }
+
     /**
      * Hybrid Vector + BM25 offline retrieval across enabled RAG documents.
      * Uses EmbeddingGemma 2 L2-normalized cosine similarity when queryEmbedding & chunk vectors exist,

@@ -114,6 +114,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var slidePermissions: ScrollView
     private var moreSubTabIndex: Int = 0
     private var asmPanelController: AsmChatPanelController? = null
+    private var homeDashboardController: HomeDashboardController? = null
+    private var customizeTabController: CustomizeTabController? = null
+    private var moreTabController: MoreTabController? = null
 
     // Thumb-zone bottom sheet host state (Safeguard #2: safe re-parenting)
     private var activeSheetDialog: Dialog? = null
@@ -795,11 +798,111 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         applyThemeAwareButtonSkins()
         loadSavedSettingsIntoViews()
         setupListeners()
+        attachV57Controllers()
         selectSlide(restoredSlide, animate = false)
         updatePermissionUi()
         updateServiceButtonsUi()
         updateAudioRouteBadge()
         handleShortcutIntent(intent)
+    }
+
+    private fun attachV57Controllers() {
+        homeDashboardController = HomeDashboardController(
+            activity = this,
+            prefs = prefs,
+            slimeEvolutionManager = slimeEvolutionManager,
+            isAccessibilityEnabled = { isAccessibilityServiceEnabled() },
+            onEnsureServiceStarted = {
+                if (!FloatingVolumeService.isInstanceRunning && Settings.canDrawOverlays(this)) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    } else {
+                        launchFloatingService()
+                    }
+                }
+            },
+            onRequestOverlayPermission = { requestOverlayPermissionIfNeeded() },
+            onOpenAccessibilitySettings = { requestAccessibilityPermission() },
+            onOpenCustomizeOrbs = {
+                selectSlide(3)
+                selectCustomizeSubTab(1)
+            },
+            onOpenChatTab = { selectSlide(1) },
+            onOpenModelsTab = { selectSlide(2) },
+            onOpenEqSheet = {
+                openSectionBottomSheet(
+                    title = "5-Band Equalizer & Bass Boost",
+                    subtitle = "Lazy hardware EQ activated only when opened or triggered",
+                    contentView = sheetContentEq
+                )
+            },
+            onOpenAppExclusionsSheet = {
+                openSectionBottomSheet(
+                    title = "App Exclusions & Per-App Rules",
+                    subtitle = "Auto-hide overlay or switch presets per foreground app",
+                    contentView = sheetContentPerAppRules
+                )
+            },
+            onPresetOrSettingsChanged = {
+                loadSavedSettingsIntoViews()
+                updatePresetPriorityStatusRow()
+                refreshAllSegmentedPills()
+                refreshDrillDownScents()
+            }
+        ).also { it.attach() }
+
+        customizeTabController = CustomizeTabController(
+            activity = this,
+            prefs = prefs,
+            slimeEvolutionManager = slimeEvolutionManager,
+            onFullResync = {
+                loadSavedSettingsIntoViews()
+                applyThemeAwareButtonSkins()
+                refreshAllSegmentedPills()
+                refreshSlimeEvolutionUi()
+                refreshDrillDownScents()
+                homeDashboardController?.refresh()
+            }
+        ).also { it.attach() }
+
+        moreTabController = MoreTabController(
+            activity = this,
+            prefs = prefs,
+            isAccessibilityEnabled = { isAccessibilityServiceEnabled() },
+            onFixOverlay = { requestOverlayPermissionIfNeeded() },
+            onFixAccessibility = { requestAccessibilityPermission() },
+            onFixWriteSettings = { requestWriteSettingsPermissionIfNeeded() },
+            onFixNotifications = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            },
+            onFixBatteryOpt = { requestBackgroundAutostartPermission() },
+            onFixOemAutostart = { requestBackgroundAutostartPermission() },
+            onOpenClipboardSheet = {
+                openSectionBottomSheet(
+                    title = "Focus-Safe Clipboard Vault",
+                    subtitle = "Save and pin snippets inside the Tool Hub Clips tab",
+                    contentView = sheetContentClipboard
+                )
+            },
+            onOpenAssistiveSheet = {
+                openSectionBottomSheet(
+                    title = "Assistive Touch Quick Menu",
+                    subtitle = "Torch, lock screen, screenshot and navigation shortcuts",
+                    contentView = sheetContentAssistive
+                )
+            },
+            onOpenSmartShotTab = {
+                selectSlide(3)
+                selectCustomizeSubTab(1)
+            },
+            onRagChanged = {
+                homeDashboardController?.refreshRagCountAsync()
+            }
+        ).also { it.attach() }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -910,10 +1013,15 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         refreshAllSegmentedPills()
         refreshSlimeEvolutionUi()
         refreshDrillDownScents()
+        homeDashboardController?.refresh()
+        customizeTabController?.refresh()
+        customizeTabController?.setOrbsPreviewVisible(currentSlideIndex == 3 && customizeSubTabIndex == 1)
+        moreTabController?.refresh()
     }
 
     override fun onPause() {
         super.onPause()
+        customizeTabController?.setOrbsPreviewVisible(false)
         notifyServiceHostAppForeground(false)
         prefs.unregisterOnSharedPreferenceChangeListener(this)
         audioManager.unregisterAudioDeviceCallback(audioRouteCallback)
@@ -2194,6 +2302,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         applySystemBarTheme(dark)
         skinViewTree(mainRootLayout, dark)
         asmPanelController?.refreshTheme()
+        homeDashboardController?.applyTheme(dark)
+        customizeTabController?.applyTheme(dark)
+        moreTabController?.applyTheme(dark)
 
         val btnText = Color.parseColor(if (dark) "#E2E8F0" else "#0F172A")
         btnThemeToggle.text = if (dark) "AMOLED" else "Light"
@@ -2354,6 +2465,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 else Color.parseColor(if (dark) "#94A3B8" else "#64748B")
             )
         }
+        customizeTabController?.setOrbsPreviewVisible(currentSlideIndex == 3 && customizeSubTabIndex == 1)
     }
 
     private fun selectMoreSubTab(subIndex: Int) {
@@ -2408,11 +2520,16 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 view.visibility = View.GONE
             }
         }
-        if (currentSlideIndex == 3) {
+        if (currentSlideIndex == 0) {
+            homeDashboardController?.refresh()
+        } else if (currentSlideIndex == 3) {
             selectCustomizeSubTab(customizeSubTabIndex)
+            customizeTabController?.refresh()
         } else if (currentSlideIndex == 4) {
             selectMoreSubTab(moreSubTabIndex)
+            moreTabController?.refresh()
         }
+        customizeTabController?.setOrbsPreviewVisible(currentSlideIndex == 3 && customizeSubTabIndex == 1)
 
         val dark = isDarkModeActive()
         val activeColor = Color.parseColor("#3B82F6")
@@ -4760,7 +4877,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
 
         btnAutostartPermission.setOnClickListener {
+            prefs.edit().putBoolean(FloatingVolumeService.KEY_OEM_AUTOSTART_CONFIRMED, true).apply()
             requestBackgroundAutostartPermission()
+            moreTabController?.refresh()
         }
 
         btnWriteSettingsPermission.setOnClickListener {
@@ -5676,9 +5795,12 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 put("slime_personality_form", prefs.getString(SlimeEvolutionManager.KEY_ACTIVE_FORM, SlimeEvolutionManager.SlimeForm.PLAYFUL_L1.id))
                 put("slime_unlock_all", prefs.getBoolean(SlimeEvolutionManager.KEY_UNLOCK_ALL, false))
                 put("slime_poke_quips_enabled", prefs.getBoolean(SlimeEvolutionManager.KEY_POKE_QUIPS_ENABLED, true))
+                put("edge_handle_enabled", prefs.getBoolean(FloatingVolumeService.KEY_EDGE_HANDLE_ENABLED, true))
+                put("custom_panel_enabled", prefs.getBoolean(FloatingVolumeService.KEY_CUSTOM_PANEL_ENABLED, true))
+                put("oem_autostart_confirmed", prefs.getBoolean(FloatingVolumeService.KEY_OEM_AUTOSTART_CONFIRMED, false))
             }
             val root = JSONObject().apply {
-                put("schemaVersion", 13)
+                put("schemaVersion", 14)
                 put("packageName", packageName)
                 put("settings", settingsObj)
             }
@@ -5725,6 +5847,11 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 if (streamVal in validStreams) editor.putString(FloatingVolumeService.KEY_AUDIO_STREAM, streamVal)
             }
             if (s.has("darkTheme")) editor.putBoolean(FloatingVolumeService.KEY_DARK_THEME, s.optBoolean("darkTheme"))
+            editor.putBoolean(FloatingVolumeService.KEY_EDGE_HANDLE_ENABLED, s.optBoolean("edge_handle_enabled", true))
+            editor.putBoolean(FloatingVolumeService.KEY_CUSTOM_PANEL_ENABLED, s.optBoolean("custom_panel_enabled", true))
+            if (s.has("oem_autostart_confirmed")) {
+                editor.putBoolean(FloatingVolumeService.KEY_OEM_AUTOSTART_CONFIRMED, s.optBoolean("oem_autostart_confirmed", false))
+            }
             if (s.has("smartScreenshotEnabled")) editor.putBoolean(SmartScreenshotController.KEY_SMART_SHOT_ENABLED, s.optBoolean("smartScreenshotEnabled"))
             if (s.has("screenshotOrbAutoFade")) editor.putBoolean(SmartScreenshotController.KEY_ORB_AUTO_FADE, s.optBoolean("screenshotOrbAutoFade"))
             if (s.has("screenshotMagnifierEnabled")) editor.putBoolean(SmartScreenshotController.KEY_MAGNIFIER_ENABLED, s.optBoolean("screenshotMagnifierEnabled"))
@@ -7231,6 +7358,12 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
     override fun onDestroy() {
         dismissActiveBottomSheet()
+        homeDashboardController?.detach()
+        homeDashboardController = null
+        customizeTabController?.detach()
+        customizeTabController = null
+        moreTabController?.detach()
+        moreTabController = null
         asmPanelController?.detach()
         asmPanelController = null
         super.onDestroy()

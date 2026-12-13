@@ -309,6 +309,59 @@ object Tier0CommandRouter {
         )
     }
 
+    /**
+     * Compound Tier-0 Night Study routine (<5ms, zero LLM call):
+     * Applies Extra Dim 45% + Media Volume 25% + Bedtime preset atomically with surgical 3-field Undo.
+     * Guard #3: if existingSnapshot is passed (double-tap within 5s Undo window), preserve original snapshot.
+     */
+    fun executeNightStudyRoutine(
+        context: Context,
+        prefs: SharedPreferences,
+        existingSnapshot: ActionUndoSnapshot? = null
+    ): ExecutionResult {
+        val touchedFields = setOf(FIELD_EXTRA_DIM, FIELD_VOLUME_MUSIC, FIELD_PRESET)
+        val snapshot = existingSnapshot ?: captureSnapshot(context, prefs, touchedFields)
+
+        // 1. Set Media Volume to 25% immediately
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (am != null) {
+            val maxMusic = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+            val targetMusic = kotlin.math.round((25 / 100f) * maxMusic).toInt().coerceIn(0, maxMusic)
+            runCatching { am.setStreamVolume(AudioManager.STREAM_MUSIC, targetMusic, 0) }
+        }
+
+        // 2. Persist Extra Dim 45% + Bedtime preset directly so UI & cold-start stay in sync
+        prefs.edit()
+            .putBoolean("extra_dim_enabled", true)
+            .putInt("extra_dim_opacity_pct", 45)
+            .putString("active_preset_id", "bedtime")
+            .apply()
+
+        // 3. Notify FloatingVolumeService for immediate live overlay update if running
+        if (FloatingVolumeService.isInstanceRunning) {
+            val dimIntent = Intent(context, FloatingVolumeService::class.java).apply {
+                action = FloatingVolumeService.ACTION_APPLY_AI_TOOL
+                putExtra(FloatingVolumeService.EXTRA_AI_TOOL_NAME, "set_extra_dim")
+                putExtra("arg_enabled", "true")
+                putExtra("arg_opacity", "45")
+            }
+            val presetIntent = Intent(context, FloatingVolumeService::class.java).apply {
+                action = FloatingVolumeService.ACTION_APPLY_AI_TOOL
+                putExtra(FloatingVolumeService.EXTRA_AI_TOOL_NAME, "apply_handle_preset")
+                putExtra("arg_preset", "bedtime")
+            }
+            runCatching { context.startService(dimIntent) }
+            runCatching { context.startService(presetIntent) }
+        }
+
+        return ExecutionResult(
+            matched = true,
+            executed = true,
+            summary = "Night Study: Dim 45% · Vol 25% · Bedtime",
+            snapshot = snapshot
+        )
+    }
+
     fun revertSnapshot(context: Context, prefs: SharedPreferences, snapshot: ActionUndoSnapshot) {
         val fields = snapshot.changedFields
         if (fields.isEmpty()) return
@@ -338,17 +391,36 @@ object Tier0CommandRouter {
             it == FIELD_EXTRA_DIM || it == FIELD_SLEEP_TIMER || it == FIELD_PRESET || it == FIELD_EQ
         }
         if (serviceFields.isNotEmpty()) {
-            val intent = Intent(context, FloatingVolumeService::class.java).apply {
-                action = FloatingVolumeService.ACTION_REVERT_AI_TOOL
-                putStringArrayListExtra(EXTRA_CHANGED_FIELDS, ArrayList(serviceFields))
-                putExtra("snap_extra_dim", snapshot.extraDimEnabled)
-                putExtra("snap_extra_dim_opacity", snapshot.extraDimOpacityPct)
-                putExtra("snap_sleep_min", snapshot.sleepTimerMinutes)
-                putExtra("snap_sleep_end", snapshot.sleepTimerEndAtMs)
-                putExtra("snap_preset", snapshot.activePresetId)
-                putExtra("snap_eq_preset", snapshot.eqPresetId)
+            val editor = prefs.edit()
+            if (FIELD_EXTRA_DIM in serviceFields) {
+                editor.putBoolean("extra_dim_enabled", snapshot.extraDimEnabled)
+                editor.putInt("extra_dim_opacity_pct", snapshot.extraDimOpacityPct)
             }
-            runCatching { context.startService(intent) }
+            if (FIELD_SLEEP_TIMER in serviceFields) {
+                editor.putInt("sleep_timer_minutes", snapshot.sleepTimerMinutes)
+                editor.putLong("sleep_timer_end_ms", snapshot.sleepTimerEndAtMs)
+            }
+            if (FIELD_PRESET in serviceFields) {
+                editor.putString("active_preset_id", snapshot.activePresetId)
+            }
+            if (FIELD_EQ in serviceFields) {
+                editor.putString("eq_preset_id", snapshot.eqPresetId)
+            }
+            editor.apply()
+
+            if (FloatingVolumeService.isInstanceRunning) {
+                val intent = Intent(context, FloatingVolumeService::class.java).apply {
+                    action = FloatingVolumeService.ACTION_REVERT_AI_TOOL
+                    putStringArrayListExtra(EXTRA_CHANGED_FIELDS, ArrayList(serviceFields))
+                    putExtra("snap_extra_dim", snapshot.extraDimEnabled)
+                    putExtra("snap_extra_dim_opacity", snapshot.extraDimOpacityPct)
+                    putExtra("snap_sleep_min", snapshot.sleepTimerMinutes)
+                    putExtra("snap_sleep_end", snapshot.sleepTimerEndAtMs)
+                    putExtra("snap_preset", snapshot.activePresetId)
+                    putExtra("snap_eq_preset", snapshot.eqPresetId)
+                }
+                runCatching { context.startService(intent) }
+            }
         }
     }
 

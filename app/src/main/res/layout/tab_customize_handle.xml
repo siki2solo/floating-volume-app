@@ -17,6 +17,99 @@
         android:paddingTop="12dp"
         android:paddingBottom="16dp">
 
+        <!-- Handle Master Switch + 88dp Live Mini-Preview Strip -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="16dp"
+            android:background="@drawable/bg_card_amoled"
+            android:orientation="vertical"
+            android:padding="16dp"
+            android:tag="amoled_card">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:minHeight="48dp"
+                android:orientation="horizontal">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="Volume Edge Handle"
+                        android:textColor="@color/text_primary"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="Side edge trigger while keeping AI Orb independent"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="12sp" />
+                </LinearLayout>
+
+                <Switch
+                    android:id="@+id/switchMasterHandle"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:checked="true"
+                    android:minHeight="48dp"
+                    android:text="" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/tvMasterHandleHint"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="Volume Edge Handle is hidden. Toggle ON above to customize size, color &amp; placement."
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp"
+                android:visibility="gone" />
+
+            <!-- 88dp Live Miniature Edge Preview -->
+            <FrameLayout
+                android:id="@+id/previewHandleCanvas"
+                android:layout_width="match_parent"
+                android:layout_height="88dp"
+                android:layout_marginTop="10dp"
+                android:background="@drawable/bg_subcard_amoled">
+
+                <TextView
+                    android:id="@+id/tvPreviewHandleMeta"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center"
+                    android:fontFamily="monospace"
+                    android:text="Right · 28×96dp · 82%"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="11.5sp" />
+
+                <View
+                    android:id="@+id/viewPreviewHandlePill"
+                    android:layout_width="12dp"
+                    android:layout_height="48dp"
+                    android:layout_gravity="end|center_vertical"
+                    android:layout_marginEnd="8dp" />
+            </FrameLayout>
+        </LinearLayout>
+
+        <!-- Collapsible Handle Customization Cards -->
+        <LinearLayout
+            android:id="@+id/layoutCustomizeHandleBody"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical">
+
         <!-- Handle Card 1: Visual Style, Tap & Full-Width Precision Dimensions -->
         <LinearLayout
             android:layout_width="match_parent"
@@ -1830,6 +1923,22 @@
                     </LinearLayout>
                 </LinearLayout>
             </LinearLayout>
+        </LinearLayout>
+
+        <!-- Scoped Reset This Tab (Handle) -->
+        <Button
+            android:id="@+id/btnResetCustomizeHandle"
+            style="?android:attr/borderlessButtonStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:layout_marginBottom="16dp"
+            android:minHeight="48dp"
+            android:tag="muted_destructive"
+            android:text="Reset Handle Tab"
+            android:textAllCaps="false"
+            android:textSize="12.5sp"
+            android:textStyle="bold" />
         </LinearLayout>
     </LinearLayout>
 </ScrollView>

@@ -1,0 +1,683 @@
+package com.example.floatingvolume
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.app.Dialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
+import android.text.Editable
+import android.text.TextWatcher
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.Window
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.Switch
+import android.widget.TextView
+import android.widget.Toast
+import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import org.json.JSONArray
+import java.util.Locale
+import java.util.concurrent.Executors
+
+/**
+ * Dedicated controller for FloatingVolume v5.7 More tab:
+ * - Explicit searchable registry filter (NEVER touches hidden sheetContent* hosts — Guard #7)
+ * - Honest 6/6 auto-collapsing Permissions & OEM Health card (Guard #6)
+ * - Power Tools card + Unified RAG Memory Manager bottom sheet (Guard #8)
+ * - 1-Tap Copy Diagnostics (off-main RAG count with lifecycle guard — Guard #5)
+ */
+class MoreTabController(
+    private val activity: Activity,
+    private val prefs: SharedPreferences,
+    private val isAccessibilityEnabled: () -> Boolean,
+    private val onFixOverlay: () -> Unit,
+    private val onFixAccessibility: () -> Unit,
+    private val onFixWriteSettings: () -> Unit,
+    private val onFixNotifications: () -> Unit,
+    private val onFixBatteryOpt: () -> Unit,
+    private val onFixOemAutostart: () -> Unit,
+    private val onOpenClipboardSheet: () -> Unit,
+    private val onOpenAssistiveSheet: () -> Unit,
+    private val onOpenSmartShotTab: () -> Unit,
+    private val onRagChanged: () -> Unit
+) {
+
+    private data class SearchEntry(
+        val cardView: View,
+        val keywords: String,
+        val isPermissionsCard: Boolean = false
+    )
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val bgExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "MoreTabIo").apply { isDaemon = true }
+    }
+
+    @Volatile
+    private var isDetached = false
+    private var isDarkTheme = true
+    private var userExpandedPermissions = false
+    private var activeQuery = ""
+
+    // Guard #8: track RAG bottom sheet and dismiss cleanly in detach()
+    private var ragManagerDialog: Dialog? = null
+
+    // Guard #1: strong field reference so Android's WeakHashMap cannot GC listener
+    private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+        if (!isDetached) {
+            mainHandler.post {
+                if (!isDetached && !activity.isFinishing && !activity.isDestroyed) {
+                    refresh()
+                }
+            }
+        }
+    }
+
+    // Search views
+    private var etMoreSearch: EditText? = null
+    private var btnMoreSearchClear: TextView? = null
+    private var tvMoreSearchEmpty: TextView? = null
+    private val searchableCards = mutableListOf<SearchEntry>()
+
+    // Permissions health card views
+    private var cardMorePermissionsHealth: View? = null
+    private var rowMorePermHealthHeader: View? = null
+    private var tvMorePermHealthTitle: TextView? = null
+    private var tvMorePermHealthBadge: TextView? = null
+    private var tvMorePermHealthChevron: TextView? = null
+    private var layoutMorePermHealthBody: View? = null
+
+    private var rowPermOverlay: View? = null
+    private var tvPermOverlayBadge: TextView? = null
+    private var rowPermA11y: View? = null
+    private var tvPermA11yBadge: TextView? = null
+    private var rowPermWrite: View? = null
+    private var tvPermWriteBadge: TextView? = null
+    private var rowPermNotif: View? = null
+    private var tvPermNotifBadge: TextView? = null
+    private var rowPermBattery: View? = null
+    private var tvPermBatteryBadge: TextView? = null
+    private var rowPermAutostart: View? = null
+    private var tvPermAutostartBadge: TextView? = null
+
+    // Power Tools card views
+    private var cardMorePowerTools: View? = null
+    private var rowMorePowerClipboard: View? = null
+    private var tvMorePowerClipboardCount: TextView? = null
+    private var rowMorePowerRag: View? = null
+    private var tvMorePowerRagCount: TextView? = null
+    private var rowMorePowerAssistive: View? = null
+    private var tvMorePowerAssistiveStatus: TextView? = null
+    private var rowMorePowerSmartShot: View? = null
+    private var tvMorePowerSmartShotStatus: TextView? = null
+
+    // Audio & Behavior + Data & Diagnostics cards
+    private var cardMoreAudioBehavior: View? = null
+    private var cardMoreGesturesQuiet: View? = null
+    private var cardMoreDataSafety: View? = null
+    private var btnMoreCopyDiagnostics: View? = null
+
+    fun attach() {
+        isDetached = false
+        isDarkTheme = prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true)
+
+        etMoreSearch = activity.findViewById(R.id.etMoreSearch)
+        btnMoreSearchClear = activity.findViewById(R.id.btnMoreSearchClear)
+        tvMoreSearchEmpty = activity.findViewById(R.id.tvMoreSearchEmpty)
+
+        cardMorePermissionsHealth = activity.findViewById(R.id.cardMorePermissionsHealth)
+        rowMorePermHealthHeader = activity.findViewById(R.id.rowMorePermHealthHeader)
+        tvMorePermHealthTitle = activity.findViewById(R.id.tvMorePermHealthTitle)
+        tvMorePermHealthBadge = activity.findViewById(R.id.tvMorePermHealthBadge)
+        tvMorePermHealthChevron = activity.findViewById(R.id.tvMorePermHealthChevron)
+        layoutMorePermHealthBody = activity.findViewById(R.id.layoutMorePermHealthBody)
+
+        rowPermOverlay = activity.findViewById(R.id.rowMorePermOverlay)
+        tvPermOverlayBadge = activity.findViewById(R.id.tvMorePermOverlayBadge)
+        rowPermA11y = activity.findViewById(R.id.rowMorePermA11y)
+        tvPermA11yBadge = activity.findViewById(R.id.tvMorePermA11yBadge)
+        rowPermWrite = activity.findViewById(R.id.rowMorePermWrite)
+        tvPermWriteBadge = activity.findViewById(R.id.tvMorePermWriteBadge)
+        rowPermNotif = activity.findViewById(R.id.rowMorePermNotif)
+        tvPermNotifBadge = activity.findViewById(R.id.tvMorePermNotifBadge)
+        rowPermBattery = activity.findViewById(R.id.rowMorePermBattery)
+        tvPermBatteryBadge = activity.findViewById(R.id.tvMorePermBatteryBadge)
+        rowPermAutostart = activity.findViewById(R.id.rowMorePermAutostart)
+        tvPermAutostartBadge = activity.findViewById(R.id.tvMorePermAutostartBadge)
+
+        cardMorePowerTools = activity.findViewById(R.id.cardMorePowerTools)
+        rowMorePowerClipboard = activity.findViewById(R.id.rowMorePowerClipboard)
+        tvMorePowerClipboardCount = activity.findViewById(R.id.tvMorePowerClipboardCount)
+        rowMorePowerRag = activity.findViewById(R.id.rowMorePowerRag)
+        tvMorePowerRagCount = activity.findViewById(R.id.tvMorePowerRagCount)
+        rowMorePowerAssistive = activity.findViewById(R.id.rowMorePowerAssistive)
+        tvMorePowerAssistiveStatus = activity.findViewById(R.id.tvMorePowerAssistiveStatus)
+        rowMorePowerSmartShot = activity.findViewById(R.id.rowMorePowerSmartShot)
+        tvMorePowerSmartShotStatus = activity.findViewById(R.id.tvMorePowerSmartShotStatus)
+
+        cardMoreAudioBehavior = activity.findViewById(R.id.cardMoreAudioBehavior)
+        cardMoreGesturesQuiet = activity.findViewById(R.id.cardMoreGesturesQuiet)
+        cardMoreDataSafety = activity.findViewById(R.id.cardMoreDataSafety)
+        btnMoreCopyDiagnostics = activity.findViewById(R.id.btnMoreCopyDiagnostics)
+
+        // Guard #7: Register ONLY explicit visible cards (never traverse hidden sheetContent* hosts)
+        searchableCards.clear()
+        cardMorePermissionsHealth?.let {
+            searchableCards.add(
+                SearchEntry(
+                    it,
+                    "permissions health overlay accessibility write settings notifications battery optimization oem autostart hyperos miui xiaomi samsung",
+                    isPermissionsCard = true
+                )
+            )
+        }
+        cardMorePowerTools?.let {
+            searchableCards.add(
+                SearchEntry(
+                    it,
+                    "power tools clipboard vault rag memory manager documents ai knowledge assistive menu smart screenshot cutout"
+                )
+            )
+        }
+        cardMoreAudioBehavior?.let {
+            searchableCards.add(
+                SearchEntry(
+                    it,
+                    "audio behavior theme dark light stream media ring alarm volume step cap haptic vibration hold repeat boot rotate toast"
+                )
+            )
+        }
+        cardMoreGesturesQuiet?.let {
+            searchableCards.add(
+                SearchEntry(
+                    it,
+                    "gestures double tap triple tap flick swipe diagonal long press quiet hours schedule bedtime preset"
+                )
+            )
+        }
+        cardMoreDataSafety?.let {
+            searchableCards.add(
+                SearchEntry(
+                    it,
+                    "data diagnostics safety per app rules exclusions backup restore json export import copy diagnostics debug reset defaults"
+                )
+            )
+        }
+
+        wireSearch()
+        wirePermissionsCard()
+        wirePowerToolsAndDiagnostics()
+
+        prefs.registerOnSharedPreferenceChangeListener(prefListener)
+        refresh()
+    }
+
+    private fun wireSearch() {
+        etMoreSearch?.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                activeQuery = s?.toString()?.trim()?.lowercase(Locale.US).orEmpty()
+                btnMoreSearchClear?.visibility = if (activeQuery.isNotEmpty()) View.VISIBLE else View.GONE
+                applySearchFilter()
+            }
+        })
+        btnMoreSearchClear?.setOnClickListener {
+            etMoreSearch?.setText("")
+        }
+    }
+
+    private fun applySearchFilter() {
+        var visibleCount = 0
+        for (entry in searchableCards) {
+            val matches = activeQuery.isEmpty() || entry.keywords.contains(activeQuery)
+            entry.cardView.visibility = if (matches) View.VISIBLE else View.GONE
+            if (matches) visibleCount++
+            if (entry.isPermissionsCard) {
+                if (activeQuery.isNotEmpty() && matches) {
+                    layoutMorePermHealthBody?.visibility = View.VISIBLE
+                } else {
+                    updatePermissionsCollapseState()
+                }
+            }
+        }
+        tvMoreSearchEmpty?.visibility = if (activeQuery.isNotEmpty() && visibleCount == 0) View.VISIBLE else View.GONE
+    }
+
+    private fun wirePermissionsCard() {
+        rowMorePermHealthHeader?.setOnClickListener {
+            userExpandedPermissions = !userExpandedPermissions
+            updatePermissionsCollapseState()
+        }
+        rowPermOverlay?.setOnClickListener { onFixOverlay() }
+        rowPermA11y?.setOnClickListener { onFixAccessibility() }
+        rowPermWrite?.setOnClickListener { onFixWriteSettings() }
+        rowPermNotif?.setOnClickListener { onFixNotifications() }
+        rowPermBattery?.setOnClickListener { onFixBatteryOpt() }
+        rowPermAutostart?.setOnClickListener {
+            // Guard #6: persist oem_autostart_confirmed when user opens/confirms OEM autostart
+            prefs.edit().putBoolean(FloatingVolumeService.KEY_OEM_AUTOSTART_CONFIRMED, true).apply()
+            onFixOemAutostart()
+            refresh()
+        }
+    }
+
+    private fun wirePowerToolsAndDiagnostics() {
+        rowMorePowerClipboard?.setOnClickListener { onOpenClipboardSheet() }
+        rowMorePowerRag?.setOnClickListener { showRagMemoryManagerSheet() }
+        rowMorePowerAssistive?.setOnClickListener { onOpenAssistiveSheet() }
+        rowMorePowerSmartShot?.setOnClickListener { onOpenSmartShotTab() }
+        btnMoreCopyDiagnostics?.setOnClickListener { copyDiagnosticsAsync() }
+    }
+
+    fun refresh() {
+        if (isDetached || activity.isFinishing || activity.isDestroyed) return
+        bindPermissionsHealth()
+        bindPowerTools()
+        refreshRagCountAsync()
+        applySearchFilter()
+    }
+
+    fun applyTheme(dark: Boolean) {
+        isDarkTheme = dark
+        if (!isDetached) refresh()
+    }
+
+    // Guard #6: Honest 6/6 permissions health with API < 33 Notifications & Stock/Persisted OEM Autostart
+    private fun readPermissionsState(): List<Pair<String, Boolean>> {
+        val overlayOk = Settings.canDrawOverlays(activity)
+        val a11yOk = isAccessibilityEnabled()
+        val writeOk = Settings.System.canWrite(activity)
+        val notifOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(activity, android.Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+        val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val batteryOk = pm?.isIgnoringBatteryOptimizations(activity.packageName) == true
+
+        val mfr = Build.MANUFACTURER.lowercase(Locale.US)
+        val isStockAndroid = mfr.contains("google") || mfr.contains("aosp") || mfr.contains("pixel") || mfr.contains("motorola") || mfr.contains("nothing")
+        val autostartOk = isStockAndroid || prefs.getBoolean(FloatingVolumeService.KEY_OEM_AUTOSTART_CONFIRMED, false)
+
+        return listOf(
+            "Overlay" to overlayOk,
+            "Accessibility" to a11yOk,
+            "Write Settings" to writeOk,
+            "Notifications" to notifOk,
+            "Battery Opt." to batteryOk,
+            "OEM Autostart" to autostartOk
+        )
+    }
+
+    private fun bindPermissionsHealth() {
+        val states = readPermissionsState()
+        val okCount = states.count { it.second }
+        val allHealthy = okCount == 6
+
+        tvMorePermHealthTitle?.text = if (allHealthy) "✓ Permissions Healthy" else "Permissions & OEM Health"
+        styleStatusChip(tvMorePermHealthBadge, "$okCount / 6", allHealthy)
+
+        styleStatusChip(tvPermOverlayBadge, if (states[0].second) "✓ Granted" else "! Fix", states[0].second)
+        styleStatusChip(tvPermA11yBadge, if (states[1].second) "✓ Granted" else "! Fix", states[1].second)
+        styleStatusChip(tvPermWriteBadge, if (states[2].second) "✓ Granted" else "! Fix", states[2].second)
+        styleStatusChip(tvPermNotifBadge, if (states[3].second) "✓ Granted" else "! Fix", states[3].second)
+        styleStatusChip(tvPermBatteryBadge, if (states[4].second) "✓ Unrestricted" else "! Fix", states[4].second)
+        styleStatusChip(tvPermAutostartBadge, if (states[5].second) "✓ Confirmed" else "! Configure", states[5].second)
+
+        updatePermissionsCollapseState(allHealthy)
+    }
+
+    private fun updatePermissionsCollapseState(allHealthyOverride: Boolean? = null) {
+        val allHealthy = allHealthyOverride ?: (readPermissionsState().count { it.second } == 6)
+        val expanded = !allHealthy || userExpandedPermissions || activeQuery.isNotEmpty()
+        layoutMorePermHealthBody?.visibility = if (expanded) View.VISIBLE else View.GONE
+        tvMorePermHealthChevron?.text = if (expanded) "▴" else "▾"
+    }
+
+    private fun bindPowerTools() {
+        val clipJson = prefs.getString(FloatingVolumeService.KEY_CLIPBOARD_VAULT_JSON, "[]") ?: "[]"
+        val clipCount = runCatching { JSONArray(clipJson).length() }.getOrDefault(0)
+        val clipEnabled = prefs.getBoolean(FloatingVolumeService.KEY_CLIPBOARD_VAULT_ENABLED, false)
+        tvMorePowerClipboardCount?.text = if (clipEnabled) "$clipCount clips ›" else "Off ›"
+
+        val assistiveOn = prefs.getBoolean(FloatingVolumeService.KEY_ASSISTIVE_MENU_ENABLED, false)
+        tvMorePowerAssistiveStatus?.text = if (assistiveOn) "Active ›" else "Off ›"
+
+        val smartShotOn = prefs.getBoolean(
+            SmartScreenshotController.KEY_SMART_SHOT_ENABLED,
+            SmartScreenshotController.DEFAULT_ENABLED
+        )
+        tvMorePowerSmartShotStatus?.text = if (smartShotOn) "Orb Active ›" else "Off ›"
+    }
+
+    fun refreshRagCountAsync() {
+        if (isDetached) return
+        bgExecutor.execute {
+            val count = runCatching {
+                AsmChatRagStore(activity.applicationContext).getDocumentCount()
+            }.getOrDefault(0)
+            mainHandler.post {
+                if (isDetached || activity.isFinishing || activity.isDestroyed) return@post
+                tvMorePowerRagCount?.text = "$count / ${AsmChatRagStore.MAX_RAG_DOCUMENTS} ›"
+            }
+        }
+    }
+
+    // Guard #8: Unified RAG Memory Manager bottom sheet reading/writing AsmChatRagStore directly
+    private fun showRagMemoryManagerSheet() {
+        if (isDetached || activity.isFinishing || activity.isDestroyed) return
+        ragManagerDialog?.dismiss()
+
+        val dialog = Dialog(activity)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        val dark = isDarkTheme
+
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(16), dp(20), dp(20))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(if (dark) "#0E0E12" else "#FFFFFF"))
+                cornerRadii = floatArrayOf(
+                    dp(20).toFloat(), dp(20).toFloat(),
+                    dp(20).toFloat(), dp(20).toFloat(),
+                    0f, 0f, 0f, 0f
+                )
+                setStroke(dp(1), Color.parseColor(if (dark) "#1F1F29" else "#E2E8F0"))
+            }
+        }
+        val baseBottom = dp(20)
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+            val navBar = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+            v.setPadding(dp(20), dp(16), dp(20), baseBottom + navBar)
+            insets
+        }
+
+        val handleBar = View(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(4)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(12)
+            }
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(if (dark) "#2E2E3A" else "#CBD5E1"))
+                cornerRadius = dp(2).toFloat()
+            }
+        }
+        root.addView(handleBar)
+
+        val title = TextView(activity).apply {
+            text = "RAG Memory Manager"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(Color.parseColor(if (dark) "#F5F7FA" else "#0F172A"))
+        }
+        root.addView(title)
+
+        val subtitle = TextView(activity).apply {
+            text = "Loading saved offline memories…"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.parseColor(if (dark) "#8A8A98" else "#64748B"))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(2)
+                bottomMargin = dp(12)
+            }
+        }
+        root.addView(subtitle)
+
+        val scroll = ScrollView(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(280)
+            )
+        }
+        val listBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        scroll.addView(listBox)
+        root.addView(scroll)
+
+        val btnClearAll = Button(activity).apply {
+            text = "Clear All Memories"
+            isAllCaps = false
+            minHeight = dp(48)
+            minimumHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(Color.parseColor("#FF5A5F"))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(if (dark) "#1E1216" else "#FEF2F2"))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), Color.parseColor("#FF5A5F"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(48)
+            ).apply { topMargin = dp(12) }
+        }
+        root.addView(btnClearAll)
+
+        fun reloadList() {
+            bgExecutor.execute {
+                val store = AsmChatRagStore(activity.applicationContext)
+                val docs = runCatching { store.listRagDocuments() }.getOrDefault(emptyList())
+                mainHandler.post {
+                    if (isDetached || activity.isFinishing || activity.isDestroyed || !dialog.isShowing) return@post
+                    subtitle.text = "${docs.size} / ${AsmChatRagStore.MAX_RAG_DOCUMENTS} indexed documents · Toggle retrieval or delete"
+                    listBox.removeAllViews()
+                    btnClearAll.visibility = if (docs.isEmpty()) View.GONE else View.VISIBLE
+
+                    if (docs.isEmpty()) {
+                        val empty = TextView(activity).apply {
+                            text = "No saved memories yet. Import text files in Offline Chat or save screen captures to build your local knowledge base."
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                            setTextColor(Color.parseColor(if (dark) "#8A8A98" else "#64748B"))
+                            setPadding(dp(4), dp(20), dp(4), dp(20))
+                        }
+                        listBox.addView(empty)
+                        return@post
+                    }
+
+                    docs.forEach { doc ->
+                        val row = LinearLayout(activity).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            setPadding(dp(12), dp(10), dp(10), dp(10))
+                            background = GradientDrawable().apply {
+                                setColor(Color.parseColor(if (dark) "#16161D" else "#F8FAFC"))
+                                cornerRadius = dp(12).toFloat()
+                                setStroke(dp(1), Color.parseColor(if (dark) "#242430" else "#E2E8F0"))
+                            }
+                            layoutParams = LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT
+                            ).apply { bottomMargin = dp(8) }
+                        }
+
+                        val metaCol = LinearLayout(activity).apply {
+                            orientation = LinearLayout.VERTICAL
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                        }
+                        val tvDocTitle = TextView(activity).apply {
+                            text = doc.title.ifBlank { "Untitled Memory" }
+                            maxLines = 1
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                            setTypeface(null, android.graphics.Typeface.BOLD)
+                            setTextColor(Color.parseColor(if (dark) "#F2F2F5" else "#0F172A"))
+                        }
+                        val tvDocMeta = TextView(activity).apply {
+                            text = "${doc.docType.uppercase(Locale.US)} · ${doc.chunkCount} chunks · ${doc.charCount} chars"
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                            setTextColor(Color.parseColor(if (dark) "#8A8A98" else "#64748B"))
+                        }
+                        metaCol.addView(tvDocTitle)
+                        metaCol.addView(tvDocMeta)
+                        row.addView(metaCol)
+
+                        val toggle = Switch(activity).apply {
+                            isChecked = doc.enabled
+                            setOnCheckedChangeListener { _, checked ->
+                                bgExecutor.execute {
+                                    runCatching {
+                                        AsmChatRagStore(activity.applicationContext).setDocumentEnabled(doc.id, checked)
+                                    }
+                                    mainHandler.post {
+                                        if (!isDetached && !activity.isFinishing && !activity.isDestroyed) {
+                                            onRagChanged()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        row.addView(toggle)
+
+                        val delBtn = TextView(activity).apply {
+                            text = "✕"
+                            gravity = Gravity.CENTER
+                            minWidth = dp(40)
+                            minHeight = dp(40)
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                            setTextColor(Color.parseColor("#FF5A5F"))
+                            setOnClickListener {
+                                bgExecutor.execute {
+                                    runCatching {
+                                        AsmChatRagStore(activity.applicationContext).deleteRagDocument(doc.id)
+                                    }
+                                    mainHandler.post {
+                                        if (!isDetached && !activity.isFinishing && !activity.isDestroyed) {
+                                            onRagChanged()
+                                            refreshRagCountAsync()
+                                            reloadList()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        row.addView(delBtn)
+                        listBox.addView(row)
+                    }
+                }
+            }
+        }
+
+        btnClearAll.setOnClickListener {
+            AlertDialog.Builder(activity)
+                .setTitle("Clear All RAG Memories?")
+                .setMessage("Permanently deletes all locally indexed documents and memory chunks.")
+                .setPositiveButton("Clear All") { _, _ ->
+                    bgExecutor.execute {
+                        runCatching { AsmChatRagStore(activity.applicationContext).clearAllRagDocuments() }
+                        mainHandler.post {
+                            if (!isDetached && !activity.isFinishing && !activity.isDestroyed) {
+                                Toast.makeText(activity, "All RAG memories cleared", Toast.LENGTH_SHORT).show()
+                                onRagChanged()
+                                refreshRagCountAsync()
+                                reloadList()
+                            }
+                        }
+                    }
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+
+        dialog.setContentView(root)
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setGravity(Gravity.BOTTOM)
+            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        ragManagerDialog = dialog
+        dialog.show()
+        reloadList()
+    }
+
+    // Guard #5: Off-main RAG count + lifecycle guard for 1-Tap Copy Diagnostics
+    private fun copyDiagnosticsAsync() {
+        if (isDetached) return
+        bgExecutor.execute {
+            val ragCount = runCatching {
+                AsmChatRagStore(activity.applicationContext).getDocumentCount()
+            }.getOrDefault(0)
+            mainHandler.post {
+                if (isDetached || activity.isFinishing || activity.isDestroyed) return@post
+                val snap = AsmModelOrchestrator.getInstance(activity.applicationContext).getSnapshot()
+                val perms = readPermissionsState()
+                val permSummary = perms.joinToString(", ") { "${it.first}=${if (it.second) "OK" else "MISSING"}" }
+                val versionName = runCatching {
+                    activity.packageManager.getPackageInfo(activity.packageName, 0).versionName ?: "5.7"
+                }.getOrDefault("5.7")
+                val thermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                    pm?.currentThermalStatus?.toString() ?: "0"
+                } else "n/a"
+
+                val report = buildString {
+                    appendLine("FloatingVolume Diagnostics v$versionName")
+                    appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (API ${Build.VERSION.SDK_INT})")
+                    appendLine("Service Running: ${FloatingVolumeService.isInstanceRunning}")
+                    appendLine("Edge Handle: ${prefs.getBoolean(FloatingVolumeService.KEY_EDGE_HANDLE_ENABLED, true)} | Custom Panel: ${prefs.getBoolean(FloatingVolumeService.KEY_CUSTOM_PANEL_ENABLED, true)}")
+                    appendLine("AI Runtime: ${snap.status} | Model: ${snap.activeModelName ?: "none"} | Backend: ${snap.backendLabel}")
+                    appendLine("RAM: free=${snap.freeOsRamMb}MB / total=${snap.totalOsRamMb}MB | ceiling=${snap.ramCeilingMb}MB | thermal=$thermal")
+                    appendLine("RAG Memories: $ragCount / ${AsmChatRagStore.MAX_RAG_DOCUMENTS}")
+                    appendLine("Permissions: $permSummary")
+                }
+
+                val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("FloatingVolume Diagnostics", report))
+                Toast.makeText(activity, "Diagnostics copied to clipboard", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun styleStatusChip(tv: TextView?, label: String, ok: Boolean) {
+        if (tv == null) return
+        tv.text = label
+        val bgHex = when {
+            ok && isDarkTheme -> "#132229"
+            ok -> "#ECFEFF"
+            isDarkTheme -> "#24171A"
+            else -> "#FEF2F2"
+        }
+        val strokeHex = if (ok) (if (isDarkTheme) "#1E3A47" else "#A5F3FC") else (if (isDarkTheme) "#4C1D24" else "#FECACA")
+        val textHex = if (ok) (if (isDarkTheme) "#00E5FF" else "#0E7490") else (if (isDarkTheme) "#FCA5A5" else "#B91C1C")
+        tv.setTextColor(Color.parseColor(textHex))
+        tv.background = GradientDrawable().apply {
+            setColor(Color.parseColor(bgHex))
+            cornerRadius = dp(99).toFloat()
+            setStroke(dp(1), Color.parseColor(strokeHex))
+        }
+    }
+
+    fun detach() {
+        isDetached = true
+        runCatching { prefs.unregisterOnSharedPreferenceChangeListener(prefListener) }
+        ragManagerDialog?.dismiss()
+        ragManagerDialog = null
+        runCatching { bgExecutor.shutdownNow() }
+    }
+
+    private fun dp(value: Int): Int =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), activity.resources.displayMetrics).toInt()
+}

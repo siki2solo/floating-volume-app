@@ -730,6 +730,14 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             KEY_HIDE_FULLSCREEN -> {
                 applyFullscreenState(lastFullscreenDetected)
             }
+            KEY_EDGE_HANDLE_ENABLED -> {
+                updateOverlayVisibilityState()
+            }
+            KEY_CUSTOM_PANEL_ENABLED -> {
+                if (!prefs.getBoolean(KEY_CUSTOM_PANEL_ENABLED, true)) {
+                    dismissMiniSlider()
+                }
+            }
             KEY_POSITION_LOCKED -> {
                 refreshForegroundNotification()
             }
@@ -1865,9 +1873,11 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
 
     private fun updateOverlayVisibilityState() {
         val hide = isOverlayCurrentlyHidden()
+        val edgeHandleEnabled = prefs.getBoolean(KEY_EDGE_HANDLE_ENABLED, true)
+        val handleVis = if (hide || !edgeHandleEnabled) View.GONE else View.VISIBLE
         val targetVis = if (hide) View.GONE else View.VISIBLE
-        if (floatingView?.visibility != targetVis) {
-            floatingView?.visibility = targetVis
+        if (floatingView?.visibility != handleVis) {
+            floatingView?.visibility = handleVis
         }
         if (brightnessFloatingView?.visibility != targetVis) {
             brightnessFloatingView?.visibility = targetVis
@@ -2732,6 +2742,14 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
     }
 
     private fun toggleMiniSlider() {
+        // Guard #9: when custom panel is disabled, fall back cleanly to Android native system volume UI
+        if (!prefs.getBoolean(KEY_CUSTOM_PANEL_ENABLED, true)) {
+            dismissMiniSlider()
+            runCatching {
+                audioManager.adjustStreamVolume(getSelectedAudioStream(), AudioManager.ADJUST_SAME, AudioManager.FLAG_SHOW_UI)
+            }
+            return
+        }
         if (miniSliderView != null) {
             dismissMiniSlider()
         } else {
@@ -2776,6 +2794,13 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
     }
 
     private fun showMiniSlider(initialTab: String = drawerTab) {
+        if (!prefs.getBoolean(KEY_CUSTOM_PANEL_ENABLED, true)) {
+            dismissMiniSlider()
+            runCatching {
+                audioManager.adjustStreamVolume(getSelectedAudioStream(), AudioManager.ADJUST_SAME, AudioManager.FLAG_SHOW_UI)
+            }
+            return
+        }
         dismissMiniSlider()
         val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -5545,6 +5570,9 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val KEY_AUTO_DIM_SEC = "auto_dim_seconds"
         const val KEY_DIM_OPACITY_PCT = "dim_opacity_pct"
         const val KEY_IS_SERVICE_RUNNING = "is_service_running"
+        const val KEY_EDGE_HANDLE_ENABLED = "edge_handle_enabled"
+        const val KEY_CUSTOM_PANEL_ENABLED = "custom_panel_enabled"
+        const val KEY_OEM_AUTOSTART_CONFIRMED = "oem_autostart_confirmed"
 
         const val KEY_OLED_PIXEL_SHIFT = "oled_pixel_shift"
         const val KEY_AVOID_SAFE_ZONES = "avoid_safe_zones"

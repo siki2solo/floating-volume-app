@@ -1,0 +1,433 @@
+package com.example.floatingvolume
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.SharedPreferences
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.Switch
+import android.widget.TextView
+import android.widget.Toast
+
+/**
+ * Dedicated controller for FloatingVolume v5.7 Customize tab (Handle | Orbs | Panel):
+ * - 88dp live mini-preview strips (including tap-only, zero-XP SlimeOrbCanvasView)
+ * - Master switches that collapse dependent cards when OFF
+ * - Confirmation-gated scoped "Reset This Tab" buttons with full post-reset resync
+ */
+class CustomizeTabController(
+    private val activity: Activity,
+    private val prefs: SharedPreferences,
+    private val slimeEvolutionManager: SlimeEvolutionManager,
+    private val onFullResync: () -> Unit
+) {
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var isDetached = false
+    private var isDarkTheme = true
+    private var isUpdatingSwitches = false
+    private var isOrbsPreviewCurrentlyVisible = false
+
+    // Guard #1: strong field reference so Android's WeakHashMap cannot GC listener
+    private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+        if (!isDetached) {
+            mainHandler.post {
+                if (!isDetached && !activity.isFinishing && !activity.isDestroyed) {
+                    refresh()
+                }
+            }
+        }
+    }
+
+    // Handle sub-tab views
+    private var switchMasterHandle: Switch? = null
+    private var tvMasterHandleHint: TextView? = null
+    private var layoutCustomizeHandleBody: View? = null
+    private var previewHandleCanvas: FrameLayout? = null
+    private var viewPreviewHandlePill: View? = null
+    private var tvPreviewHandleMeta: TextView? = null
+    private var btnResetCustomizeHandle: View? = null
+
+    // Orbs sub-tab views
+    private var switchMasterOrbs: Switch? = null
+    private var tvMasterOrbsHint: TextView? = null
+    private var layoutCustomizeOrbsBody: View? = null
+    private var previewOrbsHost: FrameLayout? = null
+    private var previewSlimeView: SlimeOrbCanvasView? = null
+    private var tvPreviewOrbsMeta: TextView? = null
+    private var btnResetCustomizeOrbs: View? = null
+
+    // Panel sub-tab views
+    private var switchMasterPanel: Switch? = null
+    private var tvMasterPanelHint: TextView? = null
+    private var layoutCustomizePanelBody: View? = null
+    private var previewPanelCard: LinearLayout? = null
+    private var previewPanelFill: View? = null
+    private var previewPanelStreamsRow: View? = null
+    private var previewPanelWarmthTint: View? = null
+    private var tvPreviewPanelMeta: TextView? = null
+    private var btnResetCustomizePanel: View? = null
+
+    fun attach() {
+        isDetached = false
+        isDarkTheme = prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true)
+
+        switchMasterHandle = activity.findViewById(R.id.switchMasterHandle)
+        tvMasterHandleHint = activity.findViewById(R.id.tvMasterHandleHint)
+        layoutCustomizeHandleBody = activity.findViewById(R.id.layoutCustomizeHandleBody)
+        previewHandleCanvas = activity.findViewById(R.id.previewHandleCanvas)
+        viewPreviewHandlePill = activity.findViewById(R.id.viewPreviewHandlePill)
+        tvPreviewHandleMeta = activity.findViewById(R.id.tvPreviewHandleMeta)
+        btnResetCustomizeHandle = activity.findViewById(R.id.btnResetCustomizeHandle)
+
+        switchMasterOrbs = activity.findViewById(R.id.switchMasterOrbs)
+        tvMasterOrbsHint = activity.findViewById(R.id.tvMasterOrbsHint)
+        layoutCustomizeOrbsBody = activity.findViewById(R.id.layoutCustomizeOrbsBody)
+        previewOrbsHost = activity.findViewById(R.id.previewOrbsHost)
+        tvPreviewOrbsMeta = activity.findViewById(R.id.tvPreviewOrbsMeta)
+        btnResetCustomizeOrbs = activity.findViewById(R.id.btnResetCustomizeOrbs)
+
+        switchMasterPanel = activity.findViewById(R.id.switchMasterPanel)
+        tvMasterPanelHint = activity.findViewById(R.id.tvMasterPanelHint)
+        layoutCustomizePanelBody = activity.findViewById(R.id.layoutCustomizePanelBody)
+        previewPanelCard = activity.findViewById(R.id.previewPanelCard)
+        previewPanelFill = activity.findViewById(R.id.previewPanelFill)
+        previewPanelStreamsRow = activity.findViewById(R.id.previewPanelStreamsRow)
+        previewPanelWarmthTint = activity.findViewById(R.id.previewPanelWarmthTint)
+        tvPreviewPanelMeta = activity.findViewById(R.id.tvPreviewPanelMeta)
+        btnResetCustomizePanel = activity.findViewById(R.id.btnResetCustomizePanel)
+
+        setupPreviewSlimeOrb()
+        wireMasterSwitches()
+        wireScopedResets()
+
+        prefs.registerOnSharedPreferenceChangeListener(prefListener)
+        refresh()
+    }
+
+    // Guard #10: preview-only SlimeOrbCanvasView — tap-only (no ScrollView drag intercept), zero XP awarded
+    private fun setupPreviewSlimeOrb() {
+        val host = previewOrbsHost ?: return
+        host.removeAllViews()
+        val slime = SlimeOrbCanvasView(activity).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(56), dp(56), Gravity.CENTER)
+            isClickable = true
+            isFocusable = true
+            setScreenInteractive(false)
+            isSleepingTucked = true
+            setOnClickListener {
+                // Visual squish feedback only — NEVER calls slimeEvolutionManager.recordInteractionXp()
+                triggerPokeSquish()
+            }
+        }
+        host.addView(slime)
+        previewSlimeView = slime
+    }
+
+    /**
+     * Guard #10: called from MainActivity on selectSlide, selectCustomizeSubTab, onResume, and onPause
+     * so the preview animator never ticks off-screen.
+     */
+    fun setOrbsPreviewVisible(visible: Boolean) {
+        isOrbsPreviewCurrentlyVisible = visible
+        val active = visible && !isDetached && (
+            prefs.getBoolean(LocalAiAgentController.KEY_AI_ORB_ENABLED, LocalAiAgentController.DEFAULT_ORB_ENABLED) ||
+            prefs.getBoolean(SmartScreenshotController.KEY_SMART_SHOT_ENABLED, SmartScreenshotController.DEFAULT_ENABLED)
+        )
+        previewSlimeView?.apply {
+            isSleepingTucked = !active
+            setScreenInteractive(active)
+        }
+    }
+
+    private fun wireMasterSwitches() {
+        switchMasterHandle?.setOnCheckedChangeListener { _, isChecked ->
+            if (isUpdatingSwitches) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(FloatingVolumeService.KEY_EDGE_HANDLE_ENABLED, isChecked).apply()
+            refresh()
+        }
+
+        switchMasterOrbs?.setOnCheckedChangeListener { _, isChecked ->
+            if (isUpdatingSwitches) return@setOnCheckedChangeListener
+            if (isChecked) {
+                prefs.edit().putBoolean(LocalAiAgentController.KEY_AI_ORB_ENABLED, true).apply()
+            } else {
+                prefs.edit()
+                    .putBoolean(LocalAiAgentController.KEY_AI_ORB_ENABLED, false)
+                    .putBoolean(SmartScreenshotController.KEY_SMART_SHOT_ENABLED, false)
+                    .apply()
+            }
+            onFullResync()
+            refresh()
+        }
+
+        switchMasterPanel?.setOnCheckedChangeListener { _, isChecked ->
+            if (isUpdatingSwitches) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(FloatingVolumeService.KEY_CUSTOM_PANEL_ENABLED, isChecked).apply()
+            refresh()
+        }
+    }
+
+    private fun wireScopedResets() {
+        btnResetCustomizeHandle?.setOnClickListener {
+            confirmReset("Reset Handle Tab?", "Resets Handle size, opacity, color, icon, display mode, and brightness handle defaults.") {
+                prefs.edit()
+                    .putBoolean(FloatingVolumeService.KEY_EDGE_HANDLE_ENABLED, true)
+                    .remove(FloatingVolumeService.KEY_WIDTH_DP)
+                    .remove(FloatingVolumeService.KEY_HEIGHT_DP)
+                    .remove(FloatingVolumeService.KEY_TRANSPARENCY_PCT)
+                    .remove(FloatingVolumeService.KEY_OVERLAY_COLOR)
+                    .remove(FloatingVolumeService.KEY_DISPLAY_MODE)
+                    .remove(FloatingVolumeService.KEY_HANDLE_ICON_STYLE)
+                    .remove(FloatingVolumeService.KEY_SINGLE_TAP_BEHAVIOR)
+                    .remove(FloatingVolumeService.KEY_POSITION_LOCKED)
+                    .remove(FloatingVolumeService.KEY_SWIPE_SCRUB)
+                    .remove(FloatingVolumeService.KEY_SMOOTH_FADE)
+                    .remove(FloatingVolumeService.KEY_HIDE_FULLSCREEN)
+                    .remove(FloatingVolumeService.KEY_AUTO_DIM_SEC)
+                    .remove(FloatingVolumeService.KEY_DIM_OPACITY_PCT)
+                    .remove(FloatingVolumeService.KEY_OLED_PIXEL_SHIFT)
+                    .remove(FloatingVolumeService.KEY_AVOID_SAFE_ZONES)
+                    .remove(FloatingVolumeService.KEY_BRIGHTNESS_HANDLE_ENABLED)
+                    .remove(FloatingVolumeService.KEY_BRIGHTNESS_COLOR)
+                    .remove(FloatingVolumeService.KEY_BRIGHTNESS_WIDTH_DP)
+                    .remove(FloatingVolumeService.KEY_BRIGHTNESS_HEIGHT_DP)
+                    .remove(FloatingVolumeService.KEY_SHOW_BRIGHTNESS_IN_SLIDER)
+                    .apply()
+                Toast.makeText(activity, "Handle settings reset to defaults", Toast.LENGTH_SHORT).show()
+                // Guard #11: full post-reset UI & service resync
+                onFullResync()
+                refresh()
+            }
+        }
+
+        btnResetCustomizeOrbs?.setOnClickListener {
+            confirmReset("Reset Orbs Tab?", "Resets Floating AI Slime Orb and Smart Screenshot Orb styling to defaults.") {
+                prefs.edit()
+                    .putBoolean(LocalAiAgentController.KEY_AI_ORB_ENABLED, LocalAiAgentController.DEFAULT_ORB_ENABLED)
+                    .putString(LocalAiAgentController.KEY_AI_ORB_SKIN, LocalAiAgentController.DEFAULT_ORB_SKIN)
+                    .putString(LocalAiAgentController.KEY_AI_ORB_COLOR_MODE, LocalAiAgentController.DEFAULT_ORB_COLOR_MODE)
+                    .putString(LocalAiAgentController.KEY_AI_ORB_COLOR, LocalAiAgentController.DEFAULT_ORB_COLOR)
+                    .putInt(LocalAiAgentController.KEY_AI_ORB_SIZE_DP, LocalAiAgentController.DEFAULT_ORB_SIZE_DP)
+                    .putInt(LocalAiAgentController.KEY_AI_ORB_OPACITY, LocalAiAgentController.DEFAULT_ORB_OPACITY)
+                    .putBoolean(LocalAiAgentController.KEY_AI_ORB_ANIM_AWAKE, LocalAiAgentController.DEFAULT_ORB_ANIM_AWAKE)
+                    .putString(LocalAiAgentController.KEY_AI_ORB_REACTIVITY, LocalAiAgentController.DEFAULT_ORB_REACTIVITY)
+                    .putBoolean(LocalAiAgentController.KEY_AI_ORB_AUTO_FADE, LocalAiAgentController.DEFAULT_ORB_AUTO_FADE)
+                    .putInt(LocalAiAgentController.KEY_AI_ORB_FADE_DELAY_MIN, LocalAiAgentController.DEFAULT_ORB_FADE_DELAY_MIN)
+                    .putInt(LocalAiAgentController.KEY_AI_ORB_SHRINK_PCT, LocalAiAgentController.DEFAULT_ORB_SHRINK_PCT)
+                    .putString(LocalAiAgentController.KEY_AI_TAP_MODE, LocalAiAgentController.DEFAULT_TAP_MODE)
+                    .putBoolean(SmartScreenshotController.KEY_SMART_SHOT_ENABLED, SmartScreenshotController.DEFAULT_ENABLED)
+                    .putInt(SmartScreenshotController.KEY_ORB_SIZE_DP, SmartScreenshotController.DEFAULT_ORB_SIZE_DP)
+                    .putInt(SmartScreenshotController.KEY_ORB_OPACITY, SmartScreenshotController.DEFAULT_ORB_OPACITY)
+                    .putString(SmartScreenshotController.KEY_ORB_COLOR, SmartScreenshotController.DEFAULT_ORB_COLOR)
+                    .putBoolean(SmartScreenshotController.KEY_ORB_AUTO_FADE, SmartScreenshotController.DEFAULT_ORB_AUTO_FADE)
+                    .putBoolean(SmartScreenshotController.KEY_MAGNIFIER_ENABLED, SmartScreenshotController.DEFAULT_MAGNIFIER_ENABLED)
+                    .apply()
+                Toast.makeText(activity, "Orbs settings reset to defaults", Toast.LENGTH_SHORT).show()
+                onFullResync()
+                refresh()
+            }
+        }
+
+        btnResetCustomizePanel?.setOnClickListener {
+            confirmReset("Reset Panel Tab?", "Resets Volume Panel skin, 4-stream mixer, Extra Dim, and Sleep Timer defaults.") {
+                prefs.edit()
+                    .putBoolean(FloatingVolumeService.KEY_CUSTOM_PANEL_ENABLED, true)
+                    .remove(FloatingVolumeService.KEY_VOLUME_PANEL_SKIN)
+                    .remove(FloatingVolumeService.KEY_SHOW_ALL_STREAMS)
+                    .remove(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED)
+                    .remove(FloatingVolumeService.KEY_EXTRA_DIM_OPACITY_PCT)
+                    .remove(FloatingVolumeService.KEY_EXTRA_DIM_WARMTH_PCT)
+                    .remove(FloatingVolumeService.KEY_SLEEP_TIMER_MINUTES)
+                    .remove(FloatingVolumeService.KEY_SLEEP_TIMER_END_MS)
+                    .remove(FloatingVolumeService.KEY_SLEEP_TIMER_FADE_AUDIO)
+                    .apply()
+                Toast.makeText(activity, "Panel settings reset to defaults", Toast.LENGTH_SHORT).show()
+                onFullResync()
+                refresh()
+            }
+        }
+    }
+
+    private fun confirmReset(title: String, message: String, onConfirmed: () -> Unit) {
+        if (isDetached || activity.isFinishing || activity.isDestroyed) return
+        AlertDialog.Builder(activity)
+            .setTitle(title)
+            .setMessage(message)
+            .setPositiveButton("Reset") { _, _ -> onConfirmed() }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    fun refresh() {
+        if (isDetached || activity.isFinishing || activity.isDestroyed) return
+        isUpdatingSwitches = true
+        try {
+            val handleOn = prefs.getBoolean(FloatingVolumeService.KEY_EDGE_HANDLE_ENABLED, true)
+            switchMasterHandle?.isChecked = handleOn
+            layoutCustomizeHandleBody?.visibility = if (handleOn) View.VISIBLE else View.GONE
+            tvMasterHandleHint?.visibility = if (handleOn) View.GONE else View.VISIBLE
+
+            val aiOrbOn = prefs.getBoolean(
+                LocalAiAgentController.KEY_AI_ORB_ENABLED,
+                LocalAiAgentController.DEFAULT_ORB_ENABLED
+            )
+            val smartShotOn = prefs.getBoolean(
+                SmartScreenshotController.KEY_SMART_SHOT_ENABLED,
+                SmartScreenshotController.DEFAULT_ENABLED
+            )
+            val orbsOn = aiOrbOn || smartShotOn
+            switchMasterOrbs?.isChecked = orbsOn
+            layoutCustomizeOrbsBody?.visibility = if (orbsOn) View.VISIBLE else View.GONE
+            tvMasterOrbsHint?.visibility = if (orbsOn) View.GONE else View.VISIBLE
+
+            val panelOn = prefs.getBoolean(FloatingVolumeService.KEY_CUSTOM_PANEL_ENABLED, true)
+            switchMasterPanel?.isChecked = panelOn
+            layoutCustomizePanelBody?.visibility = if (panelOn) View.VISIBLE else View.GONE
+            tvMasterPanelHint?.visibility = if (panelOn) View.GONE else View.VISIBLE
+        } finally {
+            isUpdatingSwitches = false
+        }
+
+        updateHandlePreview()
+        updateOrbsPreview()
+        updatePanelPreview()
+        setOrbsPreviewVisible(isOrbsPreviewCurrentlyVisible)
+    }
+
+    fun applyTheme(dark: Boolean) {
+        isDarkTheme = dark
+        if (!isDetached) refresh()
+    }
+
+    private fun updateHandlePreview() {
+        val pill = viewPreviewHandlePill ?: return
+        val widthDp = prefs.getInt(FloatingVolumeService.KEY_WIDTH_DP, 28).coerceIn(10, 64)
+        val heightDp = prefs.getInt(FloatingVolumeService.KEY_HEIGHT_DP, 96).coerceIn(48, 180)
+        val opacityPct = prefs.getInt(FloatingVolumeService.KEY_TRANSPARENCY_PCT, 82).coerceIn(15, 100)
+        val parsedColor = runCatching {
+            prefs.getInt(FloatingVolumeService.KEY_OVERLAY_COLOR, Color.parseColor("#00E5FF"))
+        }.getOrDefault(Color.parseColor("#00E5FF"))
+        val isLeft = prefs.getInt(FloatingVolumeService.KEY_POS_X_PORTRAIT, 9999) < 300
+        val mode = prefs.getString(FloatingVolumeService.KEY_DISPLAY_MODE, "floating") ?: "floating"
+
+        val scaledW = dp((widthDp * 0.45f).toInt().coerceIn(6, 22))
+        val scaledH = dp((heightDp * 0.48f).toInt().coerceIn(28, 66))
+        val lp = (pill.layoutParams as? FrameLayout.LayoutParams) ?: FrameLayout.LayoutParams(scaledW, scaledH)
+        lp.width = scaledW
+        lp.height = scaledH
+        lp.gravity = (if (isLeft) Gravity.START else Gravity.END) or Gravity.CENTER_VERTICAL
+        lp.marginStart = if (isLeft) dp(8) else 0
+        lp.marginEnd = if (isLeft) 0 else dp(8)
+        pill.layoutParams = lp
+        pill.alpha = opacityPct / 100f
+
+        pill.background = GradientDrawable().apply {
+            setColor(parsedColor)
+            cornerRadius = dp(10).toFloat()
+        }
+
+        tvPreviewHandleMeta?.text = "${if (isLeft) "Left" else "Right"} · ${widthDp}×${heightDp}dp · ${opacityPct}% · ${mode.replaceFirstChar { it.uppercase() }}"
+    }
+
+    private fun updateOrbsPreview() {
+        val slime = previewSlimeView ?: return
+        val skin = prefs.getString(LocalAiAgentController.KEY_AI_ORB_SKIN, LocalAiAgentController.DEFAULT_ORB_SKIN)
+            ?: LocalAiAgentController.DEFAULT_ORB_SKIN
+        val colorMode = prefs.getString(LocalAiAgentController.KEY_AI_ORB_COLOR_MODE, LocalAiAgentController.DEFAULT_ORB_COLOR_MODE)
+            ?: LocalAiAgentController.DEFAULT_ORB_COLOR_MODE
+        val colorHex = prefs.getString(LocalAiAgentController.KEY_AI_ORB_COLOR, LocalAiAgentController.DEFAULT_ORB_COLOR)
+            ?: LocalAiAgentController.DEFAULT_ORB_COLOR
+        val sizeDp = prefs.getInt(LocalAiAgentController.KEY_AI_ORB_SIZE_DP, LocalAiAgentController.DEFAULT_ORB_SIZE_DP)
+        val opacity = prefs.getInt(LocalAiAgentController.KEY_AI_ORB_OPACITY, LocalAiAgentController.DEFAULT_ORB_OPACITY)
+        val reactivity = prefs.getString(LocalAiAgentController.KEY_AI_ORB_REACTIVITY, LocalAiAgentController.DEFAULT_ORB_REACTIVITY)
+            ?: LocalAiAgentController.DEFAULT_ORB_REACTIVITY
+        val form = slimeEvolutionManager.getActiveForm()
+
+        slime.skin = skin
+        slime.colorMode = colorMode
+        slime.accentColor = runCatching { Color.parseColor(colorHex) }.getOrDefault(Color.parseColor("#00E5FF"))
+        slime.animateWhileAwake = prefs.getBoolean(
+            LocalAiAgentController.KEY_AI_ORB_ANIM_AWAKE,
+            LocalAiAgentController.DEFAULT_ORB_ANIM_AWAKE
+        )
+        slime.reactivity = reactivity
+        slime.evolutionForm = form
+        slime.alpha = (opacity.coerceIn(25, 100)) / 100f
+        val previewPx = dp(((sizeDp * 0.92f).toInt()).coerceIn(40, 66))
+        slime.layoutParams = FrameLayout.LayoutParams(previewPx, previewPx, Gravity.CENTER)
+        slime.invalidate()
+
+        tvPreviewOrbsMeta?.text = "Tap to squish · ${form.shortLabel} · ${sizeDp}dp · ${skin.replaceFirstChar { it.uppercase() }}"
+    }
+
+    private fun updatePanelPreview() {
+        val skin = prefs.getString(FloatingVolumeService.KEY_VOLUME_PANEL_SKIN, "a14") ?: "a14"
+        val showAll = prefs.getBoolean(FloatingVolumeService.KEY_SHOW_ALL_STREAMS, true)
+        val dimOn = prefs.getBoolean(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED, false)
+        val warmth = prefs.getInt(FloatingVolumeService.KEY_EXTRA_DIM_WARMTH_PCT, 0)
+        val accent = runCatching {
+            prefs.getInt(FloatingVolumeService.KEY_OVERLAY_COLOR, Color.parseColor("#00E5FF"))
+        }.getOrDefault(Color.parseColor("#00E5FF"))
+
+        val radiusDp = when (skin.lowercase()) {
+            "ios", "liquid_glass" -> 18
+            "nothing", "nothing_dot" -> 8
+            else -> 14
+        }
+        val bgHex = when (skin.lowercase()) {
+            "liquid_glass" -> if (isDarkTheme) "#1A222B" else "#E2F1F8"
+            "nothing", "nothing_dot" -> if (isDarkTheme) "#0B0B0E" else "#F8FAFC"
+            else -> if (isDarkTheme) "#14141C" else "#FFFFFF"
+        }
+        previewPanelCard?.background = GradientDrawable().apply {
+            setColor(Color.parseColor(bgHex))
+            cornerRadius = dp(radiusDp).toFloat()
+            setStroke(dp(1), if (skin.lowercase().contains("nothing")) Color.parseColor("#FF3B30") else accent)
+        }
+        previewPanelFill?.background = GradientDrawable().apply {
+            setColor(accent)
+            cornerRadius = dp(6).toFloat()
+        }
+        previewPanelStreamsRow?.visibility = if (showAll) View.VISIBLE else View.GONE
+
+        previewPanelWarmthTint?.apply {
+            visibility = if (dimOn && warmth > 0) View.VISIBLE else View.GONE
+            alpha = (warmth.coerceIn(0, 100) / 100f) * 0.45f
+        }
+
+        val skinLabel = when (skin.lowercase()) {
+            "ios" -> "iOS"
+            "miui" -> "MIUI"
+            "oneui" -> "OneUI"
+            "wave" -> "Wave"
+            "liquid_glass" -> "Liquid Glass"
+            "nothing", "nothing_dot" -> "Nothing Dot"
+            else -> "Android 14"
+        }
+        val mixerText = if (showAll) "4-Stream Mixer" else "Single Stream"
+        tvPreviewPanelMeta?.text = "$skinLabel · $mixerText" + if (dimOn) " · Dim On" else ""
+    }
+
+    fun detach() {
+        isDetached = true
+        runCatching { prefs.unregisterOnSharedPreferenceChangeListener(prefListener) }
+        previewSlimeView?.apply {
+            isSleepingTucked = true
+            setScreenInteractive(false)
+        }
+    }
+
+    private fun dp(value: Int): Int =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), activity.resources.displayMetrics).toInt()
+}
