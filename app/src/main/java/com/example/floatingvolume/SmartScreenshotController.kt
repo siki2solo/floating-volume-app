@@ -490,6 +490,8 @@ class SmartScreenshotController(
         v.animate()
             .alpha(fullAlpha)
             .translationX(0f)
+            .scaleX(1f)
+            .scaleY(1f)
             .setDuration(140L)
             .start()
         if (scheduleFade && toolbarView == null && prefs.getBoolean(KEY_ORB_AUTO_FADE, DEFAULT_ORB_AUTO_FADE)) {
@@ -499,16 +501,15 @@ class SmartScreenshotController(
 
     private fun applyOrbAutoFadeTuck() {
         val v = orbView ?: return
-        val p = orbParams ?: return
         if (toolbarView != null || !prefs.getBoolean(KEY_ORB_AUTO_FADE, DEFAULT_ORB_AUTO_FADE)) return
-        val (sw, _) = screenSize()
-        val isLeftHalf = (p.x + p.width / 2) < (sw / 2)
-        val tuckPx = if (isLeftHalf) -(p.width * 0.45f) else (p.width * 0.45f)
         v.animate().cancel()
         v.animate()
-            .alpha(0.28f)
-            .translationX(tuckPx)
-            .setDuration(220L)
+            .alpha(0.32f)
+            .scaleX(0.90f)
+            .scaleY(0.90f)
+            .translationX(0f)
+            .setDuration(320L)
+            .setInterpolator(DecelerateInterpolator())
             .start()
     }
 
@@ -3180,7 +3181,7 @@ class SmartScreenshotController(
         const val DEFAULT_ORB_COLOR = "#2563EB"
         const val DEFAULT_ORB_AUTO_FADE = true
         const val DEFAULT_MAGNIFIER_ENABLED = true
-        const val DEFAULT_CORNER_RADIUS_DP = 21
+        const val DEFAULT_CORNER_RADIUS_DP = 20
         const val DEFAULT_MODE = "rect"
         const val DEFAULT_BORDER_WIDTH_DP = 0
         const val DEFAULT_BORDER_COLOR = "#FFFFFF"

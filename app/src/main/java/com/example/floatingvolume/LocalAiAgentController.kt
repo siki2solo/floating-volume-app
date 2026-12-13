@@ -84,6 +84,8 @@ class LocalAiAgentController(
 
     private var orbView: AiAgentOrbView? = null
     private var orbParams: WindowManager.LayoutParams? = null
+    private var toolDockView: LinearLayout? = null
+    private var toolDockParams: WindowManager.LayoutParams? = null
 
     private var cardRoot: BackInterceptCardLayout? = null
     private var cardParams: WindowManager.LayoutParams? = null
@@ -147,7 +149,7 @@ class LocalAiAgentController(
     private var loadingPulseAnimator: ValueAnimator? = null
 
     private val orbAutoFadeRunnable = Runnable {
-        applyOrbSoftTuck(forHostApp = isHostAppForeground)
+        applyOrbSleepState()
     }
 
     private fun dp(value: Float): Int =
@@ -200,11 +202,8 @@ class LocalAiAgentController(
     fun setHostAppForeground(inForeground: Boolean) {
         isHostAppForeground = inForeground
         if (cardRoot != null || orbView == null) return
-        if (inForeground) {
-            handler.removeCallbacks(orbAutoFadeRunnable)
-            applyOrbSoftTuck(forHostApp = true)
-        } else {
-            wakeOrbAndScheduleFade(scheduleFade = true)
+        if (!prefs.getBoolean(KEY_AI_ORB_AUTO_FADE, DEFAULT_ORB_AUTO_FADE)) {
+            wakeOrbAndScheduleFade(scheduleFade = false)
         }
     }
 
@@ -234,6 +233,7 @@ class LocalAiAgentController(
     }
 
     fun repositionForOrientation() {
+        removeToolDock()
         val (sw, sh) = screenSize()
         val v = orbView
         val p = orbParams
@@ -293,6 +293,7 @@ class LocalAiAgentController(
             skin = prefs.getString(KEY_AI_ORB_SKIN, DEFAULT_ORB_SKIN) ?: DEFAULT_ORB_SKIN
             colorMode = prefs.getString(KEY_AI_ORB_COLOR_MODE, DEFAULT_ORB_COLOR_MODE) ?: DEFAULT_ORB_COLOR_MODE
             animWhileAwake = prefs.getBoolean(KEY_AI_ORB_ANIM_AWAKE, DEFAULT_ORB_ANIM_AWAKE)
+            reactivity = prefs.getString(KEY_AI_ORB_REACTIVITY, DEFAULT_ORB_REACTIVITY) ?: DEFAULT_ORB_REACTIVITY
             accentColor = parseColorSafe(prefs.getString(KEY_AI_ORB_COLOR, DEFAULT_ORB_COLOR), Color.parseColor("#38BDF8"))
             alpha = prefs.getInt(KEY_AI_ORB_OPACITY, DEFAULT_ORB_OPACITY).coerceIn(25, 100) / 100f
         }
@@ -356,6 +357,7 @@ class LocalAiAgentController(
                         handler.removeCallbacks(longPressRunnable)
                     }
                     if (moved && !locked) {
+                        removeToolDock()
                         view.setDraggingState(true, stepDx, stepDy)
                         val (cw, ch) = screenSize()
                         params.x = (startX + dx).roundToInt().coerceIn(dp(6f), max(dp(6f), cw - params.width - dp(6f)))
@@ -370,20 +372,26 @@ class LocalAiAgentController(
                     view.triggerBounceTap(pressed = false)
                     if (ev.actionMasked == MotionEvent.ACTION_UP) {
                         if (!moved && !longPressTriggered) {
-                            if (prefs.getBoolean(KEY_CIRCLE_TO_SEARCH_DEFAULT, DEFAULT_CIRCLE_TO_SEARCH)) {
-                                startCircleToSearchFlow()
-                            } else {
-                                openFloatingCard()
+                            when (resolveEffectiveTapMode()) {
+                                TAP_MODE_CIRCLE_SEARCH -> {
+                                    removeToolDock()
+                                    startCircleToSearchFlow()
+                                }
+                                TAP_MODE_CHAT_CARD -> {
+                                    removeToolDock()
+                                    openFloatingCard()
+                                }
+                                else -> toggleToolDock()
                             }
                         } else if (moved && !locked) {
                             val pxKey = if (isLandscape()) KEY_AI_ORB_LAND_X else KEY_AI_ORB_PORT_X
                             val pyKey = if (isLandscape()) KEY_AI_ORB_LAND_Y else KEY_AI_ORB_PORT_Y
                             prefs.edit().putInt(pxKey, params.x).putInt(pyKey, params.y).apply()
                             wakeOrbAndScheduleFade(scheduleFade = true)
-                        } else if (isHostAppForeground) {
+                        } else {
                             wakeOrbAndScheduleFade(scheduleFade = true)
                         }
-                    } else if (isHostAppForeground) {
+                    } else {
                         wakeOrbAndScheduleFade(scheduleFade = true)
                     }
                     true
@@ -396,12 +404,20 @@ class LocalAiAgentController(
             windowManager.addView(view, params)
             orbView = view
             orbParams = params
-            if (isHostAppForeground) {
-                applyOrbSoftTuck(forHostApp = true)
-            } else {
-                wakeOrbAndScheduleFade(scheduleFade = true)
-            }
+            wakeOrbAndScheduleFade(scheduleFade = true)
         } catch (_: Exception) {}
+    }
+
+    private fun resolveEffectiveTapMode(): String {
+        val explicit = prefs.getString(KEY_AI_TAP_MODE, "") ?: ""
+        if (explicit == TAP_MODE_TOOL_DOCK || explicit == TAP_MODE_CIRCLE_SEARCH || explicit == TAP_MODE_CHAT_CARD) {
+            return explicit
+        }
+        return if (prefs.getBoolean(KEY_CIRCLE_TO_SEARCH_DEFAULT, DEFAULT_CIRCLE_TO_SEARCH)) {
+            TAP_MODE_CIRCLE_SEARCH
+        } else {
+            DEFAULT_TAP_MODE
+        }
     }
 
     private fun wakeOrbAndScheduleFade(scheduleFade: Boolean = true) {
@@ -416,36 +432,281 @@ class LocalAiAgentController(
             .translationX(0f)
             .scaleX(1f)
             .scaleY(1f)
-            .setDuration(140L)
+            .setDuration(180L)
             .start()
-        if (scheduleFade) {
-            if (isHostAppForeground) {
-                handler.postDelayed(orbAutoFadeRunnable, 1600L)
-            } else if (prefs.getBoolean(KEY_AI_ORB_AUTO_FADE, DEFAULT_ORB_AUTO_FADE)) {
-                handler.postDelayed(orbAutoFadeRunnable, 3000L)
-            }
+        if (scheduleFade && toolDockView == null && prefs.getBoolean(KEY_AI_ORB_AUTO_FADE, DEFAULT_ORB_AUTO_FADE)) {
+            val delayMin = prefs.getInt(KEY_AI_ORB_FADE_DELAY_MIN, DEFAULT_ORB_FADE_DELAY_MIN)
+                .let { if (it in listOf(2, 5, 10)) it else DEFAULT_ORB_FADE_DELAY_MIN }
+            handler.postDelayed(orbAutoFadeRunnable, delayMin * 60_000L)
         }
     }
 
-    private fun applyOrbSoftTuck(forHostApp: Boolean = false) {
+    private fun applyOrbSleepState() {
         val v = orbView ?: return
-        val p = orbParams ?: return
-        if (!forHostApp && !prefs.getBoolean(KEY_AI_ORB_AUTO_FADE, DEFAULT_ORB_AUTO_FADE)) return
-        // Zero-drain: pause all orb canvas animations immediately when tucked
+        if (toolDockView != null || !prefs.getBoolean(KEY_AI_ORB_AUTO_FADE, DEFAULT_ORB_AUTO_FADE)) return
+        // Zero-drain: pause all orb canvas animations immediately and gently sleep-shrink in place
         v.setAwakeState(false)
         v.setSleepTucked(true)
-        val (sw, _) = screenSize()
-        val isLeft = (p.x + p.width / 2) < (sw / 2)
-        val tuckFactor = if (forHostApp) 0.54f else 0.42f
-        val tuckPx = if (isLeft) -(p.width * tuckFactor) else (p.width * tuckFactor)
-        val targetAlpha = if (forHostApp) 0.24f else 0.32f
+        val fullAlpha = prefs.getInt(KEY_AI_ORB_OPACITY, DEFAULT_ORB_OPACITY).coerceIn(25, 100) / 100f
+        val targetAlpha = min(fullAlpha, max(0.28f, fullAlpha * 0.45f))
+        val shrinkPct = prefs.getInt(KEY_AI_ORB_SHRINK_PCT, DEFAULT_ORB_SHRINK_PCT).coerceIn(5, 15)
+        val targetScale = (100f - shrinkPct.toFloat()) / 100f
         v.animate().cancel()
         v.animate()
             .alpha(targetAlpha)
-            .translationX(tuckPx)
-            .setDuration(if (forHostApp) 190L else 220L)
+            .scaleX(targetScale)
+            .scaleY(targetScale)
+            .translationX(0f)
+            .setDuration(750L)
             .setInterpolator(DecelerateInterpolator())
             .start()
+    }
+
+    private fun toggleToolDock() {
+        if (toolDockView != null) {
+            removeToolDock()
+            wakeOrbAndScheduleFade(scheduleFade = true)
+        } else {
+            openToolDock()
+        }
+    }
+
+    private fun openToolDock() {
+        val op = orbParams ?: return
+        removeToolDock()
+        wakeOrbAndScheduleFade(scheduleFade = false)
+
+        val (sw, sh) = screenSize()
+        val dockW = min(dp(224f), sw - dp(28f))
+        val activeSkin = prefs.getString(KEY_AI_ORB_SKIN, DEFAULT_ORB_SKIN) ?: DEFAULT_ORB_SKIN
+        val isPersonality = activeSkin == SKIN_SLIME
+
+        val dockRoot = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(16f)
+                setColor(Color.parseColor("#F508080D"))
+                setStroke(dp(1.2f), Color.parseColor("#558B5CF6"))
+            }
+            elevation = dpF(14f)
+            setPadding(dp(9f), dp(8f), dp(9f), dp(9f))
+        }
+
+        val dockHeader = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6f) }
+        }
+        val tvDockTitle = TextView(context).apply {
+            text = if (isPersonality) "✦ Slime Tools" else "✦ Agent Tools"
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#DDD6FE"))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnDockClose = TextView(context).apply {
+            text = "✕"
+            textSize = 11f
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(dp(6f), dp(2f), dp(4f), dp(2f))
+            setOnClickListener {
+                removeToolDock()
+                wakeOrbAndScheduleFade(scheduleFade = true)
+            }
+        }
+        dockHeader.addView(tvDockTitle)
+        dockHeader.addView(btnDockClose)
+        dockRoot.addView(dockHeader)
+
+        data class DockToolItem(
+            val icon: String,
+            val label: String,
+            val strokeHex: String,
+            val onClick: () -> Unit
+        )
+
+        val tools = listOf(
+            DockToolItem("✏️", "Circle Search", "#7C3AED") {
+                removeToolDock()
+                startCircleToSearchFlow()
+            },
+            DockToolItem("📄", "Read Screen", "#0284C7") {
+                removeToolDock()
+                openFloatingCard()
+                handler.postDelayed({ triggerReadCurrentScreen("Summarize this screen") }, 140L)
+            },
+            DockToolItem("🌐", "Box Translate", "#0EA5E9") {
+                removeToolDock()
+                triggerCropForAgent(
+                    "Translate the selected text to English",
+                    SmartScreenshotController.MODE_RECT
+                )
+            },
+            DockToolItem("💬", "Agent Chat", "#8B5CF6") {
+                removeToolDock()
+                openFloatingCard()
+            },
+            DockToolItem("🎤", "Voice Ask", "#10B981") {
+                removeToolDock()
+                openFloatingCard()
+                handler.postDelayed({ toggleOfflineVoiceInput() }, 180L)
+            },
+            DockToolItem("📋", "Extract & Clip", "#F59E0B") {
+                removeToolDock()
+                triggerClipScreenOcrToVault()
+            }
+        )
+
+        for (rowIdx in tools.indices step 2) {
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    if (rowIdx + 2 < tools.size) bottomMargin = dp(5f)
+                }
+            }
+            for (colIdx in 0..1) {
+                val item = tools.getOrNull(rowIdx + colIdx) ?: continue
+                val pill = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(7f), dp(7f), dp(6f), dp(7f))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dpF(10f)
+                        setColor(Color.parseColor("#131520"))
+                        setStroke(dp(1f), Color.parseColor(item.strokeHex))
+                    }
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (colIdx == 0) marginEnd = dp(5f)
+                    }
+                    setOnClickListener { item.onClick() }
+                }
+                val tvIcon = TextView(context).apply {
+                    text = item.icon
+                    textSize = 11.5f
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { marginEnd = dp(4f) }
+                }
+                val tvLabel = TextView(context).apply {
+                    text = item.label
+                    textSize = 10.5f
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setTextColor(Color.parseColor("#F1F5F9"))
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                pill.addView(tvIcon)
+                pill.addView(tvLabel)
+                row.addView(pill)
+            }
+            dockRoot.addView(row)
+        }
+
+        val orbCenterX = op.x + op.width / 2
+        val targetX = if (orbCenterX > sw / 2) {
+            (op.x - dockW - dp(8f)).coerceAtLeast(dp(8f))
+        } else {
+            (op.x + op.width + dp(8f)).coerceAtMost(max(dp(8f), sw - dockW - dp(8f)))
+        }
+        val targetY = (op.y - dp(54f)).coerceIn(dp(28f), max(dp(28f), sh - dp(200f)))
+
+        val dockParams = WindowManager.LayoutParams(
+            dockW,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = targetX
+            y = targetY
+        }
+
+        dockRoot.setOnTouchListener { _, ev ->
+            if (ev.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                removeToolDock()
+                wakeOrbAndScheduleFade(scheduleFade = true)
+                true
+            } else {
+                false
+            }
+        }
+
+        try {
+            dockRoot.alpha = 0f
+            dockRoot.scaleX = 0.92f
+            dockRoot.scaleY = 0.92f
+            windowManager.addView(dockRoot, dockParams)
+            toolDockView = dockRoot
+            toolDockParams = dockParams
+            dockRoot.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(150L)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
+        } catch (_: Exception) {
+            removeToolDock()
+        }
+    }
+
+    private fun removeToolDock() {
+        toolDockView?.let {
+            try {
+                it.animate().cancel()
+                windowManager.removeView(it)
+            } catch (_: Exception) {}
+        }
+        toolDockView = null
+        toolDockParams = null
+    }
+
+    private fun triggerClipScreenOcrToVault() {
+        onRequestHideAllOverlays(true)
+        handler.postDelayed({
+            val uiNodes = FloatingAccessibilityService.collectScreenUiSummary(36)
+            screenshotController.captureScreenForAgent { bmp ->
+                handler.post {
+                    onRequestHideAllOverlays(false)
+                    if (bmp == null || bmp.isRecycled) {
+                        val fallbackText = uiNodes.joinToString("\n").trim()
+                        if (fallbackText.isNotBlank()) {
+                            val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cb?.setPrimaryClip(ClipData.newPlainText("Screen Text", fallbackText))
+                            Toast.makeText(context, "Copied screen labels to clipboard", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(context, "Unable to capture screen text", Toast.LENGTH_SHORT).show()
+                        }
+                        wakeOrbAndScheduleFade(scheduleFade = true)
+                        return@post
+                    }
+                    aiEngine.extractTextOffline(bmp) { ocr ->
+                        try { if (!bmp.isRecycled) bmp.recycle() } catch (_: Exception) {}
+                        val combined = ocr.trim().ifBlank { uiNodes.joinToString("\n").trim() }
+                        if (combined.isBlank()) {
+                            Toast.makeText(context, "No readable text found on screen", Toast.LENGTH_SHORT).show()
+                        } else {
+                            val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cb?.setPrimaryClip(ClipData.newPlainText("Ferrite Screen Extract", combined))
+                            val words = combined.split(Regex("\\s+")).count { it.isNotBlank() }
+                            Toast.makeText(context, "Copied $words words from screen", Toast.LENGTH_SHORT).show()
+                        }
+                        wakeOrbAndScheduleFade(scheduleFade = true)
+                    }
+                }
+            }
+        }, 120L)
     }
 
     private fun updateOrbAppearance() {
@@ -455,21 +716,19 @@ class LocalAiAgentController(
         v.skin = prefs.getString(KEY_AI_ORB_SKIN, DEFAULT_ORB_SKIN) ?: DEFAULT_ORB_SKIN
         v.colorMode = prefs.getString(KEY_AI_ORB_COLOR_MODE, DEFAULT_ORB_COLOR_MODE) ?: DEFAULT_ORB_COLOR_MODE
         v.animWhileAwake = prefs.getBoolean(KEY_AI_ORB_ANIM_AWAKE, DEFAULT_ORB_ANIM_AWAKE)
+        v.reactivity = prefs.getString(KEY_AI_ORB_REACTIVITY, DEFAULT_ORB_REACTIVITY) ?: DEFAULT_ORB_REACTIVITY
         v.accentColor = parseColorSafe(prefs.getString(KEY_AI_ORB_COLOR, DEFAULT_ORB_COLOR), Color.parseColor("#38BDF8"))
         v.alpha = prefs.getInt(KEY_AI_ORB_OPACITY, DEFAULT_ORB_OPACITY).coerceIn(25, 100) / 100f
         v.invalidate()
         p.width = sizePx
         p.height = sizePx
         try { windowManager.updateViewLayout(v, p) } catch (_: Exception) {}
-        if (isHostAppForeground) {
-            applyOrbSoftTuck(forHostApp = true)
-        } else {
-            wakeOrbAndScheduleFade(scheduleFade = true)
-        }
+        wakeOrbAndScheduleFade(scheduleFade = true)
     }
 
     private fun removeOrbOnly() {
         handler.removeCallbacks(orbAutoFadeRunnable)
+        removeToolDock()
         orbView?.let {
             try {
                 it.setSleepTucked(true)
@@ -482,6 +741,7 @@ class LocalAiAgentController(
     }
 
     private fun openFloatingCard() {
+        removeToolDock()
         if (cardRoot != null) {
             cardRoot?.visibility = View.VISIBLE
             refreshHeaderStatus()
@@ -2228,6 +2488,7 @@ class LocalAiAgentController(
         var skin: String = DEFAULT_ORB_SKIN
         var colorMode: String = DEFAULT_ORB_COLOR_MODE
         var animWhileAwake: Boolean = DEFAULT_ORB_ANIM_AWAKE
+        var reactivity: String = DEFAULT_ORB_REACTIVITY
 
         private var isAwake: Boolean = true
         private var isSleepingTucked: Boolean = false
@@ -2257,6 +2518,24 @@ class LocalAiAgentController(
         private val rectTmp = RectF()
         private val slimePath = Path()
         private val starPath = Path()
+
+        private fun speedMultiplier(): Float = when (reactivity) {
+            REACTIVITY_CALM -> 0.65f
+            REACTIVITY_LIVELY -> 1.48f
+            else -> 1.0f
+        }
+
+        private fun amplitudeMultiplier(): Float = when (reactivity) {
+            REACTIVITY_CALM -> 0.55f
+            REACTIVITY_LIVELY -> 1.45f
+            else -> 1.0f
+        }
+
+        private fun blinkCycleMs(): Long = when (reactivity) {
+            REACTIVITY_CALM -> 4800L
+            REACTIVITY_LIVELY -> 2200L
+            else -> 3400L
+        }
 
         fun setAwakeState(awake: Boolean) {
             isAwake = awake
@@ -2350,7 +2629,7 @@ class LocalAiAgentController(
         private fun resolvePrimaryAndSecondaryColors(nowMs: Long): Pair<Int, Int> {
             val animating = shouldRunAnimator()
             if (colorMode == COLOR_MODE_RGB) {
-                val hue = if (animating) ((nowMs * 0.065f) % 360f) else 200f
+                val hue = if (animating) ((nowMs * 0.065f * speedMultiplier()) % 360f) else 200f
                 val c1 = Color.HSVToColor(floatArrayOf(hue, 0.80f, 0.98f))
                 val c2 = Color.HSVToColor(floatArrayOf((hue + 52f) % 360f, 0.85f, 0.82f))
                 return c1 to c2
@@ -2388,26 +2667,29 @@ class LocalAiAgentController(
             nowMs: Long
         ) {
             val animating = shouldRunAnimator()
-            val phase = if (animating) (nowMs % 1500L) / 1500f * (2f * PI.toFloat()) else 0f
+            val spd = speedMultiplier()
+            val amp = amplitudeMultiplier()
+            val periodMs = (1500f / spd).roundToInt().coerceAtLeast(600)
+            val phase = if (animating) (nowMs % periodMs) / periodMs.toFloat() * (2f * PI.toFloat()) else 0f
             val bounceRemaining = if (animating) (happyBounceUntilMs - nowMs).coerceAtLeast(0L) else 0L
             val bounceProgress = if (bounceRemaining > 0L) 1f - (bounceRemaining / 620f) else 0f
             val dampedBounce = if (bounceRemaining > 0L) {
                 (sin(bounceProgress * PI * 3.0) * (1f - bounceProgress)).toFloat()
             } else 0f
 
-            // Squish & bounce factors (zero-motion static friendly shape when tucked/paused)
-            val idleBreath = if (animating) sin(phase) * 0.045f else 0f
+            // Squish & bounce factors scaled by Motion Reactivity (zero-motion when sleeping/paused)
+            val idleBreath = if (animating) sin(phase) * 0.045f * amp else 0f
             val pressFactor = if (isPressed) -0.14f else 0f
-            val sx = 1f + idleBreath - pressFactor * 0.9f - dampedBounce * 0.14f
-            val sy = 1f - idleBreath + pressFactor + dampedBounce * 0.16f
+            val sx = 1f + idleBreath - pressFactor * 0.9f - dampedBounce * 0.14f * amp
+            val sy = 1f - idleBreath + pressFactor + dampedBounce * 0.16f * amp
             val hopOffsetY = if (bounceRemaining > 0L) {
-                -abs(sin(bounceProgress * PI * 2.0)).toFloat() * radius * 0.14f * (1f - bounceProgress)
+                -abs(sin(bounceProgress * PI * 2.0)).toFloat() * radius * 0.14f * amp * (1f - bounceProgress)
             } else if (animating) {
-                -abs(sin(phase)) * radius * 0.05f
+                -abs(sin(phase)) * radius * 0.05f * amp
             } else 0f
 
             val baseY = cy + radius * 0.88f + hopOffsetY
-            val tiltSkew = (dragTiltX / 16f) * 0.12f
+            val tiltSkew = (dragTiltX / 16f) * 0.12f * amp
 
             // Outer translucent aura
             fillPaint.shader = RadialGradient(
@@ -2489,8 +2771,8 @@ class LocalAiAgentController(
             canvas.drawCircle(cx - radius * 0.40f, cy + radius * 0.24f, radius * 0.11f, blushPaint)
             canvas.drawCircle(cx + radius * 0.40f, cy + radius * 0.24f, radius * 0.11f, blushPaint)
 
-            // Anime slime eyes: happy ^ ^ on tap bounce, periodic blink when awake, crisp eyes when static
-            val blinkCycle = if (animating) (nowMs % 3600L) else 9999L
+            // Anime slime eyes: happy ^ ^ on tap bounce, periodic blink when awake, closed calm eyes when sleeping
+            val blinkCycle = if (animating) (nowMs % blinkCycleMs()) else 9999L
             val isBlinking = animating && blinkCycle in 0L..150L
             val eyeY = cy + radius * 0.06f
             val eyeSep = radius * 0.28f
@@ -2499,7 +2781,6 @@ class LocalAiAgentController(
             val isHappy = bounceRemaining > 0L
 
             if (isHappy) {
-                // Happy ^ ^ squint arcs + cute tiny smile
                 strokePaint.color = Color.parseColor("#0F172A")
                 strokePaint.strokeWidth = max(dpF(1.7f), radius * 0.085f)
                 strokePaint.strokeCap = Paint.Cap.ROUND
@@ -2524,7 +2805,6 @@ class LocalAiAgentController(
                 canvas.drawOval(rectTmp, eyePaint)
                 rectTmp.set(cx + eyeSep - eyeW + glanceX, eyeY - eyeH + glanceY, cx + eyeSep + eyeW + glanceX, eyeY + eyeH + glanceY)
                 canvas.drawOval(rectTmp, eyePaint)
-                // Glossy eye catchlights
                 val sparkleR = max(dpF(1.3f), radius * 0.045f)
                 canvas.drawCircle(cx - eyeSep - eyeW * 0.25f + glanceX, eyeY - eyeH * 0.35f + glanceY, sparkleR, whitePaint)
                 canvas.drawCircle(cx + eyeSep - eyeW * 0.25f + glanceX, eyeY - eyeH * 0.35f + glanceY, sparkleR, whitePaint)
@@ -2543,7 +2823,10 @@ class LocalAiAgentController(
             nowMs: Long
         ) {
             val animating = shouldRunAnimator()
-            val angle = if (animating) (nowMs * 0.14f) % 360f else 0f
+            val spd = speedMultiplier()
+            val amp = amplitudeMultiplier()
+            val angle = if (animating) (nowMs * 0.14f * spd) % 360f else 0f
+            val corePulse = if (animating) 1f + sin((nowMs % 1600L) / 1600f * 2f * PI.toFloat()) * 0.08f * amp else 1f
             fillPaint.shader = RadialGradient(
                 cx, cy, radius,
                 intArrayOf(Color.parseColor("#111827"), Color.parseColor("#05080F")),
@@ -2568,8 +2851,8 @@ class LocalAiAgentController(
             strokePaint.strokeCap = Paint.Cap.BUTT
 
             fillPaint.color = c1
-            canvas.drawCircle(cx, cy, radius * 0.24f, fillPaint)
-            canvas.drawCircle(cx, cy, radius * 0.11f, whitePaint)
+            canvas.drawCircle(cx, cy, radius * 0.24f * corePulse, fillPaint)
+            canvas.drawCircle(cx, cy, radius * 0.11f * corePulse, whitePaint)
         }
 
         private fun drawPlasmaBlob(
@@ -2582,7 +2865,10 @@ class LocalAiAgentController(
             nowMs: Long
         ) {
             val animating = shouldRunAnimator()
-            val phase = if (animating) (nowMs % 2000L) / 2000f * (2f * PI.toFloat()) else 0f
+            val spd = speedMultiplier()
+            val amp = amplitudeMultiplier()
+            val periodMs = (2000f / spd).roundToInt().coerceAtLeast(800)
+            val phase = if (animating) (nowMs % periodMs) / periodMs.toFloat() * (2f * PI.toFloat()) else 0f
             fillPaint.shader = RadialGradient(
                 cx, cy, radius,
                 intArrayOf(Color.WHITE, c1, c2, Color.TRANSPARENT),
@@ -2590,9 +2876,9 @@ class LocalAiAgentController(
                 Shader.TileMode.CLAMP
             )
             canvas.drawCircle(
-                cx + (if (animating) cos(phase) * radius * 0.08f else 0f),
-                cy + (if (animating) sin(phase * 1.3f) * radius * 0.08f else 0f),
-                radius * (0.94f + if (animating) sin(phase * 2f) * 0.05f else 0f),
+                cx + (if (animating) cos(phase) * radius * 0.08f * amp else 0f),
+                cy + (if (animating) sin(phase * 1.3f) * radius * 0.08f * amp else 0f),
+                radius * (0.94f + if (animating) sin(phase * 2f) * 0.05f * amp else 0f),
                 fillPaint
             )
             fillPaint.shader = null
@@ -2611,7 +2897,10 @@ class LocalAiAgentController(
             nowMs: Long
         ) {
             val animating = shouldRunAnimator()
-            val pulse = if (animating) 1f + sin((nowMs % 1400L) / 1400f * 2f * PI.toFloat()) * 0.035f else 1f
+            val spd = speedMultiplier()
+            val amp = amplitudeMultiplier()
+            val periodMs = (1400f / spd).roundToInt().coerceAtLeast(600)
+            val pulse = if (animating) 1f + sin((nowMs % periodMs) / periodMs.toFloat() * 2f * PI.toFloat()) * 0.035f * amp else 1f
             val r = radius * pulse
             fillPaint.shader = LinearGradient(
                 0f, 0f, width.toFloat(), height.toFloat(),
@@ -2650,7 +2939,11 @@ class LocalAiAgentController(
         const val KEY_AI_ORB_SKIN = "ai_agent_orb_skin"
         const val KEY_AI_ORB_COLOR_MODE = "ai_agent_orb_color_mode"
         const val KEY_AI_ORB_ANIM_AWAKE = "ai_agent_orb_anim_awake"
+        const val KEY_AI_ORB_REACTIVITY = "ai_agent_orb_reactivity"
         const val KEY_AI_ORB_AUTO_FADE = "ai_agent_orb_auto_fade"
+        const val KEY_AI_ORB_FADE_DELAY_MIN = "ai_agent_orb_fade_delay_min"
+        const val KEY_AI_ORB_SHRINK_PCT = "ai_agent_orb_shrink_pct"
+        const val KEY_AI_TAP_MODE = "ai_agent_tap_mode"
         const val KEY_AI_ORB_PORT_X = "ai_agent_orb_port_x"
         const val KEY_AI_ORB_PORT_Y = "ai_agent_orb_port_y"
         const val KEY_AI_ORB_LAND_X = "ai_agent_orb_land_x"
@@ -2669,6 +2962,14 @@ class LocalAiAgentController(
         const val COLOR_MODE_SINGLE = "single"
         const val COLOR_MODE_RGB = "rgb"
 
+        const val REACTIVITY_CALM = "calm"
+        const val REACTIVITY_BALANCED = "balanced"
+        const val REACTIVITY_LIVELY = "lively"
+
+        const val TAP_MODE_TOOL_DOCK = "tool_dock"
+        const val TAP_MODE_CIRCLE_SEARCH = "circle_search"
+        const val TAP_MODE_CHAT_CARD = "chat_card"
+
         const val PROVIDER_GOOGLE_LENS = "google_lens_web"
         const val PROVIDER_OFFLINE_ONLY = "offline_only"
 
@@ -2676,13 +2977,17 @@ class LocalAiAgentController(
         const val DEFAULT_ORB_SIZE_DP = 42
         const val DEFAULT_ORB_OPACITY = 57
         const val DEFAULT_ORB_COLOR = "#38BDF8"
-        const val DEFAULT_ORB_SKIN = "slime"
+        const val DEFAULT_ORB_SKIN = "plasma"
         const val DEFAULT_ORB_COLOR_MODE = "single"
         const val DEFAULT_ORB_ANIM_AWAKE = true
+        const val DEFAULT_ORB_REACTIVITY = "balanced"
         const val DEFAULT_ORB_AUTO_FADE = true
+        const val DEFAULT_ORB_FADE_DELAY_MIN = 2
+        const val DEFAULT_ORB_SHRINK_PCT = 10
+        const val DEFAULT_TAP_MODE = "tool_dock"
         const val DEFAULT_AUTO_READ_SCREEN = false
         const val DEFAULT_ALLOW_AUTOMATION = true
-        const val DEFAULT_CIRCLE_TO_SEARCH = true
+        const val DEFAULT_CIRCLE_TO_SEARCH = false
         const val DEFAULT_SEARCH_PROVIDER = "offline_only"
         const val DEFAULT_AUTO_SPEAK_SUMMARY = false
     }

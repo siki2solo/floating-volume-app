@@ -3,6 +3,7 @@ package com.example.floatingvolume
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.AppOpsManager
+import android.app.Dialog
 import android.app.TimePickerDialog
 import android.content.ComponentName
 import android.content.Context
@@ -43,6 +44,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.Window
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
@@ -70,7 +72,9 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.abs
@@ -109,6 +113,44 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var slidePermissions: ScrollView
     private var moreSubTabIndex: Int = 0
     private var asmPanelController: AsmChatPanelController? = null
+
+    // Thumb-zone bottom sheet host state (Safeguard #2: safe re-parenting)
+    private var activeSheetDialog: Dialog? = null
+    private var activeSheetContentView: View? = null
+    private var activeSheetOriginalParent: ViewGroup? = null
+    private var activeSheetOriginalIndex: Int = -1
+
+    // Progressive disclosure drill-down rows, live scents & hidden sheet content hosts
+    private lateinit var rowSheetBtRules: LinearLayout
+    private lateinit var tvScentBtRules: TextView
+    private lateinit var sheetContentBtRules: LinearLayout
+    private lateinit var rowSheetAppExclusionsFromHandle: LinearLayout
+    private lateinit var tvScentAppExclusionsHandle: TextView
+    private lateinit var rowSheetAdvHandle: LinearLayout
+    private lateinit var tvScentAdvHandle: TextView
+    private lateinit var sheetContentAdvHandle: LinearLayout
+    private lateinit var rowSheetAdvOrbs: LinearLayout
+    private lateinit var tvScentAdvOrbs: TextView
+    private lateinit var sheetContentAdvOrbs: LinearLayout
+    private lateinit var rowSheetEq: LinearLayout
+    private lateinit var tvScentEq: TextView
+    private lateinit var sheetContentEq: LinearLayout
+    private lateinit var rowSheetClipboardVault: LinearLayout
+    private lateinit var tvScentClipboard: TextView
+    private lateinit var sheetContentClipboard: LinearLayout
+    private lateinit var rowSheetAssistiveMenu: LinearLayout
+    private lateinit var tvScentAssistive: TextView
+    private lateinit var sheetContentAssistive: LinearLayout
+    private lateinit var rowSheetPerAppRules: LinearLayout
+    private lateinit var tvScentPerAppRules: TextView
+    private lateinit var sheetContentPerAppRules: LinearLayout
+    private lateinit var rowSheetBackupRestore: LinearLayout
+    private lateinit var tvScentBackup: TextView
+    private lateinit var sheetContentBackup: LinearLayout
+    private lateinit var btnResetAllDefaults: Button
+    private lateinit var tvRedValue: TextView
+    private lateinit var tvGreenValue: TextView
+    private lateinit var tvBlueValue: TextView
 
     private lateinit var bottomNavBar: LinearLayout
     private lateinit var tabHome: LinearLayout
@@ -274,8 +316,6 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     @SuppressLint("UseSwitchCompatOrMaterialCode")
     private lateinit var switchAiAllowAutomation: Switch
     @SuppressLint("UseSwitchCompatOrMaterialCode")
-    private lateinit var switchAiCircleDefault: Switch
-    @SuppressLint("UseSwitchCompatOrMaterialCode")
     private lateinit var switchAiAutoSpeak: Switch
     private lateinit var btnOrbProviderLens: Button
     private lateinit var btnOrbProviderOffline: Button
@@ -295,6 +335,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var seekBarOrbSize: SeekBar
     private lateinit var tvOrbOpacityValue: TextView
     private lateinit var seekBarOrbOpacity: SeekBar
+    private lateinit var btnAgentCatOrbs: Button
+    private lateinit var btnAgentCatPersonality: Button
+    private lateinit var layoutOrbSkinsRow: LinearLayout
+    private lateinit var layoutPersonalitySkinsRow: LinearLayout
     private lateinit var btnOrbSkinSlime: Button
     private lateinit var btnOrbSkinClassic: Button
     private lateinit var btnOrbSkinCyber: Button
@@ -310,6 +354,19 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var btnOrbColorAmber: Button
     @SuppressLint("UseSwitchCompatOrMaterialCode")
     private lateinit var switchOrbAnimAwake: Switch
+    private lateinit var btnOrbReactCalm: Button
+    private lateinit var btnOrbReactBalanced: Button
+    private lateinit var btnOrbReactLively: Button
+    private lateinit var btnOrbFade2m: Button
+    private lateinit var btnOrbFade5m: Button
+    private lateinit var btnOrbFade10m: Button
+    private lateinit var btnOrbShrink5: Button
+    private lateinit var btnOrbShrink10: Button
+    private lateinit var btnOrbShrink15: Button
+    private lateinit var btnOrbTapDock: Button
+    private lateinit var btnOrbTapCircle: Button
+    private lateinit var btnOrbTapCard: Button
+    private var lastOrbSubSkin: String = LocalAiAgentController.SKIN_CLASSIC
     private val aiOrbSkinIds = listOf(
         LocalAiAgentController.SKIN_SLIME,
         LocalAiAgentController.SKIN_CLASSIC,
@@ -319,6 +376,16 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private val aiOrbColorModeIds = listOf(
         LocalAiAgentController.COLOR_MODE_SINGLE,
         LocalAiAgentController.COLOR_MODE_RGB
+    )
+    private val aiOrbReactivityIds = listOf(
+        LocalAiAgentController.REACTIVITY_CALM,
+        LocalAiAgentController.REACTIVITY_BALANCED,
+        LocalAiAgentController.REACTIVITY_LIVELY
+    )
+    private val aiOrbTapModeIds = listOf(
+        LocalAiAgentController.TAP_MODE_TOOL_DOCK,
+        LocalAiAgentController.TAP_MODE_CIRCLE_SEARCH,
+        LocalAiAgentController.TAP_MODE_CHAT_CARD
     )
     private lateinit var btnShotModeRect: Button
     private lateinit var btnShotModeOval: Button
@@ -729,53 +796,66 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     }
 
     private fun setupRootWindowInsets() {
-        mainRootLayout.setOnApplyWindowInsetsListener { v, insets ->
-            val l: Int
-            val t: Int
-            val r: Int
-            val b: Int
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val sb = insets.getInsets(
-                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
-                )
-                l = sb.left
-                t = sb.top
-                r = sb.right
-                b = sb.bottom
-            } else {
-                val cutout = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) insets.displayCutout else null
-                @Suppress("DEPRECATION")
-                l = max(insets.systemWindowInsetLeft, if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) (cutout?.safeInsetLeft ?: 0) else 0)
-                @Suppress("DEPRECATION")
-                t = max(insets.systemWindowInsetTop, if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) (cutout?.safeInsetTop ?: 0) else 0)
-                @Suppress("DEPRECATION")
-                r = max(insets.systemWindowInsetRight, if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) (cutout?.safeInsetRight ?: 0) else 0)
-                @Suppress("DEPRECATION")
-                b = max(insets.systemWindowInsetBottom, if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) (cutout?.safeInsetBottom ?: 0) else 0)
-            }
-            safeInsetLeft = l
-            safeInsetTop = t
-            safeInsetRight = r
-            safeInsetBottom = b
-            v.setPadding(l, t, r, b)
+        val initRootL = mainRootLayout.paddingLeft
+        val initRootR = mainRootLayout.paddingRight
+        val initHeaderL = layoutActivityHeader.paddingLeft
+        val initHeaderT = layoutActivityHeader.paddingTop
+        val initHeaderR = layoutActivityHeader.paddingRight
+        val initHeaderB = layoutActivityHeader.paddingBottom
+        val initNavL = bottomNavBar.paddingLeft
+        val initNavT = bottomNavBar.paddingTop
+        val initNavR = bottomNavBar.paddingRight
+        val initNavB = bottomNavBar.paddingBottom
+
+        ViewCompat.setOnApplyWindowInsetsListener(mainRootLayout) { _, insets ->
+            val topBars = insets.getInsets(
+                WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val navBars = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
+            val sideBars = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            safeInsetLeft = sideBars.left
+            safeInsetTop = topBars.top
+            safeInsetRight = sideBars.right
+            safeInsetBottom = navBars.bottom
+
+            mainRootLayout.setPadding(
+                initRootL + sideBars.left,
+                0,
+                initRootR + sideBars.right,
+                0
+            )
+            val isLand = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+            val headerTopBase = if (isLand) dpI(8) else initHeaderT
+            val headerBotBase = if (isLand) dpI(8) else initHeaderB
+            layoutActivityHeader.setPadding(
+                initHeaderL,
+                headerTopBase + topBars.top,
+                initHeaderR,
+                headerBotBase
+            )
+            bottomNavBar.setPadding(
+                initNavL,
+                initNavT,
+                initNavR,
+                initNavB + navBars.bottom
+            )
             if (!updatingPositionSliders) {
                 syncPositionSlidersForSelectedTarget()
             }
             insets
         }
-        mainRootLayout.requestApplyInsets()
+        ViewCompat.requestApplyInsets(mainRootLayout)
     }
 
     private fun updateLandscapeChromeCompactness() {
         val isLand = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        val hPad = dpI(18)
-        val topPad = dpI(if (isLand) 8 else 14)
-        val botPad = dpI(if (isLand) 7 else 12)
-        layoutActivityHeader.setPadding(hPad, topPad, hPad, botPad)
         val navBotPad = dpI(if (isLand) 4 else 8)
         listOf(tabHome, tabChat, tabModels, tabCustomize, tabMore).forEach { tab ->
             tab.setPadding(0, 0, 0, navBotPad)
         }
+        ViewCompat.requestApplyInsets(mainRootLayout)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -815,6 +895,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         refreshSavedPositionsText()
         syncPositionSlidersForSelectedTarget()
         refreshAllSegmentedPills()
+        refreshDrillDownScents()
     }
 
     override fun onPause() {
@@ -1247,7 +1328,6 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         switchOrbAutoFade = findViewById(R.id.switchOrbAutoFade)
         switchAiAutoReadScreen = findViewById(R.id.switchAiAutoReadScreen)
         switchAiAllowAutomation = findViewById(R.id.switchAiAllowAutomation)
-        switchAiCircleDefault = findViewById(R.id.switchAiCircleDefault)
         switchAiAutoSpeak = findViewById(R.id.switchAiAutoSpeak)
         btnOrbProviderLens = findViewById(R.id.btnOrbProviderLens)
         btnOrbProviderOffline = findViewById(R.id.btnOrbProviderOffline)
@@ -1262,6 +1342,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         seekBarOrbSize = findViewById(R.id.seekBarOrbSize)
         tvOrbOpacityValue = findViewById(R.id.tvOrbOpacityValue)
         seekBarOrbOpacity = findViewById(R.id.seekBarOrbOpacity)
+        btnAgentCatOrbs = findViewById(R.id.btnAgentCatOrbs)
+        btnAgentCatPersonality = findViewById(R.id.btnAgentCatPersonality)
+        layoutOrbSkinsRow = findViewById(R.id.layoutOrbSkinsRow)
+        layoutPersonalitySkinsRow = findViewById(R.id.layoutPersonalitySkinsRow)
         btnOrbSkinSlime = findViewById(R.id.btnOrbSkinSlime)
         btnOrbSkinClassic = findViewById(R.id.btnOrbSkinClassic)
         btnOrbSkinCyber = findViewById(R.id.btnOrbSkinCyber)
@@ -1276,6 +1360,18 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         btnOrbColorRose = findViewById(R.id.btnOrbColorRose)
         btnOrbColorAmber = findViewById(R.id.btnOrbColorAmber)
         switchOrbAnimAwake = findViewById(R.id.switchOrbAnimAwake)
+        btnOrbReactCalm = findViewById(R.id.btnOrbReactCalm)
+        btnOrbReactBalanced = findViewById(R.id.btnOrbReactBalanced)
+        btnOrbReactLively = findViewById(R.id.btnOrbReactLively)
+        btnOrbFade2m = findViewById(R.id.btnOrbFade2m)
+        btnOrbFade5m = findViewById(R.id.btnOrbFade5m)
+        btnOrbFade10m = findViewById(R.id.btnOrbFade10m)
+        btnOrbShrink5 = findViewById(R.id.btnOrbShrink5)
+        btnOrbShrink10 = findViewById(R.id.btnOrbShrink10)
+        btnOrbShrink15 = findViewById(R.id.btnOrbShrink15)
+        btnOrbTapDock = findViewById(R.id.btnOrbTapDock)
+        btnOrbTapCircle = findViewById(R.id.btnOrbTapCircle)
+        btnOrbTapCard = findViewById(R.id.btnOrbTapCard)
         btnShotModeRect = findViewById(R.id.btnShotModeRect)
         btnShotModeOval = findViewById(R.id.btnShotModeOval)
         btnShotModeLasso = findViewById(R.id.btnShotModeLasso)
@@ -1375,6 +1471,37 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         btnSideRight = findViewById(R.id.btnSideRight)
         seekBarPosY = findViewById(R.id.seekBarPosY)
         tvSavedPositions = findViewById(R.id.tvSavedPositions)
+
+        tvRedValue = findViewById(R.id.tvRedValue)
+        tvGreenValue = findViewById(R.id.tvGreenValue)
+        tvBlueValue = findViewById(R.id.tvBlueValue)
+        rowSheetBtRules = findViewById(R.id.rowSheetBtRules)
+        tvScentBtRules = findViewById(R.id.tvScentBtRules)
+        sheetContentBtRules = findViewById(R.id.sheetContentBtRules)
+        rowSheetAppExclusionsFromHandle = findViewById(R.id.rowSheetAppExclusionsFromHandle)
+        tvScentAppExclusionsHandle = findViewById(R.id.tvScentAppExclusionsHandle)
+        rowSheetAdvHandle = findViewById(R.id.rowSheetAdvHandle)
+        tvScentAdvHandle = findViewById(R.id.tvScentAdvHandle)
+        sheetContentAdvHandle = findViewById(R.id.sheetContentAdvHandle)
+        rowSheetAdvOrbs = findViewById(R.id.rowSheetAdvOrbs)
+        tvScentAdvOrbs = findViewById(R.id.tvScentAdvOrbs)
+        sheetContentAdvOrbs = findViewById(R.id.sheetContentAdvOrbs)
+        rowSheetEq = findViewById(R.id.rowSheetEq)
+        tvScentEq = findViewById(R.id.tvScentEq)
+        sheetContentEq = findViewById(R.id.sheetContentEq)
+        rowSheetClipboardVault = findViewById(R.id.rowSheetClipboardVault)
+        tvScentClipboard = findViewById(R.id.tvScentClipboard)
+        sheetContentClipboard = findViewById(R.id.sheetContentClipboard)
+        rowSheetAssistiveMenu = findViewById(R.id.rowSheetAssistiveMenu)
+        tvScentAssistive = findViewById(R.id.tvScentAssistive)
+        sheetContentAssistive = findViewById(R.id.sheetContentAssistive)
+        rowSheetPerAppRules = findViewById(R.id.rowSheetPerAppRules)
+        tvScentPerAppRules = findViewById(R.id.tvScentPerAppRules)
+        sheetContentPerAppRules = findViewById(R.id.sheetContentPerAppRules)
+        rowSheetBackupRestore = findViewById(R.id.rowSheetBackupRestore)
+        tvScentBackup = findViewById(R.id.tvScentBackup)
+        sheetContentBackup = findViewById(R.id.sheetContentBackup)
+        btnResetAllDefaults = findViewById(R.id.btnResetAllDefaults)
     }
 
     private fun applySystemBarTheme(dark: Boolean) {
@@ -1400,7 +1527,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 val pR = root.paddingRight
                 val pB = root.paddingBottom
                 root.background = makePillDrawable(
-                    fillHex = if (dark) "#0A0A0D" else "#FFFFFF",
+                    fillHex = if (dark) "#0E0E12" else "#FFFFFF",
                     strokeHex = if (dark) "#1E1E26" else "#E2E8F0",
                     strokeWidthDp = 1,
                     radiusDp = 16f
@@ -1413,12 +1540,47 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 val pR = root.paddingRight
                 val pB = root.paddingBottom
                 root.background = makePillDrawable(
-                    fillHex = if (dark) "#121217" else "#F1F5F9",
-                    strokeHex = if (dark) "#1E1E26" else "#CBD5E1",
+                    fillHex = if (dark) "#16161D" else "#F1F5F9",
+                    strokeHex = if (dark) "#16161D" else "#CBD5E1",
+                    strokeWidthDp = 1,
+                    radiusDp = 12f
+                )
+                root.setPadding(pL, pT, pR, pB)
+            }
+            "drilldown_row" -> {
+                val pL = root.paddingLeft
+                val pT = root.paddingTop
+                val pR = root.paddingRight
+                val pB = root.paddingBottom
+                root.background = makePillDrawable(
+                    fillHex = if (dark) "#16161D" else "#F1F5F9",
+                    strokeHex = if (dark) "#1E1E26" else "#E2E8F0",
+                    strokeWidthDp = 1,
+                    radiusDp = 12f
+                )
+                root.setPadding(pL, pT, pR, pB)
+            }
+            "stepper_btn" -> {
+                root.background = makePillDrawable(
+                    fillHex = if (dark) "#16161D" else "#F1F5F9",
+                    strokeHex = if (dark) "#262D40" else "#CBD5E1",
                     strokeWidthDp = 1,
                     radiusDp = 10f
                 )
-                root.setPadding(pL, pT, pR, pB)
+                if (root is TextView) {
+                    root.setTextColor(Color.parseColor(if (dark) "#F2F2F5" else "#0F172A"))
+                }
+            }
+            "muted_destructive" -> {
+                root.background = makePillDrawable(
+                    fillHex = if (dark) "#16161D" else "#FEF2F2",
+                    strokeHex = if (dark) "#3B1D24" else "#FECACA",
+                    strokeWidthDp = 1,
+                    radiusDp = 12f
+                )
+                if (root is TextView) {
+                    root.setTextColor(Color.parseColor(if (dark) "#FB7185" else "#B91C1C"))
+                }
             }
         }
 
@@ -1430,9 +1592,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                     R.id.switchOrbAnimAwake,
                     R.id.switchOrbAutoFade,
                     R.id.switchAiAutoReadScreen,
-                    R.id.switchAiCircleDefault,
                     R.id.switchAiAutoSpeak -> "#7C3AED"
-                    else -> "#3B82F6"
+                    else -> "#0891B2"
                 }
                 val trackOn = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
@@ -1463,8 +1624,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 root.thumbTextPadding = if (hasText) dpI(10) else 0
                 root.switchPadding = if (hasText) dpI(12) else 0
                 if (hasText) {
-                    root.minHeight = dpI(36)
-                    root.setPadding(root.paddingLeft, dpI(5), root.paddingRight, dpI(5))
+                    root.minHeight = dpI(48)
+                    root.setPadding(root.paddingLeft, dpI(8), root.paddingRight, dpI(8))
                 }
             }
             is SeekBar -> {
@@ -1472,7 +1633,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                     R.id.seekBarRed -> "#EF4444"
                     R.id.seekBarGreen -> "#22C55E"
                     R.id.seekBarBlue -> "#3B82F6"
-                    else -> "#2563EB"
+                    else -> "#0891B2"
                 }
                 val trackBg = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
@@ -1501,13 +1662,13 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 root.progressDrawable = layer
                 root.thumb = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
-                    setSize(dpI(16), dpI(16))
+                    setSize(dpI(18), dpI(18))
                     setColor(Color.parseColor(accentHex))
                     setStroke(dpI(2), Color.WHITE)
                 }
-                root.thumbOffset = dpI(8)
+                root.thumbOffset = dpI(9)
                 root.splitTrack = false
-                root.setPadding(dpI(8), dpI(6), dpI(8), dpI(6))
+                root.setPadding(dpI(10), dpI(6), dpI(10), dpI(6))
             }
             is Spinner -> {
                 val pL = root.paddingLeft
@@ -1515,13 +1676,13 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 val pR = root.paddingRight
                 val pB = root.paddingBottom
                 root.background = makePillDrawable(
-                    fillHex = if (dark) "#121217" else "#F8FAFC",
+                    fillHex = if (dark) "#16161D" else "#F8FAFC",
                     strokeHex = if (dark) "#1E1E26" else "#CBD5E1",
                     strokeWidthDp = 1,
-                    radiusDp = 10f
+                    radiusDp = 12f
                 )
-                root.minimumHeight = dpI(40)
-                root.setPadding(max(pL, dpI(10)), pT, max(pR, dpI(10)), pB)
+                root.minimumHeight = dpI(48)
+                root.setPadding(max(pL, dpI(12)), pT, max(pR, dpI(12)), pB)
             }
         }
 
@@ -1535,20 +1696,22 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private fun styleSegmentedPill(
         btn: Button,
         selected: Boolean,
-        activeFillHex: String = "#2563EB",
-        activeStrokeHex: String = "#3B82F6",
-        radiusDp: Float = 8f
+        activeFillHex: String = "#1D4ED8",
+        activeStrokeHex: String = "#0891B2",
+        radiusDp: Float = 12f
     ) {
         val dark = isDarkModeActive()
+        val resolvedActiveFill = if (activeFillHex == "#2563EB") "#1D4ED8" else activeFillHex
+        val resolvedActiveStroke = if (activeStrokeHex == "#3B82F6") "#0891B2" else activeStrokeHex
         btn.background = makePillDrawable(
-            fillHex = if (selected) activeFillHex else if (dark) "#121217" else "#F1F5F9",
-            strokeHex = if (selected) activeStrokeHex else if (dark) "#1E1E26" else "#CBD5E1",
+            fillHex = if (selected) resolvedActiveFill else if (dark) "#16161D" else "#F1F5F9",
+            strokeHex = if (selected) resolvedActiveStroke else if (dark) "#1E1E26" else "#CBD5E1",
             strokeWidthDp = 1,
-            radiusDp = radiusDp
+            radiusDp = max(radiusDp, 12f)
         )
         btn.setTextColor(
             if (selected) Color.WHITE
-            else Color.parseColor(if (dark) "#CBD5E1" else "#334155")
+            else Color.parseColor(if (dark) "#F2F2F5" else "#334155")
         )
     }
 
@@ -1749,6 +1912,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         updateDockedSideButtonsUi()
         updateOrbProviderButtonsUi()
         updateOrbSkinButtonsUi()
+        updateOrbReactivityButtonsUi()
+        updateOrbFadeDelayButtonsUi()
+        updateOrbShrinkButtonsUi()
+        updateOrbTapModeButtonsUi()
         updateOrbColorModeButtonsUi()
         updateOrbColorSwatchesUi()
         updateBrightColorSwatchesUi()
@@ -1776,18 +1943,95 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     }
 
     private fun updateOrbSkinButtonsUi() {
-        if (!::btnOrbSkinSlime.isInitialized) return
+        updateAgentCategoryAndSkinUi()
+    }
+
+    private fun updateAgentCategoryAndSkinUi() {
+        if (!::btnAgentCatOrbs.isInitialized) return
         val activeSkin = prefs.getString(
             LocalAiAgentController.KEY_AI_ORB_SKIN,
             LocalAiAgentController.DEFAULT_ORB_SKIN
         ) ?: LocalAiAgentController.DEFAULT_ORB_SKIN
+        val isPersonality = activeSkin == LocalAiAgentController.SKIN_SLIME
+        if (!isPersonality && activeSkin in listOf(
+                LocalAiAgentController.SKIN_CLASSIC,
+                LocalAiAgentController.SKIN_CYBER_RING,
+                LocalAiAgentController.SKIN_PLASMA
+            )
+        ) {
+            lastOrbSubSkin = activeSkin
+        }
+        styleSegmentedPill(btnAgentCatOrbs, !isPersonality, "#7C3AED", "#8B5CF6", 9f)
+        styleSegmentedPill(btnAgentCatPersonality, isPersonality, "#7C3AED", "#8B5CF6", 9f)
+        layoutOrbSkinsRow.visibility = if (!isPersonality) View.VISIBLE else View.GONE
+        layoutPersonalitySkinsRow.visibility = if (isPersonality) View.VISIBLE else View.GONE
         listOf(
-            btnOrbSkinSlime to LocalAiAgentController.SKIN_SLIME,
             btnOrbSkinClassic to LocalAiAgentController.SKIN_CLASSIC,
             btnOrbSkinCyber to LocalAiAgentController.SKIN_CYBER_RING,
-            btnOrbSkinPlasma to LocalAiAgentController.SKIN_PLASMA
+            btnOrbSkinPlasma to LocalAiAgentController.SKIN_PLASMA,
+            btnOrbSkinSlime to LocalAiAgentController.SKIN_SLIME
         ).forEach { (btn, skinId) ->
             styleSegmentedPill(btn, activeSkin == skinId, "#0284C7", "#38BDF8", 8f)
+        }
+    }
+
+    private fun updateOrbReactivityButtonsUi() {
+        if (!::btnOrbReactBalanced.isInitialized) return
+        val active = prefs.getString(
+            LocalAiAgentController.KEY_AI_ORB_REACTIVITY,
+            LocalAiAgentController.DEFAULT_ORB_REACTIVITY
+        ) ?: LocalAiAgentController.DEFAULT_ORB_REACTIVITY
+        listOf(
+            btnOrbReactCalm to LocalAiAgentController.REACTIVITY_CALM,
+            btnOrbReactBalanced to LocalAiAgentController.REACTIVITY_BALANCED,
+            btnOrbReactLively to LocalAiAgentController.REACTIVITY_LIVELY
+        ).forEach { (btn, reactId) ->
+            styleSegmentedPill(btn, active == reactId, "#7C3AED", "#8B5CF6", 8f)
+        }
+    }
+
+    private fun updateOrbFadeDelayButtonsUi() {
+        if (!::btnOrbFade2m.isInitialized) return
+        val activeMin = prefs.getInt(
+            LocalAiAgentController.KEY_AI_ORB_FADE_DELAY_MIN,
+            LocalAiAgentController.DEFAULT_ORB_FADE_DELAY_MIN
+        )
+        listOf(
+            btnOrbFade2m to 2,
+            btnOrbFade5m to 5,
+            btnOrbFade10m to 10
+        ).forEach { (btn, mins) ->
+            styleSegmentedPill(btn, activeMin == mins, "#0284C7", "#38BDF8", 8f)
+        }
+    }
+
+    private fun updateOrbShrinkButtonsUi() {
+        if (!::btnOrbShrink10.isInitialized) return
+        val activePct = prefs.getInt(
+            LocalAiAgentController.KEY_AI_ORB_SHRINK_PCT,
+            LocalAiAgentController.DEFAULT_ORB_SHRINK_PCT
+        )
+        listOf(
+            btnOrbShrink5 to 5,
+            btnOrbShrink10 to 10,
+            btnOrbShrink15 to 15
+        ).forEach { (btn, pct) ->
+            styleSegmentedPill(btn, activePct == pct, "#0284C7", "#38BDF8", 8f)
+        }
+    }
+
+    private fun updateOrbTapModeButtonsUi() {
+        if (!::btnOrbTapDock.isInitialized) return
+        val activeMode = prefs.getString(
+            LocalAiAgentController.KEY_AI_TAP_MODE,
+            LocalAiAgentController.DEFAULT_TAP_MODE
+        ) ?: LocalAiAgentController.DEFAULT_TAP_MODE
+        listOf(
+            btnOrbTapDock to LocalAiAgentController.TAP_MODE_TOOL_DOCK,
+            btnOrbTapCircle to LocalAiAgentController.TAP_MODE_CIRCLE_SEARCH,
+            btnOrbTapCard to LocalAiAgentController.TAP_MODE_CHAT_CARD
+        ).forEach { (btn, modeId) ->
+            styleSegmentedPill(btn, activeMode == modeId, "#7C3AED", "#8B5CF6", 8f)
         }
     }
 
@@ -1899,6 +2143,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         val dark = isDarkModeActive()
         applySystemBarTheme(dark)
         skinViewTree(mainRootLayout, dark)
+        asmPanelController?.refreshTheme()
 
         val btnText = Color.parseColor(if (dark) "#E2E8F0" else "#0F172A")
         btnThemeToggle.text = if (dark) "AMOLED" else "Light"
@@ -1956,13 +2201,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             radiusDp = 8f
         )
         btnDeletePresetInline.setTextColor(Color.parseColor(if (dark) "#FCA5A5" else "#B91C1C"))
-        btnAddPresetInline.background = makePillDrawable("#059669", "#10B981", radiusDp = 8f)
-        btnResetPresets.background = makePillDrawable(
-            fillHex = if (dark) "#131620" else "#FFFFFF",
-            strokeHex = if (dark) "#262D40" else "#CBD5E1",
-            radiusDp = 8f
-        )
-        btnResetPresets.setTextColor(btnText)
+        btnAddPresetInline.background = makePillDrawable("#059669", "#10B981", radiusDp = 10f)
         syncInlinePresetEditorViews(preserveFocusedInputs = true)
 
         btnAddPerAppRule.background = makePillDrawable("#2563EB", "#3B82F6", radiusDp = 8f)
@@ -2000,17 +2239,11 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         btnImportBackup.setTextColor(btnText)
 
         btnAiGoogleSignIn.background = makePillDrawable(
-            fillHex = if (dark) "#1F2433" else "#FFFFFF",
-            strokeHex = if (dark) "#334155" else "#CBD5E1",
-            radiusDp = 8f
+            fillHex = if (dark) "#16161D" else "#FFFFFF",
+            strokeHex = if (dark) "#262D40" else "#CBD5E1",
+            radiusDp = 12f
         )
         btnAiGoogleSignIn.setTextColor(btnText)
-        btnAiGoogleClearSession.background = makePillDrawable(
-            fillHex = if (dark) "#1F2433" else "#FFFFFF",
-            strokeHex = if (dark) "#334155" else "#CBD5E1",
-            radiusDp = 8f
-        )
-        btnAiGoogleClearSession.setTextColor(btnText)
 
         btnOverlayPermission.background = makePillDrawable("#2563EB", "#3B82F6", radiusDp = 10f)
         btnAutostartPermission.background = makePillDrawable("#0F766E", "#14B8A6", radiusDp = 10f)
@@ -2045,6 +2278,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         refreshAllSegmentedPills()
         renderBtDeviceRules()
         updateEqSummaryUi()
+        refreshDrillDownScents()
     }
 
     private fun selectCustomizeSubTab(subIndex: Int) {
@@ -3826,8 +4060,6 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             prefs.getBoolean(LocalAiAgentController.KEY_AUTO_READ_SCREEN, LocalAiAgentController.DEFAULT_AUTO_READ_SCREEN)
         switchAiAllowAutomation.isChecked =
             prefs.getBoolean(LocalAiAgentController.KEY_ALLOW_AUTOMATION, LocalAiAgentController.DEFAULT_ALLOW_AUTOMATION)
-        switchAiCircleDefault.isChecked =
-            prefs.getBoolean(LocalAiAgentController.KEY_CIRCLE_TO_SEARCH_DEFAULT, LocalAiAgentController.DEFAULT_CIRCLE_TO_SEARCH)
         switchAiAutoSpeak.isChecked =
             prefs.getBoolean(LocalAiAgentController.KEY_AUTO_SPEAK_SUMMARY, LocalAiAgentController.DEFAULT_AUTO_SPEAK_SUMMARY)
         refreshAiModelManagerUi()
@@ -4000,6 +4232,74 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         btnMoreSettings.setOnClickListener { selectMoreSubTab(0) }
         btnMorePermissions.setOnClickListener { selectMoreSubTab(1) }
         layoutHeaderInfo.setOnClickListener { openMorePermissions() }
+
+        // Progressive Disclosure: Thumb-Zone Bottom Sheets (All 7 Secondary Sections)
+        rowSheetBtRules.setOnClickListener {
+            openSectionBottomSheet(
+                title = "Bluetooth Device Rules",
+                subtitle = "Per-headset volume, preset & EQ automation",
+                contentView = sheetContentBtRules
+            )
+        }
+        rowSheetAppExclusionsFromHandle.setOnClickListener {
+            openSectionBottomSheet(
+                title = "App Exclusions & Per-App Rules",
+                subtitle = "Auto-hide in YouTube, games & photo editors or apply presets",
+                contentView = sheetContentPerAppRules
+            )
+        }
+        rowSheetPerAppRules.setOnClickListener {
+            openSectionBottomSheet(
+                title = "App Exclusions & Per-App Rules",
+                subtitle = "Auto-hide overlay or switch presets per foreground app",
+                contentView = sheetContentPerAppRules
+            )
+        }
+        rowSheetAdvHandle.setOnClickListener {
+            openSectionBottomSheet(
+                title = "Advanced Handle & Edge Controls",
+                subtitle = "Idle Auto-Dim, OLED shift, Brightness edge tab & saved spots",
+                contentView = sheetContentAdvHandle
+            )
+        }
+        rowSheetAdvOrbs.setOnClickListener {
+            openSectionBottomSheet(
+                title = "Agent Behavior & Smart Screenshot",
+                subtitle = "Motion reactivity, sleep fade/shrink, search & cutout capture",
+                contentView = sheetContentAdvOrbs
+            )
+        }
+        rowSheetEq.setOnClickListener {
+            openSectionBottomSheet(
+                title = "5-Band Equalizer & Bass Boost",
+                subtitle = "Lazy hardware EQ activated only when opened or triggered",
+                contentView = sheetContentEq
+            )
+        }
+        rowSheetClipboardVault.setOnClickListener {
+            openSectionBottomSheet(
+                title = "Focus-Safe Clipboard Vault",
+                subtitle = "Save and pin snippets inside the Tool Hub Clips tab",
+                contentView = sheetContentClipboard
+            )
+        }
+        rowSheetAssistiveMenu.setOnClickListener {
+            openSectionBottomSheet(
+                title = "Assistive Touch Quick Menu",
+                subtitle = "Torch, lock screen, screenshot and navigation shortcuts",
+                contentView = sheetContentAssistive
+            )
+        }
+        rowSheetBackupRestore.setOnClickListener {
+            openSectionBottomSheet(
+                title = "Backup & Restore JSON",
+                subtitle = "Export or restore all FloatingVolume preferences",
+                contentView = sheetContentBackup
+            )
+        }
+        btnResetAllDefaults.setOnClickListener {
+            confirmAndResetAllDefaults()
+        }
 
         btnHomeEnableAccessibility.setOnClickListener { requestAccessibilityPermission() }
 
@@ -4302,13 +4602,20 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
 
         btnResetPresets.setOnClickListener {
-            val defaults = buildDefaultPresetsArray()
-            selectedEditPresetId = defaults.optJSONObject(0)?.optString("id", "gaming")
-            prefs.edit().putString(KEY_ACTIVE_PRESET_ID, "custom").apply()
-            savePresetsArray(defaults)
-            syncInlinePresetEditorViews(preserveFocusedInputs = false)
-            updatePresetPriorityStatusRow()
-            Toast.makeText(this, "Restored default presets", Toast.LENGTH_SHORT).show()
+            AlertDialog.Builder(this)
+                .setTitle("Reset Built-In Presets?")
+                .setMessage("This will restore Gaming, Bedtime, and Stealth to default values and remove custom presets.")
+                .setPositiveButton("Reset") { _, _ ->
+                    val defaults = buildDefaultPresetsArray()
+                    selectedEditPresetId = defaults.optJSONObject(0)?.optString("id", "gaming")
+                    prefs.edit().putString(KEY_ACTIVE_PRESET_ID, "custom").apply()
+                    savePresetsArray(defaults)
+                    syncInlinePresetEditorViews(preserveFocusedInputs = false)
+                    updatePresetPriorityStatusRow()
+                    Toast.makeText(this, "Restored default presets", Toast.LENGTH_SHORT).show()
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
         }
 
         btnExportBackup.setOnClickListener {
@@ -4370,18 +4677,13 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             }
         }
 
-        seekBarMaxLimit.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                val pct = 30 + progress
-                tvMaxLimitValue.text = "$pct%"
-                if (fromUser) {
-                    markCustomPresetAndApply { it.putInt(FloatingVolumeService.KEY_MAX_VOLUME_LIMIT_PCT, pct) }
-                }
+        bindPrecisionSlider(seekBarMaxLimit, R.id.btnMinusMaxLimit, R.id.btnPlusMaxLimit) { progress, commit ->
+            val pct = 30 + progress
+            tvMaxLimitValue.text = "$pct%"
+            if (commit) {
+                markCustomPresetAndApply { it.putInt(FloatingVolumeService.KEY_MAX_VOLUME_LIMIT_PCT, pct) }
             }
-
-            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
-            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
-        })
+        }
 
         listOf(
             btnDimOff to 0,
@@ -4392,20 +4694,16 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             btn.setOnClickListener {
                 markCustomPresetAndApply { it.putInt(FloatingVolumeService.KEY_AUTO_DIM_SEC, seconds) }
                 updateAutoDimButtonsUi()
+                refreshDrillDownScents()
             }
         }
 
-        seekBarDimOpacity.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                tvDimOpacityValue.text = "$progress%"
-                if (fromUser) {
-                    markCustomPresetAndApply { it.putInt(FloatingVolumeService.KEY_DIM_OPACITY_PCT, progress) }
-                }
+        bindPrecisionSlider(seekBarDimOpacity, R.id.btnMinusDimOpacity, R.id.btnPlusDimOpacity) { progress, commit ->
+            tvDimOpacityValue.text = "$progress%"
+            if (commit) {
+                markCustomPresetAndApply { it.putInt(FloatingVolumeService.KEY_DIM_OPACITY_PCT, progress) }
             }
-
-            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
-            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
-        })
+        }
 
         btnOverlayPermission.setOnClickListener {
             requestOverlayPermissionIfNeeded()
@@ -4520,30 +4818,22 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         btnBrightLeft.setOnClickListener { setBrightnessSide(true) }
         btnBrightRight.setOnClickListener { setBrightnessSide(false) }
 
-        seekBarBrightnessWidth.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                val w = 12 + progress
-                tvBrightnessWidthValue.text = "$w dp"
-                if (fromUser) {
-                    prefs.edit().putInt(FloatingVolumeService.KEY_BRIGHTNESS_WIDTH_DP, w).apply()
-                    snapAllOrientationsToEdgeIfNeeded()
-                }
+        bindPrecisionSlider(seekBarBrightnessWidth, R.id.btnMinusBrightnessWidth, R.id.btnPlusBrightnessWidth) { progress, commit ->
+            val w = 12 + progress
+            tvBrightnessWidthValue.text = "$w dp"
+            if (commit) {
+                prefs.edit().putInt(FloatingVolumeService.KEY_BRIGHTNESS_WIDTH_DP, w).apply()
+                snapAllOrientationsToEdgeIfNeeded()
             }
-            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
-            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
-        })
+        }
 
-        seekBarBrightnessHeight.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                val h = 48 + progress
-                tvBrightnessHeightValue.text = "$h dp"
-                if (fromUser) {
-                    prefs.edit().putInt(FloatingVolumeService.KEY_BRIGHTNESS_HEIGHT_DP, h).apply()
-                }
+        bindPrecisionSlider(seekBarBrightnessHeight, R.id.btnMinusBrightnessHeight, R.id.btnPlusBrightnessHeight) { progress, commit ->
+            val h = 48 + progress
+            tvBrightnessHeightValue.text = "$h dp"
+            if (commit) {
+                prefs.edit().putInt(FloatingVolumeService.KEY_BRIGHTNESS_HEIGHT_DP, h).apply()
             }
-            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
-            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
-        })
+        }
 
         val brightSwatches = mapOf(
             R.id.btnBrightAmber to Color.parseColor("#F59E0B"),
@@ -4617,11 +4907,6 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             prefs.edit().putBoolean(LocalAiAgentController.KEY_ALLOW_AUTOMATION, isChecked).apply()
         }
 
-        switchAiCircleDefault.setOnCheckedChangeListener { _, isChecked ->
-            if (syncingViews) return@setOnCheckedChangeListener
-            prefs.edit().putBoolean(LocalAiAgentController.KEY_CIRCLE_TO_SEARCH_DEFAULT, isChecked).apply()
-        }
-
         switchAiAutoSpeak.setOnCheckedChangeListener { _, isChecked ->
             if (syncingViews) return@setOnCheckedChangeListener
             prefs.edit().putBoolean(LocalAiAgentController.KEY_AUTO_SPEAK_SUMMARY, isChecked).apply()
@@ -4642,12 +4927,19 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
 
         btnAiGoogleClearSession.setOnClickListener {
-            GoogleLensSearchClient.clearGoogleSessionCookies {
-                runOnUiThread {
-                    refreshGoogleSessionStatusUi()
-                    Toast.makeText(this, "Cleared saved Google session cookies", Toast.LENGTH_SHORT).show()
+            AlertDialog.Builder(this)
+                .setTitle("Clear Google Session?")
+                .setMessage("Remove saved Google Lens / AI Mode session cookies from the built-in browser?")
+                .setPositiveButton("Clear Session") { _, _ ->
+                    GoogleLensSearchClient.clearGoogleSessionCookies {
+                        runOnUiThread {
+                            refreshGoogleSessionStatusUi()
+                            Toast.makeText(this, "Cleared saved Google session cookies", Toast.LENGTH_SHORT).show()
+                        }
+                    }
                 }
-            }
+                .setNegativeButton("Cancel", null)
+                .show()
         }
 
         btnOpenModelsFromOrb.setOnClickListener {
@@ -4659,29 +4951,37 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             prefs.edit().putBoolean(SmartScreenshotController.KEY_MAGNIFIER_ENABLED, isChecked).apply()
         }
 
-        seekBarOrbSize.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                val dpVal = 40 + progress
-                tvOrbSizeValue.text = "${dpVal}dp"
-                if (fromUser) {
-                    prefs.edit().putInt(LocalAiAgentController.KEY_AI_ORB_SIZE_DP, dpVal).apply()
-                }
+        bindPrecisionSlider(seekBarOrbSize, R.id.btnMinusOrbSize, R.id.btnPlusOrbSize) { progress, commit ->
+            val dpVal = 40 + progress
+            tvOrbSizeValue.text = "${dpVal}dp"
+            if (commit) {
+                prefs.edit().putInt(LocalAiAgentController.KEY_AI_ORB_SIZE_DP, dpVal).apply()
             }
-            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
-            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
-        })
+        }
 
-        seekBarOrbOpacity.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                val pct = 25 + progress
-                tvOrbOpacityValue.text = "$pct%"
-                if (fromUser) {
-                    prefs.edit().putInt(LocalAiAgentController.KEY_AI_ORB_OPACITY, pct).apply()
-                }
+        bindPrecisionSlider(seekBarOrbOpacity, R.id.btnMinusOrbOpacity, R.id.btnPlusOrbOpacity) { progress, commit ->
+            val pct = 25 + progress
+            tvOrbOpacityValue.text = "$pct%"
+            if (commit) {
+                prefs.edit().putInt(LocalAiAgentController.KEY_AI_ORB_OPACITY, pct).apply()
             }
-            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
-            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
-        })
+        }
+
+        btnAgentCatOrbs.setOnClickListener {
+            val targetOrb = if (lastOrbSubSkin in listOf(
+                    LocalAiAgentController.SKIN_CLASSIC,
+                    LocalAiAgentController.SKIN_CYBER_RING,
+                    LocalAiAgentController.SKIN_PLASMA
+                )
+            ) lastOrbSubSkin else LocalAiAgentController.SKIN_CLASSIC
+            prefs.edit().putString(LocalAiAgentController.KEY_AI_ORB_SKIN, targetOrb).apply()
+            updateAgentCategoryAndSkinUi()
+        }
+
+        btnAgentCatPersonality.setOnClickListener {
+            prefs.edit().putString(LocalAiAgentController.KEY_AI_ORB_SKIN, LocalAiAgentController.SKIN_SLIME).apply()
+            updateAgentCategoryAndSkinUi()
+        }
 
         listOf(
             btnOrbSkinSlime to LocalAiAgentController.SKIN_SLIME,
@@ -4690,8 +4990,61 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             btnOrbSkinPlasma to LocalAiAgentController.SKIN_PLASMA
         ).forEach { (btn, skinId) ->
             btn.setOnClickListener {
+                if (skinId != LocalAiAgentController.SKIN_SLIME) {
+                    lastOrbSubSkin = skinId
+                }
                 prefs.edit().putString(LocalAiAgentController.KEY_AI_ORB_SKIN, skinId).apply()
-                updateOrbSkinButtonsUi()
+                updateAgentCategoryAndSkinUi()
+            }
+        }
+
+        listOf(
+            btnOrbReactCalm to LocalAiAgentController.REACTIVITY_CALM,
+            btnOrbReactBalanced to LocalAiAgentController.REACTIVITY_BALANCED,
+            btnOrbReactLively to LocalAiAgentController.REACTIVITY_LIVELY
+        ).forEach { (btn, reactId) ->
+            btn.setOnClickListener {
+                prefs.edit().putString(LocalAiAgentController.KEY_AI_ORB_REACTIVITY, reactId).apply()
+                updateOrbReactivityButtonsUi()
+            }
+        }
+
+        listOf(
+            btnOrbFade2m to 2,
+            btnOrbFade5m to 5,
+            btnOrbFade10m to 10
+        ).forEach { (btn, mins) ->
+            btn.setOnClickListener {
+                prefs.edit().putInt(LocalAiAgentController.KEY_AI_ORB_FADE_DELAY_MIN, mins).apply()
+                updateOrbFadeDelayButtonsUi()
+            }
+        }
+
+        listOf(
+            btnOrbShrink5 to 5,
+            btnOrbShrink10 to 10,
+            btnOrbShrink15 to 15
+        ).forEach { (btn, pct) ->
+            btn.setOnClickListener {
+                prefs.edit().putInt(LocalAiAgentController.KEY_AI_ORB_SHRINK_PCT, pct).apply()
+                updateOrbShrinkButtonsUi()
+            }
+        }
+
+        listOf(
+            btnOrbTapDock to LocalAiAgentController.TAP_MODE_TOOL_DOCK,
+            btnOrbTapCircle to LocalAiAgentController.TAP_MODE_CIRCLE_SEARCH,
+            btnOrbTapCard to LocalAiAgentController.TAP_MODE_CHAT_CARD
+        ).forEach { (btn, modeId) ->
+            btn.setOnClickListener {
+                prefs.edit()
+                    .putString(LocalAiAgentController.KEY_AI_TAP_MODE, modeId)
+                    .putBoolean(
+                        LocalAiAgentController.KEY_CIRCLE_TO_SEARCH_DEFAULT,
+                        modeId == LocalAiAgentController.TAP_MODE_CIRCLE_SEARCH
+                    )
+                    .apply()
+                updateOrbTapModeButtonsUi()
             }
         }
 
@@ -4740,27 +5093,19 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             }
         }
 
-        seekBarShotBorderWidth.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                tvShotBorderWidthValue.text = "${progress}dp"
-                if (fromUser) {
-                    prefs.edit().putInt(SmartScreenshotController.KEY_DEFAULT_BORDER_DP, progress).apply()
-                }
+        bindPrecisionSlider(seekBarShotBorderWidth, R.id.btnMinusShotBorderWidth, R.id.btnPlusShotBorderWidth) { progress, commit ->
+            tvShotBorderWidthValue.text = "${progress}dp"
+            if (commit) {
+                prefs.edit().putInt(SmartScreenshotController.KEY_DEFAULT_BORDER_DP, progress).apply()
             }
-            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
-            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
-        })
+        }
 
-        seekBarShotCornerRadius.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                tvShotCornerRadiusValue.text = "${progress}dp"
-                if (fromUser) {
-                    prefs.edit().putInt(SmartScreenshotController.KEY_DEFAULT_CORNER_RADIUS_DP, progress).apply()
-                }
+        bindPrecisionSlider(seekBarShotCornerRadius, R.id.btnMinusShotCornerRadius, R.id.btnPlusShotCornerRadius) { progress, commit ->
+            tvShotCornerRadiusValue.text = "${progress}dp"
+            if (commit) {
+                prefs.edit().putInt(SmartScreenshotController.KEY_DEFAULT_CORNER_RADIUS_DP, progress).apply()
             }
-            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
-            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
-        })
+        }
 
         switchShotSolidBg.setOnCheckedChangeListener { _, isChecked ->
             if (syncingViews) return@setOnCheckedChangeListener
@@ -4804,46 +5149,36 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             prefs.edit().putBoolean(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED, isChecked).apply()
         }
 
-        seekBarExtraDimOpacity.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                val pct = 5 + progress
-                tvExtraDimOpacityValue.text = "$pct%"
-                if (fromUser) {
-                    prefs.edit().putInt(FloatingVolumeService.KEY_EXTRA_DIM_OPACITY_PCT, pct).apply()
-                }
+        bindPrecisionSlider(seekBarExtraDimOpacity, R.id.btnMinusExtraDimOpacity, R.id.btnPlusExtraDimOpacity) { progress, commit ->
+            val pct = 5 + progress
+            tvExtraDimOpacityValue.text = "$pct%"
+            if (commit) {
+                prefs.edit().putInt(FloatingVolumeService.KEY_EXTRA_DIM_OPACITY_PCT, pct).apply()
             }
-            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
-            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
-        })
+        }
 
-        seekBarExtraDimWarmth.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                tvExtraDimWarmthValue.text = "$progress%"
-                if (fromUser) {
-                    prefs.edit().putInt(FloatingVolumeService.KEY_EXTRA_DIM_WARMTH_PCT, progress).apply()
-                }
+        bindPrecisionSlider(seekBarExtraDimWarmth, R.id.btnMinusExtraDimWarmth, R.id.btnPlusExtraDimWarmth) { progress, commit ->
+            tvExtraDimWarmthValue.text = "$progress%"
+            if (commit) {
+                prefs.edit().putInt(FloatingVolumeService.KEY_EXTRA_DIM_WARMTH_PCT, progress).apply()
             }
-            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
-            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
-        })
+        }
 
         switchEqEnabled.setOnCheckedChangeListener { _, isChecked ->
             if (syncingViews) return@setOnCheckedChangeListener
             prefs.edit().putBoolean(FloatingVolumeService.KEY_EQ_ENABLED, isChecked).apply()
             updateEqSummaryUi()
+            refreshDrillDownScents()
         }
 
-        seekBarEqBassBoost.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                tvEqBassValue.text = "$progress%"
-                if (fromUser) {
-                    prefs.edit().putInt(FloatingVolumeService.KEY_EQ_BASS_BOOST_PCT, progress).apply()
-                    updateEqSummaryUi()
-                }
+        bindPrecisionSlider(seekBarEqBassBoost, R.id.btnMinusEqBassBoost, R.id.btnPlusEqBassBoost) { progress, commit ->
+            tvEqBassValue.text = "$progress%"
+            if (commit) {
+                prefs.edit().putInt(FloatingVolumeService.KEY_EQ_BASS_BOOST_PCT, progress).apply()
+                updateEqSummaryUi()
+                refreshDrillDownScents()
             }
-            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
-            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
-        })
+        }
 
         switchClipboardVaultEnabled.setOnCheckedChangeListener { _, isChecked ->
             if (syncingViews) return@setOnCheckedChangeListener
@@ -4953,44 +5288,29 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             stopService(Intent(this, FloatingVolumeService::class.java))
         }
 
-        seekBarWidth.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                val widthDp = MIN_WIDTH_DP + progress
-                tvWidthValue.text = "$widthDp dp"
-                if (fromUser) {
-                    markCustomPresetAndApply { it.putInt(FloatingVolumeService.KEY_WIDTH_DP, widthDp) }
-                }
+        bindPrecisionSlider(seekBarWidth, R.id.btnMinusWidth, R.id.btnPlusWidth) { progress, commit ->
+            val widthDp = MIN_WIDTH_DP + progress
+            tvWidthValue.text = "$widthDp dp"
+            if (commit) {
+                markCustomPresetAndApply { it.putInt(FloatingVolumeService.KEY_WIDTH_DP, widthDp) }
             }
+        }
 
-            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
-            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
-        })
-
-        seekBarHeight.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                val heightDp = MIN_HEIGHT_DP + progress
-                tvHeightValue.text = "$heightDp dp"
-                if (fromUser) {
-                    markCustomPresetAndApply { it.putInt(FloatingVolumeService.KEY_HEIGHT_DP, heightDp) }
-                }
+        bindPrecisionSlider(seekBarHeight, R.id.btnMinusHeight, R.id.btnPlusHeight) { progress, commit ->
+            val heightDp = MIN_HEIGHT_DP + progress
+            tvHeightValue.text = "$heightDp dp"
+            if (commit) {
+                markCustomPresetAndApply { it.putInt(FloatingVolumeService.KEY_HEIGHT_DP, heightDp) }
             }
+        }
 
-            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
-            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
-        })
-
-        seekBarTransparency.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                val alphaPct = MIN_ALPHA_PCT + progress
-                tvTransparencyValue.text = "$alphaPct%"
-                if (fromUser) {
-                    markCustomPresetAndApply { it.putInt(FloatingVolumeService.KEY_TRANSPARENCY_PCT, alphaPct) }
-                }
+        bindPrecisionSlider(seekBarTransparency, R.id.btnMinusTransparency, R.id.btnPlusTransparency) { progress, commit ->
+            val alphaPct = MIN_ALPHA_PCT + progress
+            tvTransparencyValue.text = "$alphaPct%"
+            if (commit) {
+                markCustomPresetAndApply { it.putInt(FloatingVolumeService.KEY_TRANSPARENCY_PCT, alphaPct) }
             }
-
-            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
-            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
-        })
+        }
 
         listOf(
             btnTapStepVolume to false,
@@ -5036,28 +5356,29 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             }
         }
 
-        val rgbListener = object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                if (updatingColorSliders || !fromUser) return
-                val colorInt = Color.rgb(seekBarRed.progress, seekBarGreen.progress, seekBarBlue.progress)
-                saveOverlayColor(colorInt)
-                viewColorPreview.background = GradientDrawable().apply {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dpF(6f)
-                    setColor(colorInt)
-                    setStroke(dpI(1), Color.parseColor(if (isDarkModeActive()) "#334155" else "#CBD5E1"))
-                }
-                tvColorHex.text = String.format("#%06X", 0xFFFFFF and colorInt)
-                updateHandleColorSwatchesUi(colorInt)
-                updateOrientationPreviewBox()
+        fun applyRgbChannels(commit: Boolean) {
+            val r = seekBarRed.progress
+            val g = seekBarGreen.progress
+            val b = seekBarBlue.progress
+            tvRedValue.text = "$r"
+            tvGreenValue.text = "$g"
+            tvBlueValue.text = "$b"
+            if (updatingColorSliders || !commit) return
+            val colorInt = Color.rgb(r, g, b)
+            saveOverlayColor(colorInt)
+            viewColorPreview.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(6f)
+                setColor(colorInt)
+                setStroke(dpI(1), Color.parseColor(if (isDarkModeActive()) "#334155" else "#CBD5E1"))
             }
-
-            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
-            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+            tvColorHex.text = String.format("#%06X", 0xFFFFFF and colorInt)
+            updateHandleColorSwatchesUi(colorInt)
+            updateOrientationPreviewBox()
         }
-        seekBarRed.setOnSeekBarChangeListener(rgbListener)
-        seekBarGreen.setOnSeekBarChangeListener(rgbListener)
-        seekBarBlue.setOnSeekBarChangeListener(rgbListener)
+        bindPrecisionSlider(seekBarRed, R.id.btnMinusRed, R.id.btnPlusRed, step = 4) { _, commit -> applyRgbChannels(commit) }
+        bindPrecisionSlider(seekBarGreen, R.id.btnMinusGreen, R.id.btnPlusGreen, step = 4) { _, commit -> applyRgbChannels(commit) }
+        bindPrecisionSlider(seekBarBlue, R.id.btnMinusBlue, R.id.btnPlusBlue, step = 4) { _, commit -> applyRgbChannels(commit) }
 
         btnTargetPortrait.setOnClickListener {
             orientTargetLandscape = false
@@ -5108,15 +5429,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             saveDockedSideAndY()
         }
 
-        seekBarPosY.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                if (updatingPositionSliders || !fromUser) return
-                saveDockedSideAndY()
-            }
-
-            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
-            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
-        })
+        bindPrecisionSlider(seekBarPosY, R.id.btnMinusPosY, R.id.btnPlusPosY, step = 2) { _, commit ->
+            if (updatingPositionSliders || !commit) return@bindPrecisionSlider
+            saveDockedSideAndY()
+        }
     }
 
     private fun writeBackupToUri(uri: Uri) {
@@ -5229,9 +5545,14 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 put("aiAgentOrbColorMode", prefs.getString(LocalAiAgentController.KEY_AI_ORB_COLOR_MODE, LocalAiAgentController.DEFAULT_ORB_COLOR_MODE))
                 put("aiAgentOrbColorHex", prefs.getString(LocalAiAgentController.KEY_AI_ORB_COLOR, LocalAiAgentController.DEFAULT_ORB_COLOR))
                 put("aiAgentOrbAnimWhileAwake", prefs.getBoolean(LocalAiAgentController.KEY_AI_ORB_ANIM_AWAKE, LocalAiAgentController.DEFAULT_ORB_ANIM_AWAKE))
+                put("aiAgentOrbReactivity", prefs.getString(LocalAiAgentController.KEY_AI_ORB_REACTIVITY, LocalAiAgentController.DEFAULT_ORB_REACTIVITY))
+                put("aiAgentOrbAutoFade", prefs.getBoolean(LocalAiAgentController.KEY_AI_ORB_AUTO_FADE, LocalAiAgentController.DEFAULT_ORB_AUTO_FADE))
+                put("aiAgentOrbFadeDelayMin", prefs.getInt(LocalAiAgentController.KEY_AI_ORB_FADE_DELAY_MIN, LocalAiAgentController.DEFAULT_ORB_FADE_DELAY_MIN))
+                put("aiAgentOrbShrinkPct", prefs.getInt(LocalAiAgentController.KEY_AI_ORB_SHRINK_PCT, LocalAiAgentController.DEFAULT_ORB_SHRINK_PCT))
+                put("aiAgentTapMode", prefs.getString(LocalAiAgentController.KEY_AI_TAP_MODE, LocalAiAgentController.DEFAULT_TAP_MODE))
             }
             val root = JSONObject().apply {
-                put("schemaVersion", 11)
+                put("schemaVersion", 12)
                 put("packageName", packageName)
                 put("settings", settingsObj)
             }
@@ -5306,6 +5627,36 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             }
             if (s.has("aiAgentOrbColorHex")) editor.putString(LocalAiAgentController.KEY_AI_ORB_COLOR, s.optString("aiAgentOrbColorHex", LocalAiAgentController.DEFAULT_ORB_COLOR))
             if (s.has("aiAgentOrbAnimWhileAwake")) editor.putBoolean(LocalAiAgentController.KEY_AI_ORB_ANIM_AWAKE, s.optBoolean("aiAgentOrbAnimWhileAwake", LocalAiAgentController.DEFAULT_ORB_ANIM_AWAKE))
+            if (s.has("aiAgentOrbReactivity")) {
+                val reactVal = s.optString("aiAgentOrbReactivity")
+                if (reactVal in aiOrbReactivityIds) editor.putString(LocalAiAgentController.KEY_AI_ORB_REACTIVITY, reactVal)
+            }
+            if (s.has("aiAgentOrbAutoFade")) editor.putBoolean(LocalAiAgentController.KEY_AI_ORB_AUTO_FADE, s.optBoolean("aiAgentOrbAutoFade", LocalAiAgentController.DEFAULT_ORB_AUTO_FADE))
+            if (s.has("aiAgentOrbFadeDelayMin")) {
+                val delayVal = s.optInt("aiAgentOrbFadeDelayMin", LocalAiAgentController.DEFAULT_ORB_FADE_DELAY_MIN).let { if (it in listOf(2, 5, 10)) it else 2 }
+                editor.putInt(LocalAiAgentController.KEY_AI_ORB_FADE_DELAY_MIN, delayVal)
+            }
+            if (s.has("aiAgentOrbShrinkPct")) {
+                val shrinkVal = s.optInt("aiAgentOrbShrinkPct", LocalAiAgentController.DEFAULT_ORB_SHRINK_PCT).let { if (it in listOf(5, 10, 15)) it else 10 }
+                editor.putInt(LocalAiAgentController.KEY_AI_ORB_SHRINK_PCT, shrinkVal)
+            }
+            if (s.has("aiAgentTapMode")) {
+                val tapVal = s.optString("aiAgentTapMode")
+                if (tapVal in aiOrbTapModeIds) {
+                    editor.putString(LocalAiAgentController.KEY_AI_TAP_MODE, tapVal)
+                    editor.putBoolean(
+                        LocalAiAgentController.KEY_CIRCLE_TO_SEARCH_DEFAULT,
+                        tapVal == LocalAiAgentController.TAP_MODE_CIRCLE_SEARCH
+                    )
+                }
+            } else if (s.has("aiAgentCircleToSearchDefault")) {
+                val cts = s.optBoolean("aiAgentCircleToSearchDefault")
+                editor.putBoolean(LocalAiAgentController.KEY_CIRCLE_TO_SEARCH_DEFAULT, cts)
+                editor.putString(
+                    LocalAiAgentController.KEY_AI_TAP_MODE,
+                    if (cts) LocalAiAgentController.TAP_MODE_CIRCLE_SEARCH else LocalAiAgentController.TAP_MODE_TOOL_DOCK
+                )
+            }
             if (s.has("hapticStrength")) {
                 val strength = s.optString("hapticStrength")
                 if (strength in validHaptics) {
@@ -5524,9 +5875,15 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
     private fun applyColorToPickerViews(colorInt: Int) {
         updatingColorSliders = true
-        seekBarRed.progress = Color.red(colorInt)
-        seekBarGreen.progress = Color.green(colorInt)
-        seekBarBlue.progress = Color.blue(colorInt)
+        val r = Color.red(colorInt)
+        val g = Color.green(colorInt)
+        val b = Color.blue(colorInt)
+        seekBarRed.progress = r
+        seekBarGreen.progress = g
+        seekBarBlue.progress = b
+        if (::tvRedValue.isInitialized) tvRedValue.text = "$r"
+        if (::tvGreenValue.isInitialized) tvGreenValue.text = "$g"
+        if (::tvBlueValue.isInitialized) tvBlueValue.text = "$b"
         viewColorPreview.background = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dpF(6f)
@@ -6398,7 +6755,312 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         AsmModelOrchestrator.getInstance(this).onTrimMemory(level)
     }
 
+    private fun bindPrecisionSlider(
+        seekBar: SeekBar,
+        minusBtnId: Int,
+        plusBtnId: Int,
+        step: Int = 1,
+        applyValue: (progress: Int, commit: Boolean) -> Unit
+    ) {
+        seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                applyValue(progress, fromUser)
+            }
+            override fun onStartTrackingTouch(sb: SeekBar?) = Unit
+            override fun onStopTrackingTouch(sb: SeekBar?) = Unit
+        })
+        findViewById<Button>(minusBtnId)?.setOnClickListener {
+            val next = (seekBar.progress - step).coerceIn(0, seekBar.max)
+            if (next != seekBar.progress) {
+                seekBar.progress = next
+            }
+            applyValue(next, true)
+        }
+        findViewById<Button>(plusBtnId)?.setOnClickListener {
+            val next = (seekBar.progress + step).coerceIn(0, seekBar.max)
+            if (next != seekBar.progress) {
+                seekBar.progress = next
+            }
+            applyValue(next, true)
+        }
+    }
+
+    private fun restoreActiveSheetContent() {
+        val content = activeSheetContentView ?: return
+        val origParent = activeSheetOriginalParent
+        val origIdx = activeSheetOriginalIndex
+        activeSheetContentView = null
+        activeSheetOriginalParent = null
+        activeSheetOriginalIndex = -1
+        (content.parent as? ViewGroup)?.removeView(content)
+        content.visibility = View.GONE
+        if (origParent != null && content.parent == null) {
+            val safeIdx = origIdx.coerceIn(0, origParent.childCount)
+            origParent.addView(content, safeIdx)
+        }
+    }
+
+    private fun dismissActiveBottomSheet() {
+        val dlg = activeSheetDialog
+        activeSheetDialog = null
+        if (dlg != null && dlg.isShowing) {
+            runCatching { dlg.dismiss() }
+        }
+        restoreActiveSheetContent()
+    }
+
+    private fun openSectionBottomSheet(
+        title: String,
+        subtitle: String,
+        contentView: View
+    ) {
+        if (isFinishing || isDestroyed) return
+        // Safeguard #2: dismiss any open sheet first to prevent double-tap IllegalStateException
+        dismissActiveBottomSheet()
+
+        val origParent = contentView.parent as? ViewGroup
+        val origIndex = origParent?.indexOfChild(contentView) ?: -1
+        origParent?.removeView(contentView)
+        // Double-guard detach in case view was still transiently attached
+        (contentView.parent as? ViewGroup)?.removeView(contentView)
+        contentView.visibility = View.VISIBLE
+
+        activeSheetContentView = contentView
+        activeSheetOriginalParent = origParent
+        activeSheetOriginalIndex = origIndex
+
+        val dark = isDarkModeActive()
+        val sheetBgColor = Color.parseColor(if (dark) "#0E0E12" else "#FFFFFF")
+        val sheetStrokeColor = Color.parseColor(if (dark) "#1E1E26" else "#CBD5E1")
+        val handleColor = Color.parseColor(if (dark) "#334155" else "#CBD5E1")
+        val titleColor = Color.parseColor(if (dark) "#F2F2F5" else "#0F172A")
+        val subColor = Color.parseColor(if (dark) "#9CA3AF" else "#64748B")
+
+        val sheetRoot = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadii = floatArrayOf(
+                    dpF(20f), dpF(20f),
+                    dpF(20f), dpF(20f),
+                    0f, 0f,
+                    0f, 0f
+                )
+                setColor(sheetBgColor)
+                setStroke(dpI(1), sheetStrokeColor)
+            }
+            setPadding(dpI(16), dpI(10), dpI(16), dpI(16))
+        }
+
+        // Grabber Pill
+        val grabber = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(3f)
+                setColor(handleColor)
+            }
+            layoutParams = LinearLayout.LayoutParams(dpI(40), dpI(4)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = dpI(12)
+            }
+        }
+        sheetRoot.addView(grabber)
+
+        // Header Row (Title + Subtitle + 48dp Close button)
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dpI(12)
+            }
+        }
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        titleCol.addView(TextView(this).apply {
+            text = title
+            setTextColor(titleColor)
+            textSize = 16f
+            setTypeface(null, Typeface.BOLD)
+        })
+        titleCol.addView(TextView(this).apply {
+            text = subtitle
+            setTextColor(subColor)
+            textSize = 12f
+        })
+        val btnClose = Button(this, null, android.R.attr.borderlessButtonStyle).apply {
+            text = "✕"
+            textSize = 16f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(titleColor)
+            minWidth = dpI(48)
+            minHeight = dpI(48)
+            minimumWidth = dpI(48)
+            minimumHeight = dpI(48)
+            setPadding(0, 0, 0, 0)
+            background = makePillDrawable(
+                fillHex = if (dark) "#16161D" else "#F1F5F9",
+                strokeHex = if (dark) "#1E1E26" else "#CBD5E1",
+                radiusDp = 12f
+            )
+            layoutParams = LinearLayout.LayoutParams(dpI(48), dpI(48)).apply {
+                marginStart = dpI(8)
+            }
+        }
+        headerRow.addView(titleCol)
+        headerRow.addView(btnClose)
+        sheetRoot.addView(headerRow)
+
+        val divider = View(this).apply {
+            setBackgroundColor(sheetStrokeColor)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dpI(1)).apply {
+                bottomMargin = dpI(12)
+            }
+        }
+        sheetRoot.addView(divider)
+
+        // Single ScrollView wrapping non-scrollable LinearLayout contentView (zero nested ScrollViews)
+        val maxBodyHeight = (resources.displayMetrics.heightPixels * 0.68f).toInt().coerceAtLeast(dpI(240))
+        val bodyScroll = ScrollView(this).apply {
+            isFillViewport = true
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            addView(
+                contentView,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+        val bodyWrapper = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            addView(bodyScroll)
+        }
+        sheetRoot.addView(bodyWrapper)
+        skinViewTree(sheetRoot, dark)
+
+        // Cap sheet body height cleanly after layout
+        bodyScroll.post {
+            if (bodyScroll.height > maxBodyHeight) {
+                bodyScroll.layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    maxBodyHeight
+                )
+            }
+        }
+
+        val dialog = Dialog(this).apply {
+            requestWindowFeature(Window.FEATURE_NO_TITLE)
+            setContentView(sheetRoot)
+            setCancelable(true)
+            setCanceledOnTouchOutside(true)
+            window?.apply {
+                setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+                setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                setGravity(Gravity.BOTTOM)
+                setDimAmount(0.62f)
+                @Suppress("DEPRECATION")
+                setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            }
+        }
+
+        // Non-compounding bottom insets for navigationBars() + IME inside the Dialog window
+        val initSheetL = sheetRoot.paddingLeft
+        val initSheetT = sheetRoot.paddingTop
+        val initSheetR = sheetRoot.paddingRight
+        val initSheetB = sheetRoot.paddingBottom
+        dialog.window?.decorView?.let { decor ->
+            ViewCompat.setOnApplyWindowInsetsListener(decor) { _, insets ->
+                val bottomInset = insets.getInsets(
+                    WindowInsetsCompat.Type.navigationBars() or WindowInsetsCompat.Type.ime()
+                ).bottom
+                sheetRoot.setPadding(initSheetL, initSheetT, initSheetR, initSheetB + bottomInset)
+                insets
+            }
+            ViewCompat.requestApplyInsets(decor)
+        }
+
+        btnClose.setOnClickListener { dialog.dismiss() }
+        dialog.setOnDismissListener {
+            if (activeSheetDialog === dialog) {
+                activeSheetDialog = null
+            }
+            restoreActiveSheetContent()
+            refreshDrillDownScents()
+        }
+        activeSheetDialog = dialog
+        dialog.show()
+    }
+
+    private fun refreshDrillDownScents() {
+        if (!::tvScentBtRules.isInitialized) return
+        val btEnabled = prefs.getBoolean(FloatingVolumeService.KEY_BT_DEVICE_RULES_ENABLED, true)
+        val btCount = getSavedBtDeviceRulesArray().length()
+        tvScentBtRules.text = if (btEnabled) "$btCount devices ›" else "Off · $btCount ›"
+
+        val appEnabled = prefs.getBoolean(FloatingVolumeService.KEY_PER_APP_RULES_ENABLED, false)
+        val appCount = getSavedPerAppRulesArray().length()
+        val appScent = if (appEnabled) "$appCount apps ›" else "Off · $appCount ›"
+        tvScentPerAppRules.text = appScent
+        tvScentAppExclusionsHandle.text = appScent
+
+        val dimSec = prefs.getInt(FloatingVolumeService.KEY_AUTO_DIM_SEC, FloatingVolumeService.DEFAULT_AUTO_DIM_SEC)
+        val brightOn = prefs.getBoolean(FloatingVolumeService.KEY_BRIGHTNESS_HANDLE_ENABLED, false)
+        val dimText = if (dimSec == 0) "Dim Off" else "Dim ${dimSec}s"
+        tvScentAdvHandle.text = "$dimText · ${if (brightOn) "Bright On" else "Bright Off"} ›"
+
+        val react = prefs.getString(LocalAiAgentController.KEY_AI_ORB_REACTIVITY, LocalAiAgentController.DEFAULT_ORB_REACTIVITY) ?: "balanced"
+        val fadeMin = prefs.getInt(LocalAiAgentController.KEY_AI_ORB_FADE_DELAY_MIN, LocalAiAgentController.DEFAULT_ORB_FADE_DELAY_MIN)
+        val reactLabel = react.replaceFirstChar { it.uppercase() }
+        tvScentAdvOrbs.text = "$reactLabel · ${fadeMin}m ›"
+
+        val eqOn = prefs.getBoolean(FloatingVolumeService.KEY_EQ_ENABLED, true)
+        val eqPreset = (prefs.getString(FloatingVolumeService.KEY_EQ_PRESET_ID, "flat") ?: "flat")
+            .replaceFirstChar { it.uppercase() }
+        val bassPct = prefs.getInt(FloatingVolumeService.KEY_EQ_BASS_BOOST_PCT, 20)
+        tvScentEq.text = if (eqOn) "$eqPreset · Bass $bassPct% ›" else "Off ›"
+
+        val clipOn = prefs.getBoolean(FloatingVolumeService.KEY_CLIPBOARD_VAULT_ENABLED, true)
+        tvScentClipboard.text = if (clipOn) "Active ›" else "Off ›"
+
+        val assistOn = prefs.getBoolean(FloatingVolumeService.KEY_ASSISTIVE_MENU_ENABLED, true)
+        val tileCount = getAssistiveActionsList().size
+        tvScentAssistive.text = if (assistOn) "$tileCount tiles ›" else "Off ›"
+
+        tvScentBackup.text = "JSON ›"
+    }
+
+    private fun confirmAndResetAllDefaults() {
+        AlertDialog.Builder(this)
+            .setTitle("Reset to Factory Defaults?")
+            .setMessage("This will restore default overlay size, opacity, presets, gestures, and theme settings. Downloaded GGUF models are kept.")
+            .setPositiveButton("Reset Defaults") { _, _ ->
+                val keepDark = isDarkModeActive()
+                prefs.edit().clear().putBoolean(FloatingVolumeService.KEY_DARK_THEME, keepDark).apply()
+                ensureDefaultPositionsExist()
+                ensurePresetsExist()
+                loadSavedSettingsIntoViews()
+                applyThemeAwareButtonSkins()
+                refreshDrillDownScents()
+                Toast.makeText(this, "Factory defaults restored", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     override fun onDestroy() {
+        dismissActiveBottomSheet()
         asmPanelController?.detach()
         asmPanelController = null
         super.onDestroy()

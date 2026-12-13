@@ -5,7 +5,8 @@
     <color name="card_border">#E2E8F0</color>
     <color name="surface_inset">#F1F5F9</color>
     <color name="text_primary">#0F172A</color>
-    <color name="text_secondary">#475569</color>
+    <color name="text_secondary">#64748B</color>
+    <color name="text_disabled">#94A3B8</color>
     <color name="divider_line">#E2E8F0</color>
     <color name="ic_launcher_bg">#2563EB</color>
 </resources>

@@ -804,12 +804,16 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             LocalAiAgentController.KEY_AI_ORB_SKIN,
             LocalAiAgentController.KEY_AI_ORB_COLOR_MODE,
             LocalAiAgentController.KEY_AI_ORB_ANIM_AWAKE,
-            LocalAiAgentController.KEY_AI_ORB_AUTO_FADE -> {
+            LocalAiAgentController.KEY_AI_ORB_REACTIVITY,
+            LocalAiAgentController.KEY_AI_ORB_AUTO_FADE,
+            LocalAiAgentController.KEY_AI_ORB_FADE_DELAY_MIN,
+            LocalAiAgentController.KEY_AI_ORB_SHRINK_PCT -> {
                 aiAgentController?.syncVisibility(isOverlayCurrentlyHidden())
                 aiAgentController?.refreshLivePreferences()
             }
             LocalAiAgentController.KEY_SEARCH_PROVIDER,
             LocalAiAgentController.KEY_CIRCLE_TO_SEARCH_DEFAULT,
+            LocalAiAgentController.KEY_AI_TAP_MODE,
             LocalAiAgentController.KEY_AUTO_SPEAK_SUMMARY -> {
                 aiAgentController?.refreshLivePreferences()
             }
