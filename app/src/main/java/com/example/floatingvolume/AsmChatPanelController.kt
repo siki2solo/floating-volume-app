@@ -1674,7 +1674,7 @@ class AsmChatPanelController(
 
             // Render inline confirmed AMOLED [Apply Action] / [Dismiss] cards for parsed low-arity tools
             toolCalls.forEachIndexed { tIdx, call ->
-                val stateKey = "${msg.id}_$tIdx_${call.name}"
+                val stateKey = "${msg.id}_${tIdx}_${call.name}"
                 bubble.addView(buildConfirmedToolActionCard(call, stateKey))
             }
 

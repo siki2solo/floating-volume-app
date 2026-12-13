@@ -159,7 +159,7 @@ class EmbeddingGemmaEngineImpl(private val appContext: Context) : Closeable {
         val optionsClass = runCatching {
             Class.forName("com.google.mediapipe.tasks.retrieval.universalembedder.UniversalEmbedderOptions")
         }.getOrElse {
-            Class.forName("com.google.mediapipe.tasks.retrieval.universalembedder.UniversalEmbedder$UniversalEmbedderOptions")
+            Class.forName("com.google.mediapipe.tasks.retrieval.universalembedder.UniversalEmbedder\$UniversalEmbedderOptions")
         }
 
         val optBuilder = optionsClass.getMethod("builder").invoke(null)
