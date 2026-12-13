@@ -2,6 +2,7 @@ package com.example.floatingvolume.data.engine
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.os.Build
 import android.util.Log
 import java.io.Closeable
 import java.io.File
@@ -51,6 +52,9 @@ class EmbeddingGemmaEngineImpl(private val appContext: Context) : Closeable {
     fun loadModelBlocking(modelFile: File): Result<Unit> {
         return executor.submit<Result<Unit>> {
             runCatching {
+                require(Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    "EmbeddingGemma UniversalEmbedder requires Android 9+ (API 28); using offline BM25 fallback."
+                }
                 require(modelFile.exists() && modelFile.length() > 1024L) {
                     "EmbeddingGemma model missing or incomplete: ${modelFile.name}"
                 }
