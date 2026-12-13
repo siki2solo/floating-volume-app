@@ -37,6 +37,7 @@ import android.speech.tts.UtteranceProgressListener
 import android.text.TextUtils
 import android.util.DisplayMetrics
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
@@ -54,15 +55,17 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import java.io.File
 import java.util.Locale
-import kotlin.math.PI
+import java.util.concurrent.Executors
 import kotlin.math.abs
-import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
-import kotlin.math.sin
 
 class LocalAiAgentController(
     private val context: Context,
@@ -77,21 +80,40 @@ class LocalAiAgentController(
         val badge: String? = null
     )
 
+    private data class PlannedAction(
+        val type: String,
+        val arg: String,
+        val summary: String,
+        val requiresConfirmation: Boolean
+    )
+
     private val handler = Handler(Looper.getMainLooper())
     private val modelManager = LocalModelManager(context, prefs)
-    private val aiEngine = LocalAiEngine(context, prefs, modelManager)
     private val lensClient = GoogleLensSearchClient(context, prefs)
     private val ragStore = AsmChatRagStore(context.applicationContext)
     private val sharedOrchestrator = AsmModelOrchestrator.getInstance(context.applicationContext)
+    private val evolutionManager = SlimeEvolutionManager(context.applicationContext, prefs)
+    private val orbInferenceExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "OrbAsmInference").apply { isDaemon = true }
+    }
+    private val ocrRecognizer by lazy {
+        TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    }
     private var sharedOrbSessionId: String? = null
 
-    private var orbView: AiAgentOrbView? = null
+    private var orbView: SlimeOrbCanvasView? = null
     private var orbParams: WindowManager.LayoutParams? = null
     private var toolDockView: LinearLayout? = null
     private var toolDockParams: WindowManager.LayoutParams? = null
 
+    // Single tracked transient poke speech bubble (Android 14+ overlay hygiene)
+    private var pokeBubbleView: TextView? = null
+    private var pokeBubbleParams: WindowManager.LayoutParams? = null
+    private var dismissPokeRunnable: Runnable? = null
+
     private var cardRoot: BackInterceptCardLayout? = null
     private var cardParams: WindowManager.LayoutParams? = null
+    private var cardAvatarView: SlimeOrbCanvasView? = null
     private var bodyScrollView: MaxHeightScrollView? = null
     private var chatContainer: LinearLayout? = null
     private var statusBadgeView: TextView? = null
@@ -99,13 +121,18 @@ class LocalAiAgentController(
     private var contextBarView: LinearLayout? = null
     private var contextThumbView: ImageView? = null
     private var contextLabelView: TextView? = null
+    private var undoBannerView: LinearLayout? = null
+    private var undoBannerTextView: TextView? = null
+    private var undoBannerBtnView: TextView? = null
+    private var activeUndoSnapshot: Tier0CommandRouter.ActionUndoSnapshot? = null
+    private var undoDismissRunnable: Runnable? = null
     private var safetyBannerView: LinearLayout? = null
     private var safetyTextView: TextView? = null
     private var inputField: EditText? = null
     private var micButton: TextView? = null
     private var sendButton: TextView? = null
 
-    // v3.4 Circle-to-Search Orb Speech Card Views
+    // Visual AI Search Hero Card Views
     private var visualHeroCard: LinearLayout? = null
     private var visualCropThumbView: ImageView? = null
     private var visualModeBadgeView: TextView? = null
@@ -116,6 +143,7 @@ class LocalAiAgentController(
     private var visualFullInfoView: TextView? = null
     private var btnToggleOcrView: TextView? = null
     private var visualOcrBoxView: TextView? = null
+    private var btnToggleWebLensView: TextView? = null
     private var btnVerifyLensView: TextView? = null
     private var btnReparseLensView: TextView? = null
     private var btnOpenLensAppView: TextView? = null
@@ -135,6 +163,7 @@ class LocalAiAgentController(
     private var isVisualLoading: Boolean = false
     private var isFullInfoExpanded: Boolean = false
     private var isOcrExpanded: Boolean = false
+    private var isWebLensFallbackExpanded: Boolean = false
     private var isLiveLensExpanded: Boolean = false
 
     private var tts: TextToSpeech? = null
@@ -142,7 +171,7 @@ class LocalAiAgentController(
     private var isSpeakingTts: Boolean = false
     private var pendingSpeakText: String? = null
 
-    private var pendingSafetyActions: List<LocalAiEngine.PlannedAction> = emptyList()
+    private var pendingSafetyActions: List<PlannedAction> = emptyList()
     private var speechRecognizer: SpeechRecognizer? = null
     private var isListeningVoice: Boolean = false
     private var isRunningInference: Boolean = false
@@ -150,6 +179,35 @@ class LocalAiAgentController(
     private var lastForceHidden: Boolean = false
     private var isHostAppForeground: Boolean = FloatingVolumeService.isHostAppInForeground
     private var loadingPulseAnimator: ValueAnimator? = null
+
+    private val slimeFeedListener: (String) -> Unit = { _ ->
+        handler.post {
+            orbView?.evolutionForm = evolutionManager.getActiveForm()
+            orbView?.triggerEatingMemory()
+            cardAvatarView?.evolutionForm = evolutionManager.getActiveForm()
+            cardAvatarView?.triggerEatingMemory()
+        }
+    }
+
+    private val orchestratorStateListener = object : AsmModelOrchestrator.StateListener {
+        override fun onRuntimeStateChanged(snapshot: AsmRuntimeSnapshot) {
+            handler.post {
+                if (sharedOrchestrator.isDizzyEvictedOrOom()) {
+                    orbView?.setMood(SlimeOrbCanvasView.SlimeMood.DIZZY_ERROR)
+                    cardAvatarView?.setMood(SlimeOrbCanvasView.SlimeMood.DIZZY_ERROR)
+                } else if (orbView?.isDizzyMood() == true && sharedOrchestrator.isModelLoaded()) {
+                    applyContextualIdleMood(orbView)
+                    applyContextualIdleMood(cardAvatarView)
+                }
+                refreshHeaderStatus()
+            }
+        }
+    }
+
+    init {
+        FeedMemoryCatcher.registerSlimeFeedListener(slimeFeedListener)
+        sharedOrchestrator.addListener(orchestratorStateListener)
+    }
 
     private val orbAutoFadeRunnable = Runnable {
         applyOrbSleepState()
@@ -178,6 +236,17 @@ class LocalAiAgentController(
 
     private fun isLandscape(): Boolean =
         context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+
+    fun onScreenInteractiveChanged(interactive: Boolean) {
+        orbView?.setScreenInteractive(interactive)
+        cardAvatarView?.setScreenInteractive(interactive)
+        if (!interactive) {
+            dismissPokeSpeechBubble()
+            evolutionManager.onSessionActiveEnd()
+        } else if (orbView != null && !lastForceHidden) {
+            applyContextualIdleMood(orbView)
+        }
+    }
 
     fun syncVisibility(forceHidden: Boolean = false) {
         lastForceHidden = forceHidden
@@ -226,21 +295,26 @@ class LocalAiAgentController(
     }
 
     fun unloadModelRam() {
-        aiEngine.unloadModel()
+        sharedOrchestrator.unloadModelAsync("Unloaded from AI Search Orb") {
+            refreshHeaderStatus()
+        }
         handler.postDelayed({ refreshHeaderStatus() }, 180L)
     }
 
     fun onLowMemoryTrim() {
-        aiEngine.unloadModel()
+        sharedOrchestrator.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+        orbView?.setMood(SlimeOrbCanvasView.SlimeMood.DIZZY_ERROR)
+        cardAvatarView?.setMood(SlimeOrbCanvasView.SlimeMood.DIZZY_ERROR)
         refreshHeaderStatus()
     }
 
     fun repositionForOrientation() {
         removeToolDock()
+        dismissPokeSpeechBubble()
         val (sw, sh) = screenSize()
         val v = orbView
         val p = orbParams
-        if (v != null && p != null) {
+        if (v != null && p != null && v.isAttachedToWindow) {
             val sizePx = dp(prefs.getInt(KEY_AI_ORB_SIZE_DP, DEFAULT_ORB_SIZE_DP).coerceIn(40, 60).toFloat())
             val xKey = if (isLandscape()) KEY_AI_ORB_LAND_X else KEY_AI_ORB_PORT_X
             val yKey = if (isLandscape()) KEY_AI_ORB_LAND_Y else KEY_AI_ORB_PORT_Y
@@ -256,7 +330,7 @@ class LocalAiAgentController(
 
         val c = cardRoot
         val cp = cardParams
-        if (c != null && cp != null) {
+        if (c != null && cp != null && c.isAttachedToWindow) {
             val cardW = min(dp(324f), sw - dp(20f))
             val maxBodyH = (sh * 0.58f).roundToInt().coerceIn(dp(180f), dp(520f))
             bodyScrollView?.maxHeightPx = maxBodyH
@@ -269,17 +343,36 @@ class LocalAiAgentController(
     }
 
     fun destroy() {
+        FeedMemoryCatcher.unregisterSlimeFeedListener(slimeFeedListener)
+        sharedOrchestrator.removeListener(orchestratorStateListener)
         handler.removeCallbacks(orbAutoFadeRunnable)
+        undoDismissRunnable?.let { handler.removeCallbacks(it) }
+        undoDismissRunnable = null
+        dismissPokeSpeechBubble()
+        evolutionManager.onSessionActiveEnd()
         stopVoiceRecognition()
         stopSpeakingTts()
         try { tts?.shutdown() } catch (_: Exception) {}
         tts = null
         ttsReady = false
+        try { ocrRecognizer.close() } catch (_: Exception) {}
         lensClient.destroy()
-        aiEngine.destroy()
         closeFloatingCard(restoreOrb = false)
         removeOrbOnly()
         clearAttachedContext()
+    }
+
+    private fun applyContextualIdleMood(target: SlimeOrbCanvasView?) {
+        val v = target ?: return
+        if (isRunningInference || sharedOrchestrator.isCurrentlyThinking()) {
+            v.setMood(SlimeOrbCanvasView.SlimeMood.THINKING)
+        } else if (sharedOrchestrator.isDizzyEvictedOrOom()) {
+            v.setMood(SlimeOrbCanvasView.SlimeMood.DIZZY_ERROR)
+        } else if (evolutionManager.isSleepyEnvironment()) {
+            v.setMood(SlimeOrbCanvasView.SlimeMood.SLEEPY)
+        } else if (v.currentMood == SlimeOrbCanvasView.SlimeMood.SLEEPY || v.currentMood == SlimeOrbCanvasView.SlimeMood.DIZZY_ERROR) {
+            v.setMood(SlimeOrbCanvasView.SlimeMood.IDLE_PEEK)
+        }
     }
 
     private fun createOrbWindow() {
@@ -292,11 +385,12 @@ class LocalAiAgentController(
         val initX = prefs.getInt(xKey, defaultX).coerceIn(dp(6f), max(dp(6f), sw - sizePx - dp(6f)))
         val initY = prefs.getInt(yKey, defaultY).coerceIn(dp(28f), max(dp(28f), sh - sizePx - dp(24f)))
 
-        val view = AiAgentOrbView(context).apply {
+        val view = SlimeOrbCanvasView(context).apply {
             skin = prefs.getString(KEY_AI_ORB_SKIN, DEFAULT_ORB_SKIN) ?: DEFAULT_ORB_SKIN
             colorMode = prefs.getString(KEY_AI_ORB_COLOR_MODE, DEFAULT_ORB_COLOR_MODE) ?: DEFAULT_ORB_COLOR_MODE
-            animWhileAwake = prefs.getBoolean(KEY_AI_ORB_ANIM_AWAKE, DEFAULT_ORB_ANIM_AWAKE)
+            animateWhileAwake = prefs.getBoolean(KEY_AI_ORB_ANIM_AWAKE, DEFAULT_ORB_ANIM_AWAKE)
             reactivity = prefs.getString(KEY_AI_ORB_REACTIVITY, DEFAULT_ORB_REACTIVITY) ?: DEFAULT_ORB_REACTIVITY
+            evolutionForm = evolutionManager.getActiveForm()
             accentColor = parseColorSafe(prefs.getString(KEY_AI_ORB_COLOR, DEFAULT_ORB_COLOR), Color.parseColor("#38BDF8"))
             alpha = prefs.getInt(KEY_AI_ORB_OPACITY, DEFAULT_ORB_OPACITY).coerceIn(25, 100) / 100f
         }
@@ -320,13 +414,15 @@ class LocalAiAgentController(
         var startY = 0
         var lastMoveX = 0f
         var lastMoveY = 0f
+        var lastStepDx = 0f
         var moved = false
         var longPressTriggered = false
         val slop = dpF(8f)
+        // Stationary long-press (~420ms) = zero-LLM Slime Poke (never adds double-tap delay to single-tap!)
         val longPressRunnable = Runnable {
             if (!moved) {
                 longPressTriggered = true
-                openFloatingCard()
+                triggerSlimePokeInteraction(view, params)
             }
         }
 
@@ -335,17 +431,18 @@ class LocalAiAgentController(
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     wakeOrbAndScheduleFade(scheduleFade = false)
-                    view.setDraggingState(true, 0f, 0f)
-                    view.triggerBounceTap(pressed = true)
+                    view.isPressed = true
+                    view.invalidate()
                     downRawX = ev.rawX
                     downRawY = ev.rawY
                     lastMoveX = ev.rawX
                     lastMoveY = ev.rawY
+                    lastStepDx = 0f
                     startX = params.x
                     startY = params.y
                     moved = false
                     longPressTriggered = false
-                    handler.postDelayed(longPressRunnable, 460L)
+                    handler.postDelayed(longPressRunnable, 420L)
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -355,13 +452,15 @@ class LocalAiAgentController(
                     val stepDy = ev.rawY - lastMoveY
                     lastMoveX = ev.rawX
                     lastMoveY = ev.rawY
+                    if (abs(stepDx) > 0.5f) lastStepDx = stepDx
                     if (!moved && hypot(dx.toDouble(), dy.toDouble()) > slop) {
                         moved = true
                         handler.removeCallbacks(longPressRunnable)
                     }
                     if (moved && !locked) {
                         removeToolDock()
-                        view.setDraggingState(true, stepDx, stepDy)
+                        dismissPokeSpeechBubble()
+                        view.setDragVelocity(stepDx, stepDy)
                         val (cw, ch) = screenSize()
                         params.x = (startX + dx).roundToInt().coerceIn(dp(6f), max(dp(6f), cw - params.width - dp(6f)))
                         params.y = (startY + dy).roundToInt().coerceIn(dp(28f), max(dp(28f), ch - params.height - dp(24f)))
@@ -371,30 +470,62 @@ class LocalAiAgentController(
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     handler.removeCallbacks(longPressRunnable)
-                    view.setDraggingState(false, 0f, 0f)
-                    view.triggerBounceTap(pressed = false)
+                    view.isPressed = false
                     if (ev.actionMasked == MotionEvent.ACTION_UP) {
                         if (!moved && !longPressTriggered) {
-                            when (resolveEffectiveTapMode()) {
-                                TAP_MODE_CIRCLE_SEARCH -> {
-                                    removeToolDock()
-                                    startCircleToSearchFlow()
+                            view.clearDragState(evolutionManager.isSleepyEnvironment())
+                            // Instant 0ms single-tap dispatch (zero double-tap lag)
+                            when {
+                                view.isThinkingMood() || sharedOrchestrator.isCurrentlyThinking() -> {
+                                    sharedOrchestrator.requestSkipThinking()
+                                    view.triggerPokeSquish()
+                                    showPokeSpeechBubble("Skipping thinking…", params)
                                 }
-                                TAP_MODE_CHAT_CARD -> {
-                                    removeToolDock()
-                                    openFloatingCard()
+                                view.isDizzyMood() || sharedOrchestrator.isDizzyEvictedOrOom() -> {
+                                    view.setMood(SlimeOrbCanvasView.SlimeMood.THINKING)
+                                    showPokeSpeechBubble("Reloading model…", params)
+                                    sharedOrchestrator.reloadLastModelAsync { res ->
+                                        if (res.isSuccess) {
+                                            view.triggerHappyBounce()
+                                            showPokeSpeechBubble("Model back online!", params)
+                                        } else {
+                                            view.setMood(SlimeOrbCanvasView.SlimeMood.DIZZY_ERROR)
+                                            showPokeSpeechBubble("Open Models tab to load.", params)
+                                        }
+                                        refreshHeaderStatus()
+                                    }
                                 }
-                                else -> toggleToolDock()
+                                else -> when (resolveEffectiveTapMode()) {
+                                    TAP_MODE_CIRCLE_SEARCH -> {
+                                        removeToolDock()
+                                        startCircleToSearchFlow()
+                                    }
+                                    TAP_MODE_CHAT_CARD -> {
+                                        removeToolDock()
+                                        openFloatingCard()
+                                    }
+                                    else -> toggleToolDock()
+                                }
                             }
                         } else if (moved && !locked) {
+                            val (cw, _) = screenSize()
                             val pxKey = if (isLandscape()) KEY_AI_ORB_LAND_X else KEY_AI_ORB_PORT_X
                             val pyKey = if (isLandscape()) KEY_AI_ORB_LAND_Y else KEY_AI_ORB_PORT_Y
                             prefs.edit().putInt(pxKey, params.x).putInt(pyKey, params.y).apply()
+                            val nearEdge = params.x <= dp(22f) || params.x >= cw - params.width - dp(22f)
+                            if (nearEdge) {
+                                view.triggerEdgeSpringBounce(if (abs(lastStepDx) > 2f) lastStepDx else 14f)
+                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            } else {
+                                view.clearDragState(evolutionManager.isSleepyEnvironment())
+                            }
                             wakeOrbAndScheduleFade(scheduleFade = true)
                         } else {
+                            view.clearDragState(evolutionManager.isSleepyEnvironment())
                             wakeOrbAndScheduleFade(scheduleFade = true)
                         }
                     } else {
+                        view.clearDragState(evolutionManager.isSleepyEnvironment())
                         wakeOrbAndScheduleFade(scheduleFade = true)
                     }
                     true
@@ -407,8 +538,25 @@ class LocalAiAgentController(
             windowManager.addView(view, params)
             orbView = view
             orbParams = params
+            applyContextualIdleMood(view)
             wakeOrbAndScheduleFade(scheduleFade = true)
         } catch (_: Exception) {}
+    }
+
+    private fun triggerSlimePokeInteraction(view: SlimeOrbCanvasView, anchorParams: WindowManager.LayoutParams?) {
+        view.evolutionForm = evolutionManager.getActiveForm()
+        view.triggerPokeSquish()
+        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        val unlocked = evolutionManager.recordInteractionXp(1, rateLimitPoke = true)
+        if (unlocked != null) {
+            view.evolutionForm = evolutionManager.getActiveForm()
+            view.triggerHappyBounce()
+            showPokeSpeechBubble("✦ Evolved: ${unlocked.shortLabel}!", anchorParams)
+            return
+        }
+        if (evolutionManager.isPokeQuipsEnabled()) {
+            showPokeSpeechBubble(evolutionManager.nextPokeQuip(), anchorParams)
+        }
     }
 
     private fun resolveEffectiveTapMode(): String {
@@ -426,8 +574,10 @@ class LocalAiAgentController(
     private fun wakeOrbAndScheduleFade(scheduleFade: Boolean = true) {
         handler.removeCallbacks(orbAutoFadeRunnable)
         val v = orbView ?: return
-        v.setSleepTucked(false)
-        v.setAwakeState(true)
+        evolutionManager.onSessionActiveStart()
+        v.evolutionForm = evolutionManager.getActiveForm()
+        v.isSleepingTucked = false
+        applyContextualIdleMood(v)
         val fullAlpha = prefs.getInt(KEY_AI_ORB_OPACITY, DEFAULT_ORB_OPACITY).coerceIn(25, 100) / 100f
         v.animate().cancel()
         v.animate()
@@ -447,9 +597,9 @@ class LocalAiAgentController(
     private fun applyOrbSleepState() {
         val v = orbView ?: return
         if (toolDockView != null || !prefs.getBoolean(KEY_AI_ORB_AUTO_FADE, DEFAULT_ORB_AUTO_FADE)) return
-        // Zero-drain: pause all orb canvas animations immediately and gently sleep-shrink in place
-        v.setAwakeState(false)
-        v.setSleepTucked(true)
+        // Zero-drain: pause all orb canvas animations immediately and commit elapsedRealtime() active diff
+        evolutionManager.onSessionActiveEnd()
+        v.isSleepingTucked = true
         val fullAlpha = prefs.getInt(KEY_AI_ORB_OPACITY, DEFAULT_ORB_OPACITY).coerceIn(25, 100) / 100f
         val targetAlpha = min(fullAlpha, max(0.28f, fullAlpha * 0.45f))
         val shrinkPct = prefs.getInt(KEY_AI_ORB_SHRINK_PCT, DEFAULT_ORB_SHRINK_PCT).coerceIn(5, 15)
@@ -678,34 +828,37 @@ class LocalAiAgentController(
     private fun triggerClipScreenOcrToVault() {
         onRequestHideAllOverlays(true)
         handler.postDelayed({
-            val uiNodes = FloatingAccessibilityService.collectScreenUiSummary(36)
-            screenshotController.captureScreenForAgent { bmp ->
-                handler.post {
-                    onRequestHideAllOverlays(false)
-                    if (bmp == null || bmp.isRecycled) {
-                        val fallbackText = uiNodes.joinToString("\n").trim()
-                        if (fallbackText.isNotBlank()) {
-                            val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            cb?.setPrimaryClip(ClipData.newPlainText("Screen Text", fallbackText))
-                            Toast.makeText(context, "Copied screen labels to clipboard", Toast.LENGTH_SHORT).show()
-                        } else {
-                            Toast.makeText(context, "Unable to capture screen text", Toast.LENGTH_SHORT).show()
+            ForegroundContextResolver.collectFilteredScreenTextAsync(context.packageName, 16, 120) { uiNodes ->
+                screenshotController.captureScreenForAgent { bmp ->
+                    handler.post {
+                        onRequestHideAllOverlays(false)
+                        if (bmp == null || bmp.isRecycled) {
+                            val fallbackText = uiNodes.joinToString("\n").trim()
+                            if (fallbackText.isNotBlank()) {
+                                val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cb?.setPrimaryClip(ClipData.newPlainText("Screen Text", fallbackText))
+                                Toast.makeText(context, "Copied screen labels to clipboard", Toast.LENGTH_SHORT).show()
+                                FeedMemoryCatcher.offerTextFeed(context, "Screen Extract", fallbackText)
+                            } else {
+                                Toast.makeText(context, "Unable to capture screen text", Toast.LENGTH_SHORT).show()
+                            }
+                            wakeOrbAndScheduleFade(scheduleFade = true)
+                            return@post
                         }
-                        wakeOrbAndScheduleFade(scheduleFade = true)
-                        return@post
-                    }
-                    aiEngine.extractTextOffline(bmp) { ocr ->
-                        try { if (!bmp.isRecycled) bmp.recycle() } catch (_: Exception) {}
-                        val combined = ocr.trim().ifBlank { uiNodes.joinToString("\n").trim() }
-                        if (combined.isBlank()) {
-                            Toast.makeText(context, "No readable text found on screen", Toast.LENGTH_SHORT).show()
-                        } else {
-                            val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            cb?.setPrimaryClip(ClipData.newPlainText("Ferrite Screen Extract", combined))
-                            val words = combined.split(Regex("\\s+")).count { it.isNotBlank() }
-                            Toast.makeText(context, "Copied $words words from screen", Toast.LENGTH_SHORT).show()
+                        extractTextOffline(bmp) { ocr ->
+                            try { if (!bmp.isRecycled) bmp.recycle() } catch (_: Exception) {}
+                            val combined = ocr.trim().ifBlank { uiNodes.joinToString("\n").trim() }
+                            if (combined.isBlank()) {
+                                Toast.makeText(context, "No readable text found on screen", Toast.LENGTH_SHORT).show()
+                            } else {
+                                val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cb?.setPrimaryClip(ClipData.newPlainText("Ferrite Screen Extract", combined))
+                                val words = combined.split(Regex("\\s+")).count { it.isNotBlank() }
+                                Toast.makeText(context, "Copied $words words from screen", Toast.LENGTH_SHORT).show()
+                                FeedMemoryCatcher.offerTextFeed(context, "Screen Extract", combined)
+                            }
+                            wakeOrbAndScheduleFade(scheduleFade = true)
                         }
-                        wakeOrbAndScheduleFade(scheduleFade = true)
                     }
                 }
             }
@@ -713,15 +866,34 @@ class LocalAiAgentController(
     }
 
     private fun updateOrbAppearance() {
+        val form = evolutionManager.getActiveForm()
+        val skinVal = prefs.getString(KEY_AI_ORB_SKIN, DEFAULT_ORB_SKIN) ?: DEFAULT_ORB_SKIN
+        val modeVal = prefs.getString(KEY_AI_ORB_COLOR_MODE, DEFAULT_ORB_COLOR_MODE) ?: DEFAULT_ORB_COLOR_MODE
+        val animVal = prefs.getBoolean(KEY_AI_ORB_ANIM_AWAKE, DEFAULT_ORB_ANIM_AWAKE)
+        val reactVal = prefs.getString(KEY_AI_ORB_REACTIVITY, DEFAULT_ORB_REACTIVITY) ?: DEFAULT_ORB_REACTIVITY
+        val accentVal = parseColorSafe(prefs.getString(KEY_AI_ORB_COLOR, DEFAULT_ORB_COLOR), Color.parseColor("#38BDF8"))
+        val alphaVal = prefs.getInt(KEY_AI_ORB_OPACITY, DEFAULT_ORB_OPACITY).coerceIn(25, 100) / 100f
+
+        cardAvatarView?.let { av ->
+            av.skin = skinVal
+            av.colorMode = modeVal
+            av.animateWhileAwake = animVal
+            av.reactivity = reactVal
+            av.evolutionForm = form
+            av.accentColor = accentVal
+            av.invalidate()
+        }
+
         val v = orbView ?: return
         val p = orbParams ?: return
         val sizePx = dp(prefs.getInt(KEY_AI_ORB_SIZE_DP, DEFAULT_ORB_SIZE_DP).coerceIn(40, 60).toFloat())
-        v.skin = prefs.getString(KEY_AI_ORB_SKIN, DEFAULT_ORB_SKIN) ?: DEFAULT_ORB_SKIN
-        v.colorMode = prefs.getString(KEY_AI_ORB_COLOR_MODE, DEFAULT_ORB_COLOR_MODE) ?: DEFAULT_ORB_COLOR_MODE
-        v.animWhileAwake = prefs.getBoolean(KEY_AI_ORB_ANIM_AWAKE, DEFAULT_ORB_ANIM_AWAKE)
-        v.reactivity = prefs.getString(KEY_AI_ORB_REACTIVITY, DEFAULT_ORB_REACTIVITY) ?: DEFAULT_ORB_REACTIVITY
-        v.accentColor = parseColorSafe(prefs.getString(KEY_AI_ORB_COLOR, DEFAULT_ORB_COLOR), Color.parseColor("#38BDF8"))
-        v.alpha = prefs.getInt(KEY_AI_ORB_OPACITY, DEFAULT_ORB_OPACITY).coerceIn(25, 100) / 100f
+        v.skin = skinVal
+        v.colorMode = modeVal
+        v.animateWhileAwake = animVal
+        v.reactivity = reactVal
+        v.evolutionForm = form
+        v.accentColor = accentVal
+        v.alpha = alphaVal
         v.invalidate()
         p.width = sizePx
         p.height = sizePx
@@ -732,11 +904,12 @@ class LocalAiAgentController(
     private fun removeOrbOnly() {
         handler.removeCallbacks(orbAutoFadeRunnable)
         removeToolDock()
+        dismissPokeSpeechBubble()
         orbView?.let {
             try {
-                it.setSleepTucked(true)
+                it.isSleepingTucked = true
                 it.animate().cancel()
-                windowManager.removeView(it)
+                if (it.isAttachedToWindow) windowManager.removeView(it)
             } catch (_: Exception) {}
         }
         orbView = null
@@ -790,12 +963,29 @@ class LocalAiAgentController(
             setPadding(dp(4f), dp(2f), dp(2f), dp(6f))
         }
 
+        // Interactive 32dp Slime Avatar in card header (tap = zero-LLM Poke squish + local quip)
+        val avatar = SlimeOrbCanvasView(context).apply {
+            skin = prefs.getString(KEY_AI_ORB_SKIN, DEFAULT_ORB_SKIN) ?: DEFAULT_ORB_SKIN
+            colorMode = prefs.getString(KEY_AI_ORB_COLOR_MODE, DEFAULT_ORB_COLOR_MODE) ?: DEFAULT_ORB_COLOR_MODE
+            animateWhileAwake = prefs.getBoolean(KEY_AI_ORB_ANIM_AWAKE, DEFAULT_ORB_ANIM_AWAKE)
+            reactivity = prefs.getString(KEY_AI_ORB_REACTIVITY, DEFAULT_ORB_REACTIVITY) ?: DEFAULT_ORB_REACTIVITY
+            evolutionForm = evolutionManager.getActiveForm()
+            accentColor = parseColorSafe(prefs.getString(KEY_AI_ORB_COLOR, DEFAULT_ORB_COLOR), Color.parseColor("#38BDF8"))
+            layoutParams = LinearLayout.LayoutParams(dp(32f), dp(32f)).apply { marginEnd = dp(6f) }
+            setOnClickListener {
+                triggerSlimePokeInteraction(this, cardParams)
+            }
+        }
+        cardAvatarView = avatar
+        applyContextualIdleMood(avatar)
+        header.addView(avatar)
+
         val titleCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val tvTitle = TextView(context).apply {
-            text = "✦ AI Search Orb"
+            text = "✦ Ferrite Slime"
             textSize = 13f
             setTextColor(Color.WHITE)
         }
@@ -1075,9 +1265,29 @@ class LocalAiAgentController(
                 renderVisualHeroUi()
             }
         }
+        val btnToggleWebLens = TextView(context).apply {
+            text = "Web Lens ▸"
+            textSize = 10f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(dp(8f), dp(6f), dp(8f), dp(6f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(9f)
+                setColor(Color.parseColor("#131520"))
+                setStroke(dp(1f), Color.parseColor("#2A2E3F"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(5f) }
+            setOnClickListener {
+                isWebLensFallbackExpanded = !isWebLensFallbackExpanded
+                renderVisualHeroUi()
+            }
+        }
         val btnVerifyLens = TextView(context).apply {
             text = "Live Lens"
             textSize = 10f
+            visibility = View.GONE
             setTextColor(Color.parseColor("#FDE68A"))
             setPadding(dp(9f), dp(6f), dp(9f), dp(6f))
             background = GradientDrawable().apply {
@@ -1127,6 +1337,7 @@ class LocalAiAgentController(
         val btnOpenLensApp = TextView(context).apply {
             text = "Lens ↗"
             textSize = 10f
+            visibility = View.GONE
             setTextColor(Color.parseColor("#7DD3FC"))
             setPadding(dp(9f), dp(6f), dp(9f), dp(6f))
             background = GradientDrawable().apply {
@@ -1140,7 +1351,9 @@ class LocalAiAgentController(
                 }
             }
         }
+        btnToggleWebLensView = btnToggleWebLens
         heroActionRow.addView(btnExpandInfo)
+        heroActionRow.addView(btnToggleWebLens)
         heroActionRow.addView(btnVerifyLens)
         heroActionRow.addView(btnReparseLens)
         heroActionRow.addView(btnOpenLensApp)
@@ -1314,6 +1527,49 @@ class LocalAiAgentController(
         contextLabelView = ctxLabel
         bodyCol.addView(ctxBar)
 
+        // 2b. Tier-0 / Tool Action 5-Second Undo Banner
+        val undoBanner = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(dp(9f), dp(6f), dp(9f), dp(6f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(10f)
+                setColor(Color.parseColor("#1A00E5FF"))
+                setStroke(dp(1f), Color.parseColor("#6600E5FF"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6f) }
+        }
+        val undoText = TextView(context).apply {
+            textSize = 10.5f
+            setTextColor(Color.parseColor("#E0F2FE"))
+            maxLines = 2
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val undoBtn = TextView(context).apply {
+            text = "Undo"
+            textSize = 10.5f
+            setTextColor(Color.parseColor("#000000"))
+            setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(Color.parseColor("#00E5FF"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(6f) }
+        }
+        undoBanner.addView(undoText)
+        undoBanner.addView(undoBtn)
+        undoBannerView = undoBanner
+        undoBannerTextView = undoText
+        undoBannerBtnView = undoBtn
+        bodyCol.addView(undoBanner)
+
         // 3. Safety Confirmation Banner (for destructive / sensitive actions)
         val safetyBanner = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -1392,7 +1648,8 @@ class LocalAiAgentController(
         chatContainer = chatCol
         bodyCol.addView(chatCol)
 
-        // 5. Horizontal Quick Prompt Chips
+        // 5. Context-Aware Dynamic 3 Quick Chips (ForegroundContextResolver)
+        val fgCtx = ForegroundContextResolver.resolveForCurrentForeground(context.packageName)
         val chipScroll = HorizontalScrollView(context).apply {
             isHorizontalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(
@@ -1403,29 +1660,40 @@ class LocalAiAgentController(
         val chipRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
         }
-        val chips = listOf(
-            "Circle Search" to { startCircleToSearchFlow() },
-            "Read Screen" to { triggerReadCurrentScreen(autoPrompt = "Summarize this screen") },
-            "Box Translate" to { triggerCropForAgent("Translate the selected text to English", SmartScreenshotController.MODE_RECT) },
-            "Extract Info" to { submitUserPrompt("Extract key links, emails, and numbers from the screen") },
-            "Scroll Down" to { submitUserPrompt("Scroll down") }
-        )
-        chips.forEach { (label, action) ->
+        fgCtx.chips.forEach { spec ->
             val chip = TextView(context).apply {
-                text = label
+                text = spec.label
                 textSize = 10.5f
                 setTextColor(Color.parseColor("#E2E8F0"))
-                setPadding(dp(9f), dp(5f), dp(9f), dp(5f))
+                setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
                 background = GradientDrawable().apply {
                     cornerRadius = dpF(10f)
-                    setColor(Color.parseColor("#1E293B"))
-                    setStroke(dp(1f), Color.parseColor("#338B5CF6"))
+                    setColor(Color.parseColor("#131520"))
+                    setStroke(dp(1f), Color.parseColor("#4D00E5FF"))
                 }
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { marginEnd = dp(5f) }
-                setOnClickListener { action() }
+                ).apply { marginEnd = dp(6f) }
+                setOnClickListener {
+                    when (spec.actionKind) {
+                        "tier0" -> submitUserPrompt(spec.prompt)
+                        "screen_prompt" -> triggerReadCurrentScreen(autoPrompt = spec.prompt)
+                        "save_rag" -> {
+                            ForegroundContextResolver.collectFilteredScreenTextAsync(context.packageName, 16, 120) { lines ->
+                                val body = lines.joinToString("\n").trim()
+                                if (body.isBlank()) {
+                                    Toast.makeText(context, "No readable screen text found", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    FeedMemoryCatcher.ingestTextAndNotify(context, "Screen Note", body)
+                                }
+                            }
+                        }
+                        "circle_search" -> startCircleToSearchFlow()
+                        "screen_ocr" -> triggerClipScreenOcrToVault()
+                        "focus_input" -> inputField?.requestFocus()
+                    }
+                }
             }
             chipRow.addView(chip)
         }
@@ -1511,13 +1779,14 @@ class LocalAiAgentController(
                 .setDuration(190L)
                 .setInterpolator(DecelerateInterpolator())
                 .start()
+            evolutionManager.onSessionActiveStart()
             refreshHeaderStatus()
             renderVisualHeroUi()
             updateContextBarUi()
             if (messages.isEmpty() && !isVisualLoading && latestVisualResult == null) {
                 appendMessage(
                     isUser = false,
-                    text = "Tap the Orb anytime to Circle-to-Search with Google AI Mode, or long-press the Orb for chat, voice & phone automation.",
+                    text = "Offline AI ready (${evolutionManager.getActiveForm().shortLabel}). Type instant commands like 'volume 40', 'extra dim on', or 'sleep timer 20m', or tap the Slime avatar to poke!",
                     badge = "AI Search Orb"
                 )
             } else {
@@ -1555,9 +1824,13 @@ class LocalAiAgentController(
 
     private fun closeFloatingCard(restoreOrb: Boolean) {
         stopLoadingPulse()
+        hideUndoBanner()
+        dismissPokeSpeechBubble()
+        evolutionManager.onSessionActiveEnd()
         visualSessionSeq++
         lensClient.cancelActiveSearch()
         isLiveLensExpanded = false
+        isWebLensFallbackExpanded = false
         isOcrExpanded = false
         isVisualLoading = false
         lensClient.setLiveLensVisible(false)
@@ -1567,11 +1840,12 @@ class LocalAiAgentController(
         cardRoot?.let {
             try {
                 it.animate().cancel()
-                windowManager.removeView(it)
+                if (it.isAttachedToWindow) windowManager.removeView(it)
             } catch (_: Exception) {}
         }
         cardRoot = null
         cardParams = null
+        cardAvatarView = null
         bodyScrollView = null
         chatContainer = null
         statusBadgeView = null
@@ -1579,6 +1853,9 @@ class LocalAiAgentController(
         contextBarView = null
         contextThumbView = null
         contextLabelView = null
+        undoBannerView = null
+        undoBannerTextView = null
+        undoBannerBtnView = null
         safetyBannerView = null
         safetyTextView = null
         inputField = null
@@ -1594,6 +1871,7 @@ class LocalAiAgentController(
         visualFullInfoView = null
         btnToggleOcrView = null
         visualOcrBoxView = null
+        btnToggleWebLensView = null
         btnVerifyLensView = null
         btnReparseLensView = null
         btnOpenLensAppView = null
@@ -1613,12 +1891,27 @@ class LocalAiAgentController(
         } catch (_: Exception) {}
     }
 
+    private fun getOrchestratorStatusBadge(): String {
+        val snap = sharedOrchestrator.getSnapshot()
+        val engTag = when (snap.activeEngineRoute) {
+            EngineRoute.LITERT_CHAT -> "LiteRT"
+            EngineRoute.LLAMACPP_GGUF -> "GGUF"
+            else -> "Offline"
+        }
+        return when {
+            sharedOrchestrator.isModelLoaded() && snap.hasNativeAudio -> "$engTag · Vision+Audio · ${snap.activeModelName ?: "Model"}"
+            sharedOrchestrator.isModelLoaded() && snap.hasVision -> "$engTag · Vision · ${snap.activeModelName ?: "Model"}"
+            sharedOrchestrator.isModelLoaded() -> "$engTag · ${snap.activeModelName ?: "Model"}"
+            modelManager.hasActiveModelFile() -> "Local Ready (Idle)"
+            else -> "Tier-0 Fast-Path"
+        }
+    }
+
     private fun refreshHeaderStatus() {
-        val provider = prefs.getString(KEY_SEARCH_PROVIDER, DEFAULT_SEARCH_PROVIDER) ?: DEFAULT_SEARCH_PROVIDER
-        val providerLabel = if (provider == PROVIDER_GOOGLE_LENS) "Google AI Mode" else "Offline Mode"
-        val badge = aiEngine.getStatusBadgeText()
-        statusBadgeView?.text = "$providerLabel · $badge"
-        unloadBtnView?.visibility = if (aiEngine.isModelLoadedInRam()) View.VISIBLE else View.GONE
+        val formLabel = evolutionManager.getActiveForm().shortLabel
+        val badge = getOrchestratorStatusBadge()
+        statusBadgeView?.text = "$formLabel · $badge"
+        unloadBtnView?.visibility = if (sharedOrchestrator.isModelLoaded()) View.VISIBLE else View.GONE
     }
 
     private fun clearAttachedContext() {
@@ -1662,7 +1955,7 @@ class LocalAiAgentController(
         safetyBannerView?.visibility = View.GONE
     }
 
-    private fun showSafetyBanner(actions: List<LocalAiEngine.PlannedAction>) {
+    private fun showSafetyBanner(actions: List<PlannedAction>) {
         pendingSafetyActions = actions
         val desc = actions.joinToString(" → ") { it.summary }
         safetyTextView?.text = "Safety check: Confirm sensitive action?\n$desc"
@@ -1736,8 +2029,10 @@ class LocalAiAgentController(
 
     private fun handleSendOrStopClick() {
         if (isRunningInference) {
-            aiEngine.cancelGeneration()
+            sharedOrchestrator.cancelGeneration()
             isRunningInference = false
+            applyContextualIdleMood(orbView)
+            applyContextualIdleMood(cardAvatarView)
             updateSendButtonState()
             return
         }
@@ -1766,88 +2061,89 @@ class LocalAiAgentController(
         removeOrbOnly()
         onRequestHideAllOverlays(true)
         handler.postDelayed({
-            val uiNodes = FloatingAccessibilityService.collectScreenUiSummary(24)
             val fgPkg = FloatingAccessibilityService.getForegroundPackageName()
-            screenshotController.startVisualSearchCropForAgent(
-                mode = SmartScreenshotController.MODE_LASSO,
-                hintText = "Circle or box anything to AI Search"
-            ) { croppedBmp, optionalPrompt ->
-                handler.post {
-                    onRequestHideAllOverlays(false)
-                    if (croppedBmp == null || croppedBmp.isRecycled) {
-                        if (cardRoot != null) {
-                            cardRoot?.visibility = View.VISIBLE
-                        } else {
-                            syncVisibility(lastForceHidden)
+            ForegroundContextResolver.collectFilteredScreenTextAsync(context.packageName, 16, 120) { uiNodes ->
+                screenshotController.startVisualSearchCropForAgent(
+                    mode = SmartScreenshotController.MODE_LASSO,
+                    hintText = "Circle or box anything to AI Search"
+                ) { croppedBmp, optionalPrompt ->
+                    handler.post {
+                        onRequestHideAllOverlays(false)
+                        if (croppedBmp == null || croppedBmp.isRecycled) {
+                            if (cardRoot != null) {
+                                cardRoot?.visibility = View.VISIBLE
+                            } else {
+                                syncVisibility(lastForceHidden)
+                            }
+                            return@post
                         }
-                        return@post
-                    }
 
-                    val reqSeq = ++visualSessionSeq
-                    clearAttachedContext()
-                    attachedCropBitmap = croppedBmp
-                    attachedUiNodes = uiNodes
-                    attachedForegroundPkg = fgPkg
-                    latestVisualResult = null
-                    lastVisualPrompt = optionalPrompt.trim()
-                    isVisualLoading = true
-                    isFullInfoExpanded = false
-                    isOcrExpanded = false
-                    isLiveLensExpanded = false
-                    messages.removeAll { it.badge == "AI Search Orb" }
+                        val reqSeq = ++visualSessionSeq
+                        clearAttachedContext()
+                        attachedCropBitmap = croppedBmp
+                        attachedUiNodes = uiNodes
+                        attachedForegroundPkg = fgPkg
+                        latestVisualResult = null
+                        lastVisualPrompt = optionalPrompt.trim()
+                        isVisualLoading = true
+                        isFullInfoExpanded = false
+                        isOcrExpanded = false
+                        isWebLensFallbackExpanded = false
+                        isLiveLensExpanded = false
+                        messages.removeAll { it.badge == "AI Search Orb" }
 
-                    openFloatingCard()
-                    renderVisualHeroUi()
-                    renderChatMessages()
-
-                    aiEngine.extractTextOffline(croppedBmp) { ocr ->
-                        if (reqSeq != visualSessionSeq) return@extractTextOffline
-                        attachedOcrText = ocr
-                        updateContextBarUi()
+                        openFloatingCard()
                         renderVisualHeroUi()
+                        renderChatMessages()
 
-                        val provider = prefs.getString(KEY_SEARCH_PROVIDER, DEFAULT_SEARCH_PROVIDER) ?: DEFAULT_SEARCH_PROVIDER
-                        if (provider == PROVIDER_OFFLINE_ONLY) {
-                            val offlinePrompt = optionalPrompt.ifBlank { "Explain what is in this cropped area" }
-                            aiEngine.generateResponse(
-                                userPrompt = offlinePrompt,
-                                screenOcrText = ocr,
-                                uiNodes = uiNodes,
-                                foregroundPkg = fgPkg,
-                                allowAutomation = false,
-                                attachedBitmap = croppedBmp,
-                                onTokenChunk = {},
-                                onComplete = { finalText, _ ->
-                                    if (reqSeq != visualSessionSeq) return@generateResponse
+                        extractTextOffline(croppedBmp) { ocr ->
+                            if (reqSeq != visualSessionSeq) return@extractTextOffline
+                            attachedOcrText = ocr
+                            updateContextBarUi()
+                            renderVisualHeroUi()
+
+                            val provider = prefs.getString(KEY_SEARCH_PROVIDER, DEFAULT_SEARCH_PROVIDER) ?: DEFAULT_SEARCH_PROVIDER
+                            if (provider == PROVIDER_GOOGLE_LENS) {
+                                lensClient.searchVisualCrop(
+                                    cropBitmap = croppedBmp,
+                                    optionalPrompt = optionalPrompt,
+                                    ocrFallbackText = ocr
+                                ) { result ->
+                                    if (reqSeq != visualSessionSeq) return@searchVisualCrop
                                     isVisualLoading = false
-                                    val shortText = finalText.lineSequence().take(3).joinToString(" ").take(220)
-                                    latestVisualResult = GoogleLensSearchClient.VisualSearchResult(
-                                        shortSummary = shortText,
-                                        fullInfo = finalText,
-                                        relatedImages = emptyList(),
-                                        sourceMode = "100% Offline Engine",
-                                        liveLensUrl = "",
-                                        needsVerification = false
-                                    )
+                                    latestVisualResult = result
                                     renderVisualHeroUi()
-                                    if (prefs.getBoolean(KEY_AUTO_SPEAK_SUMMARY, DEFAULT_AUTO_SPEAK_SUMMARY)) {
-                                        speakSummaryText(shortText)
+                                    if (prefs.getBoolean(KEY_AUTO_SPEAK_SUMMARY, DEFAULT_AUTO_SPEAK_SUMMARY) && !result.needsVerification) {
+                                        speakSummaryText(result.shortSummary)
                                     }
                                 }
-                            )
-                        } else {
-                            lensClient.searchVisualCrop(
-                                cropBitmap = croppedBmp,
-                                optionalPrompt = optionalPrompt,
-                                ocrFallbackText = ocr
-                            ) { result ->
-                                if (reqSeq != visualSessionSeq) return@searchVisualCrop
-                                isVisualLoading = false
-                                latestVisualResult = result
-                                renderVisualHeroUi()
-                                if (prefs.getBoolean(KEY_AUTO_SPEAK_SUMMARY, DEFAULT_AUTO_SPEAK_SUMMARY) && !result.needsVerification) {
-                                    speakSummaryText(result.shortSummary)
-                                }
+                            } else {
+                                val offlinePrompt = optionalPrompt.ifBlank { "Explain what is in this cropped area clearly and concisely." }
+                                generateViaOrchestrator(
+                                    userPrompt = offlinePrompt,
+                                    screenOcrText = ocr,
+                                    uiNodes = uiNodes,
+                                    foregroundPkg = fgPkg,
+                                    attachedBitmap = croppedBmp,
+                                    onTokenChunk = {},
+                                    onComplete = { finalText ->
+                                        if (reqSeq != visualSessionSeq) return@generateViaOrchestrator
+                                        isVisualLoading = false
+                                        val shortText = finalText.lineSequence().take(3).joinToString(" ").take(220)
+                                        latestVisualResult = GoogleLensSearchClient.VisualSearchResult(
+                                            shortSummary = shortText,
+                                            fullInfo = finalText,
+                                            relatedImages = emptyList(),
+                                            sourceMode = "100% Offline Engine",
+                                            liveLensUrl = "",
+                                            needsVerification = false
+                                        )
+                                        renderVisualHeroUi()
+                                        if (prefs.getBoolean(KEY_AUTO_SPEAK_SUMMARY, DEFAULT_AUTO_SPEAK_SUMMARY)) {
+                                            speakSummaryText(shortText)
+                                        }
+                                    }
+                                )
                             }
                         }
                     }
@@ -1884,13 +2180,20 @@ class LocalAiAgentController(
         }
 
         if (isVisualLoading) {
-            visualModeBadgeView?.text = "Searching Google Lens & AI Mode…"
-            visualSummaryView?.text = "Analyzing visual match and generating short summary…"
+            val provider = prefs.getString(KEY_SEARCH_PROVIDER, DEFAULT_SEARCH_PROVIDER) ?: DEFAULT_SEARCH_PROVIDER
+            visualModeBadgeView?.text = if (provider == PROVIDER_GOOGLE_LENS) {
+                "Searching Web Lens Fallback…"
+            } else {
+                "Analyzing Offline with Local Vision/OCR…"
+            }
+            visualSummaryView?.text = "Generating concise summary…"
             startLoadingPulse()
             btnSpeakSummaryView?.visibility = View.GONE
             btnExpandInfoView?.visibility = View.GONE
+            btnToggleWebLensView?.visibility = View.GONE
             btnVerifyLensView?.visibility = View.GONE
             btnReparseLensView?.visibility = View.GONE
+            btnOpenLensAppView?.visibility = View.GONE
             visualFullInfoView?.visibility = View.GONE
             btnToggleOcrView?.visibility = View.GONE
             visualOcrBoxView?.visibility = View.GONE
@@ -1923,15 +2226,19 @@ class LocalAiAgentController(
             visualOcrBoxView?.visibility = if (hasOcr && isFullInfoExpanded && isOcrExpanded) View.VISIBLE else View.GONE
             visualOcrBoxView?.text = attachedOcrText
 
+            // Optional Web Lens fallback controls stay collapsed behind a subtle toggle unless opened
             val hasLiveUrl = res.liveLensUrl.startsWith("http")
-            btnVerifyLensView?.visibility = if (hasLiveUrl) View.VISIBLE else View.GONE
+            btnToggleWebLensView?.visibility = View.VISIBLE
+            btnToggleWebLensView?.text = if (isWebLensFallbackExpanded) "Web Lens ▾" else "Web Lens ▸"
+            btnOpenLensAppView?.visibility = if (isWebLensFallbackExpanded) View.VISIBLE else View.GONE
+            btnVerifyLensView?.visibility = if (isWebLensFallbackExpanded && hasLiveUrl) View.VISIBLE else View.GONE
             btnVerifyLensView?.text = when {
                 isLiveLensExpanded -> "Hide Lens"
                 res.needsVerification -> "Verify Once"
                 else -> "Live Lens"
             }
-            btnReparseLensView?.visibility = if (isLiveLensExpanded && hasLiveUrl) View.VISIBLE else View.GONE
-            updateWebViewHostLayout(expanded = isLiveLensExpanded && hasLiveUrl, liveUrl = res.liveLensUrl)
+            btnReparseLensView?.visibility = if (isWebLensFallbackExpanded && isLiveLensExpanded && hasLiveUrl) View.VISIBLE else View.GONE
+            updateWebViewHostLayout(expanded = isWebLensFallbackExpanded && isLiveLensExpanded && hasLiveUrl, liveUrl = res.liveLensUrl)
 
             val relRow = relatedImagesRowView
             val relSection = relatedImagesSectionView
@@ -2095,47 +2402,47 @@ class LocalAiAgentController(
         cardRoot?.visibility = View.GONE
         onRequestHideAllOverlays(true)
         handler.postDelayed({
-            val uiNodes = FloatingAccessibilityService.collectScreenUiSummary(36)
             val fgPkg = FloatingAccessibilityService.getForegroundPackageName()
-            screenshotController.captureScreenForAgent { bmp ->
-                handler.post {
-                    onRequestHideAllOverlays(false)
-                    cardRoot?.visibility = View.VISIBLE
-                    attachedUiNodes = uiNodes
-                    attachedForegroundPkg = fgPkg
-                    if (bmp == null || bmp.isRecycled) {
-                        updateContextBarUi()
-                        if (uiNodes.isNotEmpty() && autoPrompt != null) {
-                            submitUserPrompt(autoPrompt)
-                        } else {
-                            Toast.makeText(context, "Unable to capture screen", Toast.LENGTH_SHORT).show()
+            ForegroundContextResolver.collectFilteredScreenTextAsync(context.packageName, 16, 120) { uiNodes ->
+                screenshotController.captureScreenForAgent { bmp ->
+                    handler.post {
+                        onRequestHideAllOverlays(false)
+                        cardRoot?.visibility = View.VISIBLE
+                        attachedUiNodes = uiNodes
+                        attachedForegroundPkg = fgPkg
+                        if (bmp == null || bmp.isRecycled) {
+                            updateContextBarUi()
+                            if (uiNodes.isNotEmpty() && autoPrompt != null) {
+                                submitUserPrompt(autoPrompt)
+                            } else {
+                                Toast.makeText(context, "Unable to capture screen", Toast.LENGTH_SHORT).show()
+                            }
+                            return@post
                         }
-                        return@post
-                    }
-                    // Retain scaled bitmap so Vision models (Qwen3.5 / InternVL3.5) can read pixels directly
-                    val longest = max(bmp.width, bmp.height)
-                    val storedBmp = if (longest > 896) {
-                        val s = 896f / longest.toFloat()
-                        val scaled = Bitmap.createScaledBitmap(
-                            bmp,
-                            (bmp.width * s).roundToInt().coerceAtLeast(32),
-                            (bmp.height * s).roundToInt().coerceAtLeast(32),
-                            true
-                        )
-                        try { if (!bmp.isRecycled) bmp.recycle() } catch (_: Exception) {}
-                        scaled
-                    } else {
-                        bmp
-                    }
-                    clearAttachedContext()
-                    attachedCropBitmap = storedBmp
-                    attachedUiNodes = uiNodes
-                    attachedForegroundPkg = fgPkg
-                    aiEngine.extractTextOffline(storedBmp) { ocr ->
-                        attachedOcrText = ocr
-                        updateContextBarUi()
-                        if (autoPrompt != null) {
-                            submitUserPrompt(autoPrompt)
+                        val longest = max(bmp.width, bmp.height)
+                        val storedBmp = if (longest > 896) {
+                            val s = 896f / longest.toFloat()
+                            val scaled = Bitmap.createScaledBitmap(
+                                bmp,
+                                (bmp.width * s).roundToInt().coerceAtLeast(32),
+                                (bmp.height * s).roundToInt().coerceAtLeast(32),
+                                true
+                            )
+                            try { if (!bmp.isRecycled) bmp.recycle() } catch (_: Exception) {}
+                            scaled
+                        } else {
+                            bmp
+                        }
+                        clearAttachedContext()
+                        attachedCropBitmap = storedBmp
+                        attachedUiNodes = uiNodes
+                        attachedForegroundPkg = fgPkg
+                        extractTextOffline(storedBmp) { ocr ->
+                            attachedOcrText = ocr
+                            updateContextBarUi()
+                            if (autoPrompt != null) {
+                                submitUserPrompt(autoPrompt)
+                            }
                         }
                     }
                 }
@@ -2151,51 +2458,53 @@ class LocalAiAgentController(
         cardRoot?.visibility = View.GONE
         onRequestHideAllOverlays(true)
         handler.postDelayed({
-            val uiNodes = FloatingAccessibilityService.collectScreenUiSummary(24)
             val fgPkg = FloatingAccessibilityService.getForegroundPackageName()
-            screenshotController.startRegionCropForAgent(
-                mode = mode,
-                hintText = "Circle or drag region -> AI Agent"
-            ) { croppedBmp ->
-                handler.post {
-                    onRequestHideAllOverlays(false)
-                    cardRoot?.visibility = View.VISIBLE
-                    if (croppedBmp == null || croppedBmp.isRecycled) {
-                        return@post
-                    }
-                    val reqSeq = ++visualSessionSeq
-                    clearAttachedContext()
-                    attachedCropBitmap = croppedBmp
-                    attachedUiNodes = uiNodes
-                    attachedForegroundPkg = fgPkg
-                    lastVisualPrompt = followUpPrompt.trim()
-                    isFullInfoExpanded = false
-                    isOcrExpanded = false
-                    isLiveLensExpanded = false
-                    messages.removeAll { it.badge == "AI Search Orb" }
-                    renderChatMessages()
-                    updateContextBarUi()
-                    aiEngine.extractTextOffline(croppedBmp) { ocr ->
-                        if (reqSeq != visualSessionSeq) return@extractTextOffline
-                        attachedOcrText = ocr
+            ForegroundContextResolver.collectFilteredScreenTextAsync(context.packageName, 16, 120) { uiNodes ->
+                screenshotController.startRegionCropForAgent(
+                    mode = mode,
+                    hintText = "Circle or drag region -> AI Agent"
+                ) { croppedBmp ->
+                    handler.post {
+                        onRequestHideAllOverlays(false)
+                        cardRoot?.visibility = View.VISIBLE
+                        if (croppedBmp == null || croppedBmp.isRecycled) {
+                            return@post
+                        }
+                        val reqSeq = ++visualSessionSeq
+                        clearAttachedContext()
+                        attachedCropBitmap = croppedBmp
+                        attachedUiNodes = uiNodes
+                        attachedForegroundPkg = fgPkg
+                        lastVisualPrompt = followUpPrompt.trim()
+                        isFullInfoExpanded = false
+                        isOcrExpanded = false
+                        isWebLensFallbackExpanded = false
+                        isLiveLensExpanded = false
+                        messages.removeAll { it.badge == "AI Search Orb" }
+                        renderChatMessages()
                         updateContextBarUi()
-                        renderVisualHeroUi()
-                        val provider = prefs.getString(KEY_SEARCH_PROVIDER, DEFAULT_SEARCH_PROVIDER) ?: DEFAULT_SEARCH_PROVIDER
-                        if (provider == PROVIDER_GOOGLE_LENS) {
-                            latestVisualResult = null
-                            isVisualLoading = true
+                        extractTextOffline(croppedBmp) { ocr ->
+                            if (reqSeq != visualSessionSeq) return@extractTextOffline
+                            attachedOcrText = ocr
+                            updateContextBarUi()
                             renderVisualHeroUi()
-                            lensClient.searchVisualCrop(croppedBmp, followUpPrompt, ocr) { res ->
-                                if (reqSeq != visualSessionSeq) return@searchVisualCrop
-                                isVisualLoading = false
-                                latestVisualResult = res
+                            val provider = prefs.getString(KEY_SEARCH_PROVIDER, DEFAULT_SEARCH_PROVIDER) ?: DEFAULT_SEARCH_PROVIDER
+                            if (provider == PROVIDER_GOOGLE_LENS) {
+                                latestVisualResult = null
+                                isVisualLoading = true
                                 renderVisualHeroUi()
-                                if (prefs.getBoolean(KEY_AUTO_SPEAK_SUMMARY, DEFAULT_AUTO_SPEAK_SUMMARY) && !res.needsVerification) {
-                                    speakSummaryText(res.shortSummary)
+                                lensClient.searchVisualCrop(croppedBmp, followUpPrompt, ocr) { res ->
+                                    if (reqSeq != visualSessionSeq) return@searchVisualCrop
+                                    isVisualLoading = false
+                                    latestVisualResult = res
+                                    renderVisualHeroUi()
+                                    if (prefs.getBoolean(KEY_AUTO_SPEAK_SUMMARY, DEFAULT_AUTO_SPEAK_SUMMARY) && !res.needsVerification) {
+                                        speakSummaryText(res.shortSummary)
+                                    }
                                 }
+                            } else {
+                                submitUserPrompt(followUpPrompt)
                             }
-                        } else {
-                            submitUserPrompt(followUpPrompt)
                         }
                     }
                 }
@@ -2216,19 +2525,54 @@ class LocalAiAgentController(
             renderChatMessages(scrollToBottom = true)
         }
 
-        val provider = prefs.getString(KEY_SEARCH_PROVIDER, DEFAULT_SEARCH_PROVIDER) ?: DEFAULT_SEARCH_PROVIDER
-        val lower = cleanPrompt.lowercase(Locale.US)
-        val looksLikeAutomation = listOf("open ", "launch ", "scroll ", "tap ", "click ", "volume", "mute", "flashlight", "torch", "back", "home").any {
-            lower.startsWith(it) || lower.contains(it)
+        // 1. Tier-0 Deterministic Command Fast-Path (<5 ms, <40 chars, bypassed if any image/audio/RAG attachment active)
+        val hasActiveAttachment = attachedCropBitmap != null ||
+            attachedOcrText.isNotBlank() ||
+            isListeningVoice ||
+            runCatching { ragStore.hasEnabledRagDocuments() }.getOrDefault(false)
+        val tier0 = Tier0CommandRouter.executeIfMatched(
+            context = context,
+            prefs = prefs,
+            rawInput = cleanPrompt,
+            hasAttachment = hasActiveAttachment
+        )
+        if (tier0.matched) {
+            evolutionManager.recordInteractionXp(1)
+            if (tier0.needsWriteSettingsPermission) {
+                appendMessage(isUser = false, text = tier0.summary, badge = "Permission Needed")
+                showPermissionBanner(tier0.summary) {
+                    Tier0CommandRouter.openWriteSettingsPermission(context)
+                }
+            } else {
+                orbView?.triggerHappyBounce()
+                cardAvatarView?.triggerHappyBounce()
+                appendMessage(isUser = false, text = "⚡ ${tier0.summary}", badge = "Tier-0 (<5 ms)")
+                tier0.snapshot?.let { snap ->
+                    showUndoBanner("Applied: ${tier0.summary}", snap)
+                }
+            }
+            return
         }
+
+        // 2. Direct UI automation fast-path (Open App / Scroll / Back / Home / Torch)
+        val allowAutomation = prefs.getBoolean(KEY_ALLOW_AUTOMATION, DEFAULT_ALLOW_AUTOMATION)
+        val planned = parseAutomationActions(cleanPrompt, allowAutomation)
+        if (planned.isNotEmpty()) {
+            evolutionManager.recordInteractionXp(1)
+            executePlannedActions(planned, bypassSafety = false)
+            return
+        }
+
+        // 3. Optional Google AI Mode follow-up ONLY when user explicitly chose Google Lens provider
+        val provider = prefs.getString(KEY_SEARCH_PROVIDER, DEFAULT_SEARCH_PROVIDER) ?: DEFAULT_SEARCH_PROVIDER
         val activeVisual = latestVisualResult
-        if (provider == PROVIDER_GOOGLE_LENS && activeVisual != null && !looksLikeAutomation && lensClient.isNetworkConnected()) {
+        if (provider == PROVIDER_GOOGLE_LENS && activeVisual != null && activeVisual.liveLensUrl.startsWith("http") && lensClient.isNetworkConnected()) {
             val reqSeq = ++visualSessionSeq
             lastVisualPrompt = cleanPrompt
             isVisualLoading = true
             isOcrExpanded = false
             renderVisualHeroUi()
-            val replyEntry = appendMessage(isUser = false, text = "Asking Google AI Mode…", badge = "AI Mode Follow-Up")
+            val replyEntry = appendMessage(isUser = false, text = "Asking Web Lens Follow-Up…", badge = "Web Lens Fallback")
             lensClient.askFollowUp(cleanPrompt, activeVisual.liveLensUrl, attachedOcrText) { res ->
                 if (reqSeq != visualSessionSeq) return@askFollowUp
                 isVisualLoading = false
@@ -2243,40 +2587,47 @@ class LocalAiAgentController(
             return
         }
 
-        val replyEntry = appendMessage(isUser = false, text = "Thinking locally…", badge = aiEngine.getStatusBadgeText())
-
+        // 4. Unified 100% AsmModelOrchestrator inference path
+        val replyEntry = appendMessage(isUser = false, text = "Thinking locally…", badge = getOrchestratorStatusBadge())
         isRunningInference = true
-        orbView?.setThinkingState(true)
+        orbView?.setMood(SlimeOrbCanvasView.SlimeMood.THINKING)
+        cardAvatarView?.setMood(SlimeOrbCanvasView.SlimeMood.THINKING)
         updateSendButtonState()
 
-        val allowAutomation = prefs.getBoolean(KEY_ALLOW_AUTOMATION, DEFAULT_ALLOW_AUTOMATION)
-        val fgPkg = attachedForegroundPkg.ifBlank { FloatingAccessibilityService.getForegroundPackageName() }
-        val nodes = if (attachedUiNodes.isNotEmpty()) attachedUiNodes else FloatingAccessibilityService.collectScreenUiSummary(28)
-
+        val fgPkg = attachedForegroundPkg.ifBlank {
+            FloatingAccessibilityService.getForegroundPackageName(context.packageName)
+        }
+        val nodes = attachedUiNodes
         val sessionId = ensureSharedOrbSession(cleanPrompt)
         runCatching { ragStore.appendMessage(sessionId, "user", cleanPrompt) }
 
-        aiEngine.generateResponse(
-            userPrompt = prompt,
+        generateViaOrchestrator(
+            userPrompt = cleanPrompt,
             screenOcrText = attachedOcrText,
             uiNodes = nodes,
             foregroundPkg = fgPkg,
-            allowAutomation = allowAutomation,
             attachedBitmap = attachedCropBitmap,
             onTokenChunk = { partial ->
                 replyEntry.text = partial
                 renderChatMessages()
             },
-            onComplete = { finalText, actions ->
+            onComplete = { finalText ->
                 isRunningInference = false
-                orbView?.setThinkingState(false)
                 updateSendButtonState()
                 replyEntry.text = finalText
                 runCatching { ragStore.appendMessage(sessionId, "assistant", finalText) }
                 renderChatMessages()
                 refreshHeaderStatus()
-                if (actions.isNotEmpty()) {
-                    executePlannedActions(actions, bypassSafety = false)
+                val unlocked = evolutionManager.recordInteractionXp(1)
+                if (sharedOrchestrator.isDizzyEvictedOrOom()) {
+                    orbView?.setMood(SlimeOrbCanvasView.SlimeMood.DIZZY_ERROR)
+                    cardAvatarView?.setMood(SlimeOrbCanvasView.SlimeMood.DIZZY_ERROR)
+                } else {
+                    orbView?.triggerHappyBounce()
+                    cardAvatarView?.triggerHappyBounce()
+                    if (unlocked != null) {
+                        Toast.makeText(context, "✦ Slime Evolved: ${unlocked.shortLabel}!", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         )
@@ -2312,7 +2663,7 @@ class LocalAiAgentController(
     }
 
     private fun executePlannedActions(
-        actions: List<LocalAiEngine.PlannedAction>,
+        actions: List<PlannedAction>,
         bypassSafety: Boolean
     ) {
         if (actions.isEmpty()) return
@@ -2333,7 +2684,14 @@ class LocalAiAgentController(
             return
         }
 
-        // Briefly hide floating card while dispatching gestures so taps reach the underlying app
+        val undoSnap = if (actions.any { it.type == "VOLUME" }) {
+            Tier0CommandRouter.captureSnapshot(
+                context,
+                prefs,
+                setOf(Tier0CommandRouter.FIELD_VOLUME_MUSIC)
+            )
+        } else null
+
         val hadVisibleCard = cardRoot?.visibility == View.VISIBLE
         if (hadVisibleCard) {
             cardRoot?.visibility = View.GONE
@@ -2348,6 +2706,9 @@ class LocalAiAgentController(
                         text = logs.joinToString("\n"),
                         badge = "Automation"
                     )
+                    if (undoSnap != null) {
+                        showUndoBanner("Device state updated", undoSnap)
+                    }
                 }, 260L)
                 return
             }
@@ -2362,7 +2723,7 @@ class LocalAiAgentController(
         }, 180L)
     }
 
-    private fun performSingleAction(act: LocalAiEngine.PlannedAction): Boolean {
+    private fun performSingleAction(act: PlannedAction): Boolean {
         return when (act.type) {
             "OPEN_APP" -> openInstalledAppByName(act.arg)
             "TAP_TEXT" -> FloatingAccessibilityService.tapNodeByText(act.arg)
@@ -2537,452 +2898,228 @@ class LocalAiAgentController(
         }
     }
 
-    private inner class AiAgentOrbView(ctx: Context) : View(ctx) {
-        var accentColor: Int = Color.parseColor("#38BDF8")
-        var skin: String = DEFAULT_ORB_SKIN
-        var colorMode: String = DEFAULT_ORB_COLOR_MODE
-        var animWhileAwake: Boolean = DEFAULT_ORB_ANIM_AWAKE
-        var reactivity: String = DEFAULT_ORB_REACTIVITY
-
-        private var isAwake: Boolean = true
-        private var isSleepingTucked: Boolean = false
-        private var isDragging: Boolean = false
-        private var isThinking: Boolean = false
-        private var isPressed: Boolean = false
-        private var dragTiltX: Float = 0f
-        private var dragTiltY: Float = 0f
-        private var happyBounceUntilMs: Long = 0L
-        private var awakeAnimator: ValueAnimator? = null
-        private var animTickMs: Long = SystemClock.uptimeMillis()
-
-        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-        private val whitePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = Color.WHITE
+    private fun extractTextOffline(bitmap: Bitmap, onResult: (String) -> Unit) {
+        if (bitmap.isRecycled) {
+            handler.post { onResult("") }
+            return
         }
-        private val eyePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = Color.parseColor("#0F172A")
+        try {
+            val image = InputImage.fromBitmap(bitmap, 0)
+            ocrRecognizer.process(image)
+                .addOnSuccessListener { visionText ->
+                    handler.post { onResult(visionText.text.trim()) }
+                }
+                .addOnFailureListener {
+                    handler.post { onResult("") }
+                }
+        } catch (_: Exception) {
+            handler.post { onResult("") }
         }
-        private val blushPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = Color.parseColor("#66FB7185")
-        }
-        private val rectTmp = RectF()
-        private val slimePath = Path()
-        private val starPath = Path()
+    }
 
-        private fun speedMultiplier(): Float = when (reactivity) {
-            REACTIVITY_CALM -> 0.65f
-            REACTIVITY_LIVELY -> 1.48f
-            else -> 1.0f
-        }
-
-        private fun amplitudeMultiplier(): Float = when (reactivity) {
-            REACTIVITY_CALM -> 0.55f
-            REACTIVITY_LIVELY -> 1.45f
-            else -> 1.0f
-        }
-
-        private fun blinkCycleMs(): Long = when (reactivity) {
-            REACTIVITY_CALM -> 4800L
-            REACTIVITY_LIVELY -> 2200L
-            else -> 3400L
-        }
-
-        fun setAwakeState(awake: Boolean) {
-            isAwake = awake
-            refreshAnimationLoop()
-            invalidate()
-        }
-
-        fun setSleepTucked(tucked: Boolean) {
-            isSleepingTucked = tucked
-            if (tucked) {
-                isDragging = false
-                isPressed = false
-                dragTiltX = 0f
-                dragTiltY = 0f
-            }
-            refreshAnimationLoop()
-            invalidate()
-        }
-
-        fun setThinkingState(thinking: Boolean) {
-            isThinking = thinking
-            refreshAnimationLoop()
-            invalidate()
-        }
-
-        fun setDraggingState(dragging: Boolean, stepDx: Float, stepDy: Float) {
-            isDragging = dragging
-            if (dragging) {
-                dragTiltX = (dragTiltX * 0.6f + stepDx * 0.4f).coerceIn(-16f, 16f)
-                dragTiltY = (dragTiltY * 0.6f + stepDy * 0.4f).coerceIn(-16f, 16f)
-            } else {
-                dragTiltX = 0f
-                dragTiltY = 0f
-            }
-            refreshAnimationLoop()
-            invalidate()
-        }
-
-        fun triggerBounceTap(pressed: Boolean) {
-            isPressed = pressed
-            if (!pressed && animWhileAwake && !isSleepingTucked) {
-                happyBounceUntilMs = SystemClock.uptimeMillis() + 620L
-            }
-            refreshAnimationLoop()
-            invalidate()
-        }
-
-        private fun shouldRunAnimator(): Boolean {
-            if (!isAttachedToWindow || isSleepingTucked || !animWhileAwake) return false
-            val bouncing = SystemClock.uptimeMillis() < happyBounceUntilMs
-            return isAwake || isDragging || isThinking || isPressed || bouncing
-        }
-
-        private fun refreshAnimationLoop() {
-            if (shouldRunAnimator()) {
-                if (awakeAnimator == null) {
-                    animTickMs = SystemClock.uptimeMillis()
-                    awakeAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-                        duration = 1200L
-                        repeatCount = ValueAnimator.INFINITE
-                        addUpdateListener {
-                            if (!shouldRunAnimator()) {
-                                cancel()
-                                awakeAnimator = null
-                                invalidate()
-                                return@addUpdateListener
-                            }
-                            animTickMs = SystemClock.uptimeMillis()
-                            invalidate()
+    private fun generateViaOrchestrator(
+        userPrompt: String,
+        screenOcrText: String,
+        uiNodes: List<String>,
+        foregroundPkg: String,
+        attachedBitmap: Bitmap?,
+        onTokenChunk: (String) -> Unit,
+        onComplete: (String) -> Unit
+    ) {
+        orbInferenceExecutor.execute {
+            try {
+                if (!sharedOrchestrator.isModelLoaded()) {
+                    val activePath = modelManager.getActiveModelPath()
+                    val candidateFile = if (activePath.isNotBlank()) {
+                        File(activePath).takeIf { it.exists() }
+                    } else {
+                        modelManager.listInstalledModels()
+                            .map { File(it.path) }
+                            .firstOrNull { it.exists() && !it.name.contains("embeddinggemma", ignoreCase = true) }
+                    }
+                    if (candidateFile == null) {
+                        val fallback = if (screenOcrText.isNotBlank()) {
+                            "No local LLM downloaded yet. Extracted screen OCR:\n${screenOcrText.take(600)}"
+                        } else {
+                            "No local LLM downloaded yet. Open the Models tab to download Qwen3.5-0.8B or Gemma 4 E2B, or use instant Tier-0 commands like 'volume 40'."
                         }
-                        start()
+                        handler.post { onComplete(fallback) }
+                        return@execute
+                    }
+                    val preset = modelManager.findPresetForPath(candidateFile.absolutePath)
+                    val mmprojFile = modelManager.getMmprojFile(preset)
+                    handler.post { onTokenChunk("Loading ${preset.title}…") }
+                    val loadRes = sharedOrchestrator.loadModelBlocking(preset, candidateFile, mmprojFile)
+                    if (loadRes.isFailure) {
+                        val err = loadRes.exceptionOrNull()?.message ?: "Failed to load model"
+                        handler.post { onComplete("Unable to load local model: $err") }
+                        return@execute
                     }
                 }
-            } else {
-                awakeAnimator?.cancel()
-                awakeAnimator = null
+
+                val ctxParts = mutableListOf<String>()
+                if (foregroundPkg.isNotBlank()) ctxParts.add("Foreground app: $foregroundPkg")
+                if (screenOcrText.isNotBlank()) ctxParts.add("Screen OCR:\n${screenOcrText.take(1400)}")
+                if (uiNodes.isNotEmpty()) ctxParts.add("Visible UI:\n${uiNodes.take(28).joinToString("\n")}")
+                val fullUserMsg = if (ctxParts.isNotEmpty()) {
+                    "${ctxParts.joinToString("\n\n")}\n\nUser request: $userPrompt"
+                } else userPrompt
+
+                val sysPrompt = "You are Ferrite, a fast offline Android floating AI assistant. Be accurate and concise."
+                val sb = StringBuilder()
+                val res = sharedOrchestrator.generateChatBlocking(
+                    systemPrompt = sysPrompt,
+                    history = listOf("user" to fullUserMsg),
+                    maxTokens = 384,
+                    imageBitmap = attachedBitmap,
+                    onToken = { chunk, _ ->
+                        sb.append(chunk)
+                        val snap = sb.toString()
+                        handler.post { onTokenChunk(snap) }
+                    }
+                )
+                val outText = res.getOrNull()?.first?.trim()?.ifBlank { sb.toString().trim() }
+                    ?: ("Local inference error: " + (res.exceptionOrNull()?.message ?: "unknown"))
+                handler.post { onComplete(outText) }
+            } catch (e: Exception) {
+                handler.post { onComplete("Inference error: ${e.message ?: "unknown"}") }
             }
         }
+    }
 
-        override fun onAttachedToWindow() {
-            super.onAttachedToWindow()
-            refreshAnimationLoop()
-        }
-
-        override fun onDetachedFromWindow() {
-            awakeAnimator?.cancel()
-            awakeAnimator = null
-            super.onDetachedFromWindow()
-        }
-
-        private fun resolvePrimaryAndSecondaryColors(nowMs: Long): Pair<Int, Int> {
-            val animating = shouldRunAnimator()
-            if (colorMode == COLOR_MODE_RGB) {
-                val hue = if (animating) ((nowMs * 0.065f * speedMultiplier()) % 360f) else 200f
-                val c1 = Color.HSVToColor(floatArrayOf(hue, 0.80f, 0.98f))
-                val c2 = Color.HSVToColor(floatArrayOf((hue + 52f) % 360f, 0.85f, 0.82f))
-                return c1 to c2
+    private fun parseAutomationActions(prompt: String, allowAutomation: Boolean): List<PlannedAction> {
+        if (!allowAutomation) return emptyList()
+        val clean = prompt.trim()
+        val lower = clean.lowercase(Locale.US)
+        val out = mutableListOf<PlannedAction>()
+        when {
+            lower.startsWith("open ") || lower.startsWith("launch ") -> {
+                val target = clean.substringAfter(' ').trim()
+                if (target.isNotBlank() && target.length <= 32) {
+                    out.add(PlannedAction("OPEN_APP", target, "Open $target", requiresConfirmation = false))
+                }
             }
-            val hsv = FloatArray(3)
-            Color.colorToHSV(accentColor, hsv)
-            val secondary = Color.HSVToColor(floatArrayOf((hsv[0] + 18f) % 360f, min(1f, hsv[1] * 1.15f), max(0.32f, hsv[2] * 0.65f)))
-            return accentColor to secondary
+            lower == "scroll down" -> out.add(PlannedAction("SCROLL", "down", "Scroll down", false))
+            lower == "scroll up" -> out.add(PlannedAction("SCROLL", "up", "Scroll up", false))
+            lower == "go back" || lower == "press back" -> out.add(PlannedAction("BACK", "", "Navigate back", false))
+            lower == "go home" -> out.add(PlannedAction("HOME", "", "Go to Home screen", false))
+            lower == "toggle flashlight" || lower == "flashlight" || lower == "torch" ->
+                out.add(PlannedAction("TORCH", "", "Toggle flashlight", false))
         }
+        return out
+    }
 
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            val nowMs = if (shouldRunAnimator()) animTickMs else 0L
-            val (c1, c2) = resolvePrimaryAndSecondaryColors(nowMs)
-            val cx = width / 2f
-            val cy = height / 2f
-            val radius = min(width, height) / 2f - dpF(3f)
-            if (radius <= 2f) return
+    private fun showUndoBanner(label: String, snapshot: Tier0CommandRouter.ActionUndoSnapshot) {
+        val banner = undoBannerView ?: return
+        activeUndoSnapshot = snapshot
+        undoDismissRunnable?.let { handler.removeCallbacks(it) }
+        undoBannerTextView?.text = label
+        undoBannerBtnView?.text = "Undo"
+        undoBannerBtnView?.setOnClickListener {
+            val snap = activeUndoSnapshot ?: return@setOnClickListener
+            Tier0CommandRouter.revertSnapshot(context, prefs, snap)
+            hideUndoBanner()
+            appendMessage(isUser = false, text = "Reverted previous device settings.", badge = "Undo")
+            Toast.makeText(context, "Reverted", Toast.LENGTH_SHORT).show()
+        }
+        banner.visibility = View.VISIBLE
+        val dismiss = Runnable { hideUndoBanner() }
+        undoDismissRunnable = dismiss
+        handler.postDelayed(dismiss, 5_000L)
+    }
 
-            when (skin) {
-                SKIN_SLIME -> drawBouncySlime(canvas, cx, cy, radius, c1, c2, nowMs)
-                SKIN_CYBER_RING -> drawCyberRing(canvas, cx, cy, radius, c1, c2, nowMs)
-                SKIN_PLASMA -> drawPlasmaBlob(canvas, cx, cy, radius, c1, c2, nowMs)
-                else -> drawClassicOrb(canvas, cx, cy, radius, c1, c2, nowMs)
+    private fun showPermissionBanner(label: String, onGrant: () -> Unit) {
+        val banner = undoBannerView ?: return
+        undoDismissRunnable?.let { handler.removeCallbacks(it) }
+        undoBannerTextView?.text = label
+        undoBannerBtnView?.text = "Grant"
+        undoBannerBtnView?.setOnClickListener {
+            hideUndoBanner()
+            onGrant()
+        }
+        banner.visibility = View.VISIBLE
+        val dismiss = Runnable { hideUndoBanner() }
+        undoDismissRunnable = dismiss
+        handler.postDelayed(dismiss, 6_000L)
+    }
+
+    private fun hideUndoBanner() {
+        undoDismissRunnable?.let { handler.removeCallbacks(it) }
+        undoDismissRunnable = null
+        activeUndoSnapshot = null
+        undoBannerView?.visibility = View.GONE
+    }
+
+    /**
+     * Single tracked transient 2-second speech bubble that auto-flips left/right
+     * of the Orb based on screen center and cleans up cleanly on orientation change / destroy.
+     */
+    private fun showPokeSpeechBubble(text: String, anchorParams: WindowManager.LayoutParams?) {
+        dismissPokeSpeechBubble()
+        val (sw, sh) = screenSize()
+        val bubbleW = min(dp(186f), sw - dp(40f))
+        val tv = TextView(context).apply {
+            this.text = text
+            textSize = 11f
+            setTextColor(Color.parseColor("#F2F2F5"))
+            setPadding(dp(11f), dp(7f), dp(11f), dp(7f))
+            maxLines = 2
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(12f)
+                setColor(Color.parseColor("#F00A0A0D"))
+                setStroke(dp(1f), Color.parseColor("#8800E5FF"))
             }
+            elevation = dpF(10f)
+            setOnClickListener { dismissPokeSpeechBubble() }
         }
 
-        private fun drawBouncySlime(
-            canvas: Canvas,
-            cx: Float,
-            cy: Float,
-            radius: Float,
-            c1: Int,
-            c2: Int,
-            nowMs: Long
-        ) {
-            val animating = shouldRunAnimator()
-            val spd = speedMultiplier()
-            val amp = amplitudeMultiplier()
-            val periodMs = (1500f / spd).roundToInt().coerceAtLeast(600)
-            val phase = if (animating) (nowMs % periodMs) / periodMs.toFloat() * (2f * PI.toFloat()) else 0f
-            val bounceRemaining = if (animating) (happyBounceUntilMs - nowMs).coerceAtLeast(0L) else 0L
-            val bounceProgress = if (bounceRemaining > 0L) 1f - (bounceRemaining / 620f) else 0f
-            val dampedBounce = if (bounceRemaining > 0L) {
-                (sin(bounceProgress * PI * 3.0) * (1f - bounceProgress)).toFloat()
-            } else 0f
+        val anchorX = anchorParams?.x ?: (sw / 2)
+        val anchorY = anchorParams?.y ?: (sh / 2)
+        val anchorW = anchorParams?.width?.takeIf { it > 0 } ?: dp(50f)
+        val isOnRight = (anchorX + anchorW / 2) > (sw / 2)
+        val targetX = if (isOnRight) {
+            (anchorX - bubbleW - dp(8f)).coerceAtLeast(dp(8f))
+        } else {
+            (anchorX + anchorW + dp(8f)).coerceAtMost(max(dp(8f), sw - bubbleW - dp(8f)))
+        }
+        val targetY = (anchorY - dp(6f)).coerceIn(dp(28f), max(dp(28f), sh - dp(80f)))
 
-            // Squish & bounce factors scaled by Motion Reactivity (zero-motion when sleeping/paused)
-            val idleBreath = if (animating) sin(phase) * 0.045f * amp else 0f
-            val pressFactor = if (isPressed) -0.14f else 0f
-            val sx = 1f + idleBreath - pressFactor * 0.9f - dampedBounce * 0.14f * amp
-            val sy = 1f - idleBreath + pressFactor + dampedBounce * 0.16f * amp
-            val hopOffsetY = if (bounceRemaining > 0L) {
-                -abs(sin(bounceProgress * PI * 2.0)).toFloat() * radius * 0.14f * amp * (1f - bounceProgress)
-            } else if (animating) {
-                -abs(sin(phase)) * radius * 0.05f * amp
-            } else 0f
-
-            val baseY = cy + radius * 0.88f + hopOffsetY
-            val tiltSkew = (dragTiltX / 16f) * 0.12f * amp
-
-            // Outer translucent aura
-            fillPaint.shader = RadialGradient(
-                cx, cy + hopOffsetY, radius * 1.06f,
-                intArrayOf((c1 and 0x00FFFFFF) or 0x55000000, Color.TRANSPARENT),
-                floatArrayOf(0.55f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawCircle(cx, cy + hopOffsetY, radius * 1.04f, fillPaint)
-            fillPaint.shader = null
-
-            canvas.save()
-            canvas.translate(cx, baseY)
-            canvas.scale(sx, sy)
-            canvas.skew(tiltSkew, 0f)
-            canvas.translate(-cx, -baseY)
-
-            // Classic plump anime slime dome silhouette
-            val topY = cy - radius * 0.80f
-            val bottomY = cy + radius * 0.82f
-            val wHalf = radius * 0.94f
-            slimePath.reset()
-            slimePath.moveTo(cx, topY)
-            slimePath.cubicTo(
-                cx + wHalf * 0.62f, topY,
-                cx + wHalf, cy - radius * 0.05f,
-                cx + wHalf * 0.96f, cy + radius * 0.44f
-            )
-            slimePath.cubicTo(
-                cx + wHalf * 0.92f, bottomY + radius * 0.06f,
-                cx + wHalf * 0.44f, bottomY,
-                cx, bottomY
-            )
-            slimePath.cubicTo(
-                cx - wHalf * 0.44f, bottomY,
-                cx - wHalf * 0.92f, bottomY + radius * 0.06f,
-                cx - wHalf * 0.96f, cy + radius * 0.44f
-            )
-            slimePath.cubicTo(
-                cx - wHalf, cy - radius * 0.05f,
-                cx - wHalf * 0.62f, topY,
-                cx, topY
-            )
-            slimePath.close()
-
-            // Glossy jelly radial gradient body
-            fillPaint.shader = RadialGradient(
-                cx - radius * 0.24f, cy - radius * 0.30f, radius * 1.25f,
-                intArrayOf(
-                    (c1 and 0x00FFFFFF) or 0xEB000000.toInt(),
-                    (c1 and 0x00FFFFFF) or 0xD8000000.toInt(),
-                    (c2 and 0x00FFFFFF) or 0xEE000000.toInt()
-                ),
-                floatArrayOf(0f, 0.58f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawPath(slimePath, fillPaint)
-            fillPaint.shader = null
-
-            // Rim jelly specular border
-            strokePaint.shader = null
-            strokePaint.color = Color.parseColor("#B8FFFFFF")
-            strokePaint.strokeWidth = dpF(1.4f)
-            canvas.drawPath(slimePath, strokePaint)
-
-            // Soft curved top-left jelly highlight crescent + droplet dot
-            strokePaint.color = Color.parseColor("#CCFFFFFF")
-            strokePaint.strokeWidth = max(dpF(2.1f), radius * 0.11f)
-            strokePaint.strokeCap = Paint.Cap.ROUND
-            rectTmp.set(cx - wHalf * 0.60f, topY + radius * 0.16f, cx + wHalf * 0.45f, cy + radius * 0.35f)
-            canvas.drawArc(rectTmp, 206f, 58f, false, strokePaint)
-            strokePaint.strokeCap = Paint.Cap.BUTT
-
-            whitePaint.alpha = 215
-            canvas.drawCircle(cx - wHalf * 0.48f, cy - radius * 0.04f, max(dpF(1.4f), radius * 0.065f), whitePaint)
-            whitePaint.alpha = 255
-
-            // Cute rosy cheek blush
-            canvas.drawCircle(cx - radius * 0.40f, cy + radius * 0.24f, radius * 0.11f, blushPaint)
-            canvas.drawCircle(cx + radius * 0.40f, cy + radius * 0.24f, radius * 0.11f, blushPaint)
-
-            // Anime slime eyes: happy ^ ^ on tap bounce, periodic blink when awake, closed calm eyes when sleeping
-            val blinkCycle = if (animating) (nowMs % blinkCycleMs()) else 9999L
-            val isBlinking = animating && blinkCycle in 0L..150L
-            val eyeY = cy + radius * 0.06f
-            val eyeSep = radius * 0.28f
-            val eyeW = radius * 0.11f
-            val eyeH = radius * 0.19f
-            val isHappy = bounceRemaining > 0L
-
-            if (isHappy) {
-                strokePaint.color = Color.parseColor("#0F172A")
-                strokePaint.strokeWidth = max(dpF(1.7f), radius * 0.085f)
-                strokePaint.strokeCap = Paint.Cap.ROUND
-                rectTmp.set(cx - eyeSep - eyeW, eyeY - eyeW * 0.5f, cx - eyeSep + eyeW, eyeY + eyeW * 1.1f)
-                canvas.drawArc(rectTmp, 200f, 140f, false, strokePaint)
-                rectTmp.set(cx + eyeSep - eyeW, eyeY - eyeW * 0.5f, cx + eyeSep + eyeW, eyeY + eyeW * 1.1f)
-                canvas.drawArc(rectTmp, 200f, 140f, false, strokePaint)
-                rectTmp.set(cx - radius * 0.11f, cy + radius * 0.20f, cx + radius * 0.11f, cy + radius * 0.34f)
-                canvas.drawArc(rectTmp, 20f, 140f, false, strokePaint)
-                strokePaint.strokeCap = Paint.Cap.BUTT
-            } else if (isBlinking || isSleepingTucked) {
-                strokePaint.color = Color.parseColor("#0F172A")
-                strokePaint.strokeWidth = max(dpF(1.6f), radius * 0.075f)
-                strokePaint.strokeCap = Paint.Cap.ROUND
-                canvas.drawLine(cx - eyeSep - eyeW, eyeY, cx - eyeSep + eyeW, eyeY, strokePaint)
-                canvas.drawLine(cx + eyeSep - eyeW, eyeY, cx + eyeSep + eyeW, eyeY, strokePaint)
-                strokePaint.strokeCap = Paint.Cap.BUTT
-            } else {
-                val glanceX = if (isThinking && animating) cos(phase * 1.8f) * radius * 0.04f else 0f
-                val glanceY = if (isThinking && animating) -radius * 0.03f else 0f
-                rectTmp.set(cx - eyeSep - eyeW + glanceX, eyeY - eyeH + glanceY, cx - eyeSep + eyeW + glanceX, eyeY + eyeH + glanceY)
-                canvas.drawOval(rectTmp, eyePaint)
-                rectTmp.set(cx + eyeSep - eyeW + glanceX, eyeY - eyeH + glanceY, cx + eyeSep + eyeW + glanceX, eyeY + eyeH + glanceY)
-                canvas.drawOval(rectTmp, eyePaint)
-                val sparkleR = max(dpF(1.3f), radius * 0.045f)
-                canvas.drawCircle(cx - eyeSep - eyeW * 0.25f + glanceX, eyeY - eyeH * 0.35f + glanceY, sparkleR, whitePaint)
-                canvas.drawCircle(cx + eyeSep - eyeW * 0.25f + glanceX, eyeY - eyeH * 0.35f + glanceY, sparkleR, whitePaint)
-            }
-
-            canvas.restore()
+        val lp = WindowManager.LayoutParams(
+            bubbleW,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = targetX
+            y = targetY
         }
 
-        private fun drawCyberRing(
-            canvas: Canvas,
-            cx: Float,
-            cy: Float,
-            radius: Float,
-            c1: Int,
-            c2: Int,
-            nowMs: Long
-        ) {
-            val animating = shouldRunAnimator()
-            val spd = speedMultiplier()
-            val amp = amplitudeMultiplier()
-            val angle = if (animating) (nowMs * 0.14f * spd) % 360f else 0f
-            val corePulse = if (animating) 1f + sin((nowMs % 1600L) / 1600f * 2f * PI.toFloat()) * 0.08f * amp else 1f
-            fillPaint.shader = RadialGradient(
-                cx, cy, radius,
-                intArrayOf(Color.parseColor("#111827"), Color.parseColor("#05080F")),
-                null,
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawCircle(cx, cy, radius * 0.92f, fillPaint)
-            fillPaint.shader = null
-
-            strokePaint.strokeCap = Paint.Cap.ROUND
-            strokePaint.strokeWidth = dpF(2.4f)
-            strokePaint.color = c1
-            rectTmp.set(cx - radius * 0.92f, cy - radius * 0.92f, cx + radius * 0.92f, cy + radius * 0.92f)
-            canvas.drawArc(rectTmp, angle, 110f, false, strokePaint)
-            canvas.drawArc(rectTmp, angle + 180f, 110f, false, strokePaint)
-
-            strokePaint.strokeWidth = dpF(1.6f)
-            strokePaint.color = c2
-            rectTmp.set(cx - radius * 0.64f, cy - radius * 0.64f, cx + radius * 0.64f, cy + radius * 0.64f)
-            canvas.drawArc(rectTmp, -angle * 1.4f, 140f, false, strokePaint)
-            canvas.drawArc(rectTmp, -angle * 1.4f + 200f, 80f, false, strokePaint)
-            strokePaint.strokeCap = Paint.Cap.BUTT
-
-            fillPaint.color = c1
-            canvas.drawCircle(cx, cy, radius * 0.24f * corePulse, fillPaint)
-            canvas.drawCircle(cx, cy, radius * 0.11f * corePulse, whitePaint)
+        try {
+            windowManager.addView(tv, lp)
+            pokeBubbleView = tv
+            pokeBubbleParams = lp
+            val r = Runnable { dismissPokeSpeechBubble() }
+            dismissPokeRunnable = r
+            handler.postDelayed(r, 2_200L)
+        } catch (_: Exception) {
+            dismissPokeSpeechBubble()
         }
+    }
 
-        private fun drawPlasmaBlob(
-            canvas: Canvas,
-            cx: Float,
-            cy: Float,
-            radius: Float,
-            c1: Int,
-            c2: Int,
-            nowMs: Long
-        ) {
-            val animating = shouldRunAnimator()
-            val spd = speedMultiplier()
-            val amp = amplitudeMultiplier()
-            val periodMs = (2000f / spd).roundToInt().coerceAtLeast(800)
-            val phase = if (animating) (nowMs % periodMs) / periodMs.toFloat() * (2f * PI.toFloat()) else 0f
-            fillPaint.shader = RadialGradient(
-                cx, cy, radius,
-                intArrayOf(Color.WHITE, c1, c2, Color.TRANSPARENT),
-                floatArrayOf(0f, 0.35f, 0.78f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawCircle(
-                cx + (if (animating) cos(phase) * radius * 0.08f * amp else 0f),
-                cy + (if (animating) sin(phase * 1.3f) * radius * 0.08f * amp else 0f),
-                radius * (0.94f + if (animating) sin(phase * 2f) * 0.05f * amp else 0f),
-                fillPaint
-            )
-            fillPaint.shader = null
-            strokePaint.color = Color.parseColor("#88FFFFFF")
-            strokePaint.strokeWidth = dpF(1.2f)
-            canvas.drawCircle(cx, cy, radius * 0.86f, strokePaint)
+    private fun dismissPokeSpeechBubble() {
+        dismissPokeRunnable?.let { handler.removeCallbacks(it) }
+        dismissPokeRunnable = null
+        pokeBubbleView?.let { v ->
+            try {
+                if (v.isAttachedToWindow) windowManager.removeView(v)
+            } catch (_: Exception) {}
         }
-
-        private fun drawClassicOrb(
-            canvas: Canvas,
-            cx: Float,
-            cy: Float,
-            radius: Float,
-            c1: Int,
-            c2: Int,
-            nowMs: Long
-        ) {
-            val animating = shouldRunAnimator()
-            val spd = speedMultiplier()
-            val amp = amplitudeMultiplier()
-            val periodMs = (1400f / spd).roundToInt().coerceAtLeast(600)
-            val pulse = if (animating) 1f + sin((nowMs % periodMs) / periodMs.toFloat() * 2f * PI.toFloat()) * 0.035f * amp else 1f
-            val r = radius * pulse
-            fillPaint.shader = LinearGradient(
-                0f, 0f, width.toFloat(), height.toFloat(),
-                intArrayOf(c1, c2),
-                null,
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawCircle(cx, cy, r, fillPaint)
-            fillPaint.shader = null
-
-            strokePaint.color = Color.parseColor("#B3FFFFFF")
-            strokePaint.strokeWidth = dpF(1.6f)
-            canvas.drawCircle(cx, cy, r - dpF(1f), strokePaint)
-
-            val rOuter = r * 0.44f
-            val rInner = r * 0.16f
-            starPath.reset()
-            starPath.moveTo(cx, cy - rOuter)
-            starPath.lineTo(cx + rInner, cy - rInner)
-            starPath.lineTo(cx + rOuter, cy)
-            starPath.lineTo(cx + rInner, cy + rInner)
-            starPath.lineTo(cx, cy + rOuter)
-            starPath.lineTo(cx - rInner, cy + rInner)
-            starPath.lineTo(cx - rOuter, cy)
-            starPath.lineTo(cx - rInner, cy - rInner)
-            starPath.close()
-            canvas.drawPath(starPath, whitePaint)
-        }
+        pokeBubbleView = null
+        pokeBubbleParams = null
     }
 
     companion object {

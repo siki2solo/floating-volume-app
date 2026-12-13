@@ -964,6 +964,131 @@
                     android:layout_marginBottom="16dp"
                     android:background="@color/divider_line" />
 
+                <!-- v5.5 Slime Evolution & Personality (3 Time-Unlocked Forms) -->
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Slime Evolution &amp; Personality"
+                    android:textColor="@color/text_primary"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvSlimeEvolutionSummary"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="Lv.1 Playful · 0/15m or 0/15 XP to Lv.2 Utility"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
+
+                <ProgressBar
+                    android:id="@+id/progressSlimeEvolution"
+                    style="?android:attr/progressBarStyleHorizontal"
+                    android:layout_width="match_parent"
+                    android:layout_height="6dp"
+                    android:layout_marginTop="8dp"
+                    android:layout_marginBottom="10dp"
+                    android:max="100"
+                    android:progress="0"
+                    android:progressTint="#00E5FF"
+                    android:progressBackgroundTint="#1E1E26" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal">
+
+                    <Button
+                        android:id="@+id/btnSlimeFormPlayful"
+                        style="?android:attr/borderlessButtonStyle"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:layout_marginEnd="6dp"
+                        android:minWidth="0dp"
+                        android:minHeight="48dp"
+                        android:paddingStart="8dp"
+                        android:paddingEnd="8dp"
+                        android:paddingTop="10dp"
+                        android:paddingBottom="10dp"
+                        android:background="@drawable/bg_pill_inactive"
+                        android:text="Lv.1 Playful"
+                        android:textAllCaps="false"
+                        android:textColor="@color/text_primary"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+                    <Button
+                        android:id="@+id/btnSlimeFormUtility"
+                        style="?android:attr/borderlessButtonStyle"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:layout_marginEnd="6dp"
+                        android:minWidth="0dp"
+                        android:minHeight="48dp"
+                        android:paddingStart="8dp"
+                        android:paddingEnd="8dp"
+                        android:paddingTop="10dp"
+                        android:paddingBottom="10dp"
+                        android:background="@drawable/bg_pill_inactive"
+                        android:text="Lv.2 Utility"
+                        android:textAllCaps="false"
+                        android:textColor="@color/text_primary"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+                    <Button
+                        android:id="@+id/btnSlimeFormAnime"
+                        style="?android:attr/borderlessButtonStyle"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:minWidth="0dp"
+                        android:minHeight="48dp"
+                        android:paddingStart="8dp"
+                        android:paddingEnd="8dp"
+                        android:paddingTop="10dp"
+                        android:paddingBottom="10dp"
+                        android:background="@drawable/bg_pill_inactive"
+                        android:text="Lv.3 Anime"
+                        android:textAllCaps="false"
+                        android:textColor="@color/text_primary"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <Switch
+                    android:id="@+id/switchSlimePokeQuips"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:minHeight="48dp"
+                    android:paddingTop="8dp"
+                    android:paddingBottom="8dp"
+                    android:checked="true"
+                    android:text="Slime Poke Quip Bubbles (Long-Press / Avatar Tap)"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp" />
+
+                <Switch
+                    android:id="@+id/switchSlimeUnlockAll"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:paddingTop="8dp"
+                    android:paddingBottom="8dp"
+                    android:checked="false"
+                    android:text="Unlock All 3 Slime Forms Immediately"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp" />
+
+                <View
+                    android:layout_width="match_parent"
+                    android:layout_height="1dp"
+                    android:layout_marginTop="16dp"
+                    android:layout_marginBottom="16dp"
+                    android:background="@color/divider_line" />
+
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
@@ -980,7 +1105,7 @@
                     android:minHeight="48dp"
                     android:paddingTop="8dp"
                     android:paddingBottom="8dp"
-                    android:checked="true"
+                    android:checked="false"
                     android:text="Auto-Read Current Screen When Opening"
                     android:textColor="@color/text_primary"
                     android:textSize="13sp" />
@@ -1016,7 +1141,7 @@
                     android:orientation="horizontal">
 
                     <Button
-                        android:id="@+id/btnOrbProviderLens"
+                        android:id="@+id/btnOrbProviderOffline"
                         style="?android:attr/borderlessButtonStyle"
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
@@ -1029,13 +1154,13 @@
                         android:paddingTop="10dp"
                         android:paddingBottom="10dp"
                         android:background="@drawable/bg_pill_inactive"
-                        android:text="Google Lens + AI"
+                        android:text="Offline Vision/OCR"
                         android:textAllCaps="false"
                         android:textColor="@color/text_primary"
                         android:textSize="12sp"
                         android:textStyle="bold" />
                     <Button
-                        android:id="@+id/btnOrbProviderOffline"
+                        android:id="@+id/btnOrbProviderLens"
                         style="?android:attr/borderlessButtonStyle"
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
@@ -1047,7 +1172,7 @@
                         android:paddingTop="10dp"
                         android:paddingBottom="10dp"
                         android:background="@drawable/bg_pill_inactive"
-                        android:text="Offline OCR/LLM"
+                        android:text="Web Lens Fallback"
                         android:textAllCaps="false"
                         android:textColor="@color/text_primary"
                         android:textSize="12sp"
@@ -1063,46 +1188,68 @@
                     android:background="@drawable/bg_subcard_amoled"
                     android:tag="amoled_subcard">
 
-                    <TextView
-                        android:id="@+id/tvAiGoogleSessionStatus"
+                    <Button
+                        android:id="@+id/btnToggleGoogleLensFallback"
+                        style="?android:attr/borderlessButtonStyle"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:text="Google AI Mode Session: Not verified yet"
+                        android:minHeight="44dp"
+                        android:gravity="start|center_vertical"
+                        android:text="Optional Web Fallback: Google Lens Session ▸"
+                        android:textAllCaps="false"
                         android:textColor="@color/text_secondary"
-                        android:textSize="12sp" />
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
 
                     <LinearLayout
+                        android:id="@+id/layoutGoogleLensFallbackBody"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="8dp"
-                        android:orientation="horizontal">
+                        android:orientation="vertical"
+                        android:visibility="gone">
 
-                        <Button
-                            android:id="@+id/btnAiGoogleSignIn"
-                            style="?android:attr/borderlessButtonStyle"
-                            android:layout_width="0dp"
+                        <TextView
+                            android:id="@+id/tvAiGoogleSessionStatus"
+                            android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:layout_marginEnd="8dp"
-                            android:minHeight="48dp"
-                            android:text="Sign In / Verify Google"
-                            android:textAllCaps="false"
-                            android:textSize="12sp"
-                            android:textStyle="bold" />
+                            android:text="Optional Web Fallback: Not verified (100% offline engines active by default)"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="12sp" />
 
-                        <Button
-                            android:id="@+id/btnAiGoogleClearSession"
-                            style="?android:attr/borderlessButtonStyle"
-                            android:layout_width="wrap_content"
+                        <LinearLayout
+                            android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:minHeight="48dp"
-                            android:paddingStart="12dp"
-                            android:paddingEnd="12dp"
-                            android:tag="muted_destructive"
-                            android:text="Clear Session"
-                            android:textAllCaps="false"
-                            android:textSize="12sp"
-                            android:textStyle="bold" />
+                            android:layout_marginTop="8dp"
+                            android:orientation="horizontal">
+
+                            <Button
+                                android:id="@+id/btnAiGoogleSignIn"
+                                style="?android:attr/borderlessButtonStyle"
+                                android:layout_width="0dp"
+                                android:layout_height="wrap_content"
+                                android:layout_weight="1"
+                                android:layout_marginEnd="8dp"
+                                android:minHeight="48dp"
+                                android:text="Sign In / Verify Google"
+                                android:textAllCaps="false"
+                                android:textSize="12sp"
+                                android:textStyle="bold" />
+
+                            <Button
+                                android:id="@+id/btnAiGoogleClearSession"
+                                style="?android:attr/borderlessButtonStyle"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:minHeight="48dp"
+                                android:paddingStart="12dp"
+                                android:paddingEnd="12dp"
+                                android:tag="muted_destructive"
+                                android:text="Clear Session"
+                                android:textAllCaps="false"
+                                android:textSize="12sp"
+                                android:textStyle="bold" />
+                        </LinearLayout>
                     </LinearLayout>
                 </LinearLayout>
 

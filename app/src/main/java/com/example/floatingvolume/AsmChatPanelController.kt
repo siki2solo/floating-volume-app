@@ -105,6 +105,9 @@ class AsmChatPanelController(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val netExecutor = Executors.newSingleThreadExecutor()
     private val audioExecutor = Executors.newSingleThreadExecutor()
+    private val ragIoExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "ChatRagIo").apply { isDaemon = true }
+    }
     private val ocrRecognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
 
     private var activeSession: AsmChatSession = store.ensureDefaultSession()
@@ -1795,8 +1798,11 @@ class AsmChatPanelController(
         return box
     }
 
+    private val toolUndoSnapshots = HashMap<String, Tier0CommandRouter.ActionUndoSnapshot>()
+
     private fun buildConfirmedToolActionCard(call: FloatingAppToolCall, stateKey: String): LinearLayout {
         val currentState = toolActionStates[stateKey] ?: FloatingAppToolCall.STATUS_PENDING
+        val activeUndoSnap = toolUndoSnapshots[stateKey]?.takeIf { System.currentTimeMillis() - it.capturedAtMs <= 5_200L }
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(10), dp(12), dp(10))
@@ -1829,10 +1835,19 @@ class AsmChatPanelController(
         }
         when (currentState) {
             FloatingAppToolCall.STATUS_APPLIED -> {
-                btnRow.addView(makeBadgeView("Applied ✓", colorSuccess))
+                btnRow.addView(makeBadgeView("Applied ✓", colorSuccess), wrapMarginEnd(8))
+                if (activeUndoSnap != null) {
+                    btnRow.addView(makeActionChip("Undo / Revert", colorWarn) {
+                        Tier0CommandRouter.revertSnapshot(context, prefs, activeUndoSnap)
+                        toolUndoSnapshots.remove(stateKey)
+                        toolActionStates[stateKey] = FloatingAppToolCall.STATUS_DISMISSED
+                        Toast.makeText(context, "Reverted previous device settings", Toast.LENGTH_SHORT).show()
+                        renderChatMessages()
+                    })
+                }
             }
             FloatingAppToolCall.STATUS_DISMISSED -> {
-                btnRow.addView(makeBadgeView("Dismissed", colorMuted))
+                btnRow.addView(makeBadgeView("Dismissed / Reverted", colorMuted))
             }
             else -> {
                 btnRow.addView(TextView(context).apply {
@@ -1845,8 +1860,28 @@ class AsmChatPanelController(
                     setPadding(dp(14), dp(8), dp(14), dp(8))
                     background = makeRoundDrawable(colorAccent, colorAccent, 10)
                     setOnClickListener {
-                        executeConfirmedFloatingVolumeTool(call)
+                        val res = Tier0CommandRouter.executeToolWithSnapshot(
+                            context = context,
+                            prefs = prefs,
+                            toolName = call.name,
+                            args = call.args,
+                            customSummary = call.summary
+                        )
+                        if (res.needsWriteSettingsPermission) {
+                            Toast.makeText(context, res.summary, Toast.LENGTH_LONG).show()
+                            Tier0CommandRouter.openWriteSettingsPermission(context)
+                            return@setOnClickListener
+                        }
+                        if (res.snapshot != null) {
+                            toolUndoSnapshots[stateKey] = res.snapshot
+                            mainHandler.postDelayed({
+                                if (toolUndoSnapshots.remove(stateKey) != null) {
+                                    renderChatMessages()
+                                }
+                            }, 5_100L)
+                        }
                         toolActionStates[stateKey] = FloatingAppToolCall.STATUS_APPLIED
+                        Toast.makeText(context, "Applied: ${res.summary} (5s Undo ready)", Toast.LENGTH_SHORT).show()
                         renderChatMessages()
                     }
                 }, wrapMarginEnd(8))
@@ -2005,6 +2040,57 @@ class AsmChatPanelController(
         }
         val prompt = etPrompt.text.toString().trim()
         if (prompt.isEmpty() && pendingOcrAttachment == null && pendingOcrBitmap == null && pendingAudioWav == null) return
+
+        // Tier-0 Deterministic Command Fast-Path (<5 ms, <40 chars, bypassed if any image/audio/OCR/RAG attachment active)
+        val hasActiveRagContext = ragEnabled && runCatching { store.hasEnabledRagDocuments() }.getOrDefault(false)
+        val hasActiveAttachment = pendingOcrAttachment != null ||
+            pendingOcrBitmap != null ||
+            pendingAudioWav != null ||
+            hasActiveRagContext
+        if (!hasActiveAttachment) {
+            val tier0Parsed = Tier0CommandRouter.parse(prompt, hasAttachment = false)
+            if (tier0Parsed != null) {
+                etPrompt.setText("")
+                val tier0Res = Tier0CommandRouter.executeToolWithSnapshot(
+                    context = context,
+                    prefs = prefs,
+                    toolName = tier0Parsed.toolName,
+                    args = tier0Parsed.args,
+                    customSummary = tier0Parsed.humanSummary
+                )
+                val userMsg = store.saveMessage(activeSession.id, "user", prompt)
+                messages.add(userMsg)
+                if (tier0Res.needsWriteSettingsPermission) {
+                    val reply = store.saveMessage(activeSession.id, "assistant", "⚡ Tier-0 Fast-Path: ${tier0Res.summary}")
+                    messages.add(reply)
+                    renderChatMessages()
+                    Tier0CommandRouter.openWriteSettingsPermission(context)
+                    return
+                }
+                val argsJson = tier0Parsed.args.entries.joinToString(",") { (k, v) -> "\"$k\":\"$v\"" }
+                val toolTag = "<tool_call>{\"name\":\"${tier0Parsed.toolName}\",\"arguments\":{$argsJson}}</tool_call>"
+                val reply = store.saveMessage(
+                    activeSession.id,
+                    "assistant",
+                    "⚡ Tier-0 (<5ms · 0 LLM wake): ${tier0Res.summary}\n$toolTag"
+                )
+                val stateKey = "${reply.id}_0_${tier0Parsed.toolName}"
+                toolActionStates[stateKey] = FloatingAppToolCall.STATUS_APPLIED
+                if (tier0Res.snapshot != null) {
+                    toolUndoSnapshots[stateKey] = tier0Res.snapshot
+                    mainHandler.postDelayed({
+                        if (toolUndoSnapshots.remove(stateKey) != null) {
+                            renderChatMessages()
+                        }
+                    }, 5_100L)
+                }
+                messages.add(reply)
+                SlimeEvolutionManager(context, prefs).recordInteractionXp(1)
+                renderChatMessages()
+                return
+            }
+        }
+
         if (!orchestrator.isModelLoaded()) {
             Toast.makeText(context, "Load a model in the Models tab or tap Reload above.", Toast.LENGTH_LONG).show()
             return
@@ -2051,28 +2137,6 @@ class AsmChatPanelController(
             })
         }
 
-        // Hybrid Vector (EmbeddingGemma 2 UniversalEmbedder) + BM25 RAG retrieval
-        val queryVec = if (ragEnabled && orchestrator.isEmbedderReady()) {
-            orchestrator.embedTextForRag(effectivePrompt)
-        } else null
-        val ragHits = if (ragEnabled) store.searchTopChunks(effectivePrompt, topK = 3, queryEmbedding = queryVec) else emptyList()
-        val ragSources = ragHits.map { it.docTitle }.distinct()
-
-        val userRecord = AsmChatMessageRecord(
-            id = UUID.randomUUID().toString(),
-            sessionId = activeSession.id,
-            role = "user",
-            content = prompt.ifEmpty { attachSummary ?: "Analyze attachment" },
-            attachmentLabel = attachSummary,
-            ragSources = ragSources
-        )
-        store.saveMessage(userRecord)
-        store.renameSessionIfDefault(activeSession.id, userRecord.content)
-        activeSession = store.listSessions().firstOrNull { it.id == activeSession.id } ?: activeSession
-        orchestrator.setSharedSessionId(activeSession.id)
-        messages.add(userRecord)
-        renderChatMessages()
-
         // Hold FLAG_KEEP_SCREEN_ON strictly during active token generation
         isGenerating = true
         setKeepScreenOn(true)
@@ -2080,6 +2144,21 @@ class AsmChatPanelController(
         btnSendStop.background = makeRoundDrawable(0xFFDC2626.toInt(), 0xFFDC2626.toInt(), 12)
         updateModelStatusPill(true)
         streamingThinkAutoCollapsed = false
+
+        val userRecordInitial = AsmChatMessageRecord(
+            id = UUID.randomUUID().toString(),
+            sessionId = activeSession.id,
+            role = "user",
+            content = prompt.ifEmpty { attachSummary ?: "Analyze attachment" },
+            attachmentLabel = attachSummary,
+            ragSources = emptyList()
+        )
+        store.saveMessage(userRecordInitial)
+        store.renameSessionIfDefault(activeSession.id, userRecordInitial.content)
+        activeSession = store.listSessions().firstOrNull { it.id == activeSession.id } ?: activeSession
+        orchestrator.setSharedSessionId(activeSession.id)
+        messages.add(userRecordInitial)
+        renderChatMessages()
 
         val streamCard = makeCardContainer(padH = 12, padV = 10).apply {
             orientation = LinearLayout.VERTICAL
@@ -2127,6 +2206,7 @@ class AsmChatPanelController(
             text = when {
                 attachedWav != null -> "Encoding audio clip on CPU backend..."
                 attachedBmp != null && orchestrator.hasVisionSupport() -> "Encoding vision tokens (${visionBudget.tokens} tok)..."
+                ragEnabled -> "Searching local RAG knowledge..."
                 else -> "Generating..."
             }
             setTextColor(colorText)
@@ -2138,28 +2218,47 @@ class AsmChatPanelController(
         chatList.addView(streamCard)
         scrollToBottom()
 
-        // Decorate system prompt cleanly:
-        // LiteRT-LM uses native ThinkingConfig (no manual <|think|> injection), GGUF uses manual tags
-        val baseSystem = buildString {
-            append(resolveSystemBasePrompt())
-            if (ragHits.isNotEmpty()) {
-                append("\n\nUse these retrieved local knowledge excerpts if relevant:\n")
-                ragHits.forEachIndexed { i, hit ->
-                    append("[${i + 1}] (${hit.docTitle}): ${hit.chunkText}\n")
-                }
-            }
-        }
-        val decoratedSystem = ModelProfileRegistry.decorateSystemPromptForEngine(
-            baseSystemPrompt = baseSystem,
-            route = route,
-            thinkingMode = thinkingMode,
-            includeAppTools = true
-        )
-
         val recentTurns = messages.takeLast(8).dropLast(1).map { it.role to it.content } + ("user" to effectivePrompt)
         val rawAccumulator = StringBuilder()
 
-        orchestrator.generateChatAsync(
+        // Off-main-thread Hybrid Vector (EmbeddingGemma 2) + BM25 RAG retrieval so UI/Slime never drops frames
+        ragIoExecutor.execute {
+            val queryVec = if (ragEnabled && orchestrator.isEmbedderReady()) {
+                orchestrator.embedTextForRag(effectivePrompt)
+            } else null
+            val ragHits = if (ragEnabled) {
+                store.searchTopChunks(effectivePrompt, topK = 3, queryEmbedding = queryVec)
+            } else emptyList()
+            val ragSources = ragHits.map { it.docTitle }.distinct()
+            if (ragSources.isNotEmpty()) {
+                val updatedUser = userRecordInitial.copy(ragSources = ragSources)
+                store.saveMessage(updatedUser)
+            }
+
+            // Decorate system prompt cleanly:
+            // LiteRT-LM uses native ThinkingConfig (no manual <|think|> injection), GGUF uses manual tags
+            val baseSystem = buildString {
+                append(resolveSystemBasePrompt())
+                if (ragHits.isNotEmpty()) {
+                    append("\n\nUse these retrieved local knowledge excerpts if relevant:\n")
+                    ragHits.forEachIndexed { i, hit ->
+                        append("[${i + 1}] (${hit.docTitle}): ${hit.chunkText}\n")
+                    }
+                }
+            }
+            val decoratedSystem = ModelProfileRegistry.decorateSystemPromptForEngine(
+                baseSystemPrompt = baseSystem,
+                route = route,
+                thinkingMode = thinkingMode,
+                includeAppTools = true
+            )
+
+            mainHandler.post {
+                if (ragSources.isNotEmpty()) {
+                    val idx = messages.indexOfLast { it.id == userRecordInitial.id }
+                    if (idx >= 0) messages[idx] = userRecordInitial.copy(ragSources = ragSources)
+                }
+                orchestrator.generateChatAsync(
             sessionKey = activeSession.id,
             systemPrompt = decoratedSystem,
             history = recentTurns,
@@ -2199,7 +2298,9 @@ class AsmChatPanelController(
             onError = { errMsg ->
                 finishGeneration("Error: $errMsg", 0f, ragSources)
             }
-        )
+                )
+            }
+        }
     }
 
     private fun finishGeneration(fullRaw: String, finalTps: Float, ragSources: List<String>) {

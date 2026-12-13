@@ -105,6 +105,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
     private var extraDimOverlayView: View? = null
     private var smartScreenshotController: SmartScreenshotController? = null
     private var aiAgentController: LocalAiAgentController? = null
+    private var thermalStatusListener: Any? = null
     private var isSmartCaptureHidingOverlays: Boolean = false
     private var drawerTab: String = "vol"
     private var sleepFadeInitialVol: Int? = null
@@ -379,6 +380,12 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                     lastConnectedBtName = ""
                     scheduleAudioDeviceCheck(forceApplyOnEnable = false)
                 }
+                Intent.ACTION_SCREEN_OFF -> {
+                    aiAgentController?.onScreenInteractiveChanged(false)
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    aiAgentController?.onScreenInteractiveChanged(true)
+                }
             }
         }
     }
@@ -483,9 +490,22 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
             addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
             addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
         }
         ContextCompat.registerReceiver(this, systemEventReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
         receiversRegistered = true
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                val listener = PowerManager.OnThermalStatusChangedListener { status ->
+                    val warm = status >= PowerManager.THERMAL_STATUS_MODERATE
+                    AsmModelOrchestrator.getInstance(applicationContext).setThermalCoolMode(warm)
+                }
+                powerManager.addThermalStatusListener(listener)
+                thermalStatusListener = listener
+            }
+        }
 
         lastHeadphoneConnected = null
         scheduleAudioDeviceCheck(forceApplyOnEnable = true)
@@ -581,6 +601,9 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             ACTION_APPLY_AI_TOOL -> {
                 handleConfirmedAiToolIntent(intent)
             }
+            ACTION_REVERT_AI_TOOL -> {
+                handleRevertAiToolIntent(intent)
+            }
             ACTION_HOST_APP_FOREGROUND -> {
                 val inApp = intent.getBooleanExtra(EXTRA_IN_APP_FOREGROUND, false)
                 isHostAppForeground = inApp
@@ -635,6 +658,12 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             try { prefs.unregisterOnSharedPreferenceChangeListener(this) } catch (_: Exception) {}
             try { unregisterReceiver(systemEventReceiver) } catch (_: Exception) {}
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            (thermalStatusListener as? PowerManager.OnThermalStatusChangedListener)?.let { listener ->
+                runCatching { powerManager.removeThermalStatusListener(listener) }
+            }
+            thermalStatusListener = null
+        }
 
         prefs.edit().putBoolean(KEY_IS_SERVICE_RUNNING, false).apply()
         requestTileRefresh()
@@ -643,6 +672,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         dismissDeviceBanner()
         removeBrightnessOverlay()
         removeExtraDimOverlay()
+        FeedMemoryCatcher.destroy()
         aiAgentController?.destroy()
         aiAgentController = null
         smartScreenshotController?.destroy()
@@ -817,7 +847,10 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             LocalAiAgentController.KEY_SEARCH_PROVIDER,
             LocalAiAgentController.KEY_CIRCLE_TO_SEARCH_DEFAULT,
             LocalAiAgentController.KEY_AI_TAP_MODE,
-            LocalAiAgentController.KEY_AUTO_SPEAK_SUMMARY -> {
+            LocalAiAgentController.KEY_AUTO_SPEAK_SUMMARY,
+            SlimeEvolutionManager.KEY_ACTIVE_FORM,
+            SlimeEvolutionManager.KEY_UNLOCK_ALL,
+            SlimeEvolutionManager.KEY_POKE_QUIPS_ENABLED -> {
                 aiAgentController?.refreshLivePreferences()
             }
         }
@@ -833,6 +866,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             smartScreenshotController?.repositionForOrientation()
             aiAgentController?.syncVisibility(isOverlayCurrentlyHidden())
             aiAgentController?.repositionForOrientation()
+            FeedMemoryCatcher.onConfigurationChanged(this)
         }
     }
 
@@ -1981,10 +2015,13 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         val arg2 = intent.getStringExtra(EXTRA_AI_TOOL_ARG2)?.trim().orEmpty()
         when (tool) {
             "set_volume" -> {
-                val pct = arg1.toIntOrNull()?.coerceIn(0, 100) ?: return
-                val stream = when (arg2.lowercase()) {
+                val pctStr = intent.getStringExtra("arg_percent")?.trim().orEmpty().ifBlank { arg1 }
+                val streamStr = intent.getStringExtra("arg_stream")?.trim().orEmpty().ifBlank { arg2 }
+                val pct = pctStr.toIntOrNull()?.coerceIn(0, 100) ?: return
+                val stream = when (streamStr.lowercase()) {
                     "ring" -> AudioManager.STREAM_RING
                     "alarm" -> AudioManager.STREAM_ALARM
+                    "notification", "notif" -> AudioManager.STREAM_NOTIFICATION
                     "voice" -> AudioManager.STREAM_VOICE_CALL
                     else -> AudioManager.STREAM_MUSIC
                 }
@@ -1997,7 +2034,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 } catch (_: Exception) {}
             }
             "set_brightness" -> {
-                val pct = arg1.toIntOrNull()?.coerceIn(5, 100) ?: return
+                val pctStr = intent.getStringExtra("arg_percent")?.trim().orEmpty().ifBlank { arg1 }
+                val pct = pctStr.toIntOrNull()?.coerceIn(5, 100) ?: return
                 if (Settings.System.canWrite(this)) {
                     try {
                         Settings.System.putInt(
@@ -2014,8 +2052,10 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 }
             }
             "set_extra_dim" -> {
-                val enabled = arg1.equals("true", ignoreCase = true) || arg1 == "1" || arg1.equals("on", ignoreCase = true)
-                val opacity = arg2.toIntOrNull()?.coerceIn(5, 85)
+                val enabledRaw = intent.getStringExtra("arg_enabled")?.trim().orEmpty().ifBlank { arg1 }
+                val opacityRaw = intent.getStringExtra("arg_intensity")?.trim().orEmpty().ifBlank { arg2 }
+                val enabled = enabledRaw.equals("true", ignoreCase = true) || enabledRaw == "1" || enabledRaw.equals("on", ignoreCase = true)
+                val opacity = opacityRaw.toIntOrNull()?.coerceIn(5, 85)
                 val ed = prefs.edit().putBoolean(KEY_EXTRA_DIM_ENABLED, enabled)
                 if (opacity != null) ed.putInt(KEY_EXTRA_DIM_OPACITY_PCT, opacity)
                 ed.apply()
@@ -2024,7 +2064,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 requestTileRefresh()
             }
             "set_sleep_timer" -> {
-                val mins = arg1.toIntOrNull()?.coerceIn(0, 120) ?: 0
+                val minsStr = intent.getStringExtra("arg_minutes")?.trim().orEmpty().ifBlank { arg1 }
+                val mins = minsStr.toIntOrNull()?.coerceIn(0, 120) ?: 0
                 if (mins <= 0) {
                     cancelSleepTimer()
                 } else {
@@ -2033,7 +2074,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 }
             }
             "apply_eq_preset" -> {
-                val pid = arg1.lowercase().ifBlank { "flat" }
+                val pid = intent.getStringExtra("arg_preset")?.trim()?.lowercase().orEmpty().ifBlank { arg1.lowercase().ifBlank { "flat" } }
                 val bands = when (pid) {
                     "bass" -> "8,5,1,-1,2"
                     "vocal" -> "-2,1,6,5,1"
@@ -2049,7 +2090,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 syncMiniSliderCallback?.invoke()
             }
             "apply_handle_preset" -> {
-                val targetName = arg1.lowercase()
+                val targetName = intent.getStringExtra("arg_preset")?.trim()?.lowercase().orEmpty().ifBlank { arg1.lowercase() }
                 val raw = prefs.getString(KEY_PRESETS_JSON, null) ?: return
                 val arr = try { JSONArray(raw) } catch (_: Exception) { return }
                 for (i in 0 until arr.length()) {
@@ -2063,6 +2104,60 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 }
             }
         }
+    }
+
+    private fun handleRevertAiToolIntent(intent: Intent) {
+        val changedFields = intent.getStringArrayListExtra(Tier0CommandRouter.EXTRA_CHANGED_FIELDS)
+            ?.filter { it.isNotBlank() }
+            ?.toSet()
+            .orEmpty()
+        if (changedFields.isEmpty()) return
+
+        val ed = prefs.edit()
+        var touchedExtraDim = false
+        var touchedSleep = false
+        var touchedEq = false
+
+        if (Tier0CommandRouter.FIELD_EXTRA_DIM in changedFields) {
+            val snapDim = intent.getBooleanExtra("snap_extra_dim", false)
+            val snapDimOpacity = intent.getIntExtra("snap_extra_dim_opacity", 35).coerceIn(5, 85)
+            ed.putBoolean(KEY_EXTRA_DIM_ENABLED, snapDim)
+                .putInt(KEY_EXTRA_DIM_OPACITY_PCT, snapDimOpacity)
+            touchedExtraDim = true
+        }
+        if (Tier0CommandRouter.FIELD_SLEEP_TIMER in changedFields) {
+            val snapSleepMin = intent.getIntExtra("snap_sleep_min", 15).coerceIn(1, 120)
+            val snapSleepEnd = intent.getLongExtra("snap_sleep_end", 0L)
+            ed.putInt(KEY_SLEEP_TIMER_MINUTES, snapSleepMin)
+                .putLong(KEY_SLEEP_TIMER_END_MS, snapSleepEnd)
+            touchedSleep = true
+        }
+        if (Tier0CommandRouter.FIELD_EQ in changedFields) {
+            val snapEq = intent.getStringExtra("snap_eq_preset")?.trim()?.lowercase().orEmpty().ifBlank { "flat" }
+            val bands = when (snapEq) {
+                "bass" -> "8,5,1,-1,2"
+                "vocal" -> "-2,1,6,5,1"
+                "treble" -> "-1,0,2,6,8"
+                else -> "0,0,0,0,0"
+            }
+            ed.putString(KEY_EQ_PRESET_ID, snapEq)
+                .putString(KEY_EQ_BANDS_CSV, bands)
+            touchedEq = true
+        }
+        ed.apply()
+
+        if (touchedExtraDim) syncExtraDimOverlay()
+        if (touchedSleep) syncSleepTimerLoop()
+        if (touchedEq) applyEqSettingsToHardware()
+
+        if (Tier0CommandRouter.FIELD_PRESET in changedFields) {
+            val snapPreset = intent.getStringExtra("snap_preset")?.trim().orEmpty()
+            if (snapPreset.isNotBlank() && snapPreset != "custom") {
+                findPresetById(snapPreset)?.let { applyPresetFromService(it, isManualTap = true) }
+            }
+        }
+        syncMiniSliderCallback?.invoke()
+        requestTileRefresh()
     }
 
     private fun applyFullscreenState(fullscreenDetected: Boolean) {
@@ -4198,6 +4293,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                         renderClipsList()
                         repositionMiniSliderCallback?.invoke()
                         Toast.makeText(this@FloatingVolumeService, "Captured to Vault", Toast.LENGTH_SHORT).show()
+                        FeedMemoryCatcher.offerTextFeed(this@FloatingVolumeService, "Clipboard Vault", clipText.take(600))
                     }
                 } catch (_: Exception) {
                     Toast.makeText(this@FloatingVolumeService, "Unable to read clipboard", Toast.LENGTH_SHORT).show()
@@ -5634,6 +5730,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val ACTION_OPEN_AI_AGENT = "com.example.floatingvolume.ACTION_OPEN_AI_AGENT"
         const val ACTION_UNLOAD_AI_RAM = "com.example.floatingvolume.ACTION_UNLOAD_AI_RAM"
         const val ACTION_APPLY_AI_TOOL = "com.example.floatingvolume.ACTION_APPLY_AI_TOOL"
+        const val ACTION_REVERT_AI_TOOL = "com.example.floatingvolume.ACTION_REVERT_AI_TOOL"
         const val ACTION_HOST_APP_FOREGROUND = "com.example.floatingvolume.ACTION_HOST_APP_FOREGROUND"
         const val EXTRA_IN_APP_FOREGROUND = "extra_in_app_foreground"
         const val EXTRA_SMART_SHOT_MODE = "extra_smart_shot_mode"

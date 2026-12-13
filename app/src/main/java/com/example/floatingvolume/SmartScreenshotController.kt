@@ -2368,6 +2368,7 @@ class SmartScreenshotController(
                 .putString(KEY_LAST_SMART_SHOT_PATH, file.absolutePath)
                 .putLong(KEY_LAST_SMART_SHOT_TS, System.currentTimeMillis())
                 .apply()
+            FeedMemoryCatcher.offerScreenshotFeed(context, file, "Smart Screenshot")
         } catch (_: Exception) {}
     }
 

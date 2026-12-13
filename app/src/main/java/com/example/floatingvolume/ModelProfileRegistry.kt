@@ -342,9 +342,17 @@ object ModelProfileRegistry {
         baseSystemPrompt: String,
         route: EngineRoute,
         thinkingMode: ThinkingBudgetMode,
-        includeAppTools: Boolean
+        includeAppTools: Boolean,
+        slimePersonaPrompt: String = "",
+        isToolRoutingPass: Boolean = false
     ): String {
         val sb = StringBuilder(baseSystemPrompt.trim())
+        // Token-safe personality rule: inject compact (<35 tok) Slime persona ONLY for human-facing replies.
+        // Strip personality completely during FunctionGemma or structured tool-calling passes.
+        if (!isToolRoutingPass && slimePersonaPrompt.isNotBlank()) {
+            if (sb.isNotEmpty()) sb.append("\n")
+            sb.append(slimePersonaPrompt.trim())
+        }
         if (includeAppTools) {
             if (sb.isNotEmpty()) sb.append("\n\n")
             sb.append(COMPACT_TOOL_SCHEMA_PROMPT)

@@ -5,8 +5,11 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.example.floatingvolume.data.engine.EmbeddingGemmaEngineImpl
+import java.io.File
+import java.io.FileInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.ln
@@ -42,6 +45,11 @@ data class AsmRagDocument(
     val docType: String = "text"
 )
 
+data class AsmRagIngestResult(
+    val document: AsmRagDocument,
+    val isDuplicate: Boolean
+)
+
 data class AsmRagHit(
     val docTitle: String,
     val chunkText: String,
@@ -60,6 +68,12 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
     null,
     DB_VERSION
 ) {
+
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        runCatching { db.setForeignKeyConstraintsEnabled(true) }
+        runCatching { db.enableWriteAheadLogging() }
+    }
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -98,10 +112,12 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
                 char_count INTEGER NOT NULL,
                 created_at INTEGER NOT NULL,
                 enabled INTEGER NOT NULL DEFAULT 1,
-                doc_type TEXT NOT NULL DEFAULT 'text'
+                doc_type TEXT NOT NULL DEFAULT 'text',
+                content_sha256 TEXT
             )
             """.trimIndent()
         )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_rag_doc_sha256 ON rag_documents(content_sha256)")
         db.execSQL(
             """
             CREATE TABLE IF NOT EXISTS rag_chunks (
@@ -123,6 +139,10 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
             runCatching { db.execSQL("ALTER TABLE rag_documents ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1") }
             runCatching { db.execSQL("ALTER TABLE rag_documents ADD COLUMN doc_type TEXT NOT NULL DEFAULT 'text'") }
             runCatching { db.execSQL("ALTER TABLE rag_chunks ADD COLUMN embedding_blob BLOB") }
+        }
+        if (oldVersion < 3) {
+            runCatching { db.execSQL("ALTER TABLE rag_documents ADD COLUMN content_sha256 TEXT") }
+            runCatching { db.execSQL("CREATE INDEX IF NOT EXISTS idx_rag_doc_sha256 ON rag_documents(content_sha256)") }
         }
     }
 
@@ -278,17 +298,47 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
         return out
     }
 
+    fun hasEnabledRagDocuments(): Boolean {
+        return readableDatabase.rawQuery(
+            "SELECT 1 FROM rag_documents WHERE enabled = 1 LIMIT 1",
+            null
+        ).use { c -> c.moveToFirst() }
+    }
+
     fun ingestTextDocument(
         title: String,
         fullText: String,
         embedFn: ((String) -> FloatArray?)? = null
-    ): AsmRagDocument {
+    ): AsmRagDocument = ingestTextDocumentWithStatus(title, fullText, embedFn).document
+
+    fun ingestTextDocumentWithStatus(
+        title: String,
+        fullText: String,
+        embedFn: ((String) -> FloatArray?)? = null
+    ): AsmRagIngestResult {
         val cleanTitle = title.trim().ifEmpty { "note.txt" }.take(80)
         val normalized = fullText.replace("\r\n".toRegex(), "\n").trim()
-        val chunks = splitIntoChunks(normalized, chunkChars = 520, overlapChars = 80)
-        val docId = UUID.randomUUID().toString()
+        val digest = computeSha256Text("text:" + normalized.replace("\\s+".toRegex(), " "))
         val now = System.currentTimeMillis()
         val db = writableDatabase
+
+        findDocumentBySha256(db, digest)?.let { existing ->
+            db.update(
+                "rag_documents",
+                ContentValues().apply {
+                    put("created_at", now)
+                    put("enabled", 1)
+                },
+                "id = ?",
+                arrayOf(existing.id)
+            )
+            return AsmRagIngestResult(existing.copy(createdAtMs = now, enabled = true), isDuplicate = true)
+        }
+
+        val chunks = splitIntoChunks(normalized, chunkChars = 520, overlapChars = 80)
+        // Compute embeddings BEFORE opening the SQLite write transaction so WAL readers never stall
+        val chunkEmbeddings = chunks.map { chunk -> embedFn?.invoke(chunk) }
+        val docId = UUID.randomUUID().toString()
         db.beginTransaction()
         try {
             db.insert(
@@ -302,10 +352,11 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
                     put("created_at", now)
                     put("enabled", 1)
                     put("doc_type", "text")
+                    put("content_sha256", digest)
                 }
             )
             chunks.forEachIndexed { idx, chunk ->
-                val vec = embedFn?.invoke(chunk)
+                val vec = chunkEmbeddings[idx]
                 db.insert(
                     "rag_chunks",
                     null,
@@ -320,23 +371,50 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
                     }
                 )
             }
+            pruneOldestDocumentsLocked(db)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
-        return AsmRagDocument(docId, cleanTitle, chunks.size, normalized.length, now, true, "text")
+        return AsmRagIngestResult(
+            AsmRagDocument(docId, cleanTitle, chunks.size, normalized.length, now, true, "text"),
+            isDuplicate = false
+        )
     }
 
     fun ingestImageDocument(
         title: String,
         captionOrOcr: String,
-        imageEmbedding: FloatArray?
-    ): AsmRagDocument {
+        imageEmbedding: FloatArray?,
+        imageFile: File? = null
+    ): AsmRagDocument = ingestImageDocumentWithStatus(title, captionOrOcr, imageEmbedding, imageFile).document
+
+    fun ingestImageDocumentWithStatus(
+        title: String,
+        captionOrOcr: String,
+        imageEmbedding: FloatArray?,
+        imageFile: File? = null
+    ): AsmRagIngestResult {
         val cleanTitle = title.trim().ifEmpty { "SmartShot" }.take(80)
         val body = captionOrOcr.trim().ifEmpty { "Indexed Smart Screenshot: $cleanTitle" }
-        val docId = UUID.randomUUID().toString()
+        val digest = computeSha256Image(imageFile, cleanTitle, body)
         val now = System.currentTimeMillis()
         val db = writableDatabase
+
+        findDocumentBySha256(db, digest)?.let { existing ->
+            db.update(
+                "rag_documents",
+                ContentValues().apply {
+                    put("created_at", now)
+                    put("enabled", 1)
+                },
+                "id = ?",
+                arrayOf(existing.id)
+            )
+            return AsmRagIngestResult(existing.copy(createdAtMs = now, enabled = true), isDuplicate = true)
+        }
+
+        val docId = UUID.randomUUID().toString()
         db.beginTransaction()
         try {
             db.insert(
@@ -350,6 +428,7 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
                     put("created_at", now)
                     put("enabled", 1)
                     put("doc_type", "image")
+                    put("content_sha256", digest)
                 }
             )
             db.insert(
@@ -365,11 +444,83 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
                     }
                 }
             )
+            pruneOldestDocumentsLocked(db)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
         }
-        return AsmRagDocument(docId, cleanTitle, 1, body.length, now, true, "image")
+        return AsmRagIngestResult(
+            AsmRagDocument(docId, cleanTitle, 1, body.length, now, true, "image"),
+            isDuplicate = false
+        )
+    }
+
+    private fun findDocumentBySha256(db: SQLiteDatabase, digest: String): AsmRagDocument? {
+        if (digest.isBlank()) return null
+        return db.rawQuery(
+            "SELECT id, title, chunk_count, char_count, created_at, enabled, doc_type FROM rag_documents WHERE content_sha256 = ? LIMIT 1",
+            arrayOf(digest)
+        ).use { c ->
+            if (!c.moveToFirst()) null else AsmRagDocument(
+                id = c.getString(0),
+                title = c.getString(1),
+                chunkCount = c.getInt(2),
+                charCount = c.getInt(3),
+                createdAtMs = c.getLong(4),
+                enabled = c.getInt(5) != 0,
+                docType = c.getString(6) ?: "text"
+            )
+        }
+    }
+
+    /**
+     * Enforces MAX_RAG_DOCUMENTS (200) inside the active write transaction,
+     * explicitly deleting both pruned rag_chunks and rag_documents rows.
+     */
+    private fun pruneOldestDocumentsLocked(db: SQLiteDatabase) {
+        val staleIds = mutableListOf<String>()
+        db.rawQuery(
+            "SELECT id FROM rag_documents ORDER BY created_at DESC LIMIT -1 OFFSET ?",
+            arrayOf(MAX_RAG_DOCUMENTS.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                staleIds.add(c.getString(0))
+            }
+        }
+        for (staleId in staleIds) {
+            db.delete("rag_chunks", "doc_id = ?", arrayOf(staleId))
+            db.delete("rag_documents", "id = ?", arrayOf(staleId))
+        }
+    }
+
+    private fun computeSha256Text(input: String): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val bytes = md.digest(input.toByteArray(Charsets.UTF_8))
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun computeSha256Image(imageFile: File?, title: String, fallbackCaption: String): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        md.update("img:".toByteArray(Charsets.UTF_8))
+        if (imageFile != null && imageFile.exists() && imageFile.length() > 0L) {
+            val hashedBytes = runCatching {
+                val buf = ByteArray(8192)
+                FileInputStream(imageFile).use { fis ->
+                    var read = fis.read(buf)
+                    while (read > 0) {
+                        md.update(buf, 0, read)
+                        read = fis.read(buf)
+                    }
+                }
+                true
+            }.getOrDefault(false)
+            if (hashedBytes) {
+                return md.digest().joinToString("") { "%02x".format(it) }
+            }
+            md.update("${imageFile.absolutePath}|${imageFile.length()}|".toByteArray(Charsets.UTF_8))
+        }
+        md.update("$title|$fallbackCaption".toByteArray(Charsets.UTF_8))
+        return md.digest().joinToString("") { "%02x".format(it) }
     }
 
     fun setDocumentEnabled(docId: String, enabled: Boolean) {
@@ -528,6 +679,7 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DB_NAME = "ferrite_asm_chat_rag.db"
-        private const val DB_VERSION = 2
+        private const val DB_VERSION = 3
+        const val MAX_RAG_DOCUMENTS = 200
     }
 }

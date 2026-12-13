@@ -144,6 +144,20 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
 
     @Volatile
     private var sharedOrbSessionId: String? = null
+    private val currentlyThinkingFlag = AtomicBoolean(false)
+    private val evictedOrOomFlag = AtomicBoolean(false)
+    private val embeddingExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "EmbeddingGemma2Bg").apply { isDaemon = true }
+    }
+
+    @Volatile
+    private var lastLoadedSpec: LocalModelManager.ModelPreset? = null
+
+    @Volatile
+    private var lastLoadedFile: File? = null
+
+    @Volatile
+    private var lastLoadedMmproj: File? = null
 
     @Volatile
     private var snapshot: AsmRuntimeSnapshot = AsmRuntimeSnapshot(
@@ -255,9 +269,40 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
 
     fun isEmbedderReady(): Boolean = embeddingEngine.isReady()
 
-    fun embedTextForRag(text: String): FloatArray? = embeddingEngine.embedTextBlocking(text)
+    /**
+     * Serializes all EmbeddingGemma 2 text embeddings on a dedicated single-threaded background executor.
+     * Never blocks the Android main thread so Slime Canvas animations stay at 60fps.
+     */
+    fun embedTextForRag(text: String): FloatArray? {
+        if (Looper.myLooper() == Looper.getMainLooper()) return null
+        if (!embeddingEngine.isReady()) return null
+        return runCatching {
+            embeddingExecutor.submit<FloatArray?> {
+                embeddingEngine.embedTextBlocking(text)
+            }.get()
+        }.getOrNull()
+    }
 
-    fun embedImageForRag(bitmap: Bitmap): FloatArray? = embeddingEngine.embedImageBlocking(bitmap)
+    /**
+     * Serializes all EmbeddingGemma 2 image embeddings on a dedicated single-threaded background executor.
+     * Never blocks the Android main thread so EATING_MEMORY animations never drop frames.
+     */
+    fun embedImageForRag(bitmap: Bitmap): FloatArray? {
+        if (Looper.myLooper() == Looper.getMainLooper()) return null
+        if (!embeddingEngine.isReady() || bitmap.isRecycled) return null
+        return runCatching {
+            embeddingExecutor.submit<FloatArray?> {
+                embeddingEngine.embedImageBlocking(bitmap)
+            }.get()
+        }.getOrNull()
+    }
+
+    fun embedTextForRagAsync(text: String, onResult: (FloatArray?) -> Unit) {
+        embeddingExecutor.execute {
+            val vec = if (embeddingEngine.isReady()) embeddingEngine.embedTextBlocking(text) else null
+            mainHandler.post { onResult(vec) }
+        }
+    }
 
     fun getCachedBenchmark(modelId: String): AsmBenchmarkResult? {
         val raw = prefs.getString("asm_bench_$modelId", null) ?: return null
@@ -290,7 +335,37 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
 
     fun requestSkipThinking() {
         skipThinkingFlag.set(true)
+        currentlyThinkingFlag.set(false)
         cancelGeneration()
+    }
+
+    fun isCurrentlyThinking(): Boolean = currentlyThinkingFlag.get()
+
+    fun isDizzyEvictedOrOom(): Boolean = evictedOrOomFlag.get()
+
+    fun setThermalCoolMode(cool: Boolean) {
+        if (cool && thermalMode != ModelProfileRegistry.THERMAL_COOL) {
+            thermalMode = ModelProfileRegistry.THERMAL_COOL
+            configuredThreads = minOf(configuredThreads, 2)
+            publish(snapshot.copy(thermalMode = thermalMode, threadCount = configuredThreads))
+        }
+    }
+
+    fun reloadLastModelAsync(onDone: ((Result<Unit>) -> Unit)? = null) {
+        val mgr = LocalModelManager(appContext)
+        val file = lastLoadedFile?.takeIf { it.exists() } ?: run {
+            val activePath = mgr.getActiveModelPath()
+            if (activePath.isNotBlank()) File(activePath).takeIf { it.exists() } else null
+        } ?: mgr.listInstalledModels()
+            .map { File(it.path) }
+            .firstOrNull { it.exists() && !it.name.contains("embeddinggemma", ignoreCase = true) }
+
+        if (file == null) {
+            mainHandler.post { onDone?.invoke(Result.failure(IllegalStateException("No installed local model found to reload."))) }
+            return
+        }
+        val spec = lastLoadedSpec ?: mgr.findPresetForPath(file.absolutePath)
+        loadModelAsync(spec, file, lastLoadedMmproj, onDone)
     }
 
     fun loadModelAsync(
@@ -320,12 +395,17 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
         }
 
         return slotLock.withLock {
+            lastLoadedSpec = spec
+            lastLoadedFile = modelFile
+            lastLoadedMmproj = mmprojFile
             val availMb = readAvailableRamMb()
             if (availMb in 1..420) {
                 val msg = "Low OS free RAM (${availMb} MB available). Close background apps and retry."
+                evictedOrOomFlag.set(true)
                 publish(snapshot.copy(status = AsmRuntimeStatus.ERROR, freeOsRamMb = availMb, lastError = msg))
                 return@withLock Result.failure(IllegalStateException(msg))
             }
+            evictedOrOomFlag.set(false)
 
             // Close the opposite engine cleanly so two LLM weights are never mapped simultaneously
             if (route == EngineRoute.LITERT_CHAT) {
@@ -605,7 +685,21 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
                 return@withLock Result.failure(IllegalStateException("No model loaded. Open the Models tab to load one."))
             }
             skipThinkingFlag.set(false)
-            val estPromptTokens = ((systemPrompt.length + history.sumOf { it.second.length }) / 4).coerceAtLeast(16)
+            currentlyThinkingFlag.set(thinkingMode != ThinkingBudgetMode.OFF)
+            val activeModelTag = snapshot.activeModelId ?: snapshot.activeFileName.orEmpty()
+            val slimePersona = SlimeEvolutionManager(appContext).getChatPersonaPrompt(
+                isToolRoutingPass = false,
+                modelNameOrId = activeModelTag
+            )
+            val effectiveSystemPrompt = if (
+                slimePersona.isNotBlank() &&
+                !systemPrompt.contains("Persona:", ignoreCase = true)
+            ) {
+                if (systemPrompt.isBlank()) slimePersona else "${systemPrompt.trim()}\n$slimePersona"
+            } else {
+                systemPrompt
+            }
+            val estPromptTokens = ((effectiveSystemPrompt.length + history.sumOf { it.second.length }) / 4).coerceAtLeast(16)
             val sb = StringBuilder()
             var firstTokenNs = 0L
             var decodeCount = 0
@@ -625,7 +719,7 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
                     val thoughtClosed = AtomicBoolean(false)
                     val res = liteRtEngine.generateChatBlocking(
                         sessionKey = sessionKey,
-                        systemPrompt = systemPrompt,
+                        systemPrompt = effectiveSystemPrompt,
                         history = history,
                         maxTokens = maxTokens,
                         temperature = temperature,
@@ -637,6 +731,7 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
                         imageBitmap = imageBitmap,
                         audioWavBytes = audioWavBytes,
                         onThoughtChunk = { piece ->
+                            currentlyThinkingFlag.set(true)
                             val now = System.nanoTime()
                             if (firstTokenNs == 0L) firstTokenNs = now
                             decodeCount++
@@ -652,6 +747,7 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
                             onToken?.invoke(piece, currentTps)
                         },
                         onAnswerChunk = { piece ->
+                            currentlyThinkingFlag.set(false)
                             val now = System.nanoTime()
                             if (firstTokenNs == 0L) firstTokenNs = now
                             decodeCount++
@@ -673,10 +769,11 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
                     }
                     // If user tapped "Skip Thinking", immediately re-run with Thinking=OFF so user gets crisp answer
                     if (skipThinkingFlag.compareAndSet(true, false)) {
+                        currentlyThinkingFlag.set(false)
                         val fastSb = StringBuilder()
                         val directRes = liteRtEngine.generateChatBlocking(
                             sessionKey = sessionKey,
-                            systemPrompt = systemPrompt,
+                            systemPrompt = effectiveSystemPrompt,
                             history = history,
                             maxTokens = maxTokens,
                             temperature = temperature,
@@ -735,7 +832,7 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
                     } else null
 
                     ggufEngine.generateChatBlocking(
-                        systemPrompt = systemPrompt,
+                        systemPrompt = effectiveSystemPrompt,
                         history = history,
                         maxTokens = maxTokens,
                         temperature = temperature,
@@ -755,13 +852,15 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
                             currentTps = (decodeCount - 1) / sec
                         }
                         sb.append(piece)
+                        if (sb.contains("</think>")) currentlyThinkingFlag.set(false)
                         onToken?.invoke(piece, currentTps)
                     }
 
                     // Skip Thinking immediate direct retry on GGUF (/no_think)
                     if (skipThinkingFlag.compareAndSet(true, false)) {
+                        currentlyThinkingFlag.set(false)
                         val fastSb = StringBuilder()
-                        val directSys = systemPrompt.replace("<think>", "") + "\n/no_think"
+                        val directSys = effectiveSystemPrompt.replace("<think>", "") + "\n/no_think"
                         ggufEngine.generateChatBlocking(
                             systemPrompt = directSys,
                             history = history,
@@ -800,6 +899,10 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
                     Result.success(sb.toString() to currentTps)
                 }
             } catch (t: Throwable) {
+                val msg = t.message.orEmpty()
+                if (t is OutOfMemoryError || msg.contains("OOM", ignoreCase = true) || msg.contains("memory", ignoreCase = true) || !isModelLoaded()) {
+                    evictedOrOomFlag.set(true)
+                }
                 publish(
                     snapshot.copy(
                         status = if (isModelLoaded()) AsmRuntimeStatus.READY else AsmRuntimeStatus.ERROR,
@@ -807,6 +910,8 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
                     )
                 )
                 Result.failure(t)
+            } finally {
+                currentlyThinkingFlag.set(false)
             }
         }
     }
@@ -928,6 +1033,7 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
 
     fun onTrimMemory(level: Int) {
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL && isModelLoaded()) {
+            evictedOrOomFlag.set(true)
             unloadModelAsync("Evicted weights under Android memory pressure (level=$level)")
         }
     }
@@ -936,7 +1042,7 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
         val snap = getSnapshot()
         val abi = Build.SUPPORTED_ABIS.joinToString(",")
         return buildString {
-            appendLine("=== FloatingVolume v5.4 · Triple-Engine AI Diagnostics ===")
+            appendLine("=== FloatingVolume v5.5 · Triple-Engine AI Diagnostics ===")
             appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, SDK ${Build.VERSION.SDK_INT})")
             appendLine("ABIs: $abi | libllm_asm_jni loaded=${LlmAsmEngineImpl.nativeLibLoaded}")
             appendLine("Workspace: ${snap.workspaceProfile} | Delegate: ${snap.delegateMode} | Thermal: ${snap.thermalMode} | KV: ${snap.kvPrecision}")

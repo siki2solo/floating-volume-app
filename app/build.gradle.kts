@@ -22,8 +22,8 @@ android {
         applicationId = "com.example.floatingvolume"
         minSdk = 26
         targetSdk = 35
-        versionCode = 22
-        versionName = "5.4"
+        versionCode = 23
+        versionName = "5.5"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

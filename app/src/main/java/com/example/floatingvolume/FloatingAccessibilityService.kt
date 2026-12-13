@@ -14,6 +14,7 @@ import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import java.util.ArrayDeque
 import java.util.Locale
 
@@ -27,8 +28,8 @@ class FloatingAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        val pkgName = event?.packageName?.toString()?.trim()
-        if (!pkgName.isNullOrBlank()) {
+        val pkgName = event?.packageName?.toString()?.trim().orEmpty()
+        if (pkgName.isNotBlank() && !ForegroundContextResolver.isIgnoredPackage(pkgName, packageName)) {
             lastForegroundPackage = pkgName
         }
     }
@@ -66,13 +67,56 @@ class FloatingAccessibilityService : AccessibilityService() {
 
         fun isRunning(): Boolean = instance != null
 
-        fun getForegroundPackageName(): String {
+        /**
+         * Resolves the topmost real TYPE_APPLICATION foreground package, explicitly ignoring
+         * TYPE_INPUT_METHOD windows (Gboard/Samsung/SwiftKey), system UI, own overlay package,
+         * and Android launchers. Returns "" cleanly when Accessibility is off.
+         */
+        fun getForegroundPackageName(ownPackageName: String = ""): String {
+            val svc = instance ?: return ""
+            val ownPkg = ownPackageName.ifBlank { svc.packageName }
+
+            // 1. Inspect AccessibilityWindowInfo stack to skip TYPE_INPUT_METHOD / system windows
+            try {
+                val windowList = svc.windows
+                if (!windowList.isNullOrEmpty()) {
+                    var fallbackAppPkg = ""
+                    for (win in windowList) {
+                        val wType = win.type
+                        if (wType == AccessibilityWindowInfo.TYPE_INPUT_METHOD ||
+                            wType == AccessibilityWindowInfo.TYPE_SYSTEM ||
+                            wType == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY
+                        ) {
+                            continue
+                        }
+                        if (wType == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                            val rootPkg = runCatching { win.root?.packageName?.toString()?.trim().orEmpty() }
+                                .getOrDefault("")
+                            if (rootPkg.isNotBlank() && !ForegroundContextResolver.isIgnoredPackage(rootPkg, ownPkg)) {
+                                if (win.isActive || win.isFocused) return rootPkg
+                                if (fallbackAppPkg.isBlank()) fallbackAppPkg = rootPkg
+                            }
+                        }
+                    }
+                    if (fallbackAppPkg.isNotBlank()) return fallbackAppPkg
+                }
+            } catch (_: Exception) {}
+
+            // 2. Fallback to active root node if not IME/launcher/systemui
             val fromRoot = try {
-                instance?.rootInActiveWindow?.packageName?.toString()?.trim()
+                svc.rootInActiveWindow?.packageName?.toString()?.trim().orEmpty()
             } catch (_: Exception) {
-                null
+                ""
             }
-            return fromRoot?.takeIf { it.isNotBlank() } ?: lastForegroundPackage
+            if (fromRoot.isNotBlank() && !ForegroundContextResolver.isIgnoredPackage(fromRoot, ownPkg)) {
+                return fromRoot
+            }
+
+            // 3. Fallback to last non-ignored foreground package
+            val cached = lastForegroundPackage.trim()
+            return if (cached.isNotBlank() && !ForegroundContextResolver.isIgnoredPackage(cached, ownPkg)) {
+                cached
+            } else ""
         }
 
         fun performGlobalActionSafe(globalAction: Int): Boolean {
@@ -85,41 +129,72 @@ class FloatingAccessibilityService : AccessibilityService() {
         }
 
         fun collectScreenUiSummary(maxNodes: Int = 36): List<String> {
+            return collectFilteredScreenSummary(ignorePackage = "", maxDepth = 16, maxNodes = maxNodes.coerceIn(16, 120))
+        }
+
+        /**
+         * Capped, noise-filtered Accessibility tree scan (max depth = 16, max visible nodes = 120).
+         * Strips com.android.systemui, own overlay package, status-bar clock/battery/signal chrome,
+         * and empty non-semantic containers. Always invoked off the main thread by ForegroundContextResolver.
+         */
+        fun collectFilteredScreenSummary(
+            ignorePackage: String,
+            maxDepth: Int = 16,
+            maxNodes: Int = 120
+        ): List<String> {
             val svc = instance ?: return emptyList()
             val root = try { svc.rootInActiveWindow } catch (_: Exception) { null } ?: return emptyList()
-            val results = mutableListOf<String>()
-            val queue = ArrayDeque<AccessibilityNodeInfo>()
-            queue.add(root)
+            val rootPkg = try { root.packageName?.toString()?.trim().orEmpty() } catch (_: Exception) { "" }
+            if (rootPkg == "com.android.systemui" || (ignorePackage.isNotBlank() && rootPkg == ignorePackage)) {
+                return emptyList()
+            }
+
+            val statusNoiseRx = Regex(
+                """^(?:\d{1,2}:\d{2}(?:\s?[APap][Mm])?|\d{1,3}%|5G|4G|LTE|Wi-?Fi|Bluetooth|Silent|Vibrate|Charging|Battery.*)$""",
+                RegexOption.IGNORE_CASE
+            )
+            val results = LinkedHashSet<String>()
+            val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+            queue.add(root to 0)
             val bounds = Rect()
             var visited = 0
+            val nodeCap = maxNodes.coerceIn(16, 120)
+            val depthCap = maxDepth.coerceIn(4, 16)
 
-            while (queue.isNotEmpty() && results.size < maxNodes && visited < 220) {
-                val node = queue.removeFirst()
+            while (queue.isNotEmpty() && results.size < nodeCap && visited < 360) {
+                val (node, depth) = queue.removeFirst()
                 visited++
                 try {
+                    val pkgName = node.packageName?.toString()?.trim().orEmpty()
+                    if (pkgName == "com.android.systemui" || (ignorePackage.isNotBlank() && pkgName == ignorePackage)) {
+                        continue
+                    }
                     if (node.isVisibleToUser) {
                         val txt = node.text?.toString()?.trim().orEmpty()
                         val desc = node.contentDescription?.toString()?.trim().orEmpty()
                         val label = txt.ifBlank { desc }
-                        if (label.isNotBlank() && (node.isClickable || node.isEditable || txt.length in 1..64)) {
+                        if (label.isNotBlank() && !statusNoiseRx.matches(label)) {
                             node.getBoundsInScreen(bounds)
-                            val cx = bounds.centerX()
-                            val cy = bounds.centerY()
-                            val role = when {
-                                node.isEditable -> "Input"
-                                node.isClickable -> "Button"
-                                else -> "Text"
+                            val isTopStatusStrip = bounds.bottom in 1..92 && label.length <= 16
+                            if (!isTopStatusStrip && (node.isClickable || node.isEditable || txt.length in 2..96)) {
+                                val role = when {
+                                    node.isEditable -> "Input"
+                                    node.isClickable -> "Button"
+                                    else -> "Text"
+                                }
+                                results.add("$role: ${label.take(72)}")
                             }
-                            results.add("$role: ${label.take(48)} [$cx,$cy]")
                         }
                     }
-                    for (i in 0 until node.childCount) {
-                        val child = node.getChild(i)
-                        if (child != null) queue.add(child)
+                    if (depth < depthCap) {
+                        for (i in 0 until node.childCount) {
+                            val child = node.getChild(i)
+                            if (child != null) queue.add(child to (depth + 1))
+                        }
                     }
                 } catch (_: Exception) {}
             }
-            return results
+            return results.toList()
         }
 
         fun tapNodeByText(query: String): Boolean {

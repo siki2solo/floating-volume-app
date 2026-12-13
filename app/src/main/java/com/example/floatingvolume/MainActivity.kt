@@ -62,6 +62,8 @@ import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.ProgressBar
+import android.widget.ProgressBar
 import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.Switch
@@ -317,8 +319,20 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var switchAiAllowAutomation: Switch
     @SuppressLint("UseSwitchCompatOrMaterialCode")
     private lateinit var switchAiAutoSpeak: Switch
+    private lateinit var tvSlimeEvolutionSummary: TextView
+    private lateinit var progressSlimeEvolution: ProgressBar
+    private lateinit var btnSlimeFormPlayful: Button
+    private lateinit var btnSlimeFormUtility: Button
+    private lateinit var btnSlimeFormAnime: Button
+    @SuppressLint("UseSwitchCompatOrMaterialCode")
+    private lateinit var switchSlimePokeQuips: Switch
+    @SuppressLint("UseSwitchCompatOrMaterialCode")
+    private lateinit var switchSlimeUnlockAll: Switch
+    private lateinit var slimeEvolutionManager: SlimeEvolutionManager
     private lateinit var btnOrbProviderLens: Button
     private lateinit var btnOrbProviderOffline: Button
+    private lateinit var btnToggleGoogleLensFallback: Button
+    private lateinit var layoutGoogleLensFallbackBody: LinearLayout
     private lateinit var tvAiGoogleSessionStatus: TextView
     private lateinit var btnAiGoogleSignIn: Button
     private lateinit var btnAiGoogleClearSession: Button
@@ -895,6 +909,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         refreshSavedPositionsText()
         syncPositionSlidersForSelectedTarget()
         refreshAllSegmentedPills()
+        refreshSlimeEvolutionUi()
         refreshDrillDownScents()
     }
 
@@ -1329,8 +1344,18 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         switchAiAutoReadScreen = findViewById(R.id.switchAiAutoReadScreen)
         switchAiAllowAutomation = findViewById(R.id.switchAiAllowAutomation)
         switchAiAutoSpeak = findViewById(R.id.switchAiAutoSpeak)
+        tvSlimeEvolutionSummary = findViewById(R.id.tvSlimeEvolutionSummary)
+        progressSlimeEvolution = findViewById(R.id.progressSlimeEvolution)
+        btnSlimeFormPlayful = findViewById(R.id.btnSlimeFormPlayful)
+        btnSlimeFormUtility = findViewById(R.id.btnSlimeFormUtility)
+        btnSlimeFormAnime = findViewById(R.id.btnSlimeFormAnime)
+        switchSlimePokeQuips = findViewById(R.id.switchSlimePokeQuips)
+        switchSlimeUnlockAll = findViewById(R.id.switchSlimeUnlockAll)
+        slimeEvolutionManager = SlimeEvolutionManager(this, prefs)
         btnOrbProviderLens = findViewById(R.id.btnOrbProviderLens)
         btnOrbProviderOffline = findViewById(R.id.btnOrbProviderOffline)
+        btnToggleGoogleLensFallback = findViewById(R.id.btnToggleGoogleLensFallback)
+        layoutGoogleLensFallbackBody = findViewById(R.id.layoutGoogleLensFallbackBody)
         tvAiGoogleSessionStatus = findViewById(R.id.tvAiGoogleSessionStatus)
         btnAiGoogleSignIn = findViewById(R.id.btnAiGoogleSignIn)
         btnAiGoogleClearSession = findViewById(R.id.btnAiGoogleClearSession)
@@ -1926,6 +1951,32 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         updateStreamButtonsUi()
         updateStepSizeButtonsUi()
         updateHapticStrengthButtonsUi()
+        refreshSlimeEvolutionUi()
+    }
+
+    private fun refreshSlimeEvolutionUi() {
+        if (!::slimeEvolutionManager.isInitialized || !::btnSlimeFormPlayful.isInitialized) return
+        val activeForm = slimeEvolutionManager.getActiveForm()
+        tvSlimeEvolutionSummary.text = slimeEvolutionManager.getProgressSummary()
+        progressSlimeEvolution.progress = slimeEvolutionManager.getProgressPercent()
+
+        val l2Open = slimeEvolutionManager.isUnlocked(SlimeEvolutionManager.SlimeForm.UTILITY_L2)
+        val l3Open = slimeEvolutionManager.isUnlocked(SlimeEvolutionManager.SlimeForm.ANIME_L3)
+        btnSlimeFormPlayful.text = "Lv.1 Playful"
+        btnSlimeFormUtility.text = if (l2Open) "Lv.2 Utility" else "🔒 Lv.2 Utility"
+        btnSlimeFormAnime.text = if (l3Open) "Lv.3 Anime" else "🔒 Lv.3 Anime"
+
+        styleSegmentedPill(btnSlimeFormPlayful, activeForm == SlimeEvolutionManager.SlimeForm.PLAYFUL_L1, "#00B8D4", "#00E5FF", 9f)
+        styleSegmentedPill(btnSlimeFormUtility, activeForm == SlimeEvolutionManager.SlimeForm.UTILITY_L2, "#0284C7", "#38BDF8", 9f)
+        styleSegmentedPill(btnSlimeFormAnime, activeForm == SlimeEvolutionManager.SlimeForm.ANIME_L3, "#7C3AED", "#A78BFA", 9f)
+        btnSlimeFormUtility.alpha = if (l2Open) 1f else 0.55f
+        btnSlimeFormAnime.alpha = if (l3Open) 1f else 0.55f
+
+        val prevSync = syncingViews
+        syncingViews = true
+        switchSlimePokeQuips.isChecked = slimeEvolutionManager.isPokeQuipsEnabled()
+        switchSlimeUnlockAll.isChecked = slimeEvolutionManager.isUnlockAllEnabled()
+        syncingViews = prevSync
     }
 
     private fun updateOrbProviderButtonsUi() {
@@ -4913,6 +4964,76 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
 
         listOf(
+            btnSlimeFormPlayful to SlimeEvolutionManager.SlimeForm.PLAYFUL_L1,
+            btnSlimeFormUtility to SlimeEvolutionManager.SlimeForm.UTILITY_L2,
+            btnSlimeFormAnime to SlimeEvolutionManager.SlimeForm.ANIME_L3
+        ).forEach { (btn, form) ->
+            btn.setOnClickListener {
+                if (slimeEvolutionManager.setActiveForm(form)) {
+                    refreshSlimeEvolutionUi()
+                } else {
+                    Toast.makeText(this, slimeEvolutionManager.getLockedHint(form), Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+
+        switchSlimePokeQuips.setOnCheckedChangeListener { _, isChecked ->
+            if (syncingViews) return@setOnCheckedChangeListener
+            slimeEvolutionManager.setPokeQuipsEnabled(isChecked)
+        }
+
+        switchSlimeUnlockAll.setOnCheckedChangeListener { _, isChecked ->
+            if (syncingViews) return@setOnCheckedChangeListener
+            slimeEvolutionManager.setUnlockAllEnabled(isChecked)
+            refreshSlimeEvolutionUi()
+        }
+
+        btnToggleGoogleLensFallback.setOnClickListener {
+            val showing = layoutGoogleLensFallbackBody.visibility == View.VISIBLE
+            layoutGoogleLensFallbackBody.visibility = if (showing) View.GONE else View.VISIBLE
+            btnToggleGoogleLensFallback.text = if (showing) {
+                "Optional Web Fallback: Google Lens Session ▸"
+            } else {
+                "Optional Web Fallback: Google Lens Session ▾"
+            }
+        }
+
+        listOf(
+            btnSlimeFormPlayful to SlimeEvolutionManager.SlimeForm.PLAYFUL_L1,
+            btnSlimeFormUtility to SlimeEvolutionManager.SlimeForm.UTILITY_L2,
+            btnSlimeFormAnime to SlimeEvolutionManager.SlimeForm.ANIME_L3
+        ).forEach { (btn, form) ->
+            btn.setOnClickListener {
+                if (slimeEvolutionManager.setActiveForm(form)) {
+                    refreshSlimeEvolutionUi()
+                } else {
+                    Toast.makeText(this, slimeEvolutionManager.getLockedHint(form), Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+
+        switchSlimePokeQuips.setOnCheckedChangeListener { _, isChecked ->
+            if (syncingViews) return@setOnCheckedChangeListener
+            slimeEvolutionManager.setPokeQuipsEnabled(isChecked)
+        }
+
+        switchSlimeUnlockAll.setOnCheckedChangeListener { _, isChecked ->
+            if (syncingViews) return@setOnCheckedChangeListener
+            slimeEvolutionManager.setUnlockAllEnabled(isChecked)
+            refreshSlimeEvolutionUi()
+        }
+
+        btnToggleGoogleLensFallback.setOnClickListener {
+            val showing = layoutGoogleLensFallbackBody.visibility == View.VISIBLE
+            layoutGoogleLensFallbackBody.visibility = if (showing) View.GONE else View.VISIBLE
+            btnToggleGoogleLensFallback.text = if (showing) {
+                "Optional Web Fallback: Google Lens Session ▸"
+            } else {
+                "Optional Web Fallback: Google Lens Session ▾"
+            }
+        }
+
+        listOf(
             btnOrbProviderLens to LocalAiAgentController.PROVIDER_GOOGLE_LENS,
             btnOrbProviderOffline to LocalAiAgentController.PROVIDER_OFFLINE_ONLY
         ).forEach { (btn, providerId) ->
@@ -5550,9 +5671,15 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 put("aiAgentOrbFadeDelayMin", prefs.getInt(LocalAiAgentController.KEY_AI_ORB_FADE_DELAY_MIN, LocalAiAgentController.DEFAULT_ORB_FADE_DELAY_MIN))
                 put("aiAgentOrbShrinkPct", prefs.getInt(LocalAiAgentController.KEY_AI_ORB_SHRINK_PCT, LocalAiAgentController.DEFAULT_ORB_SHRINK_PCT))
                 put("aiAgentTapMode", prefs.getString(LocalAiAgentController.KEY_AI_TAP_MODE, LocalAiAgentController.DEFAULT_TAP_MODE))
+                put("ai_agent_auto_read_screen", prefs.getBoolean(LocalAiAgentController.KEY_AUTO_READ_SCREEN, LocalAiAgentController.DEFAULT_AUTO_READ_SCREEN))
+                put("slime_active_seconds", prefs.getLong(SlimeEvolutionManager.KEY_ACTIVE_SECONDS, 0L))
+                put("slime_xp_points", prefs.getInt(SlimeEvolutionManager.KEY_XP_POINTS, 0))
+                put("slime_personality_form", prefs.getString(SlimeEvolutionManager.KEY_ACTIVE_FORM, SlimeEvolutionManager.SlimeForm.PLAYFUL_L1.id))
+                put("slime_unlock_all", prefs.getBoolean(SlimeEvolutionManager.KEY_UNLOCK_ALL, false))
+                put("slime_poke_quips_enabled", prefs.getBoolean(SlimeEvolutionManager.KEY_POKE_QUIPS_ENABLED, true))
             }
             val root = JSONObject().apply {
-                put("schemaVersion", 12)
+                put("schemaVersion", 13)
                 put("packageName", packageName)
                 put("settings", settingsObj)
             }
@@ -5655,6 +5782,42 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 editor.putString(
                     LocalAiAgentController.KEY_AI_TAP_MODE,
                     if (cts) LocalAiAgentController.TAP_MODE_CIRCLE_SEARCH else LocalAiAgentController.TAP_MODE_TOOL_DOCK
+                )
+            }
+            // v5.5 Slime Evolution & Auto-Read Screen prefs (safe opt* fallbacks for older v11/v12 backups)
+            if (s.has("ai_agent_auto_read_screen")) {
+                editor.putBoolean(
+                    LocalAiAgentController.KEY_AUTO_READ_SCREEN,
+                    s.optBoolean("ai_agent_auto_read_screen", LocalAiAgentController.DEFAULT_AUTO_READ_SCREEN)
+                )
+            }
+            if (s.has("slime_active_seconds")) {
+                editor.putLong(
+                    SlimeEvolutionManager.KEY_ACTIVE_SECONDS,
+                    s.optLong("slime_active_seconds", 0L).coerceAtLeast(0L)
+                )
+            }
+            if (s.has("slime_xp_points")) {
+                editor.putInt(
+                    SlimeEvolutionManager.KEY_XP_POINTS,
+                    s.optInt("slime_xp_points", 0).coerceAtLeast(0)
+                )
+            }
+            if (s.has("slime_personality_form")) {
+                val formRaw = s.optString("slime_personality_form", SlimeEvolutionManager.SlimeForm.PLAYFUL_L1.id)
+                val validForm = SlimeEvolutionManager.SlimeForm.fromId(formRaw)
+                editor.putString(SlimeEvolutionManager.KEY_ACTIVE_FORM, validForm.id)
+            }
+            if (s.has("slime_unlock_all")) {
+                editor.putBoolean(
+                    SlimeEvolutionManager.KEY_UNLOCK_ALL,
+                    s.optBoolean("slime_unlock_all", false)
+                )
+            }
+            if (s.has("slime_poke_quips_enabled")) {
+                editor.putBoolean(
+                    SlimeEvolutionManager.KEY_POKE_QUIPS_ENABLED,
+                    s.optBoolean("slime_poke_quips_enabled", true)
                 )
             }
             if (s.has("hapticStrength")) {
@@ -5862,6 +6025,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             }
 
             loadSavedSettingsIntoViews()
+            refreshSlimeEvolutionUi()
             Toast.makeText(this, "Backup restored", Toast.LENGTH_SHORT).show()
         } catch (e: Exception) {
             Toast.makeText(this, "Invalid backup file", Toast.LENGTH_SHORT).show()
