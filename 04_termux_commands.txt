@@ -1,0 +1,56 @@
+================================================================================
+4. TERMUX COMMANDS (EXTRACT & PUSH TO GITHUB IN ONE GO)
+================================================================================
+
+--------------------------------------------------------------------------------
+STEP 1: ONE-TIME TERMUX SETUP (PACKAGES + STORAGE + GIT CREDENTIAL CACHE)
+--------------------------------------------------------------------------------
+pkg update -y && pkg install -y git unzip
+termux-setup-storage
+git config --global credential.helper store
+
+Notes:
+- After running termux-setup-storage, tap "Allow" on Android's storage popup
+  so ~/storage/downloads maps to your phone's Downloads folder.
+- credential.helper store saves your GitHub Personal Access Token after your
+  first successful push.
+
+--------------------------------------------------------------------------------
+STEP 2: FIRST-TIME EXTRACT & PUSH IN ONE GO
+--------------------------------------------------------------------------------
+Download floating-volume-android-project.zip into Android's Downloads folder,
+then run:
+
+mkdir -p ~/floating-volume && \
+cd ~/floating-volume && \
+unzip -o ~/storage/downloads/floating-volume-android-project.zip && \
+git init && \
+git config user.name "siki2solo" && \
+git config user.email "siki2solo@gmail.com" && \
+git add . && \
+(git commit -m "Initial commit: Android project" || true) && \
+git branch -M main && \
+(git remote set-url origin https://github.com/siki2solo/floating-volume-app.git 2>/dev/null || git remote add origin https://github.com/siki2solo/floating-volume-app.git) && \
+git push -u origin main --force
+
+Authentication Note:
+- When prompted for Password for 'https://siki2solo@github.com', paste a
+  GitHub Personal Access Token (Classic) with "repo" + "workflow" scopes
+  (do NOT use your GitHub account login password).
+
+--------------------------------------------------------------------------------
+STEP 3: PUSHING NEW EXPORTS / UPDATES LATER
+--------------------------------------------------------------------------------
+Whenever you download a newer ZIP from the web app into Downloads, always run
+unzip -o BEFORE git add / commit / push:
+
+cd ~/floating-volume && \
+unzip -o ~/storage/downloads/floating-volume-android-project*.zip && \
+git init && \
+git config user.name "siki2solo" && \
+git config user.email "siki2solo@gmail.com" && \
+git add . && \
+(git commit -m "Update Floating Volume Android app" || true) && \
+git branch -M main && \
+(git remote set-url origin https://github.com/siki2solo/floating-volume-app.git 2>/dev/null || git remote add origin https://github.com/siki2solo/floating-volume-app.git) && \
+git push -u origin main --force

@@ -1,0 +1,201 @@
+================================================================================
+1. CODE & FOLDER STRUCTURE
+================================================================================
+
+Our workflow uses two connected layers:
+1. Web Studio & Code Generator (React + Vite + Tailwind + Client-Side ZIP Exporter)
+   - Generates and exports a ready-to-compile Android Gradle project as:
+     floating-volume-android-project.zip
+2. Exported Android Gradle Project (FloatingVolume)
+   - Placed directly at the root of the ZIP (no outer wrapper folder), ready for
+     Android Studio or GitHub Actions (gradle assembleRelease).
+
+--------------------------------------------------------------------------------
+A. WEB STUDIO / GENERATOR TREE (AI Studio Applet)
+--------------------------------------------------------------------------------
+.
+├── index.html
+├── metadata.json
+├── package.json
+├── tsconfig.json
+├── vite.config.ts
+├── public/
+└── src/
+    ├── main.tsx
+    ├── index.css
+    ├── App.tsx                         # Main app state, simulator loop, JSON backup/restore, ZIP download
+    ├── types/
+    │   └── overlay.ts                  # Shared TypeScript interfaces
+    ├── utils/
+    │   └── zipExport.ts                # Pure client-side ZIP binary builder (CRC32 + Blob) & download trigger
+    ├── data/
+    │   └── androidCodeGenerator.ts     # Generates all Kotlin, XML, Gradle, and GitHub Actions YAML files
+    └── components/
+        ├── TopBar.tsx                  # Header + "Download Bundle" ZIP trigger
+        ├── AndroidSimulator.tsx        # Interactive Portrait/Landscape phone stage & dual-handle/HUD simulator
+        ├── CodeWorkbench.tsx           # App Name, Package ID, Version Code/Name, Icon Color/Glyph, Code Viewer
+        └── ImplementationSpecs.tsx     # Architecture specs, build instructions, and Simulator Event Trace table
+
+--------------------------------------------------------------------------------
+B. EXPORTED ANDROID PROJECT TREE (Inside floating-volume-android-project.zip)
+--------------------------------------------------------------------------------
+.
+├── .github/
+│   └── workflows/
+│       └── build-apk.yml
+├── settings.gradle.kts
+├── build.gradle.kts
+├── gradle.properties
+└── app/
+    ├── build.gradle.kts
+    ├── proguard-rules.pro
+    └── src/
+        └── main/
+            ├── AndroidManifest.xml
+            ├── java/
+            │   └── com/example/floatingvolume/      # Dynamic package path from Package ID
+            │       ├── MainActivity.kt
+            │       ├── FloatingVolumeService.kt
+            │       ├── FloatingVolumeTileService.kt
+            │       └── BootReceiver.kt
+            └── res/
+                ├── layout/
+                │   └── activity_main.xml
+                ├── values/
+                │   ├── strings.xml
+                │   └── colors.xml
+                ├── values-night/
+                │   └── colors.xml
+                ├── drawable/
+                │   ├── ic_launcher_foreground.xml
+                │   ├── ic_nav_home.xml
+                │   ├── ic_nav_customize.xml
+                │   ├── ic_nav_settings.xml
+                │   └── ic_nav_permissions.xml
+                └── mipmap-anydpi-v26/
+                    ├── ic_launcher.xml
+                    └── ic_launcher_round.xml
+
+--------------------------------------------------------------------------------
+C. CORE GRADLE & MANIFEST FILES (FULL CODE)
+--------------------------------------------------------------------------------
+
+--- FILE: settings.gradle.kts ---
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+rootProject.name = "FloatingVolume"
+include(":app")
+
+--- FILE: build.gradle.kts (Root) ---
+plugins {
+    id("com.android.application") version "8.5.2" apply false
+    id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+}
+
+--- FILE: gradle.properties ---
+org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+android.useAndroidX=true
+kotlin.code.style=official
+android.nonTransitiveRClass=true
+
+--- FILE: app/proguard-rules.pro ---
+# Add project specific ProGuard rules here.
+
+--- FILE: app/src/main/AndroidManifest.xml ---
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Required for TYPE_APPLICATION_OVERLAY floating window -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
+    <!-- Required for Background Autostart / Unrestricted Battery exemption prompt -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <!-- Optional: Floating Brightness handle & mini slider screen brightness control -->
+    <uses-permission
+        android:name="android.permission.WRITE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
+
+    <!-- Optional: Per-App Foreground Volume & Preset Automation rules -->
+    <uses-permission
+        android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions" />
+
+    <!-- Required for Android 8+ and Android 14+ foreground overlay service -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+
+    <!-- Required on Android 13+ (API 33+) to display the foreground service notification -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- Optional: relaunch floating volume overlay after device reboot -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <!-- Optional: customizable haptic vibration feedback on tap/scrub -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <application
+        android:allowBackup="true"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.AppCompat.DayNight.NoActionBar">
+
+        <activity
+            android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".FloatingVolumeService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-controlled floating overlay for adjusting media volume across apps" />
+        </service>
+
+        <service
+            android:name=".FloatingVolumeTileService"
+            android:exported="true"
+            android:icon="@android:drawable/ic_lock_silent_mode_off"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <receiver
+            android:name=".BootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
+    </application>
+</manifest>

@@ -1,0 +1,541 @@
+################################################################################
+COMPLETE ANDROID APP + GITHUB ACTIONS + TERMUX WORKFLOW BLUEPRINT
+(All 5 Sections Combined — Copy & Paste Into Any New Session)
+################################################################################
+
+================================================================================
+1. CODE & FOLDER STRUCTURE
+================================================================================
+
+Our workflow uses two connected layers:
+1. Web Studio & Code Generator (React + Vite + Tailwind + Client-Side ZIP Exporter)
+   - Generates and exports a ready-to-compile Android Gradle project as:
+     floating-volume-android-project.zip
+2. Exported Android Gradle Project (FloatingVolume)
+   - Placed directly at the root of the ZIP (no outer wrapper folder), ready for
+     Android Studio or GitHub Actions (gradle assembleRelease).
+
+--------------------------------------------------------------------------------
+A. WEB STUDIO / GENERATOR TREE (AI Studio Applet)
+--------------------------------------------------------------------------------
+.
+├── index.html
+├── metadata.json
+├── package.json
+├── tsconfig.json
+├── vite.config.ts
+├── public/
+└── src/
+    ├── main.tsx
+    ├── index.css
+    ├── App.tsx                         # Main app state, simulator loop, JSON backup/restore, ZIP download
+    ├── types/
+    │   └── overlay.ts                  # Shared TypeScript interfaces
+    ├── utils/
+    │   └── zipExport.ts                # Pure client-side ZIP binary builder (CRC32 + Blob) & download trigger
+    ├── data/
+    │   └── androidCodeGenerator.ts     # Generates all Kotlin, XML, Gradle, and GitHub Actions YAML files
+    └── components/
+        ├── TopBar.tsx                  # Header + "Download Bundle" ZIP trigger
+        ├── AndroidSimulator.tsx        # Interactive Portrait/Landscape phone stage & dual-handle/HUD simulator
+        ├── CodeWorkbench.tsx           # App Name, Package ID, Version Code/Name, Icon Color/Glyph, Code Viewer
+        └── ImplementationSpecs.tsx     # Architecture specs, build instructions, and Simulator Event Trace table
+
+--------------------------------------------------------------------------------
+B. EXPORTED ANDROID PROJECT TREE (Inside floating-volume-android-project.zip)
+--------------------------------------------------------------------------------
+.
+├── .github/
+│   └── workflows/
+│       └── build-apk.yml
+├── settings.gradle.kts
+├── build.gradle.kts
+├── gradle.properties
+└── app/
+    ├── build.gradle.kts
+    ├── proguard-rules.pro
+    └── src/
+        └── main/
+            ├── AndroidManifest.xml
+            ├── java/
+            │   └── com/example/floatingvolume/      # Dynamic package path from Package ID
+            │       ├── MainActivity.kt
+            │       ├── FloatingVolumeService.kt
+            │       ├── FloatingVolumeTileService.kt
+            │       └── BootReceiver.kt
+            └── res/
+                ├── layout/
+                │   └── activity_main.xml
+                ├── values/
+                │   ├── strings.xml
+                │   └── colors.xml
+                ├── values-night/
+                │   └── colors.xml
+                ├── drawable/
+                │   ├── ic_launcher_foreground.xml
+                │   ├── ic_nav_home.xml
+                │   ├── ic_nav_customize.xml
+                │   ├── ic_nav_settings.xml
+                │   └── ic_nav_permissions.xml
+                └── mipmap-anydpi-v26/
+                    ├── ic_launcher.xml
+                    └── ic_launcher_round.xml
+
+--------------------------------------------------------------------------------
+C. CORE GRADLE & MANIFEST FILES (FULL CODE)
+--------------------------------------------------------------------------------
+
+--- FILE: settings.gradle.kts ---
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+rootProject.name = "FloatingVolume"
+include(":app")
+
+--- FILE: build.gradle.kts (Root) ---
+plugins {
+    id("com.android.application") version "8.5.2" apply false
+    id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+}
+
+--- FILE: gradle.properties ---
+org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+android.useAndroidX=true
+kotlin.code.style=official
+android.nonTransitiveRClass=true
+
+--- FILE: app/proguard-rules.pro ---
+# Add project specific ProGuard rules here.
+
+--- FILE: app/src/main/AndroidManifest.xml ---
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Required for TYPE_APPLICATION_OVERLAY floating window -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
+    <!-- Required for Background Autostart / Unrestricted Battery exemption prompt -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <!-- Optional: Floating Brightness handle & mini slider screen brightness control -->
+    <uses-permission
+        android:name="android.permission.WRITE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
+
+    <!-- Optional: Per-App Foreground Volume & Preset Automation rules -->
+    <uses-permission
+        android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions" />
+
+    <!-- Required for Android 8+ and Android 14+ foreground overlay service -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+
+    <!-- Required on Android 13+ (API 33+) to display the foreground service notification -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- Optional: relaunch floating volume overlay after device reboot -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <!-- Optional: customizable haptic vibration feedback on tap/scrub -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <application
+        android:allowBackup="true"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.AppCompat.DayNight.NoActionBar">
+
+        <activity
+            android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".FloatingVolumeService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-controlled floating overlay for adjusting media volume across apps" />
+        </service>
+
+        <service
+            android:name=".FloatingVolumeTileService"
+            android:exported="true"
+            android:icon="@android:drawable/ic_lock_silent_mode_off"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <receiver
+            android:name=".BootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
+    </application>
+</manifest>
+
+================================================================================
+2. GITHUB ACTIONS WORKFLOW (.github/workflows/build-apk.yml)
+================================================================================
+
+Save this exact file at:
+.github/workflows/build-apk.yml
+
+--------------------------------------------------------------------------------
+name: Build & Release Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Accept Android SDK Licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+      - name: Read Version Metadata
+        id: version
+        run: |
+          VERSION_NAME=$(grep -m1 'versionName' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
+          VERSION_CODE=$(grep -m1 'versionCode' app/build.gradle.kts | sed -E 's/[^0-9]*([0-9]+).*/\1/')
+          echo "name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Prepare Release Signing Keystore
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          KEYSTORE_FILE="$RUNNER_TEMP/release-keystore.p12"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_FILE"
+            echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=${ANDROID_KEY_ALIAS:-floatingvolume}" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
+          else
+            EPHEMERAL_PASS="floatingvolume-ci-key"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_FILE" \
+              -storetype PKCS12 \
+              -storepass "$EPHEMERAL_PASS" \
+              -alias floatingvolume \
+              -keypass "$EPHEMERAL_PASS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=FloatingVolume, OU=Android, O=FloatingVolume, L=Unknown, S=Unknown, C=US"
+            echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=$EPHEMERAL_PASS" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=floatingvolume" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=$EPHEMERAL_PASS" >> "$GITHUB_ENV"
+          fi
+      - name: Build Signed Release APK
+        run: gradle assembleRelease
+      - name: Package Versioned Release APK
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk "dist/FloatingVolume-v${{ steps.version.outputs.name }}-build${{ steps.version.outputs.code }}-release.apk"
+      - name: Upload Release APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: floating-volume-release-apk
+          path: dist/*.apk
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.name }}
+          name: Floating Volume v${{ steps.version.outputs.name }} (Build ${{ steps.version.outputs.code }})
+          files: dist/*.apk
+          make_latest: true
+
+================================================================================
+3. APK SIGNING SETUP
+================================================================================
+
+We used a zero-failure dual-path signing setup across app/build.gradle.kts and
+.github/workflows/build-apk.yml:
+- Never commit a keystore file to Git.
+- Path 1 (Production / Persistent updates): Store a Base64-encoded PKCS12
+  keystore in GitHub Repository Secrets (Settings -> Secrets and variables -> Actions).
+- Path 2 (Automatic Ephemeral Fallback): If secrets are not set, the workflow
+  generates a temporary RSA-2048 .p12 keystore via keytool inside $RUNNER_TEMP
+  so "gradle assembleRelease" still produces an installable signed APK on the
+  very first push.
+
+--------------------------------------------------------------------------------
+A. FULL app/build.gradle.kts (WITH signingConfigs)
+--------------------------------------------------------------------------------
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "com.example.floatingvolume"
+    compileSdk = 34
+
+    defaultConfig {
+        applicationId = "com.example.floatingvolume"
+        minSdk = 26
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.5"
+    }
+
+    val releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+    val hasReleaseKeystore = !releaseKeystorePath.isNullOrBlank() && file(releaseKeystorePath).exists()
+
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            create("release") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: ""
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: "floatingvolume"
+                keyPassword = System.getenv("ANDROID_KEY_PASSWORD") ?: ""
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            if (hasReleaseKeystore) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+}
+
+dependencies {
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.appcompat:appcompat:1.7.0")
+    implementation("androidx.activity:activity-ktx:1.9.1")
+}
+
+--------------------------------------------------------------------------------
+B. CREATING A PERSISTENT KEYSTORE & GITHUB SECRETS (OPTIONAL FOR UPGRADES)
+--------------------------------------------------------------------------------
+# 1. Generate PKCS12 keystore locally or in Termux (requires openjdk-17)
+keytool -genkeypair -v \
+  -keystore release-keystore.p12 \
+  -storetype PKCS12 \
+  -storepass YOUR_STORE_PASS \
+  -alias my_app_alias \
+  -keypass YOUR_KEY_PASS \
+  -keyalg RSA \
+  -keysize 2048 \
+  -validity 10000
+
+# 2. Base64-encode to a single line (Linux / Termux)
+base64 -w 0 release-keystore.p12
+
+Add these 4 secrets in:
+GitHub Repo -> Settings -> Secrets and variables -> Actions
+- ANDROID_KEYSTORE_BASE64   : single-line base64 output from step 2
+- ANDROID_KEYSTORE_PASSWORD : YOUR_STORE_PASS
+- ANDROID_KEY_ALIAS         : my_app_alias
+- ANDROID_KEY_PASSWORD      : YOUR_KEY_PASS
+
+================================================================================
+4. TERMUX COMMANDS (EXTRACT & PUSH TO GITHUB IN ONE GO)
+================================================================================
+
+--------------------------------------------------------------------------------
+STEP 1: ONE-TIME TERMUX SETUP (PACKAGES + STORAGE + GIT CREDENTIAL CACHE)
+--------------------------------------------------------------------------------
+pkg update -y && pkg install -y git unzip
+termux-setup-storage
+git config --global credential.helper store
+
+Notes:
+- After running termux-setup-storage, tap "Allow" on Android's storage popup
+  so ~/storage/downloads maps to your phone's Downloads folder.
+- credential.helper store saves your GitHub Personal Access Token after your
+  first successful push.
+
+--------------------------------------------------------------------------------
+STEP 2: FIRST-TIME EXTRACT & PUSH IN ONE GO
+--------------------------------------------------------------------------------
+Download floating-volume-android-project.zip into Android's Downloads folder,
+then run:
+
+mkdir -p ~/floating-volume && \
+cd ~/floating-volume && \
+unzip -o ~/storage/downloads/floating-volume-android-project.zip && \
+git init && \
+git config user.name "siki2solo" && \
+git config user.email "siki2solo@gmail.com" && \
+git add . && \
+(git commit -m "Initial commit: Android project" || true) && \
+git branch -M main && \
+(git remote set-url origin https://github.com/siki2solo/floating-volume-app.git 2>/dev/null || git remote add origin https://github.com/siki2solo/floating-volume-app.git) && \
+git push -u origin main --force
+
+Authentication Note:
+- When prompted for Password for 'https://siki2solo@github.com', paste a
+  GitHub Personal Access Token (Classic) with "repo" + "workflow" scopes
+  (do NOT use your GitHub account login password).
+
+--------------------------------------------------------------------------------
+STEP 3: PUSHING NEW EXPORTS / UPDATES LATER
+--------------------------------------------------------------------------------
+Whenever you download a newer ZIP from the web app into Downloads, always run
+unzip -o BEFORE git add / commit / push:
+
+cd ~/floating-volume && \
+unzip -o ~/storage/downloads/floating-volume-android-project*.zip && \
+git init && \
+git config user.name "siki2solo" && \
+git config user.email "siki2solo@gmail.com" && \
+git add . && \
+(git commit -m "Update Floating Volume Android app" || true) && \
+git branch -M main && \
+(git remote set-url origin https://github.com/siki2solo/floating-volume-app.git 2>/dev/null || git remote add origin https://github.com/siki2solo/floating-volume-app.git) && \
+git push -u origin main --force
+
+================================================================================
+5. SPECIAL FIXES & PITFALLS WE SOLVED (DO NOT REPEAT)
+================================================================================
+
+--------------------------------------------------------------------------------
+A. GRADLE & GITHUB ACTIONS BUILD FIXES
+--------------------------------------------------------------------------------
+1. No gradlew wrapper committed in the ZIP:
+   - Generated exports omit gradle/wrapper/gradle-wrapper.jar.
+   - Always include gradle/actions/setup-gradle@v4 with gradle-version: '8.7'
+     and run "gradle assembleRelease" (NOT "./gradlew assembleRelease").
+
+2. Android SDK license hangs / failures on CI runners:
+   - Pre-accept licenses before running Gradle:
+     yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+
+3. Android 14 (targetSdk = 34) Foreground Service & BroadcastReceiver crashes:
+   - Declare <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />,
+     android:foregroundServiceType="specialUse", and
+     <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" ... />
+     on the <service> tag in AndroidManifest.xml.
+   - Register dynamic system receivers with:
+     ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+
+4. Release APK overwriting / GitHub Release tag collisions:
+   - Parse versionName and versionCode straight from app/build.gradle.kts in CI.
+   - Always bump versionName (e.g. 1.5 -> 1.6) before pushing so
+     softprops/action-gh-release@v2 creates a fresh tag (v1.5, v1.6).
+
+5. Kotlin / YAML inside TypeScript code-generator template strings:
+   - Inside JS backticks in androidCodeGenerator.ts, keep simple Kotlin $varName
+     as-is, but escape ${expression} as \${expression}, escape GitHub Actions
+     ${{ secrets.* }} as \${{ secrets.* }}, and escape sed \1 as \\1.
+
+6. Runtime AudioManager DND SecurityException:
+   - Wrap ringer/notification mute or volume writes inside:
+     try { ... } catch (_: SecurityException) { ... }
+     on devices where zeroing ringer volume triggers Do Not Disturb policies.
+
+--------------------------------------------------------------------------------
+B. LANDSCAPE MODE & UI CONFLICT FIXES
+--------------------------------------------------------------------------------
+1. Prevent Activity recreation on rotation:
+   - Add to .MainActivity in AndroidManifest.xml:
+     android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+   - Handle rotation updates smoothly in override fun onConfigurationChanged(newConfig: Configuration)
+     so scroll offset, active tab, and orientation state are never lost.
+
+2. Landscape Side Cutouts & Navigation Bars (WindowInsets):
+   - Apply WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+     padding on the setup screen root, and track safeInsetLeft/Top/Right/Bottom
+     inside FloatingVolumeService.
+   - Never let SHAPE_EDGE_TAB bypass horizontal safe zones in clampCoordinates
+     or getDockedEdgeX: in landscape, camera cutouts and nav bars sit on the
+     left/right edges, so edge docking must clamp to safeInsetLeft and
+     (screenW - safeInsetRight - totalW) when Auto-Dodge Safe Zones is enabled.
+
+3. External % Badge Edge Flip & Bounds:
+   - Include side badge width (currentRootWidthPx()) in clamping math and flip
+     badge side horizontally around isOverlayOnRightHalf so it stays onscreen.
+
+4. Dual-Handle & Panel Non-Overlap (resolveBrightnessNonOverlap):
+   - Keep Volume handle as primary anchor; automatically reload Brightness
+     landscape coordinates on rotation and run a bounding-box collision pass
+     separating Volume handle, Brightness handle, Mini Slider + Multi-Stream
+     Mixer, and Device Switch Banner.
+
+--------------------------------------------------------------------------------
+C. TERMUX & GIT PUSH PITFALLS FIXED
+--------------------------------------------------------------------------------
+1. "error: src refspec main does not match any":
+   - Happens when pushing before creating a commit or while on master.
+   - Always run "git add . && git commit -m ..." first, then "git branch -M main".
+
+2. "nothing to commit, working tree clean" / "Everything up-to-date" after export:
+   - Downloading a ZIP into Android Downloads does NOT update ~/floating-volume.
+   - Always run "unzip -o ~/storage/downloads/floating-volume-android-project*.zip"
+     inside ~/floating-volume before running git commit & push.
+
+3. Placeholder remote URL or "remote origin already exists":
+   - Use the idempotent command:
+     (git remote set-url origin <URL> 2>/dev/null || git remote add origin <URL>)
+
+4. GitHub HTTPS Password Authentication Rejected:
+   - Generate a Classic Personal Access Token (repo + workflow scopes) and cache
+     it with: git config --global credential.helper store

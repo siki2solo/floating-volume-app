@@ -1,0 +1,100 @@
+================================================================================
+3. APK SIGNING SETUP
+================================================================================
+
+We used a zero-failure dual-path signing setup across app/build.gradle.kts and
+.github/workflows/build-apk.yml:
+- Never commit a keystore file to Git.
+- Path 1 (Production / Persistent updates): Store a Base64-encoded PKCS12
+  keystore in GitHub Repository Secrets (Settings -> Secrets and variables -> Actions).
+- Path 2 (Automatic Ephemeral Fallback): If secrets are not set, the workflow
+  generates a temporary RSA-2048 .p12 keystore via keytool inside $RUNNER_TEMP
+  so "gradle assembleRelease" still produces an installable signed APK on the
+  very first push.
+
+--------------------------------------------------------------------------------
+A. FULL app/build.gradle.kts (WITH signingConfigs)
+--------------------------------------------------------------------------------
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "com.example.floatingvolume"
+    compileSdk = 34
+
+    defaultConfig {
+        applicationId = "com.example.floatingvolume"
+        minSdk = 26
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.5"
+    }
+
+    val releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+    val hasReleaseKeystore = !releaseKeystorePath.isNullOrBlank() && file(releaseKeystorePath).exists()
+
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            create("release") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: ""
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: "floatingvolume"
+                keyPassword = System.getenv("ANDROID_KEY_PASSWORD") ?: ""
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            if (hasReleaseKeystore) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+}
+
+dependencies {
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.appcompat:appcompat:1.7.0")
+    implementation("androidx.activity:activity-ktx:1.9.1")
+}
+
+--------------------------------------------------------------------------------
+B. CREATING A PERSISTENT KEYSTORE & GITHUB SECRETS (OPTIONAL FOR UPGRADES)
+--------------------------------------------------------------------------------
+# 1. Generate PKCS12 keystore locally or in Termux (requires openjdk-17)
+keytool -genkeypair -v \
+  -keystore release-keystore.p12 \
+  -storetype PKCS12 \
+  -storepass YOUR_STORE_PASS \
+  -alias my_app_alias \
+  -keypass YOUR_KEY_PASS \
+  -keyalg RSA \
+  -keysize 2048 \
+  -validity 10000
+
+# 2. Base64-encode to a single line (Linux / Termux)
+base64 -w 0 release-keystore.p12
+
+Add these 4 secrets in:
+GitHub Repo -> Settings -> Secrets and variables -> Actions
+- ANDROID_KEYSTORE_BASE64   : single-line base64 output from step 2
+- ANDROID_KEYSTORE_PASSWORD : YOUR_STORE_PASS
+- ANDROID_KEY_ALIAS         : my_app_alias
+- ANDROID_KEY_PASSWORD      : YOUR_KEY_PASS

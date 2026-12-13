@@ -1,0 +1,86 @@
+================================================================================
+5. SPECIAL FIXES & PITFALLS WE SOLVED (DO NOT REPEAT)
+================================================================================
+
+--------------------------------------------------------------------------------
+A. GRADLE & GITHUB ACTIONS BUILD FIXES
+--------------------------------------------------------------------------------
+1. No gradlew wrapper committed in the ZIP:
+   - Generated exports omit gradle/wrapper/gradle-wrapper.jar.
+   - Always include gradle/actions/setup-gradle@v4 with gradle-version: '8.7'
+     and run "gradle assembleRelease" (NOT "./gradlew assembleRelease").
+
+2. Android SDK license hangs / failures on CI runners:
+   - Pre-accept licenses before running Gradle:
+     yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+
+3. Android 14 (targetSdk = 34) Foreground Service & BroadcastReceiver crashes:
+   - Declare <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />,
+     android:foregroundServiceType="specialUse", and
+     <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" ... />
+     on the <service> tag in AndroidManifest.xml.
+   - Register dynamic system receivers with:
+     ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
+
+4. Release APK overwriting / GitHub Release tag collisions:
+   - Parse versionName and versionCode straight from app/build.gradle.kts in CI.
+   - Always bump versionName (e.g. 1.5 -> 1.6) before pushing so
+     softprops/action-gh-release@v2 creates a fresh tag (v1.5, v1.6).
+
+5. Kotlin / YAML inside TypeScript code-generator template strings:
+   - Inside JS backticks in androidCodeGenerator.ts, keep simple Kotlin $varName
+     as-is, but escape ${expression} as \${expression}, escape GitHub Actions
+     ${{ secrets.* }} as \${{ secrets.* }}, and escape sed \1 as \\1.
+
+6. Runtime AudioManager DND SecurityException:
+   - Wrap ringer/notification mute or volume writes inside:
+     try { ... } catch (_: SecurityException) { ... }
+     on devices where zeroing ringer volume triggers Do Not Disturb policies.
+
+--------------------------------------------------------------------------------
+B. LANDSCAPE MODE & UI CONFLICT FIXES
+--------------------------------------------------------------------------------
+1. Prevent Activity recreation on rotation:
+   - Add to .MainActivity in AndroidManifest.xml:
+     android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+   - Handle rotation updates smoothly in override fun onConfigurationChanged(newConfig: Configuration)
+     so scroll offset, active tab, and orientation state are never lost.
+
+2. Landscape Side Cutouts & Navigation Bars (WindowInsets):
+   - Apply WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+     padding on the setup screen root, and track safeInsetLeft/Top/Right/Bottom
+     inside FloatingVolumeService.
+   - Never let SHAPE_EDGE_TAB bypass horizontal safe zones in clampCoordinates
+     or getDockedEdgeX: in landscape, camera cutouts and nav bars sit on the
+     left/right edges, so edge docking must clamp to safeInsetLeft and
+     (screenW - safeInsetRight - totalW) when Auto-Dodge Safe Zones is enabled.
+
+3. External % Badge Edge Flip & Bounds:
+   - Include side badge width (currentRootWidthPx()) in clamping math and flip
+     badge side horizontally around isOverlayOnRightHalf so it stays onscreen.
+
+4. Dual-Handle & Panel Non-Overlap (resolveBrightnessNonOverlap):
+   - Keep Volume handle as primary anchor; automatically reload Brightness
+     landscape coordinates on rotation and run a bounding-box collision pass
+     separating Volume handle, Brightness handle, Mini Slider + Multi-Stream
+     Mixer, and Device Switch Banner.
+
+--------------------------------------------------------------------------------
+C. TERMUX & GIT PUSH PITFALLS FIXED
+--------------------------------------------------------------------------------
+1. "error: src refspec main does not match any":
+   - Happens when pushing before creating a commit or while on master.
+   - Always run "git add . && git commit -m ..." first, then "git branch -M main".
+
+2. "nothing to commit, working tree clean" / "Everything up-to-date" after export:
+   - Downloading a ZIP into Android Downloads does NOT update ~/floating-volume.
+   - Always run "unzip -o ~/storage/downloads/floating-volume-android-project*.zip"
+     inside ~/floating-volume before running git commit & push.
+
+3. Placeholder remote URL or "remote origin already exists":
+   - Use the idempotent command:
+     (git remote set-url origin <URL> 2>/dev/null || git remote add origin <URL>)
+
+4. GitHub HTTPS Password Authentication Rejected:
+   - Generate a Classic Personal Access Token (repo + workflow scopes) and cache
+     it with: git config --global credential.helper store
