@@ -1520,7 +1520,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                     strokeWidthDp = 1,
                     radiusDp = 10f
                 )
-                root.minHeight = dpI(40)
+                root.minimumHeight = dpI(40)
                 root.setPadding(max(pL, dpI(10)), pT, max(pR, dpI(10)), pB)
             }
         }
