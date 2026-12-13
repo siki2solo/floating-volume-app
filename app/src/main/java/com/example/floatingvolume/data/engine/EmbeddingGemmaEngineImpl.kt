@@ -180,19 +180,15 @@ class EmbeddingGemmaEngineImpl(private val appContext: Context) : Closeable {
                 (it.name == "embedding" || it.name == "embeddingResult") && it.parameterTypes.isEmpty()
             }?.invoke(resultObj)
 
-            val embObj = when {
-                directEmb == null -> resultObj
-                else -> {
-                    val listMethod = directEmb.javaClass.methods.firstOrNull {
-                        it.name == "embeddings" && it.parameterTypes.isEmpty()
-                    }
-                    if (listMethod != null) {
-                        val list = listMethod.invoke(directEmb) as? List<*>
-                        list?.firstOrNull() ?: directEmb
-                    } else {
-                        directEmb
-                    }
-                }
+            val container = directEmb ?: resultObj
+            val listMethod = container.javaClass.methods.firstOrNull {
+                it.name == "embeddings" && it.parameterTypes.isEmpty()
+            }
+            val embObj = if (listMethod != null) {
+                val list = listMethod.invoke(container) as? List<*>
+                list?.firstOrNull() ?: container
+            } else {
+                container
             }
 
             val vecMethod = embObj.javaClass.methods.firstOrNull {
