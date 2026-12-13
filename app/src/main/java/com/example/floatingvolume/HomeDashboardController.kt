@@ -81,12 +81,14 @@ class HomeDashboardController(
         }
     }
 
-    private val orchestratorListener = AsmModelOrchestrator.StateListener { snap ->
-        if (!isDetached) {
-            mainHandler.post {
-                if (!isDetached && !activity.isFinishing && !activity.isDestroyed) {
-                    bindAiPulse(snap)
-                    bindSlimeCompanion(snap)
+    private val orchestratorListener = object : AsmModelOrchestrator.StateListener {
+        override fun onRuntimeStateChanged(snapshot: AsmRuntimeSnapshot) {
+            if (!isDetached) {
+                mainHandler.post {
+                    if (!isDetached && !activity.isFinishing && !activity.isDestroyed) {
+                        bindAiPulse(snapshot)
+                        bindSlimeCompanion(snapshot)
+                    }
                 }
             }
         }
