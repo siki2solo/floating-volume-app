@@ -93,7 +93,7 @@
                             android:layout_height="wrap_content"
                             android:fontFamily="monospace"
                             android:fontFeatureSettings="tnum"
-                            android:text="42dp"
+                            android:text="60dp"
                             android:textColor="@color/text_primary"
                             android:textSize="13sp"
                             android:textStyle="bold" />
@@ -130,7 +130,7 @@
                             android:layout_marginStart="8dp"
                             android:layout_marginEnd="8dp"
                             android:max="20"
-                            android:progress="2" />
+                            android:progress="20" />
 
                         <Button
                             android:id="@+id/btnPlusOrbSize"
@@ -177,7 +177,7 @@
                             android:layout_height="wrap_content"
                             android:fontFamily="monospace"
                             android:fontFeatureSettings="tnum"
-                            android:text="57%"
+                            android:text="100%"
                             android:textColor="@color/text_primary"
                             android:textSize="13sp"
                             android:textStyle="bold" />
@@ -214,7 +214,7 @@
                             android:layout_marginStart="8dp"
                             android:layout_marginEnd="8dp"
                             android:max="75"
-                            android:progress="32" />
+                            android:progress="75" />
 
                         <Button
                             android:id="@+id/btnPlusOrbOpacity"
@@ -980,7 +980,7 @@
                     android:minHeight="48dp"
                     android:paddingTop="8dp"
                     android:paddingBottom="8dp"
-                    android:checked="false"
+                    android:checked="true"
                     android:text="Auto-Read Current Screen When Opening"
                     android:textColor="@color/text_primary"
                     android:textSize="13sp" />
@@ -1004,7 +1004,7 @@
                     android:minHeight="48dp"
                     android:paddingTop="8dp"
                     android:paddingBottom="8dp"
-                    android:checked="false"
+                    android:checked="true"
                     android:text="Auto-Speak Visual AI Summary (TTS)"
                     android:textColor="@color/text_primary"
                     android:textSize="13sp" />
@@ -1362,7 +1362,7 @@
                             android:layout_height="wrap_content"
                             android:fontFamily="monospace"
                             android:fontFeatureSettings="tnum"
-                            android:text="20dp"
+                            android:text="25dp"
                             android:textColor="@color/text_primary"
                             android:textSize="13sp"
                             android:textStyle="bold" />
@@ -1399,7 +1399,7 @@
                             android:layout_marginStart="8dp"
                             android:layout_marginEnd="8dp"
                             android:max="48"
-                            android:progress="20" />
+                            android:progress="25" />
 
                         <Button
                             android:id="@+id/btnPlusShotCornerRadius"

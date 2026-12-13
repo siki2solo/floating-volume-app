@@ -33,8 +33,8 @@ data class AsmRuntimeSnapshot(
     val ramUsedMb: Int = 64,
     val ramCeilingMb: Int = 1200,
     val freeOsRamMb: Int = 0,
-    val effectiveContext: Int = 1536,
-    val threadCount: Int = 4,
+    val effectiveContext: Int = 2048,
+    val threadCount: Int = 3,
     val tokensPerSec: Float = 0f,
     val lastError: String? = null
 )
@@ -62,10 +62,10 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
     private val listeners = CopyOnWriteArrayList<StateListener>()
 
     @Volatile
-    private var configuredContext: Int = 1536
+    private var configuredContext: Int = 2048
 
     @Volatile
-    private var configuredThreads: Int = 4
+    private var configuredThreads: Int = 3
 
     @Volatile
     private var lastAutoFitSummary: String = "standby"
@@ -73,8 +73,8 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
     @Volatile
     private var snapshot: AsmRuntimeSnapshot = AsmRuntimeSnapshot(
         freeOsRamMb = readAvailableRamMb(),
-        effectiveContext = 1536,
-        threadCount = 4
+        effectiveContext = 2048,
+        threadCount = 3
     )
 
     fun getSnapshot(): AsmRuntimeSnapshot = snapshot.copy(freeOsRamMb = readAvailableRamMb())

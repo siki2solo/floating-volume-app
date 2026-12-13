@@ -265,7 +265,7 @@
                             android:layout_height="wrap_content"
                             android:fontFamily="monospace"
                             android:fontFeatureSettings="tnum"
-                            android:text="35%"
+                            android:text="49%"
                             android:textColor="@color/text_primary"
                             android:textSize="13sp"
                             android:textStyle="bold" />
@@ -302,7 +302,7 @@
                             android:layout_marginStart="8dp"
                             android:layout_marginEnd="8dp"
                             android:max="80"
-                            android:progress="30" />
+                            android:progress="44" />
 
                         <Button
                             android:id="@+id/btnPlusExtraDimOpacity"

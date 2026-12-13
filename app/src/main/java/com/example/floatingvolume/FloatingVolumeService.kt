@@ -5486,7 +5486,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val DEFAULT_SPEAKER_PRESET_ID = "gaming"
         const val DEFAULT_VOLUME_PANEL_SKIN = "android14"
         const val DEFAULT_ASSISTIVE_ACTIONS = "flashlight,lock_screen,screenshot,back,home,recents,rotate_toggle,mute"
-        const val DEFAULT_EXTRA_DIM_OPACITY_PCT = 35
+        const val DEFAULT_EXTRA_DIM_OPACITY_PCT = 49
         const val DEFAULT_EXTRA_DIM_WARMTH_PCT = 30
         const val DEFAULT_SLEEP_TIMER_MINUTES = 15
         const val DEFAULT_SHOW_ALL_STREAMS = true

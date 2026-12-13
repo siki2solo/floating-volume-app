@@ -100,8 +100,8 @@ class AsmChatPanelController(
     private var ttsAutoRead: Boolean = false
     private var isGenerating: Boolean = false
     private var isListeningMic: Boolean = false
-    private var currentCtx: Int = 1536
-    private var currentThreads: Int = 4
+    private var currentCtx: Int = 2048
+    private var currentThreads: Int = 3
 
     // Thinking & AI Sampling Tuning state
     private var thinkingEnabled: Boolean = prefs.getBoolean("asm_thinking_enabled", true)
@@ -1921,7 +1921,7 @@ class AsmChatPanelController(
             val headerRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                minHeight = dp(48)
+                minimumHeight = dp(48)
                 setOnClickListener { inspectHfRepoFiles(repo.id) }
             }
             val leftCol = LinearLayout(context).apply {
@@ -2313,7 +2313,7 @@ class AsmChatPanelController(
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            minHeight = dp(48)
+            minimumHeight = dp(48)
         }
         val seekBar = SeekBar(context).apply {
             this.max = max

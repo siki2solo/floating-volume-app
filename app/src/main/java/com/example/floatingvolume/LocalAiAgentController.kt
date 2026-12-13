@@ -2974,21 +2974,21 @@ class LocalAiAgentController(
         const val PROVIDER_OFFLINE_ONLY = "offline_only"
 
         const val DEFAULT_ORB_ENABLED = true
-        const val DEFAULT_ORB_SIZE_DP = 42
-        const val DEFAULT_ORB_OPACITY = 57
+        const val DEFAULT_ORB_SIZE_DP = 60
+        const val DEFAULT_ORB_OPACITY = 100
         const val DEFAULT_ORB_COLOR = "#38BDF8"
         const val DEFAULT_ORB_SKIN = "plasma"
-        const val DEFAULT_ORB_COLOR_MODE = "single"
+        const val DEFAULT_ORB_COLOR_MODE = "rgb"
         const val DEFAULT_ORB_ANIM_AWAKE = true
         const val DEFAULT_ORB_REACTIVITY = "balanced"
         const val DEFAULT_ORB_AUTO_FADE = true
         const val DEFAULT_ORB_FADE_DELAY_MIN = 2
         const val DEFAULT_ORB_SHRINK_PCT = 10
         const val DEFAULT_TAP_MODE = "tool_dock"
-        const val DEFAULT_AUTO_READ_SCREEN = false
+        const val DEFAULT_AUTO_READ_SCREEN = true
         const val DEFAULT_ALLOW_AUTOMATION = true
         const val DEFAULT_CIRCLE_TO_SEARCH = false
         const val DEFAULT_SEARCH_PROVIDER = "offline_only"
-        const val DEFAULT_AUTO_SPEAK_SUMMARY = false
+        const val DEFAULT_AUTO_SPEAK_SUMMARY = true
     }
 }

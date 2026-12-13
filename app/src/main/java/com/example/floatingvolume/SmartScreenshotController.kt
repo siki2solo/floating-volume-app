@@ -3181,7 +3181,7 @@ class SmartScreenshotController(
         const val DEFAULT_ORB_COLOR = "#2563EB"
         const val DEFAULT_ORB_AUTO_FADE = true
         const val DEFAULT_MAGNIFIER_ENABLED = true
-        const val DEFAULT_CORNER_RADIUS_DP = 20
+        const val DEFAULT_CORNER_RADIUS_DP = 25
         const val DEFAULT_MODE = "rect"
         const val DEFAULT_BORDER_WIDTH_DP = 0
         const val DEFAULT_BORDER_COLOR = "#FFFFFF"
