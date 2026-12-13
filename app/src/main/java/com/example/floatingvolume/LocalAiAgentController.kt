@@ -81,6 +81,9 @@ class LocalAiAgentController(
     private val modelManager = LocalModelManager(context, prefs)
     private val aiEngine = LocalAiEngine(context, prefs, modelManager)
     private val lensClient = GoogleLensSearchClient(context, prefs)
+    private val ragStore = AsmChatRagStore(context.applicationContext)
+    private val sharedOrchestrator = AsmModelOrchestrator.getInstance(context.applicationContext)
+    private var sharedOrbSessionId: String? = null
 
     private var orbView: AiAgentOrbView? = null
     private var orbParams: WindowManager.LayoutParams? = null
@@ -874,6 +877,23 @@ class LocalAiAgentController(
             }
         }
 
+        val btnContinueChat = TextView(context).apply {
+            text = "Full Chat ↗"
+            textSize = 10f
+            setTextColor(Color.parseColor("#00E5FF"))
+            setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(Color.parseColor("#2200E5FF"))
+                setStroke(dp(1f), Color.parseColor("#4D00E5FF"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(4f) }
+            setOnClickListener { openContinueInFullChat() }
+        }
+
         val btnMinimize = TextView(context).apply {
             text = "—"
             textSize = 13f
@@ -888,6 +908,7 @@ class LocalAiAgentController(
         }
 
         header.addView(titleCol)
+        header.addView(btnContinueChat)
         header.addView(btnCircleAgain)
         header.addView(btnUnload)
         header.addView(btnClear)
@@ -2232,6 +2253,9 @@ class LocalAiAgentController(
         val fgPkg = attachedForegroundPkg.ifBlank { FloatingAccessibilityService.getForegroundPackageName() }
         val nodes = if (attachedUiNodes.isNotEmpty()) attachedUiNodes else FloatingAccessibilityService.collectScreenUiSummary(28)
 
+        val sessionId = ensureSharedOrbSession(cleanPrompt)
+        runCatching { ragStore.appendMessage(sessionId, "user", cleanPrompt) }
+
         aiEngine.generateResponse(
             userPrompt = prompt,
             screenOcrText = attachedOcrText,
@@ -2248,6 +2272,7 @@ class LocalAiAgentController(
                 orbView?.setThinkingState(false)
                 updateSendButtonState()
                 replyEntry.text = finalText
+                runCatching { ragStore.appendMessage(sessionId, "assistant", finalText) }
                 renderChatMessages()
                 refreshHeaderStatus()
                 if (actions.isNotEmpty()) {
@@ -2255,6 +2280,35 @@ class LocalAiAgentController(
                 }
             }
         )
+    }
+
+    private fun ensureSharedOrbSession(firstTitleHint: String): String {
+        val existing = sharedOrbSessionId ?: sharedOrchestrator.getSharedSessionId()
+        if (!existing.isNullOrBlank()) {
+            sharedOrbSessionId = existing
+            return existing
+        }
+        val title = ("Orb: " + firstTitleHint.trim()).take(44)
+        val created = ragStore.createSession(title)
+        sharedOrbSessionId = created.id
+        sharedOrchestrator.setSharedSessionId(created.id)
+        return created.id
+    }
+
+    private fun openContinueInFullChat() {
+        val sid = ensureSharedOrbSession(
+            messages.firstOrNull { it.isUser }?.text ?: "AI Orb Thread"
+        )
+        closeFloatingCard(restoreOrb = true)
+        try {
+            val intent = Intent(context, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                putExtra(FloatingVolumeService.EXTRA_OPEN_CHAT_SESSION_ID, sid)
+            }
+            context.startActivity(intent)
+        } catch (_: Exception) {
+            Toast.makeText(context, "Unable to open full Chat tab", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun executePlannedActions(
@@ -2976,15 +3030,15 @@ class LocalAiAgentController(
         const val DEFAULT_ORB_ENABLED = true
         const val DEFAULT_ORB_SIZE_DP = 60
         const val DEFAULT_ORB_OPACITY = 100
-        const val DEFAULT_ORB_COLOR = "#38BDF8"
-        const val DEFAULT_ORB_SKIN = "plasma"
+        const val DEFAULT_ORB_COLOR = "#F59E0B"
+        const val DEFAULT_ORB_SKIN = "slime"
         const val DEFAULT_ORB_COLOR_MODE = "rgb"
         const val DEFAULT_ORB_ANIM_AWAKE = true
         const val DEFAULT_ORB_REACTIVITY = "balanced"
         const val DEFAULT_ORB_AUTO_FADE = true
         const val DEFAULT_ORB_FADE_DELAY_MIN = 2
         const val DEFAULT_ORB_SHRINK_PCT = 10
-        const val DEFAULT_TAP_MODE = "tool_dock"
+        const val DEFAULT_TAP_MODE = "chat_card"
         const val DEFAULT_AUTO_READ_SCREEN = true
         const val DEFAULT_ALLOW_AUTOMATION = true
         const val DEFAULT_CIRCLE_TO_SEARCH = false

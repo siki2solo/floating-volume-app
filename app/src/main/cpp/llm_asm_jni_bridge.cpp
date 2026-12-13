@@ -99,19 +99,41 @@ static std::once_flag gLlamaBackendOnce;
 
 // SFINAE helper for llama_sampler_init_penalties (4-arg vs 5-arg across llama.cpp commits)
 template <typename Fn>
-auto createPenaltiesSamplerImpl(Fn fn, int32_t penaltyLastN, float repeatPenalty, int)
-    -> decltype(fn(penaltyLastN, repeatPenalty, 0.0f, 0.0f)) {
-    return fn(penaltyLastN, repeatPenalty, 0.0f, 0.0f);
+auto createPenaltiesSamplerImpl(Fn fn, int32_t penaltyLastN, float repeatPenalty, float presencePenalty, int)
+    -> decltype(fn(penaltyLastN, repeatPenalty, 0.0f, presencePenalty)) {
+    return fn(penaltyLastN, repeatPenalty, 0.0f, presencePenalty);
 }
 
 template <typename Fn>
-auto createPenaltiesSamplerImpl(Fn fn, int32_t penaltyLastN, float repeatPenalty, long)
-    -> decltype(fn(0, penaltyLastN, repeatPenalty, 0.0f, 0.0f)) {
-    return fn(0, penaltyLastN, repeatPenalty, 0.0f, 0.0f);
+auto createPenaltiesSamplerImpl(Fn fn, int32_t penaltyLastN, float repeatPenalty, float presencePenalty, long)
+    -> decltype(fn(0, penaltyLastN, repeatPenalty, 0.0f, presencePenalty)) {
+    return fn(0, penaltyLastN, repeatPenalty, 0.0f, presencePenalty);
 }
 
-inline llama_sampler* createPenaltiesSamplerCompat(int32_t penaltyLastN, float repeatPenalty) {
-    return createPenaltiesSamplerImpl(&llama_sampler_init_penalties, penaltyLastN, repeatPenalty, 0);
+inline llama_sampler* createPenaltiesSamplerCompat(int32_t penaltyLastN, float repeatPenalty, float presencePenalty) {
+    return createPenaltiesSamplerImpl(&llama_sampler_init_penalties, penaltyLastN, repeatPenalty, presencePenalty, 0);
+}
+
+// SFINAE helper for llama_context_params KV cache type_k / type_v (0=F16, 1=Q8_0, 2=Q4_0)
+template <typename T, typename = void>
+struct HasKvTypeFields : std::false_type {};
+template <typename T>
+struct HasKvTypeFields<T, std::void_t<decltype(std::declval<T>().type_k), decltype(std::declval<T>().type_v)>> : std::true_type {};
+
+template <typename T>
+inline void configureKvCachePrecisionCompat(T& cparams, int kvPrecision) {
+    if constexpr (HasKvTypeFields<T>::value) {
+        if (kvPrecision == 1) {
+            cparams.type_k = GGML_TYPE_Q8_0;
+            cparams.type_v = GGML_TYPE_Q8_0;
+        } else if (kvPrecision == 2) {
+            cparams.type_k = GGML_TYPE_Q4_0;
+            cparams.type_v = GGML_TYPE_Q4_0;
+        } else {
+            cparams.type_k = GGML_TYPE_F16;
+            cparams.type_v = GGML_TYPE_F16;
+        }
+    }
 }
 
 // SFINAE helper for mtmd_input_text (.text_len optional across commits)
@@ -261,6 +283,9 @@ static int runInferenceLoop(
     int maxTokens,
     float temperature,
     float topP,
+    int topK,
+    float presencePenalty,
+    float repeatPenalty,
     jobject callback,
     jmethodID onTokenMethod
 ) {
@@ -415,8 +440,11 @@ static int runInferenceLoop(
 
     auto sparams = llama_sampler_chain_default_params();
     llama_sampler* sampler = llama_sampler_chain_init(sparams);
-    llama_sampler_chain_add(sampler, createPenaltiesSamplerCompat(64, 1.10f));
-    llama_sampler_chain_add(sampler, llama_sampler_init_top_k(40));
+    const float clampedRepeat = std::clamp(repeatPenalty, 0.80f, 1.50f);
+    const float clampedPresence = std::clamp(presencePenalty, 0.00f, 2.00f);
+    const int clampedTopK = std::clamp(topK, 1, 128);
+    llama_sampler_chain_add(sampler, createPenaltiesSamplerCompat(64, clampedRepeat, clampedPresence));
+    llama_sampler_chain_add(sampler, llama_sampler_init_top_k(clampedTopK));
     llama_sampler_chain_add(sampler, llama_sampler_init_top_p(std::clamp(topP, 0.30f, 1.00f), 1));
     llama_sampler_chain_add(sampler, llama_sampler_init_temp(std::clamp(temperature, 0.01f, 1.50f)));
     llama_sampler_chain_add(sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
@@ -490,13 +518,14 @@ struct LlmAsmHandle {
 extern "C" {
 
 JNIEXPORT jlong JNICALL
-Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeLoadModel(
+Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeLoadModelEx(
     JNIEnv* env,
     jobject /* thiz */,
     jstring jModelPath,
     jstring jMmprojPath,
     jint nCtx,
-    jint nThreads
+    jint nThreads,
+    jint kvPrecision
 ) {
     auto* handle = new LlmAsmHandle();
     const std::string modelPath = jstringToUtf8(env, jModelPath);
@@ -527,6 +556,7 @@ Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeLoadModel(
     cparams.n_batch = static_cast<uint32_t>(std::min(512, handle->nCtx));
     cparams.n_threads = handle->nThreads;
     cparams.n_threads_batch = handle->nThreads;
+    configureKvCachePrecisionCompat(cparams, static_cast<int>(kvPrecision));
 
     handle->ctx = llama_init_from_model(handle->model, cparams);
     if (handle->ctx == nullptr) {
@@ -553,10 +583,25 @@ Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeLoadModel(
     handle->modelDesc = descBuf;
     handle->lastError.clear();
 #else
+    (void)kvPrecision;
     ASM_LOGE("%s", handle->lastError.c_str());
 #endif
 
     return reinterpret_cast<jlong>(handle);
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeLoadModel(
+    JNIEnv* env,
+    jobject thiz,
+    jstring jModelPath,
+    jstring jMmprojPath,
+    jint nCtx,
+    jint nThreads
+) {
+    return Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeLoadModelEx(
+        env, thiz, jModelPath, jMmprojPath, nCtx, nThreads, 0
+    );
 }
 
 JNIEXPORT jboolean JNICALL
@@ -660,6 +705,9 @@ Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeGenerate(
         static_cast<int>(maxTokens > 0 ? maxTokens : 768),
         static_cast<float>(temperature),
         static_cast<float>(topP),
+        40,
+        0.0f,
+        1.05f,
         callback,
         onTokenMethod
     );
@@ -670,7 +718,7 @@ Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeGenerate(
 }
 
 JNIEXPORT jint JNICALL
-Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeGenerateMultimodal(
+Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeGenerateMultimodalEx(
     JNIEnv* env,
     jobject /* thiz */,
     jlong handlePtr,
@@ -683,6 +731,9 @@ Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeGenerateMulti
     jint maxTokens,
     jfloat temperature,
     jfloat topP,
+    jint topK,
+    jfloat presencePenalty,
+    jfloat repeatPenalty,
     jobject callback
 ) {
     if (handlePtr == 0L || callback == nullptr) return -1;
@@ -733,14 +784,41 @@ Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeGenerateMulti
         static_cast<int>(maxTokens > 0 ? maxTokens : 768),
         static_cast<float>(temperature),
         static_cast<float>(topP),
+        static_cast<int>(topK > 0 ? topK : 40),
+        static_cast<float>(presencePenalty),
+        static_cast<float>(repeatPenalty > 0.0f ? repeatPenalty : 1.0f),
         callback,
         onTokenMethod
     );
 #else
     (void)jSystemPrompt; (void)jRoles; (void)jContents; (void)jImageRgb;
     (void)imageWidth; (void)imageHeight; (void)maxTokens; (void)temperature; (void)topP;
+    (void)topK; (void)presencePenalty; (void)repeatPenalty;
     return -1;
 #endif
+}
+
+JNIEXPORT jint JNICALL
+Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeGenerateMultimodal(
+    JNIEnv* env,
+    jobject thiz,
+    jlong handlePtr,
+    jstring jSystemPrompt,
+    jobjectArray jRoles,
+    jobjectArray jContents,
+    jbyteArray jImageRgb,
+    jint imageWidth,
+    jint imageHeight,
+    jint maxTokens,
+    jfloat temperature,
+    jfloat topP,
+    jobject callback
+) {
+    return Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeGenerateMultimodalEx(
+        env, thiz, handlePtr, jSystemPrompt, jRoles, jContents,
+        jImageRgb, imageWidth, imageHeight, maxTokens, temperature, topP,
+        40, 0.0f, 1.05f, callback
+    );
 }
 
 JNIEXPORT jint JNICALL
@@ -756,9 +834,9 @@ Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeGenerateChat(
     jfloat topP,
     jobject callback
 ) {
-    return Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeGenerateMultimodal(
+    return Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeGenerateMultimodalEx(
         env, thiz, handlePtr, jSystemPrompt, jRoles, jContents,
-        nullptr, 0, 0, maxTokens, temperature, topP, callback
+        nullptr, 0, 0, maxTokens, temperature, topP, 40, 0.0f, 1.05f, callback
     );
 }
 

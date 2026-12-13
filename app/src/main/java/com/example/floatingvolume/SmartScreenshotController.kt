@@ -2357,9 +2357,24 @@ class SmartScreenshotController(
         }
     }
 
+    private fun cacheLastSmartShotForChat(bitmap: Bitmap) {
+        if (bitmap.isRecycled) return
+        try {
+            val file = File(context.cacheDir, "last_smart_shot.png")
+            FileOutputStream(file).use { out ->
+                bitmap.compress(Bitmap.CompressFormat.PNG, 92, out)
+            }
+            prefs.edit()
+                .putString(KEY_LAST_SMART_SHOT_PATH, file.absolutePath)
+                .putLong(KEY_LAST_SMART_SHOT_TS, System.currentTimeMillis())
+                .apply()
+        } catch (_: Exception) {}
+    }
+
     private fun saveCutoutBitmapsToGallery(bitmaps: List<Bitmap>): Int {
         var saved = 0
         val stamp = System.currentTimeMillis()
+        bitmaps.lastOrNull()?.let { cacheLastSmartShotForChat(it) }
         bitmaps.forEachIndexed { idx, bmp ->
             val fileName = "FloatingCutout_${stamp}_${idx + 1}.png"
             try {
@@ -2399,6 +2414,7 @@ class SmartScreenshotController(
 
     private fun shareCutoutBitmaps(bitmaps: List<Bitmap>) {
         if (bitmaps.isEmpty()) return
+        bitmaps.lastOrNull()?.let { cacheLastSmartShotForChat(it) }
         try {
             val cacheDir = File(context.cacheDir, "cutouts")
             if (!cacheDir.exists()) cacheDir.mkdirs()
@@ -3164,6 +3180,8 @@ class SmartScreenshotController(
         const val KEY_KEEP_PROJECTION_ALIVE = "screenshot_keep_projection_alive"
         const val KEY_PROJECTION_TIMEOUT_MIN = "screenshot_projection_timeout_min"
         const val KEY_PROJECTION_ACTIVE_UNTIL_MS = "screenshot_projection_active_until_ms"
+        const val KEY_LAST_SMART_SHOT_PATH = "screenshot_last_cutout_path"
+        const val KEY_LAST_SMART_SHOT_TS = "screenshot_last_cutout_ts"
 
         const val MODE_RECT = "rect"
         const val MODE_OVAL = "oval"

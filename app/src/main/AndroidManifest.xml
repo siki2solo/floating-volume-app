@@ -73,9 +73,12 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.AppCompat.DayNight.NoActionBar">
 
-        <!-- Optional native driver access for high-throughput on-device compute -->
+        <!-- Optional native GPU/NPU driver access for LiteRT-LM 0.19.1 & ARM64 compute -->
         <uses-native-library
             android:name="libOpenCL.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libcdsprpc.so"
             android:required="false" />
 
         <activity

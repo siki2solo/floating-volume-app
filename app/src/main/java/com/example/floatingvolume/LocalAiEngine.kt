@@ -48,10 +48,16 @@ class LocalAiEngine(
 
     fun getStatusBadgeText(): String {
         val snap = orchestrator.getSnapshot()
+        val engTag = when (snap.activeEngineRoute) {
+            EngineRoute.LITERT_CHAT -> "LiteRT"
+            EngineRoute.LLAMACPP_GGUF -> "GGUF"
+            else -> "Local"
+        }
         return when {
-            orchestrator.isModelLoaded() && snap.hasVision -> "ARM64 Vision · ${snap.activeModelName ?: "GGUF"}"
-            orchestrator.isModelLoaded() -> "ARM64 NEON · ${snap.activeModelName ?: "GGUF"}"
-            modelManager.hasActiveModelFile() -> "GGUF Ready (Idle)"
+            orchestrator.isModelLoaded() && snap.hasNativeAudio -> "$engTag · Vision+Audio · ${snap.activeModelName ?: "Model"}"
+            orchestrator.isModelLoaded() && snap.hasVision -> "$engTag · Vision · ${snap.activeModelName ?: "Model"}"
+            orchestrator.isModelLoaded() -> "$engTag · ${snap.activeModelName ?: "Model"}"
+            modelManager.hasActiveModelFile() -> "Local Model Ready (Idle)"
             else -> "Quick Offline"
         }
     }

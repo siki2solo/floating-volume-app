@@ -29,6 +29,10 @@ class LlmAsmEngineImpl : Closeable {
     var visionEnabled: Boolean = false
         private set
 
+    @Volatile
+    var kvPrecisionLabel: String = "F16"
+        private set
+
     private val nativeHandle = AtomicLong(0L)
     private val closed = AtomicBoolean(false)
 
@@ -37,6 +41,13 @@ class LlmAsmEngineImpl : Closeable {
     }
 
     private external fun nativeLoadModel(modelPath: String, mmprojPath: String, nCtx: Int, nThreads: Int): Long
+    private external fun nativeLoadModelEx(
+        modelPath: String,
+        mmprojPath: String,
+        nCtx: Int,
+        nThreads: Int,
+        kvPrecision: Int
+    ): Long
     private external fun nativeHasVision(handlePtr: Long): Boolean
     private external fun nativeGetLastError(handlePtr: Long): String
     private external fun nativeGetQuantLabel(handlePtr: Long): String
@@ -73,6 +84,22 @@ class LlmAsmEngineImpl : Closeable {
         topP: Float,
         callback: NativeTokenCallback
     ): Int
+    private external fun nativeGenerateMultimodalEx(
+        handlePtr: Long,
+        systemPrompt: String,
+        roles: Array<String>,
+        contents: Array<String>,
+        imageRgb: ByteArray?,
+        imageWidth: Int,
+        imageHeight: Int,
+        maxTokens: Int,
+        temperature: Float,
+        topP: Float,
+        topK: Int,
+        presencePenalty: Float,
+        repeatPenalty: Float,
+        callback: NativeTokenCallback
+    ): Int
     private external fun nativeCancel(handlePtr: Long)
     private external fun nativeFreeModel(handlePtr: Long)
 
@@ -84,7 +111,8 @@ class LlmAsmEngineImpl : Closeable {
         modelFile: File,
         mmprojFile: File? = null,
         nCtx: Int,
-        nThreads: Int
+        nThreads: Int,
+        kvPrecision: Int = 0
     ): Result<Unit> {
         return runCatching {
             require(nativeLibLoaded) { "libllm_asm_jni.so could not load on this device ABI." }
@@ -97,7 +125,7 @@ class LlmAsmEngineImpl : Closeable {
                 ?.takeIf { it.exists() && it.length() > 64L }
                 ?.absolutePath
                 .orEmpty()
-            val ptr = nativeLoadModel(modelFile.absolutePath, mmprojPath, nCtx, nThreads)
+            val ptr = nativeLoadModelEx(modelFile.absolutePath, mmprojPath, nCtx, nThreads, kvPrecision)
             check(ptr != 0L) { "Native ARM64 GGUF handle allocation failed." }
             val err = nativeGetLastError(ptr)
             if (err.isNotBlank()) {
@@ -107,7 +135,16 @@ class LlmAsmEngineImpl : Closeable {
             val quant = nativeGetQuantLabel(ptr).ifBlank { "GGUF" }
             val hasVis = runCatching { nativeHasVision(ptr) }.getOrDefault(false)
             visionEnabled = hasVis
-            backendLabel = if (hasVis) "ARM64 NEON $quant + Vision" else "ARM64 NEON $quant"
+            kvPrecisionLabel = when (kvPrecision) {
+                1 -> "Q8_0"
+                2 -> "Q4_0"
+                else -> "F16"
+            }
+            backendLabel = if (hasVis) {
+                "llama.cpp NEON $quant + Vision (KV $kvPrecisionLabel)"
+            } else {
+                "llama.cpp NEON $quant (KV $kvPrecisionLabel)"
+            }
             loadedContextWindow = nCtx
             nativeHandle.set(ptr)
         }
@@ -117,8 +154,11 @@ class LlmAsmEngineImpl : Closeable {
         systemPrompt: String,
         history: List<Pair<String, String>>,
         maxTokens: Int = 768,
-        temperature: Float = 0.45f,
-        topP: Float = 0.90f,
+        temperature: Float = 0.70f,
+        topP: Float = 0.80f,
+        topK: Int = 20,
+        presencePenalty: Float = 0.0f,
+        repeatPenalty: Float = 1.00f,
         imageRgb: ByteArray? = null,
         imageWidth: Int = 0,
         imageHeight: Int = 0,
@@ -137,32 +177,22 @@ class LlmAsmEngineImpl : Closeable {
             }
         }
         val useVision = imageRgb != null && imageWidth > 0 && imageHeight > 0 && visionEnabled
-        return if (useVision) {
-            nativeGenerateMultimodal(
-                ptr,
-                systemPrompt,
-                roles,
-                contents,
-                imageRgb,
-                imageWidth,
-                imageHeight,
-                maxTokens.coerceIn(64, 4096),
-                temperature.coerceIn(0.05f, 1.50f),
-                topP.coerceIn(0.40f, 1.00f),
-                cb
-            )
-        } else {
-            nativeGenerateChat(
-                ptr,
-                systemPrompt,
-                roles,
-                contents,
-                maxTokens.coerceIn(64, 4096),
-                temperature.coerceIn(0.05f, 1.50f),
-                topP.coerceIn(0.40f, 1.00f),
-                cb
-            )
-        }
+        return nativeGenerateMultimodalEx(
+            ptr,
+            systemPrompt,
+            roles,
+            contents,
+            if (useVision) imageRgb else null,
+            if (useVision) imageWidth else 0,
+            if (useVision) imageHeight else 0,
+            maxTokens.coerceIn(64, 4096),
+            temperature.coerceIn(0.05f, 1.50f),
+            topP.coerceIn(0.30f, 1.00f),
+            topK.coerceIn(1, 128),
+            presencePenalty.coerceIn(0.0f, 2.0f),
+            repeatPenalty.coerceIn(0.80f, 1.50f),
+            cb
+        )
     }
 
     fun getNativeDiagnostics(): String {
@@ -206,7 +236,7 @@ class LlmAsmEngineImpl : Closeable {
             false
         }
 
-        fun bitmapToRgbBytes(bitmap: Bitmap, maxEdge: Int = 672): Triple<ByteArray, Int, Int>? {
+        fun bitmapToRgbBytes(bitmap: Bitmap, maxEdge: Int = 560): Triple<ByteArray, Int, Int>? {
             if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return null
             var scaled: Bitmap? = null
             return try {

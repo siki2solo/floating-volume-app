@@ -6388,6 +6388,13 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
     private fun handleShortcutIntent(shortcutIntent: Intent?) {
         val safeIntent = shortcutIntent ?: return
+        val orbSessionId = safeIntent.getStringExtra(FloatingVolumeService.EXTRA_OPEN_CHAT_SESSION_ID)
+        if (!orbSessionId.isNullOrBlank()) {
+            safeIntent.removeExtra(FloatingVolumeService.EXTRA_OPEN_CHAT_SESSION_ID)
+            selectSlide(1, animate = false)
+            asmPanelController?.openSharedSession(orbSessionId)
+            return
+        }
         val chatPrompt = safeIntent.getStringExtra(FloatingVolumeService.EXTRA_OPEN_CHAT_PROMPT)
         if (!chatPrompt.isNullOrBlank()) {
             safeIntent.removeExtra(FloatingVolumeService.EXTRA_OPEN_CHAT_PROMPT)

@@ -578,6 +578,9 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             ACTION_UNLOAD_AI_RAM -> {
                 aiAgentController?.unloadModelRam()
             }
+            ACTION_APPLY_AI_TOOL -> {
+                handleConfirmedAiToolIntent(intent)
+            }
             ACTION_HOST_APP_FOREGROUND -> {
                 val inApp = intent.getBooleanExtra(EXTRA_IN_APP_FOREGROUND, false)
                 isHostAppForeground = inApp
@@ -1970,6 +1973,96 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         syncMiniSliderCallback?.invoke()
         requestTileRefresh()
         Toast.makeText(this, "Sleep timer cancelled", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun handleConfirmedAiToolIntent(intent: Intent) {
+        val tool = intent.getStringExtra(EXTRA_AI_TOOL_NAME)?.trim()?.lowercase().orEmpty()
+        val arg1 = intent.getStringExtra(EXTRA_AI_TOOL_ARG1)?.trim().orEmpty()
+        val arg2 = intent.getStringExtra(EXTRA_AI_TOOL_ARG2)?.trim().orEmpty()
+        when (tool) {
+            "set_volume" -> {
+                val pct = arg1.toIntOrNull()?.coerceIn(0, 100) ?: return
+                val stream = when (arg2.lowercase()) {
+                    "ring" -> AudioManager.STREAM_RING
+                    "alarm" -> AudioManager.STREAM_ALARM
+                    "voice" -> AudioManager.STREAM_VOICE_CALL
+                    else -> AudioManager.STREAM_MUSIC
+                }
+                val maxVol = audioManager.getStreamMaxVolume(stream).coerceAtLeast(1)
+                val target = ((pct / 100f) * maxVol).roundToInt().coerceIn(0, maxVol)
+                try {
+                    audioManager.setStreamVolume(stream, target, AudioManager.FLAG_SHOW_UI)
+                    wakeFromIdleAndScheduleDim()
+                    syncMiniSliderCallback?.invoke()
+                } catch (_: Exception) {}
+            }
+            "set_brightness" -> {
+                val pct = arg1.toIntOrNull()?.coerceIn(5, 100) ?: return
+                if (Settings.System.canWrite(this)) {
+                    try {
+                        Settings.System.putInt(
+                            contentResolver,
+                            Settings.System.SCREEN_BRIGHTNESS_MODE,
+                            Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
+                        )
+                        Settings.System.putInt(
+                            contentResolver,
+                            Settings.System.SCREEN_BRIGHTNESS,
+                            ((pct / 100f) * 255f).roundToInt().coerceIn(1, 255)
+                        )
+                    } catch (_: Exception) {}
+                }
+            }
+            "set_extra_dim" -> {
+                val enabled = arg1.equals("true", ignoreCase = true) || arg1 == "1" || arg1.equals("on", ignoreCase = true)
+                val opacity = arg2.toIntOrNull()?.coerceIn(5, 85)
+                val ed = prefs.edit().putBoolean(KEY_EXTRA_DIM_ENABLED, enabled)
+                if (opacity != null) ed.putInt(KEY_EXTRA_DIM_OPACITY_PCT, opacity)
+                ed.apply()
+                syncExtraDimOverlay()
+                syncMiniSliderCallback?.invoke()
+                requestTileRefresh()
+            }
+            "set_sleep_timer" -> {
+                val mins = arg1.toIntOrNull()?.coerceIn(0, 120) ?: 0
+                if (mins <= 0) {
+                    cancelSleepTimer()
+                } else {
+                    prefs.edit().putInt(KEY_SLEEP_TIMER_MINUTES, mins).apply()
+                    startOrExtendSleepTimer()
+                }
+            }
+            "apply_eq_preset" -> {
+                val pid = arg1.lowercase().ifBlank { "flat" }
+                val bands = when (pid) {
+                    "bass" -> "8,5,1,-1,2"
+                    "vocal" -> "-2,1,6,5,1"
+                    "treble" -> "-1,0,2,6,8"
+                    else -> "0,0,0,0,0"
+                }
+                prefs.edit()
+                    .putBoolean(KEY_EQ_ENABLED, true)
+                    .putString(KEY_EQ_PRESET_ID, pid)
+                    .putString(KEY_EQ_BANDS_CSV, bands)
+                    .apply()
+                applyEqSettingsToHardware()
+                syncMiniSliderCallback?.invoke()
+            }
+            "apply_handle_preset" -> {
+                val targetName = arg1.lowercase()
+                val raw = prefs.getString(KEY_PRESETS_JSON, null) ?: return
+                val arr = try { JSONArray(raw) } catch (_: Exception) { return }
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id", "").lowercase()
+                    val name = obj.optString("name", "").lowercase()
+                    if (id == targetName || name.contains(targetName)) {
+                        applyPresetFromService(obj, isManualTap = true)
+                        break
+                    }
+                }
+            }
+        }
     }
 
     private fun applyFullscreenState(fullscreenDetected: Boolean) {
@@ -5540,10 +5633,15 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val ACTION_STOP_CAPTURE_SESSION = "com.example.floatingvolume.ACTION_STOP_CAPTURE_SESSION"
         const val ACTION_OPEN_AI_AGENT = "com.example.floatingvolume.ACTION_OPEN_AI_AGENT"
         const val ACTION_UNLOAD_AI_RAM = "com.example.floatingvolume.ACTION_UNLOAD_AI_RAM"
+        const val ACTION_APPLY_AI_TOOL = "com.example.floatingvolume.ACTION_APPLY_AI_TOOL"
         const val ACTION_HOST_APP_FOREGROUND = "com.example.floatingvolume.ACTION_HOST_APP_FOREGROUND"
         const val EXTRA_IN_APP_FOREGROUND = "extra_in_app_foreground"
         const val EXTRA_SMART_SHOT_MODE = "extra_smart_shot_mode"
         const val EXTRA_OPEN_CHAT_PROMPT = "extra_open_chat_prompt"
+        const val EXTRA_OPEN_CHAT_SESSION_ID = "extra_open_chat_session_id"
+        const val EXTRA_AI_TOOL_NAME = "extra_ai_tool_name"
+        const val EXTRA_AI_TOOL_ARG1 = "extra_ai_tool_arg1"
+        const val EXTRA_AI_TOOL_ARG2 = "extra_ai_tool_arg2"
         private const val VOLUME_CHANGED_ACTION = "android.media.VOLUME_CHANGED_ACTION"
 
         private const val CHANNEL_ID = "floating_volume_channel"

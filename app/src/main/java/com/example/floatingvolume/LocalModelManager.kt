@@ -15,9 +15,10 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Unified GGUF model catalog & resumable downloader shared by the Models tab,
- * Offline Chat, and the Floating AI Search Orb. Supports 5 curated public-mirror
- * GGUF models plus local BYOM .gguf imports verified against GGUF magic 0x47475546.
+ * Unified v5.4 Triple-Engine model catalog & resumable downloader shared by the Models tab,
+ * Offline Chat, and the Floating AI Search Orb. Supports the curated 6-slot role-based lineup
+ * (.litertlm + .gguf + paired mmproj-F16.gguf) plus BYOM .gguf / .litertlm imports and optional
+ * Hugging Face Bearer token authentication for gated models (FunctionGemma 270M).
  */
 class LocalModelManager(
     private val context: Context,
@@ -57,7 +58,17 @@ class LocalModelManager(
         val mmprojSizeLabel: String? = null,
         val mmprojMirrorUrls: List<String> = emptyList(),
         val supportsVision: Boolean = false,
-        val isByom: Boolean = false
+        val isByom: Boolean = false,
+        val roleTag: String = "BYOM",
+        val engineRoute: EngineRoute = EngineRoute.LLAMACPP_GGUF,
+        val workspaceTier: String = ModelProfileRegistry.WORKSPACE_1GB_COMPACT,
+        val supportsAudio: Boolean = false,
+        val supportsTools: Boolean = false,
+        val requiresHfToken: Boolean = false,
+        val ramTag: String? = null,
+        val isDeltaNet: Boolean = false,
+        val isLfm3: Boolean = false,
+        val isMicroSlot: Boolean = false
     )
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
@@ -76,7 +87,20 @@ class LocalModelManager(
 
     fun getModelFile(preset: ModelPreset): File = File(getModelsDir(), preset.fileName)
 
+    fun getHfToken(): String = prefs.getString(ModelProfileRegistry.PREF_HF_TOKEN, "")?.trim().orEmpty()
+
+    fun saveHfToken(token: String) {
+        prefs.edit().putString(ModelProfileRegistry.PREF_HF_TOKEN, token.trim()).apply()
+    }
+
+    fun getPinnedModelId(): String = prefs.getString(ModelProfileRegistry.PREF_PINNED_MODEL_ID, "")?.trim().orEmpty()
+
+    fun setPinnedModelId(modelId: String) {
+        prefs.edit().putString(ModelProfileRegistry.PREF_PINNED_MODEL_ID, modelId.trim()).apply()
+    }
+
     fun getMmprojFile(preset: ModelPreset): File? {
+        if (preset.fileName.endsWith(".litertlm", ignoreCase = true)) return null
         val dir = getModelsDir()
         val explicit = preset.mmprojFileName?.trim()
         if (!explicit.isNullOrEmpty()) {
@@ -98,14 +122,25 @@ class LocalModelManager(
                 hasValidGgufMagic(f)
         }.orEmpty()
         return files.firstOrNull { baseHint.length >= 4 && it.name.lowercase().contains(baseHint) }
-            ?: if (preset.supportsVision || preset.isByom && files.size == 1) files.firstOrNull() else null
+            ?: if (preset.supportsVision || (preset.isByom && files.size == 1)) files.firstOrNull() else null
     }
 
     fun isMmprojInstalled(preset: ModelPreset): Boolean = getMmprojFile(preset) != null
 
     fun isModelInstalled(preset: ModelPreset): Boolean {
         val f = getModelFile(preset)
-        return f.exists() && f.length() > 4096L && hasValidGgufMagic(f)
+        return isValidModelPayload(f)
+    }
+
+    fun isValidModelPayload(file: File): Boolean {
+        if (!file.exists() || file.length() <= 4096L) return false
+        return when {
+            file.name.endsWith(".gguf", ignoreCase = true) -> hasValidGgufMagic(file)
+            file.name.endsWith(".litertlm", ignoreCase = true) ||
+                file.name.endsWith(".task", ignoreCase = true) ||
+                file.name.endsWith(".tflite", ignoreCase = true) -> !looksLikeHtmlError(file)
+            else -> false
+        }
     }
 
     fun getAllModelsIncludingByom(): List<ModelPreset> {
@@ -113,26 +148,43 @@ class LocalModelManager(
         val curatedMmprojNames = CURATED_PRESETS.mapNotNull { it.mmprojFileName }.toSet()
         val byomList = getModelsDir().listFiles()?.filter { f ->
             f.isFile &&
-                f.name.endsWith(".gguf", ignoreCase = true) &&
+                (f.name.endsWith(".gguf", ignoreCase = true) || f.name.endsWith(".litertlm", ignoreCase = true)) &&
                 !curatedNames.contains(f.name) &&
                 !curatedMmprojNames.contains(f.name) &&
-                !f.name.contains("mmproj", ignoreCase = true)
+                !f.name.contains("mmproj", ignoreCase = true) &&
+                isValidModelPayload(f)
         }?.sortedByDescending { it.lastModified() }?.map { f ->
             val mb = (f.length() / (1024L * 1024L)).toInt().coerceAtLeast(1)
+            val route = ModelProfileRegistry.detectEngineRoute(f.name)
             val isVisionHint = f.name.contains("qwen3.5", ignoreCase = true) ||
-                f.name.contains("internvl", ignoreCase = true) ||
+                f.name.contains("gemma-4", ignoreCase = true) ||
+                f.name.contains("vision", ignoreCase = true) ||
                 f.name.contains("vl", ignoreCase = true)
+            val isAudioHint = ModelProfileRegistry.supportsNativeAudio(f.name)
+            val isDeltaNet = ModelProfileRegistry.isDeltaNetModel(f.name)
+            val isLfm3 = ModelProfileRegistry.isLfm3Model(f.name)
+            val fmtLabel = if (route == EngineRoute.LITERT_CHAT) "LiteRT" else if (route == EngineRoute.MEDIAPIPE_EMBEDDER) "Embedder" else "GGUF"
             ModelPreset(
                 id = "byom_${f.name.hashCode()}",
-                title = f.name.removeSuffix(".gguf"),
+                title = f.name.removeSuffix(".gguf").removeSuffix(".litertlm"),
                 fileName = f.name,
                 sizeLabel = formatSize(f.length()),
-                estimatedRamMb = (mb * 1.25).toInt().coerceAtLeast(180),
-                contextWindow = 2048,
-                capabilities = if (isVisionHint) "Local BYOM · Vision + GGUF" else "Local BYOM · GGUF",
+                estimatedRamMb = (mb * 1.22).toInt().coerceAtLeast(180),
+                contextWindow = if (mb > 1400) 4096 else 2048,
+                capabilities = "Local BYOM · $fmtLabel" +
+                    (if (isVisionHint) " · Vision" else "") +
+                    (if (isAudioHint) " · Audio" else ""),
                 mirrorUrls = emptyList(),
                 supportsVision = isVisionHint,
-                isByom = true
+                isByom = true,
+                roleTag = if (route == EngineRoute.MEDIAPIPE_EMBEDDER) "RAG Embedder" else "BYOM",
+                engineRoute = route,
+                workspaceTier = if (mb >= 1600) ModelProfileRegistry.WORKSPACE_3GB_STANDARD else ModelProfileRegistry.WORKSPACE_1GB_COMPACT,
+                supportsAudio = isAudioHint,
+                supportsTools = isLfm3 || f.name.contains("gemma-4", ignoreCase = true) || f.name.contains("qwen3.5", ignoreCase = true) || f.name.contains("functiongemma", ignoreCase = true),
+                isDeltaNet = isDeltaNet,
+                isLfm3 = isLfm3,
+                isMicroSlot = route == EngineRoute.MEDIAPIPE_EMBEDDER || f.name.contains("functiongemma", ignoreCase = true)
             )
         }.orEmpty()
         return CURATED_PRESETS + byomList
@@ -143,23 +195,41 @@ class LocalModelManager(
         val match = getAllModelsIncludingByom().firstOrNull { it.fileName == file.name }
         if (match != null) return match
         val mb = (file.length() / (1024L * 1024L)).toInt().coerceAtLeast(1)
+        val route = ModelProfileRegistry.detectEngineRoute(file.name)
         return ModelPreset(
             id = "local_${file.name.hashCode()}",
-            title = file.name.removeSuffix(".gguf"),
+            title = file.name.removeSuffix(".gguf").removeSuffix(".litertlm"),
             fileName = file.name,
             sizeLabel = formatSize(file.length()),
-            estimatedRamMb = (mb * 1.25).toInt().coerceAtLeast(180),
-            contextWindow = 1536,
-            capabilities = "ARM64 NEON · GGUF",
+            estimatedRamMb = (mb * 1.22).toInt().coerceAtLeast(180),
+            contextWindow = 2048,
+            capabilities = if (route == EngineRoute.LITERT_CHAT) "LiteRT-LM 0.19.1" else "ARM64 NEON · GGUF",
             mirrorUrls = emptyList(),
-            isByom = true
+            isByom = true,
+            roleTag = "BYOM",
+            engineRoute = route,
+            supportsAudio = ModelProfileRegistry.supportsNativeAudio(file.name),
+            isDeltaNet = ModelProfileRegistry.isDeltaNetModel(file.name),
+            isLfm3 = ModelProfileRegistry.isLfm3Model(file.name)
         )
     }
 
     fun getActiveModelPath(): String {
+        val pinnedId = getPinnedModelId()
+        if (pinnedId.isNotBlank()) {
+            val pinnedPreset = getAllModelsIncludingByom().firstOrNull {
+                it.id == pinnedId && it.engineRoute != EngineRoute.MEDIAPIPE_EMBEDDER && isModelInstalled(it)
+            }
+            if (pinnedPreset != null) return getModelFile(pinnedPreset).absolutePath
+        }
         val stored = prefs.getString(KEY_ACTIVE_MODEL_PATH, "")?.trim().orEmpty()
-        if (stored.isNotBlank() && File(stored).exists()) return stored
-        val firstInstalled = listInstalledModels().firstOrNull()
+        if (stored.isNotBlank() && File(stored).exists()) {
+            val route = ModelProfileRegistry.detectEngineRoute(File(stored).name)
+            if (route != EngineRoute.MEDIAPIPE_EMBEDDER) return stored
+        }
+        val firstInstalled = listInstalledModels().firstOrNull {
+            ModelProfileRegistry.detectEngineRoute(it.name) != EngineRoute.MEDIAPIPE_EMBEDDER
+        }
         return firstInstalled?.path ?: ""
     }
 
@@ -173,7 +243,7 @@ class LocalModelManager(
 
     fun hasActiveModelFile(): Boolean {
         val path = getActiveModelPath()
-        return path.isNotBlank() && File(path).exists() && File(path).length() > 4096L
+        return path.isNotBlank() && isValidModelPayload(File(path))
     }
 
     fun setActiveModel(path: String, displayName: String) {
@@ -193,7 +263,10 @@ class LocalModelManager(
     fun listInstalledModels(): List<InstalledModel> {
         val activePath = prefs.getString(KEY_ACTIVE_MODEL_PATH, "")?.trim().orEmpty()
         val files = getModelsDir().listFiles()?.filter { f ->
-            f.isFile && f.name.endsWith(".gguf", ignoreCase = true) && f.length() > 4096L
+            f.isFile &&
+                (f.name.endsWith(".gguf", ignoreCase = true) || f.name.endsWith(".litertlm", ignoreCase = true)) &&
+                !f.name.contains("mmproj", ignoreCase = true) &&
+                isValidModelPayload(f)
         }?.sortedByDescending { it.lastModified() }.orEmpty()
 
         return files.map { f ->
@@ -251,7 +324,14 @@ class LocalModelManager(
             try {
                 val rawName = resolveFileName(uri) ?: "custom_model_${System.currentTimeMillis()}.gguf"
                 val safeName = rawName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-                val finalName = if (safeName.endsWith(".gguf", ignoreCase = true)) safeName else "$safeName.gguf"
+                val isLiteRt = safeName.endsWith(".litertlm", ignoreCase = true) ||
+                    safeName.endsWith(".task", ignoreCase = true) ||
+                    safeName.endsWith(".tflite", ignoreCase = true)
+                val finalName = when {
+                    safeName.endsWith(".gguf", ignoreCase = true) -> safeName
+                    isLiteRt -> safeName
+                    else -> "$safeName.gguf"
+                }
 
                 val totalBytes = resolveFileSize(uri)
                 val targetFile = File(getModelsDir(), finalName)
@@ -259,7 +339,7 @@ class LocalModelManager(
 
                 val input = context.contentResolver.openInputStream(uri)
                 if (input == null) {
-                    mainHandler.post { onComplete(false, "Unable to open selected .gguf file") }
+                    mainHandler.post { onComplete(false, "Unable to open selected model file") }
                     return@execute
                 }
 
@@ -285,10 +365,20 @@ class LocalModelManager(
                     }
                 }
 
-                if (!hasValidGgufMagic(tempFile)) {
+                val valid = if (finalName.endsWith(".gguf", ignoreCase = true)) {
+                    hasValidGgufMagic(tempFile)
+                } else {
+                    tempFile.length() > 4096L && !looksLikeHtmlError(tempFile)
+                }
+                if (!valid) {
                     tempFile.delete()
                     mainHandler.post {
-                        onComplete(false, "Invalid GGUF file (missing 0x47475546 GGUF magic header)")
+                        val reason = if (finalName.endsWith(".gguf", ignoreCase = true)) {
+                            "Invalid GGUF file (missing 0x47475546 GGUF magic header)"
+                        } else {
+                            "Invalid LiteRT-LM file (corrupt or HTML error payload)"
+                        }
+                        onComplete(false, reason)
                     }
                     return@execute
                 }
@@ -299,7 +389,11 @@ class LocalModelManager(
                     tempFile.delete()
                 }
 
-                setActiveModel(targetFile.absolutePath, targetFile.name)
+                if (!targetFile.name.contains("mmproj", ignoreCase = true) &&
+                    ModelProfileRegistry.detectEngineRoute(targetFile.name) != EngineRoute.MEDIAPIPE_EMBEDDER
+                ) {
+                    setActiveModel(targetFile.absolutePath, targetFile.name)
+                }
                 mainHandler.post {
                     onProgress(100)
                     onComplete(true, "Imported ${targetFile.name} (${formatSize(targetFile.length())})")
@@ -320,6 +414,19 @@ class LocalModelManager(
         cancelDownloadFlag.set(true)
     }
 
+    fun downloadMmprojOnlyAsync(
+        preset: ModelPreset,
+        onProgress: (Int, String) -> Unit,
+        onComplete: (Boolean, String) -> Unit
+    ) {
+        val mmName = preset.mmprojFileName
+        if (mmName.isNullOrBlank() || preset.mmprojMirrorUrls.isEmpty()) {
+            mainHandler.post { onComplete(false, "No vision mmproj configured for ${preset.title}") }
+            return
+        }
+        downloadFromMirrors(mmName, preset.mmprojMirrorUrls, onProgress, onComplete)
+    }
+
     fun downloadModelAsync(
         preset: ModelPreset,
         onProgress: (Int, String) -> Unit,
@@ -330,11 +437,14 @@ class LocalModelManager(
             return
         }
         if (isDownloading) {
-            mainHandler.post { onComplete(false, "A GGUF model download is already active") }
+            mainHandler.post { onComplete(false, "A model download is already active") }
             return
         }
         val mmName = preset.mmprojFileName
-        val hasVisionPair = preset.supportsVision && !mmName.isNullOrBlank() && preset.mmprojMirrorUrls.isNotEmpty()
+        val hasVisionPair = preset.engineRoute == EngineRoute.LLAMACPP_GGUF &&
+            preset.supportsVision &&
+            !mmName.isNullOrBlank() &&
+            preset.mmprojMirrorUrls.isNotEmpty()
         isDownloading = true
         cancelDownloadFlag.set(false)
 
@@ -345,7 +455,7 @@ class LocalModelManager(
                 mirrors = preset.mirrorUrls,
                 progressBase = 0,
                 progressSpan = weightsSpan,
-                stageLabel = "Model",
+                stageLabel = preset.roleTag,
                 onProgress = onProgress
             )
             if (weightsFile == null) {
@@ -360,24 +470,27 @@ class LocalModelManager(
                     mirrors = preset.mmprojMirrorUrls,
                     progressBase = weightsSpan,
                     progressSpan = 100 - weightsSpan,
-                    stageLabel = "Vision mmproj",
+                    stageLabel = "Vision mmproj-F16",
                     onProgress = onProgress
                 )
                 if (mmFile == null) {
                     setActiveModel(weightsFile.absolutePath, weightsFile.name)
                     isDownloading = false
                     mainHandler.post {
-                        onComplete(true, "Model ready (vision projector skipped: $mmErr)")
+                        onComplete(true, "Model ready (mmproj-F16 skipped: $mmErr)")
                     }
                     return@execute
                 }
             }
 
-            setActiveModel(weightsFile.absolutePath, weightsFile.name)
+            if (preset.engineRoute != EngineRoute.MEDIAPIPE_EMBEDDER) {
+                setActiveModel(weightsFile.absolutePath, weightsFile.name)
+            }
             isDownloading = false
+            val fmtLabel = if (preset.fileName.endsWith(".litertlm", ignoreCase = true)) "LiteRT-LM" else "GGUF"
             mainHandler.post {
-                onProgress(100, if (hasVisionPair) "Verified GGUF + Vision mmproj" else "Verified GGUF (${formatSize(weightsFile.length())})")
-                onComplete(true, if (hasVisionPair) "Downloaded ${preset.title} + Vision mmproj" else "Downloaded ${weightsFile.name}")
+                onProgress(100, if (hasVisionPair) "Verified GGUF + mmproj-F16" else "Verified $fmtLabel (${formatSize(weightsFile.length())})")
+                onComplete(true, if (hasVisionPair) "Downloaded ${preset.title} + mmproj-F16" else "Downloaded ${weightsFile.name}")
             }
         }
     }
@@ -390,7 +503,7 @@ class LocalModelManager(
     ) {
         val trimmedUrl = urlString.trim()
         if (!trimmedUrl.startsWith("https://") && !trimmedUrl.startsWith("http://")) {
-            mainHandler.post { onComplete(false, "Enter a valid https:// .gguf model URL") }
+            mainHandler.post { onComplete(false, "Enter a valid https:// .gguf or .litertlm model URL") }
             return
         }
         downloadFromMirrors(fileName, listOf(trimmedUrl), onProgress, onComplete)
@@ -403,28 +516,31 @@ class LocalModelManager(
         onComplete: (Boolean, String) -> Unit
     ) {
         if (isDownloading) {
-            mainHandler.post { onComplete(false, "A GGUF model download is already active") }
+            mainHandler.post { onComplete(false, "A model download is already active") }
             return
         }
         isDownloading = true
         cancelDownloadFlag.set(false)
 
         ioExecutor.execute {
+            val isLiteRt = fileName.endsWith(".litertlm", ignoreCase = true)
             val (targetFile, err) = downloadFileFromMirrorsSync(
                 fileName = fileName,
                 mirrors = mirrors,
                 progressBase = 0,
                 progressSpan = 100,
-                stageLabel = "GGUF",
+                stageLabel = if (isLiteRt) "LiteRT-LM" else "GGUF",
                 onProgress = onProgress
             )
             isDownloading = false
             if (targetFile != null) {
-                if (!targetFile.name.contains("mmproj", ignoreCase = true)) {
+                if (!targetFile.name.contains("mmproj", ignoreCase = true) &&
+                    ModelProfileRegistry.detectEngineRoute(targetFile.name) != EngineRoute.MEDIAPIPE_EMBEDDER
+                ) {
                     setActiveModel(targetFile.absolutePath, targetFile.name)
                 }
                 mainHandler.post {
-                    onProgress(100, "Verified GGUF (${formatSize(targetFile.length())})")
+                    onProgress(100, "Verified ${targetFile.name} (${formatSize(targetFile.length())})")
                     onComplete(true, "Downloaded ${targetFile.name}")
                 }
             } else {
@@ -443,7 +559,7 @@ class LocalModelManager(
     ): Pair<File?, String> {
         val safeName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
         val targetFile = File(getModelsDir(), safeName)
-        if (targetFile.exists() && targetFile.length() > 4096L && hasValidGgufMagic(targetFile)) {
+        if (isValidModelPayload(targetFile)) {
             mainHandler.post {
                 onProgress((progressBase + progressSpan).coerceIn(0, 100), "$stageLabel already installed")
             }
@@ -452,6 +568,8 @@ class LocalModelManager(
 
         val partFile = File(getModelsDir(), "$safeName.part")
         var lastError = "Network unavailable"
+        val hfToken = getHfToken()
+        val expectsGguf = safeName.endsWith(".gguf", ignoreCase = true)
 
         for ((mirrorIdx, mirrorUrl) in mirrors.withIndex()) {
             if (cancelDownloadFlag.get()) {
@@ -466,15 +584,22 @@ class LocalModelManager(
                 }
                 connection = (URL(mirrorUrl).openConnection() as HttpURLConnection).apply {
                     connectTimeout = 20_000
-                    readTimeout = 35_000
+                    readTimeout = 45_000
                     instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", "FloatingVolume-ARM64-GGUF/5.0")
+                    setRequestProperty("User-Agent", "FloatingVolume-v5.4-Android")
+                    if (hfToken.isNotBlank() && (mirrorUrl.contains("huggingface.co") || mirrorUrl.contains("hf-mirror.com"))) {
+                        setRequestProperty("Authorization", "Bearer $hfToken")
+                    }
                     if (existingBytes > 0L) {
                         setRequestProperty("Range", "bytes=$existingBytes-")
                     }
                 }
 
                 val code = connection.responseCode
+                if (code == 401 || code == 403) {
+                    lastError = "HF_TOKEN_REQUIRED"
+                    continue
+                }
                 if (code !in 200..299 && code != 206) {
                     lastError = "HTTP $code from $mirrorTag"
                     continue
@@ -520,9 +645,14 @@ class LocalModelManager(
                     }
                 }
 
-                if (!hasValidGgufMagic(partFile)) {
+                val payloadOk = if (expectsGguf) {
+                    hasValidGgufMagic(partFile)
+                } else {
+                    partFile.length() > 4096L && !looksLikeHtmlError(partFile)
+                }
+                if (!payloadOk) {
                     partFile.delete()
-                    lastError = "Mirror returned non-GGUF payload"
+                    lastError = if (expectsGguf) "Mirror returned non-GGUF payload" else "Mirror returned invalid LiteRT-LM payload"
                     continue
                 }
 
@@ -539,7 +669,11 @@ class LocalModelManager(
             }
         }
 
-        return null to "Download failed: $lastError"
+        return if (lastError == "HF_TOKEN_REQUIRED") {
+            null to "HF_TOKEN_REQUIRED"
+        } else {
+            null to "Download failed: $lastError"
+        }
     }
 
     private fun hasValidGgufMagic(file: File): Boolean {
@@ -555,6 +689,19 @@ class LocalModelManager(
                 header[3] == 'F'.code.toByte()
         } catch (_: Exception) {
             false
+        }
+    }
+
+    private fun looksLikeHtmlError(file: File): Boolean {
+        return try {
+            if (!file.exists() || file.length() < 16L) return true
+            val buf = ByteArray(64)
+            val n = FileInputStream(file).use { it.read(buf) }
+            if (n <= 0) return true
+            val head = String(buf, 0, n, Charsets.UTF_8).trimStart().lowercase()
+            head.startsWith("<!doctype") || head.startsWith("<html") || head.startsWith("{\"error")
+        } catch (_: Exception) {
+            true
         }
     }
 
@@ -584,114 +731,169 @@ class LocalModelManager(
         const val KEY_ACTIVE_MODEL_PATH = "ai_agent_active_model_path"
         const val KEY_ACTIVE_MODEL_NAME = "ai_agent_active_model_name"
 
+        /**
+         * Zero-bloat v5.4 role-based 6-slot lineup (no redundant/legacy models):
+         * Slot 1: Action Router — FunctionGemma 270M (.litertlm, gated HF token)
+         * Slot 2: RAG Embedder — EmbeddingGemma 2 Text 270M & Text+Vision 440M (MediaPipe UniversalEmbedder)
+         * Slot 3: 1GB Compact — Qwen3.5-0.8B (Q4_K_M.gguf + pinned mmproj-F16.gguf)
+         * Slot 4: Fast Reasoning — Liquid LFM3-1.7B (.litertlm, LiteRT-LM 0.19.1 + LFM3 guards)
+         * Slot 5: All-in-One — Gemma 4 E2B (.litertlm, Text + Vision + CPU Audio + Thinking + Tools)
+         * Slot 6: Flagship — Qwen3.5-4B (GGUF) & Gemma 4 E4B (.litertlm, 12 GB+ RAM Only)
+         */
         val CURATED_PRESETS: List<ModelPreset> = listOf(
             ModelPreset(
+                id = "gemma_4_e2b_litert",
+                title = "Gemma 4 E2B (All-in-One)",
+                fileName = "gemma-4-E2B-it.litertlm",
+                sizeLabel = "2.58 GB",
+                estimatedRamMb = 2850,
+                contextWindow = 4096,
+                capabilities = "Text · Vision · Native CPU Audio · Thinking · Tools",
+                mirrorUrls = listOf(
+                    "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm",
+                    "https://hf-mirror.com/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm"
+                ),
+                supportsVision = true,
+                roleTag = "All-in-One",
+                engineRoute = EngineRoute.LITERT_CHAT,
+                workspaceTier = ModelProfileRegistry.WORKSPACE_3GB_STANDARD,
+                supportsAudio = true,
+                supportsTools = true
+            ),
+            ModelPreset(
                 id = "qwen3_5_0_8b_q4_k_m_asm",
-                title = "Qwen3.5 0.8B Multimodal (Q4_K_M + Vision)",
+                title = "Qwen3.5-0.8B (Q4_K_M + Vision)",
                 fileName = "Qwen3.5-0.8B-Q4_K_M.gguf",
-                sizeLabel = "540 MB",
+                sizeLabel = "560 MB",
                 estimatedRamMb = 760,
                 contextWindow = 2048,
-                capabilities = "Best General + OCR · DeltaNet · Vision",
+                capabilities = "Apache 2.0 · Text · Vision (mmproj-F16) · Thinking · Tools · DeltaNet",
                 mirrorUrls = listOf(
                     "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf",
                     "https://hf-mirror.com/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf"
                 ),
-                mmprojFileName = "Qwen3.5-0.8B-mmproj-BF16.gguf",
+                mmprojFileName = "mmproj-F16.gguf",
                 mmprojSizeLabel = "175 MB",
                 mmprojMirrorUrls = listOf(
-                    "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/mmproj-BF16.gguf",
-                    "https://hf-mirror.com/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/mmproj-BF16.gguf",
-                    "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/mmproj-F16.gguf"
+                    "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/mmproj-F16.gguf",
+                    "https://hf-mirror.com/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/mmproj-F16.gguf"
                 ),
-                supportsVision = true
+                supportsVision = true,
+                roleTag = "1GB Compact",
+                engineRoute = EngineRoute.LLAMACPP_GGUF,
+                workspaceTier = ModelProfileRegistry.WORKSPACE_1GB_COMPACT,
+                supportsTools = true,
+                isDeltaNet = true
             ),
             ModelPreset(
-                id = "internvl3_5_1b_q4_k_m_asm",
-                title = "InternVL3.5 1B Vision/Doc (Q4_K_M)",
-                fileName = "OpenGVLab_InternVL3_5-1B-Q4_K_M.gguf",
-                sizeLabel = "690 MB",
-                estimatedRamMb = 920,
+                id = "lfm3_1_7b_litert",
+                title = "Liquid LFM3-1.7B (LiteRT)",
+                fileName = "LFM3-1.7B_mixed_int4_ekv2048.litertlm",
+                sizeLabel = "1.44 GB",
+                estimatedRamMb = 1620,
                 contextWindow = 2048,
-                capabilities = "Vision/Doc Heavy · High-Res OCR · VLM",
+                capabilities = "Native <think> ON · XML Tools · Hybrid Conv + Attn",
                 mirrorUrls = listOf(
-                    "https://huggingface.co/bartowski/OpenGVLab_InternVL3_5-1B-GGUF/resolve/main/OpenGVLab_InternVL3_5-1B-Q4_K_M.gguf",
-                    "https://hf-mirror.com/bartowski/OpenGVLab_InternVL3_5-1B-GGUF/resolve/main/OpenGVLab_InternVL3_5-1B-Q4_K_M.gguf"
+                    "https://huggingface.co/litert-community/LFM3-1.7B-LiteRT/resolve/main/LFM3-1.7B_mixed_int4_ekv2048.litertlm",
+                    "https://hf-mirror.com/litert-community/LFM3-1.7B-LiteRT/resolve/main/LFM3-1.7B_mixed_int4_ekv2048.litertlm"
                 ),
-                mmprojFileName = "mmproj-OpenGVLab_InternVL3_5-1B-f16.gguf",
-                mmprojSizeLabel = "280 MB",
-                mmprojMirrorUrls = listOf(
-                    "https://huggingface.co/bartowski/OpenGVLab_InternVL3_5-1B-GGUF/resolve/main/mmproj-OpenGVLab_InternVL3_5-1B-f16.gguf",
-                    "https://hf-mirror.com/bartowski/OpenGVLab_InternVL3_5-1B-GGUF/resolve/main/mmproj-OpenGVLab_InternVL3_5-1B-f16.gguf",
-                    "https://huggingface.co/bartowski/OpenGVLab_InternVL3_5-1B-GGUF/resolve/main/mmproj-OpenGVLab_InternVL3_5-1B-bf16.gguf"
+                roleTag = "Fast Reasoning",
+                engineRoute = EngineRoute.LITERT_CHAT,
+                workspaceTier = ModelProfileRegistry.WORKSPACE_1GB_COMPACT,
+                supportsTools = true,
+                isLfm3 = true
+            ),
+            ModelPreset(
+                id = "functiongemma_270m_litert",
+                title = "FunctionGemma 270M (Mobile Actions)",
+                fileName = "functiongemma-mobile-actions_q8_ekv1024.litertlm",
+                sizeLabel = "289 MB",
+                estimatedRamMb = 360,
+                contextWindow = 1024,
+                capabilities = "Instant Device-Action & Orb Intent Parser · Micro-Slot",
+                mirrorUrls = listOf(
+                    "https://huggingface.co/litert-community/functiongemma-270m-it/resolve/main/functiongemma-mobile-actions_q8_ekv1024.litertlm",
+                    "https://hf-mirror.com/litert-community/functiongemma-270m-it/resolve/main/functiongemma-mobile-actions_q8_ekv1024.litertlm"
                 ),
-                supportsVision = true
+                roleTag = "Action Router",
+                engineRoute = EngineRoute.LITERT_CHAT,
+                workspaceTier = ModelProfileRegistry.WORKSPACE_1GB_COMPACT,
+                supportsTools = true,
+                requiresHfToken = true,
+                isMicroSlot = true
             ),
             ModelPreset(
-                id = "smollm2_135m_q4_k_m_asm",
-                title = "SmolLM2 135M (Q4_K_M · Ultra-Fast)",
-                fileName = "SmolLM2-135M-Instruct-Q4_K_M.gguf",
-                sizeLabel = "105 MB",
-                estimatedRamMb = 165,
-                contextWindow = 1536,
-                capabilities = "Ultra-Fast · Low RAM",
-                mirrorUrls = listOf(
-                    "https://huggingface.co/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf",
-                    "https://hf-mirror.com/bartowski/SmolLM2-135M-Instruct-GGUF/resolve/main/SmolLM2-135M-Instruct-Q4_K_M.gguf"
-                )
-            ),
-            ModelPreset(
-                id = "qwen2_5_0_5b_q4_k_m_asm",
-                title = "Qwen2.5 0.5B Instruct (Q4_K_M)",
-                fileName = "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
-                sizeLabel = "398 MB",
-                estimatedRamMb = 520,
-                contextWindow = 1536,
-                capabilities = "Balanced · Chat · RAG",
-                mirrorUrls = listOf(
-                    "https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf",
-                    "https://hf-mirror.com/bartowski/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/Qwen2.5-0.5B-Instruct-Q4_K_M.gguf"
-                )
-            ),
-            ModelPreset(
-                id = "qwen3_0_6b_q8_0_asm",
-                title = "Qwen3 0.6B Thinking (Q8_0 · NEON)",
-                fileName = "Qwen3-0.6B-Q8_0.gguf",
-                sizeLabel = "639 MB",
-                estimatedRamMb = 710,
-                contextWindow = 1536,
-                capabilities = "Thinking · Q8_0 · RAG",
-                mirrorUrls = listOf(
-                    "https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf",
-                    "https://hf-mirror.com/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf",
-                    "https://huggingface.co/bartowski/Qwen_Qwen3-0.6B-GGUF/resolve/main/Qwen_Qwen3-0.6B-Q8_0.gguf"
-                )
-            ),
-            ModelPreset(
-                id = "llama_3_2_1b_q4_k_m_asm",
-                title = "Llama 3.2 1B Instruct (Q4_K_M)",
-                fileName = "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
-                sizeLabel = "808 MB",
-                estimatedRamMb = 1050,
+                id = "embeddinggemma_2_text_270m",
+                title = "EmbeddingGemma 2 Text 270M",
+                fileName = "embeddinggemma-2-text-270m.litertlm",
+                sizeLabel = "165 MB",
+                estimatedRamMb = 240,
                 contextWindow = 2048,
-                capabilities = "Strong 1B · Chat · RAG",
+                capabilities = "MediaPipe UniversalEmbedder · L2 Cosine Local Text RAG",
                 mirrorUrls = listOf(
-                    "https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf",
-                    "https://hf-mirror.com/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q4_K_M.gguf"
-                )
+                    "https://huggingface.co/litert-community/embeddinggemma-2-text-270m-litert-lm/resolve/main/embeddinggemma-2-text-270m.litertlm",
+                    "https://hf-mirror.com/litert-community/embeddinggemma-2-text-270m-litert-lm/resolve/main/embeddinggemma-2-text-270m.litertlm"
+                ),
+                roleTag = "RAG Embedder",
+                engineRoute = EngineRoute.MEDIAPIPE_EMBEDDER,
+                workspaceTier = ModelProfileRegistry.WORKSPACE_1GB_COMPACT,
+                isMicroSlot = true
             ),
             ModelPreset(
-                id = "gemma_4_e2b_q4_k_m_asm",
-                title = "Gemma 4 E2B IT (Q4_K_M · Auto-Fit)",
-                fileName = "gemma-4-E2B-it-Q4_K_M.gguf",
-                sizeLabel = "3.11 GB",
-                estimatedRamMb = 3450,
+                id = "embeddinggemma_2_text_vision_440m",
+                title = "EmbeddingGemma 2 Text+Vision 440M",
+                fileName = "embeddinggemma-2-text-vision-440m.litertlm",
+                sizeLabel = "388 MB",
+                estimatedRamMb = 480,
                 contextWindow = 2048,
-                capabilities = "Thinking · Auto-Fit Ctx",
+                capabilities = "MediaPipe UniversalEmbedder · Multimodal Text + Smart Screenshot RAG",
                 mirrorUrls = listOf(
-                    "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_K_M.gguf",
-                    "https://hf-mirror.com/unsloth/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_K_M.gguf"
-                )
+                    "https://huggingface.co/litert-community/embeddinggemma-2-text-vision-440m-litert-lm/resolve/main/embeddinggemma-2-text-vision-440m.litertlm",
+                    "https://hf-mirror.com/litert-community/embeddinggemma-2-text-vision-440m-litert-lm/resolve/main/embeddinggemma-2-text-vision-440m.litertlm"
+                ),
+                supportsVision = true,
+                roleTag = "RAG Embedder",
+                engineRoute = EngineRoute.MEDIAPIPE_EMBEDDER,
+                workspaceTier = ModelProfileRegistry.WORKSPACE_3GB_STANDARD,
+                isMicroSlot = true
+            ),
+            ModelPreset(
+                id = "qwen3_5_4b_q4_k_m_asm",
+                title = "Qwen3.5-4B (Q4_K_M · Math/Code)",
+                fileName = "Qwen3.5-4B-Q4_K_M.gguf",
+                sizeLabel = "2.70 GB",
+                estimatedRamMb = 3150,
+                contextWindow = 4096,
+                capabilities = "Top Math, Coding & Deep Reasoning · Thinking · DeltaNet",
+                mirrorUrls = listOf(
+                    "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf",
+                    "https://hf-mirror.com/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf"
+                ),
+                roleTag = "Flagship",
+                engineRoute = EngineRoute.LLAMACPP_GGUF,
+                workspaceTier = ModelProfileRegistry.WORKSPACE_3GB_STANDARD,
+                supportsTools = true,
+                isDeltaNet = true
+            ),
+            ModelPreset(
+                id = "gemma_4_e4b_litert",
+                title = "Gemma 4 E4B (Flagship All-in-One)",
+                fileName = "gemma-4-E4B-it.litertlm",
+                sizeLabel = "3.70 GB",
+                estimatedRamMb = 4350,
+                contextWindow = 4096,
+                capabilities = "Flagship Text · Vision · Native CPU Audio · Thinking · Tools",
+                mirrorUrls = listOf(
+                    "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm/resolve/main/gemma-4-E4B-it.litertlm",
+                    "https://hf-mirror.com/litert-community/gemma-4-E4B-it-litert-lm/resolve/main/gemma-4-E4B-it.litertlm"
+                ),
+                supportsVision = true,
+                roleTag = "Flagship",
+                engineRoute = EngineRoute.LITERT_CHAT,
+                workspaceTier = ModelProfileRegistry.WORKSPACE_3GB_STANDARD,
+                supportsAudio = true,
+                supportsTools = true,
+                ramTag = "12 GB+ RAM Only"
             )
         )
 
@@ -701,7 +903,7 @@ class LocalModelManager(
                 displayName = p.title,
                 fileName = p.fileName,
                 sizeLabel = p.sizeLabel,
-                ramHint = "~${p.estimatedRamMb} MB RAM · ${p.capabilities}",
+                ramHint = "${p.roleTag} · ~${p.estimatedRamMb} MB RAM · ${p.capabilities}",
                 downloadUrl = p.mirrorUrls.firstOrNull().orEmpty()
             )
         }

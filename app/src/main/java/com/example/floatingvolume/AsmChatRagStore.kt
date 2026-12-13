@@ -4,6 +4,9 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import com.example.floatingvolume.data.engine.EmbeddingGemmaEngineImpl
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.ln
@@ -34,18 +37,22 @@ data class AsmRagDocument(
     val title: String,
     val chunkCount: Int,
     val charCount: Int,
-    val createdAtMs: Long
+    val createdAtMs: Long,
+    val enabled: Boolean = true,
+    val docType: String = "text"
 )
 
 data class AsmRagHit(
     val docTitle: String,
     val chunkText: String,
-    val score: Double
+    val score: Double,
+    val usedVector: Boolean = false
 )
 
 /**
  * Native SQLite store (zero Room/KSP overhead) persisting multi-session chat history
- * and offline .txt document chunks indexed with BM25 retrieval.
+ * (shared between Chat tab and Floating Agent Orb) and offline RAG documents indexed
+ * with EmbeddingGemma 2 UniversalEmbedder L2-normalized vectors + BM25 lexical fallback.
  */
 class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
     context.applicationContext,
@@ -89,7 +96,9 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
                 title TEXT NOT NULL,
                 chunk_count INTEGER NOT NULL,
                 char_count INTEGER NOT NULL,
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                doc_type TEXT NOT NULL DEFAULT 'text'
             )
             """.trimIndent()
         )
@@ -100,7 +109,8 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
                 doc_id TEXT NOT NULL,
                 doc_title TEXT NOT NULL,
                 chunk_index INTEGER NOT NULL,
-                body TEXT NOT NULL
+                body TEXT NOT NULL,
+                embedding_blob BLOB
             )
             """.trimIndent()
         )
@@ -109,12 +119,21 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         onCreate(db)
+        if (oldVersion < 2) {
+            runCatching { db.execSQL("ALTER TABLE rag_documents ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1") }
+            runCatching { db.execSQL("ALTER TABLE rag_documents ADD COLUMN doc_type TEXT NOT NULL DEFAULT 'text'") }
+            runCatching { db.execSQL("ALTER TABLE rag_chunks ADD COLUMN embedding_blob BLOB") }
+        }
     }
 
     fun ensureDefaultSession(): AsmChatSession {
         val existing = listSessions()
         if (existing.isNotEmpty()) return existing.first()
         return createSession("New Offline Chat")
+    }
+
+    fun getSessionById(sessionId: String): AsmChatSession? {
+        return listSessions().firstOrNull { it.id == sessionId }
     }
 
     fun createSession(title: String = "New Offline Chat"): AsmChatSession {
@@ -164,6 +183,14 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
         db.delete("chat_sessions", "id = ?", arrayOf(sessionId))
     }
 
+    fun deleteMessagesFrom(sessionId: String, createdAtInclusiveMs: Long) {
+        writableDatabase.delete(
+            "chat_messages",
+            "session_id = ? AND created_at >= ?",
+            arrayOf(sessionId, createdAtInclusiveMs.toString())
+        )
+    }
+
     fun renameSessionIfDefault(sessionId: String, firstPrompt: String) {
         val snippet = firstPrompt.trim().replace("\\s+".toRegex(), " ").take(42)
         if (snippet.isEmpty()) return
@@ -174,8 +201,8 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
                 put("title", snippet)
                 put("updated_at", System.currentTimeMillis())
             },
-            "id = ? AND (title = ? OR title = ?)",
-            arrayOf(sessionId, "New Offline Chat", "Offline Chat")
+            "id = ? AND (title = ? OR title = ? OR title = ?)",
+            arrayOf(sessionId, "New Offline Chat", "Offline Chat", "Floating Orb Chat")
         )
     }
 
@@ -203,6 +230,18 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
             ContentValues().apply { put("updated_at", msg.createdAtMs) },
             "id = ?",
             arrayOf(msg.sessionId)
+        )
+    }
+
+    fun appendMessage(sessionId: String, role: String, content: String, modelLabel: String? = null) {
+        saveMessage(
+            AsmChatMessageRecord(
+                id = UUID.randomUUID().toString(),
+                sessionId = sessionId,
+                role = role,
+                content = content,
+                modelLabel = modelLabel
+            )
         )
     }
 
@@ -239,7 +278,11 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
         return out
     }
 
-    fun ingestTextDocument(title: String, fullText: String): AsmRagDocument {
+    fun ingestTextDocument(
+        title: String,
+        fullText: String,
+        embedFn: ((String) -> FloatArray?)? = null
+    ): AsmRagDocument {
         val cleanTitle = title.trim().ifEmpty { "note.txt" }.take(80)
         val normalized = fullText.replace("\r\n".toRegex(), "\n").trim()
         val chunks = splitIntoChunks(normalized, chunkChars = 520, overlapChars = 80)
@@ -257,9 +300,12 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
                     put("chunk_count", chunks.size)
                     put("char_count", normalized.length)
                     put("created_at", now)
+                    put("enabled", 1)
+                    put("doc_type", "text")
                 }
             )
             chunks.forEachIndexed { idx, chunk ->
+                val vec = embedFn?.invoke(chunk)
                 db.insert(
                     "rag_chunks",
                     null,
@@ -268,6 +314,9 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
                         put("doc_title", cleanTitle)
                         put("chunk_index", idx)
                         put("body", chunk)
+                        if (vec != null && vec.isNotEmpty()) {
+                            put("embedding_blob", encodeFloatArray(vec))
+                        }
                     }
                 )
             }
@@ -275,13 +324,67 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
         } finally {
             db.endTransaction()
         }
-        return AsmRagDocument(docId, cleanTitle, chunks.size, normalized.length, now)
+        return AsmRagDocument(docId, cleanTitle, chunks.size, normalized.length, now, true, "text")
+    }
+
+    fun ingestImageDocument(
+        title: String,
+        captionOrOcr: String,
+        imageEmbedding: FloatArray?
+    ): AsmRagDocument {
+        val cleanTitle = title.trim().ifEmpty { "SmartShot" }.take(80)
+        val body = captionOrOcr.trim().ifEmpty { "Indexed Smart Screenshot: $cleanTitle" }
+        val docId = UUID.randomUUID().toString()
+        val now = System.currentTimeMillis()
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.insert(
+                "rag_documents",
+                null,
+                ContentValues().apply {
+                    put("id", docId)
+                    put("title", cleanTitle)
+                    put("chunk_count", 1)
+                    put("char_count", body.length)
+                    put("created_at", now)
+                    put("enabled", 1)
+                    put("doc_type", "image")
+                }
+            )
+            db.insert(
+                "rag_chunks",
+                null,
+                ContentValues().apply {
+                    put("doc_id", docId)
+                    put("doc_title", cleanTitle)
+                    put("chunk_index", 0)
+                    put("body", body)
+                    if (imageEmbedding != null && imageEmbedding.isNotEmpty()) {
+                        put("embedding_blob", encodeFloatArray(imageEmbedding))
+                    }
+                }
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return AsmRagDocument(docId, cleanTitle, 1, body.length, now, true, "image")
+    }
+
+    fun setDocumentEnabled(docId: String, enabled: Boolean) {
+        writableDatabase.update(
+            "rag_documents",
+            ContentValues().apply { put("enabled", if (enabled) 1 else 0) },
+            "id = ?",
+            arrayOf(docId)
+        )
     }
 
     fun listRagDocuments(): List<AsmRagDocument> {
         val out = mutableListOf<AsmRagDocument>()
         readableDatabase.rawQuery(
-            "SELECT id, title, chunk_count, char_count, created_at FROM rag_documents ORDER BY created_at DESC",
+            "SELECT id, title, chunk_count, char_count, created_at, enabled, doc_type FROM rag_documents ORDER BY created_at DESC",
             null
         ).use { c ->
             while (c.moveToNext()) {
@@ -291,7 +394,9 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
                         title = c.getString(1),
                         chunkCount = c.getInt(2),
                         charCount = c.getInt(3),
-                        createdAtMs = c.getLong(4)
+                        createdAtMs = c.getLong(4),
+                        enabled = c.getInt(5) != 0,
+                        docType = c.getString(6) ?: "text"
                     )
                 )
             }
@@ -306,18 +411,39 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
     }
 
     /**
-     * Pure offline BM25 retrieval across all indexed .txt chunks.
+     * Hybrid Vector + BM25 offline retrieval across enabled RAG documents.
+     * Uses EmbeddingGemma 2 L2-normalized cosine similarity when queryEmbedding & chunk vectors exist,
+     * falling back cleanly to BM25 lexical scoring otherwise.
      */
-    fun searchTopChunks(query: String, topK: Int = 3): List<AsmRagHit> {
+    fun searchTopChunks(
+        query: String,
+        topK: Int = 3,
+        queryEmbedding: FloatArray? = null
+    ): List<AsmRagHit> {
         val qTerms = tokenize(query).distinct()
-        if (qTerms.isEmpty()) return emptyList()
+        if (qTerms.isEmpty() && queryEmbedding == null) return emptyList()
 
-        data class RawChunk(val docTitle: String, val body: String, val tokens: List<String>)
+        data class RawChunk(
+            val docTitle: String,
+            val body: String,
+            val tokens: List<String>,
+            val vec: FloatArray?
+        )
+
         val docs = mutableListOf<RawChunk>()
-        readableDatabase.rawQuery("SELECT doc_title, body FROM rag_chunks", null).use { c ->
+        val sql = """
+            SELECT c.doc_title, c.body, c.embedding_blob
+            FROM rag_chunks c
+            INNER JOIN rag_documents d ON d.id = c.doc_id
+            WHERE d.enabled = 1
+        """.trimIndent()
+
+        readableDatabase.rawQuery(sql, null).use { c ->
             while (c.moveToNext()) {
                 val body = c.getString(1)
-                docs.add(RawChunk(c.getString(0), body, tokenize(body)))
+                val blob = c.getBlob(2)
+                val vec = if (blob != null && blob.size >= 4) decodeFloatArray(blob) else null
+                docs.add(RawChunk(c.getString(0), body, tokenize(body), vec))
             }
         }
         if (docs.isEmpty()) return emptyList()
@@ -339,20 +465,45 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
         val scored = mutableListOf<AsmRagHit>()
         for (d in docs) {
             val dl = d.tokens.size.toDouble().coerceAtLeast(1.0)
-            var score = 0.0
+            var bm25 = 0.0
             for (term in qTerms) {
                 val tf = d.tokens.count { it == term }.toDouble()
                 if (tf <= 0.0) continue
                 val docFreq = (df[term] ?: 0).toDouble()
                 val idf = ln(((n - docFreq + 0.5) / (docFreq + 0.5)) + 1.0)
                 val denom = tf + k1 * (1.0 - b + b * (dl / avgDl.coerceAtLeast(1.0)))
-                score += idf * ((tf * (k1 + 1.0)) / denom)
+                bm25 += idf * ((tf * (k1 + 1.0)) / denom)
             }
-            if (score > 0.05) {
-                scored.add(AsmRagHit(d.docTitle, d.body, score))
+            val cos = if (queryEmbedding != null && d.vec != null && d.vec.size == queryEmbedding.size) {
+                EmbeddingGemmaEngineImpl.cosineSimilarity(queryEmbedding, d.vec)
+            } else {
+                Double.NaN
+            }
+            val usedVec = !cos.isNaN()
+            val finalScore = if (usedVec) {
+                (cos * 3.0) + (bm25 * 0.25)
+            } else {
+                bm25
+            }
+            if ((usedVec && cos > 0.22) || finalScore > 0.05) {
+                scored.add(AsmRagHit(d.docTitle, d.body, finalScore, usedVec))
             }
         }
         return scored.sortedByDescending { it.score }.take(topK)
+    }
+
+    private fun encodeFloatArray(arr: FloatArray): ByteArray {
+        val buf = ByteBuffer.allocate(arr.size * 4).order(ByteOrder.LITTLE_ENDIAN)
+        for (v in arr) buf.putFloat(v)
+        return buf.array()
+    }
+
+    private fun decodeFloatArray(bytes: ByteArray): FloatArray {
+        val count = bytes.size / 4
+        val out = FloatArray(count)
+        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until count) out[i] = buf.float
+        return out
     }
 
     private fun tokenize(text: String): List<String> {
@@ -377,6 +528,6 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DB_NAME = "ferrite_asm_chat_rag.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
     }
 }

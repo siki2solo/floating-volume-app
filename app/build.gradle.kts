@@ -14,15 +14,15 @@ if (keystorePropsFile.exists()) {
 
 android {
     namespace = "com.example.floatingvolume"
-    compileSdk = 34
+    compileSdk = 35
     ndkVersion = "28.0.13004108"
 
     defaultConfig {
         applicationId = "com.example.floatingvolume"
         minSdk = 26
-        targetSdk = 34
-        versionCode = 21
-        versionName = "5.3"
+        targetSdk = 35
+        versionCode = 22
+        versionName = "5.4"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -95,7 +95,7 @@ android {
     }
 
     androidResources {
-        noCompress += listOf("gguf", "bin", "tflite")
+        noCompress += listOf("gguf", "litertlm", "bin", "tflite", "task")
     }
 
     packaging {
@@ -122,6 +122,11 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.activity:activity-ktx:1.9.1")
-    // Bundled 100% Offline OCR (LLM runs via standalone ~120 KB ARM64 NEON libllm_asm_jni.so — zero MediaPipe)
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    // LiteRT-LM 0.19.1 (fixes Android OpenCL GPU SIGSEGV #3986 on external-weights .litertlm bundles)
+    implementation("com.google.ai.edge.litertlm:litertlm-android:0.19.1")
+    // MediaPipe Tasks Retrieval (isolated Slot 2 EmbeddingGemma 2 UniversalEmbedder)
+    implementation("com.google.mediapipe:tasks-retrieval:latest.release")
+    // Bundled 100% Offline OCR (paired with ARM64 NEON llama.cpp libllm_asm_jni.so)
     implementation("com.google.mlkit:text-recognition:16.0.1")
 }

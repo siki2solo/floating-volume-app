@@ -1,11 +1,14 @@
 package com.example.floatingvolume
 
+import android.Manifest
+import android.app.Activity
 import android.app.AlertDialog
 import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -14,10 +17,15 @@ import android.graphics.drawable.ClipDrawable
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -32,6 +40,7 @@ import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
@@ -41,6 +50,7 @@ import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.google.mlkit.vision.common.InputImage
@@ -48,18 +58,23 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Controls the AMOLED Pitch-Black (#000000) Offline AI Chat tab and GGUF Models tab
- * inside MainActivity. Shares the singleton AsmModelOrchestrator with the Floating AI Search Orb.
+ * FloatingVolume v5.4 AMOLED / Light Chat & Triple-Engine Models Controller.
+ * Connects Gemma 4 E2B/E4B (LiteRT-LM 0.19.1), Liquid LFM3-1.7B, FunctionGemma 270M,
+ * EmbeddingGemma 2 (MediaPipe UniversalEmbedder), and Qwen3.5 (llama.cpp + mmproj-F16)
+ * with FloatingVolume's Smart Screenshot, Clipboard Vault, App Actions, and Agent Orb.
  */
 class AsmChatPanelController(
     private val context: Context,
@@ -77,7 +92,7 @@ class AsmChatPanelController(
         val likes: Int
     )
 
-    private data class HfGgufBlob(
+    private data class HfModelBlob(
         val rfilename: String,
         val sizeBytes: Long,
         val quantLabel: String
@@ -89,6 +104,7 @@ class AsmChatPanelController(
     private val store = AsmChatRagStore(context)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val netExecutor = Executors.newSingleThreadExecutor()
+    private val audioExecutor = Executors.newSingleThreadExecutor()
     private val ocrRecognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
 
     private var activeSession: AsmChatSession = store.ensureDefaultSession()
@@ -96,25 +112,49 @@ class AsmChatPanelController(
     private var pendingOcrAttachment: Pair<String, String>? = null
     private var pendingOcrBitmap: Bitmap? = null
     private var inFlightImageBitmap: Bitmap? = null
+    private var pendingAudioWav: ByteArray? = null
+    private var pendingAudioDurationSec: Float = 0f
+
     private var ragEnabled: Boolean = true
     private var ttsAutoRead: Boolean = false
     private var isGenerating: Boolean = false
     private var isListeningMic: Boolean = false
+    private val isRecordingAudioFlag = AtomicBoolean(false)
     private var currentCtx: Int = 2048
     private var currentThreads: Int = 3
 
-    // Thinking & AI Sampling Tuning state
-    private var thinkingEnabled: Boolean = prefs.getBoolean("asm_thinking_enabled", true)
+    // v5.4 Sampling, Thinking & Vision Budget state
+    private var autoApplyModelPreset: Boolean = prefs.getBoolean(ModelProfileRegistry.PREF_AUTO_APPLY_PRESET, true)
+    private var thinkingMode: ThinkingBudgetMode = ThinkingBudgetMode.fromId(
+        prefs.getString(ModelProfileRegistry.PREF_THINKING_BUDGET, ThinkingBudgetMode.SHORT_256.id)
+    )
+    private var visionBudget: VisionTokenBudget = VisionTokenBudget.fromTokens(
+        prefs.getInt(ModelProfileRegistry.PREF_VISION_BUDGET, VisionTokenBudget.BALANCED_280.tokens)
+    )
     private var tuningPreset: String = prefs.getString("asm_tuning_preset", "balanced") ?: "balanced"
     private var temperature: Float = prefs.getFloat("asm_temperature", 0.45f).coerceIn(0.05f, 1.50f)
     private var topP: Float = prefs.getFloat("asm_top_p", 0.90f).coerceIn(0.40f, 1.00f)
+    private var topK: Int = prefs.getInt(ModelProfileRegistry.PREF_TOP_K, 64).coerceIn(1, 128)
+    private var presencePenalty: Float = prefs.getFloat(ModelProfileRegistry.PREF_PRESENCE_PENALTY, 0.0f).coerceIn(0.0f, 2.0f)
+    private var repeatPenalty: Float = prefs.getFloat(ModelProfileRegistry.PREF_REPEAT_PENALTY, 1.05f).coerceIn(0.85f, 1.40f)
     private var maxTokens: Int = prefs.getInt("asm_max_tokens", 512).coerceIn(128, 2048)
     private var systemPromptPreset: String = prefs.getString("asm_system_prompt_preset", "assistant") ?: "assistant"
     private var systemPromptCustom: String = prefs.getString("asm_system_prompt_custom", "You are Ferrite ASM, a concise offline assistant.") ?: "You are Ferrite ASM, a concise offline assistant."
-    private var activeTuningDialog: Dialog? = null
+
+    // Track confirmed / dismissed tool call statuses in memory per session
+    private val toolActionStates = mutableMapOf<String, String>()
+
+    // Active bottom-sheet dialogs (cleanly dismissed on detach / theme refresh)
+    private var activeSheetDialog: Dialog? = null
     private var renderedDarkTheme: Boolean = prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true)
 
-    // Theme-aware tonal AMOLED / Light palette (Safeguard #3)
+    // Models filter & benchmark state
+    private var fitsRamOnlyFilter: Boolean = false
+    private var activeModelFilterTag: String = "All"
+    private var benchmarkingModelId: String? = null
+    private var lastAutoAppliedModelId: String? = null
+
+    // Theme-aware tonal AMOLED / Light palette (v5.3 Safeguard #3)
     private val isDarkTheme: Boolean
         get() = prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true)
     private val colorBg: Int
@@ -135,6 +175,8 @@ class AsmChatPanelController(
         get() = if (isDarkTheme) 0xFF1D4ED8.toInt() else 0xFF2563EB.toInt()
     private val colorAccentText: Int
         get() = if (isDarkTheme) 0xFF38BDF8.toInt() else 0xFF0284C7.toInt()
+    private val colorCyan: Int
+        get() = if (isDarkTheme) 0xFF00E5FF.toInt() else 0xFF0284C7.toInt()
     private val colorReasoning: Int
         get() = if (isDarkTheme) 0xFFA78BFA.toInt() else 0xFF7C3AED.toInt()
     private val colorSuccess: Int
@@ -163,6 +205,8 @@ class AsmChatPanelController(
         get() = if (isDarkTheme) 0xFF0A1220.toInt() else 0xFFEFF6FF.toInt()
     private val colorRepoTitle: Int
         get() = if (isDarkTheme) 0xFF93C5FD.toInt() else 0xFF1D4ED8.toInt()
+    private val colorCodeBg: Int
+        get() = if (isDarkTheme) 0xFF07070A.toInt() else 0xFFF1F5F9.toInt()
 
     private var tts: TextToSpeech? = null
     private var ttsReady: Boolean = false
@@ -180,30 +224,45 @@ class AsmChatPanelController(
     private lateinit var tvAttachmentLabel: TextView
     private lateinit var etPrompt: EditText
     private lateinit var btnSendStop: TextView
-    private lateinit var btnMic: TextView
+    private lateinit var btnAudioClip: TextView
     private lateinit var btnThinkToggle: TextView
     private lateinit var btnTuneToggle: TextView
     private lateinit var btnRagToggle: TextView
     private lateinit var btnTtsToggle: TextView
 
-    // Tuning bottom-sheet live refs (updated while dialog is open)
+    // Tuning bottom-sheet live refs
     private var tvTempValRef: TextView? = null
     private var tvTopPValRef: TextView? = null
+    private var tvTopKValRef: TextView? = null
+    private var tvPresValRef: TextView? = null
+    private var tvRepValRef: TextView? = null
     private var tvMaxTokValRef: TextView? = null
     private var seekTempRef: SeekBar? = null
     private var seekTopPRef: SeekBar? = null
+    private var seekTopKRef: SeekBar? = null
+    private var seekPresRef: SeekBar? = null
+    private var seekRepRef: SeekBar? = null
     private var seekMaxTokRef: SeekBar? = null
     private var etCustomSysPromptRef: EditText? = null
     private val presetChips = mutableMapOf<String, TextView>()
     private val sysChips = mutableMapOf<String, TextView>()
+    private val thinkModeChips = mutableMapOf<ThinkingBudgetMode, TextView>()
+    private val visionBudgetChips = mutableMapOf<VisionTokenBudget, TextView>()
+
+    // Live streaming UI refs
     private var streamingBubbleText: TextView? = null
     private var streamingThinkText: TextView? = null
     private var streamingThinkBox: LinearLayout? = null
+    private var streamingThinkHeader: TextView? = null
+    private var streamingThinkAutoCollapsed: Boolean = false
 
-    // Models & Hugging Face GGUF Search views
+    // Models & Engine Settings views
     private lateinit var tvModelsRamBar: TextView
     private lateinit var tvCtxValue: TextView
     private lateinit var tvThreadsValue: TextView
+    private lateinit var tvKvLockHint: TextView
+    private lateinit var enginePillHost: LinearLayout
+    private lateinit var filterBarHost: LinearLayout
     private lateinit var etHfQuery: EditText
     private lateinit var btnHfSearch: TextView
     private lateinit var tvHfStatus: TextView
@@ -212,7 +271,7 @@ class AsmChatPanelController(
     private var hfSearching: Boolean = false
     private var hfRepos: List<HfRepoSummary> = emptyList()
     private var expandedRepoId: String? = null
-    private val repoFilesMap = mutableMapOf<String, List<HfGgufBlob>>()
+    private val repoFilesMap = mutableMapOf<String, List<HfModelBlob>>()
     private val downloadProgressMap = mutableMapOf<String, Int>()
     private val downloadDetailMap = mutableMapOf<String, String>()
 
@@ -231,7 +290,7 @@ class AsmChatPanelController(
         val currentDark = isDarkTheme
         if (currentDark == renderedDarkTheme) return
         renderedDarkTheme = currentDark
-        dismissTuningDialog()
+        dismissActiveSheetDialog()
         buildChatUi()
         buildModelsUi()
         renderChatMessages()
@@ -241,27 +300,50 @@ class AsmChatPanelController(
     }
 
     fun detach() {
-        dismissTuningDialog()
+        setKeepScreenOn(false)
+        isRecordingAudioFlag.set(false)
+        dismissActiveSheetDialog()
         orchestrator.removeListener(this)
-        clearPendingImageAttachment()
+        clearPendingAttachments()
         runCatching { speechRecognizer?.destroy() }
         speechRecognizer = null
         runCatching { tts?.stop(); tts?.shutdown() }
         tts = null
     }
 
-    private fun dismissTuningDialog() {
-        runCatching { activeTuningDialog?.dismiss() }
-        activeTuningDialog = null
+    private fun setKeepScreenOn(keepOn: Boolean) {
+        val win = (context as? Activity)?.window ?: return
+        mainHandler.post {
+            runCatching {
+                if (keepOn) {
+                    win.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    win.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
+        }
+    }
+
+    private fun dismissActiveSheetDialog() {
+        runCatching { activeSheetDialog?.dismiss() }
+        activeSheetDialog = null
         tvTempValRef = null
         tvTopPValRef = null
+        tvTopKValRef = null
+        tvPresValRef = null
+        tvRepValRef = null
         tvMaxTokValRef = null
         seekTempRef = null
         seekTopPRef = null
+        seekTopKRef = null
+        seekPresRef = null
+        seekRepRef = null
         seekMaxTokRef = null
         etCustomSysPromptRef = null
         presetChips.clear()
         sysChips.clear()
+        thinkModeChips.clear()
+        visionBudgetChips.clear()
     }
 
     fun prefillPrompt(text: String) {
@@ -271,6 +353,21 @@ class AsmChatPanelController(
             etPrompt.setText(clean)
             etPrompt.setSelection(clean.length)
             etPrompt.requestFocus()
+        }
+    }
+
+    /**
+     * Cross-app Orb -> Chat handoff ("Continue in Full Chat").
+     */
+    fun openSharedSession(sessionId: String) {
+        val found = store.getSessionById(sessionId)
+        if (found != null) {
+            activeSession = found
+            messages = store.getMessages(found.id).toMutableList()
+            orchestrator.setSharedSessionId(found.id)
+            if (::chatList.isInitialized) {
+                renderChatMessages()
+            }
         }
     }
 
@@ -284,7 +381,7 @@ class AsmChatPanelController(
     }
 
     private fun speakText(text: String) {
-        val clean = text.replace("\\s+".toRegex(), " ").trim().take(1200)
+        val clean = text.replace("\\s+".toRegex(), " ").trim().take(1400)
         if (clean.isEmpty() || !ttsReady) return
         runCatching {
             tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "asm_chat_tts")
@@ -293,17 +390,71 @@ class AsmChatPanelController(
 
     override fun onRuntimeStateChanged(snapshot: AsmRuntimeSnapshot) {
         val loaded = snapshot.activeModelId != null
-        val modelTag = snapshot.activeModelName ?: "Standby (No GGUF Loaded)"
+        val modelTag = snapshot.activeModelName ?: "Standby (No Model Loaded)"
         val tpsPart = if (snapshot.tokensPerSec > 0.1f) String.format(Locale.US, " · %.1f tok/s", snapshot.tokensPerSec) else ""
+
+        // Auto-apply model-recommended profile when a new model becomes active
+        if (loaded && autoApplyModelPreset && snapshot.activeModelId != lastAutoAppliedModelId) {
+            lastAutoAppliedModelId = snapshot.activeModelId
+            applyRecommendedProfileForModel(snapshot.activeFileName ?: snapshot.activeModelId ?: "")
+        }
+
         if (::tvRamStatus.isInitialized) {
-            tvRamStatus.text = "$modelTag$tpsPart"
-            tvRamMetrics.text = "RAM ~${snapshot.ramUsedMb}MB / Free ${snapshot.freeOsRamMb}MB · ${snapshot.effectiveContext} ctx"
+            val roleSuffix = snapshot.activeRoleTag?.let { " [$it]" }.orEmpty()
+            tvRamStatus.text = "$modelTag$roleSuffix$tpsPart"
+            tvRamMetrics.text = "${snapshot.estimatedUsedTokens}/${snapshot.effectiveContext} tok · ~${snapshot.ramUsedMb}MB · Free ${snapshot.freeOsRamMb}MB"
             updateModelStatusPill(loaded)
+            updateToggleLabels()
+            updateAudioChipLabel(snapshot)
         }
         if (::tvModelsRamBar.isInitialized) {
-            tvModelsRamBar.text = "Active: $modelTag | Free OS RAM: ${snapshot.freeOsRamMb} MB"
+            val embTag = if (snapshot.embedderReady) "Vector RAG: ${snapshot.activeEmbedderName ?: "EmbeddingGemma 2"}" else "RAG: BM25 Fallback"
+            tvModelsRamBar.text = "Active: $modelTag | Free OS: ${snapshot.freeOsRamMb} MB | $embTag"
+            refreshEngineSettingsPills(snapshot)
             renderModelsList()
             renderHfResults()
+        }
+    }
+
+    private fun applyRecommendedProfileForModel(modelKey: String) {
+        val profile = ModelProfileRegistry.resolveProfile(
+            modelIdOrFileName = modelKey,
+            thinkingMode = thinkingMode,
+            hasVisionOrTools = false,
+            workspaceProfile = orchestrator.getSnapshot().workspaceProfile
+        )
+        temperature = profile.temperature
+        topP = profile.topP
+        topK = profile.topK
+        presencePenalty = profile.presencePenalty
+        repeatPenalty = profile.repeatPenalty
+        if (profile.family == ModelFamily.LFM_3) {
+            // Mandatory LFM3 guard: default Thinking ON & repetition_penalty >= 1.1
+            thinkingMode = ThinkingBudgetMode.SHORT_256
+            repeatPenalty = maxOf(1.10f, repeatPenalty)
+        }
+        saveTuningPrefs()
+    }
+
+    private fun updateAudioChipLabel(snap: AsmRuntimeSnapshot) {
+        if (!::btnAudioClip.isInitialized) return
+        when {
+            isRecordingAudioFlag.get() -> {
+                btnAudioClip.text = "⏹ Stop WAV"
+                btnAudioClip.setTextColor(colorDanger)
+            }
+            isListeningMic -> {
+                btnAudioClip.text = "Listening..."
+                btnAudioClip.setTextColor(colorDanger)
+            }
+            snap.hasNativeAudio -> {
+                btnAudioClip.text = "🎙 Audio Clip"
+                btnAudioClip.setTextColor(colorCyan)
+            }
+            else -> {
+                btnAudioClip.text = "🎙 Dictate"
+                btnAudioClip.setTextColor(colorAccentText)
+            }
         }
     }
 
@@ -318,7 +469,9 @@ class AsmChatPanelController(
                 12
             )
         } else {
-            val hasInstalled = modelManager.getAllModelsIncludingByom().any { modelManager.isModelInstalled(it) }
+            val hasInstalled = modelManager.getAllModelsIncludingByom().any {
+                it.engineRoute != EngineRoute.MEDIAPIPE_EMBEDDER && modelManager.isModelInstalled(it)
+            }
             btnModelStatusPill.text = if (hasInstalled) "Evicted · Tap to Reload" else "No Model"
             val pillColor = if (hasInstalled) colorWarning else colorMuted
             btnModelStatusPill.setTextColor(pillColor)
@@ -338,35 +491,35 @@ class AsmChatPanelController(
         val snap = orchestrator.getSnapshot()
         if (snap.activeModelId != null) {
             AlertDialog.Builder(context, alertDialogTheme())
-                .setTitle(snap.activeModelName ?: "Loaded GGUF Model")
-                .setMessage("Model is loaded in RAM (~${snap.ramUsedMb} MB). Do you want to unload it to free memory?")
+                .setTitle(snap.activeModelName ?: "Loaded Model")
+                .setMessage("Loaded via ${snap.backendLabel} (~${snap.ramUsedMb} MB RAM). Unload to release memory?")
                 .setPositiveButton("Unload RAM") { _, _ ->
                     orchestrator.unloadModelAsync("Unloaded by user")
-                    Toast.makeText(context, "GGUF RAM released", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, "Model RAM released", Toast.LENGTH_SHORT).show()
                 }
                 .setNegativeButton("Keep Loaded", null)
                 .show()
             return
         }
-        val installed = modelManager.getAllModelsIncludingByom().filter { modelManager.isModelInstalled(it) }
+        val installed = modelManager.getAllModelsIncludingByom().filter {
+            it.engineRoute != EngineRoute.MEDIAPIPE_EMBEDDER && modelManager.isModelInstalled(it)
+        }
         if (installed.isEmpty()) {
-            Toast.makeText(context, "Download or import a GGUF model in the Models tab first.", Toast.LENGTH_LONG).show()
+            Toast.makeText(context, "Download or import a model in the Models tab first.", Toast.LENGTH_LONG).show()
             return
         }
+        val pinnedId = modelManager.getPinnedModelId()
         val lastFile = prefs.getString("asm_last_loaded_model_file", null)
-        val target = installed.firstOrNull { it.fileName == lastFile } ?: installed.first()
+        val target = installed.firstOrNull { it.id == pinnedId }
+            ?: installed.firstOrNull { it.fileName == lastFile }
+            ?: installed.first()
         val modelFile = modelManager.getModelFile(target)
         val mmprojFile = modelManager.getMmprojFile(target)
         Toast.makeText(context, "Reloading ${target.title}...", Toast.LENGTH_SHORT).show()
         orchestrator.loadModelAsync(target, modelFile, mmprojFile) { res ->
             res.onSuccess {
                 prefs.edit().putString("asm_last_loaded_model_file", target.fileName).apply()
-                val msg = if (orchestrator.hasVisionSupport()) {
-                    "Ready: ${target.title} (+ Vision)"
-                } else {
-                    "Ready: ${target.title}"
-                }
-                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Ready: ${target.title}", Toast.LENGTH_SHORT).show()
             }.onFailure { err ->
                 Toast.makeText(context, err.message ?: "Reload failed", Toast.LENGTH_LONG).show()
             }
@@ -375,22 +528,32 @@ class AsmChatPanelController(
 
     private fun saveTuningPrefs() {
         prefs.edit()
-            .putBoolean("asm_thinking_enabled", thinkingEnabled)
+            .putBoolean(ModelProfileRegistry.PREF_AUTO_APPLY_PRESET, autoApplyModelPreset)
+            .putString(ModelProfileRegistry.PREF_THINKING_BUDGET, thinkingMode.id)
+            .putBoolean("asm_thinking_enabled", thinkingMode != ThinkingBudgetMode.OFF)
+            .putInt(ModelProfileRegistry.PREF_VISION_BUDGET, visionBudget.tokens)
             .putString("asm_tuning_preset", tuningPreset)
             .putFloat("asm_temperature", temperature)
             .putFloat("asm_top_p", topP)
+            .putInt(ModelProfileRegistry.PREF_TOP_K, topK)
+            .putFloat(ModelProfileRegistry.PREF_PRESENCE_PENALTY, presencePenalty)
+            .putFloat(ModelProfileRegistry.PREF_REPEAT_PENALTY, repeatPenalty)
             .putInt("asm_max_tokens", maxTokens)
             .putString("asm_system_prompt_preset", systemPromptPreset)
             .putString("asm_system_prompt_custom", systemPromptCustom)
             .apply()
     }
 
+    // -------------------------------------------------------------------------
+    // CHAT TAB UI
+    // -------------------------------------------------------------------------
+
     private fun buildChatUi() {
         chatHost.removeAllViews()
         chatHost.orientation = LinearLayout.VERTICAL
         chatHost.setBackgroundColor(colorBg)
 
-        // 1. Compact Top Status Strip (Active Model, Live Ready/Reload Pill, RAG, 48dp Gear)
+        // 1. Slim Live Telemetry Header (Model, tok/s, Ready/Reload pill, RAG, 48dp Gear)
         val telemetryCard = makeCardContainer(padH = 12, padV = 10).apply {
             orientation = LinearLayout.VERTICAL
         }
@@ -405,7 +568,7 @@ class AsmChatPanelController(
             }
         }
         tvRamStatus = TextView(context).apply {
-            text = "Standby (No GGUF Loaded)"
+            text = "Standby (No Model Loaded)"
             setTextColor(colorText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = Typeface.DEFAULT_BOLD
@@ -413,7 +576,7 @@ class AsmChatPanelController(
             ellipsize = TextUtils.TruncateAt.END
         }
         tvRamMetrics = TextView(context).apply {
-            text = "RAM ~64MB · ${currentCtx} ctx"
+            text = "0/${currentCtx} tok · ~64MB"
             setTextColor(colorMuted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.MONOSPACE
@@ -436,14 +599,14 @@ class AsmChatPanelController(
             setOnClickListener { reloadActiveOrLastModel() }
         }
 
-        btnRagToggle = makeActionChip(if (ragEnabled) "RAG" else "RAG Off", if (ragEnabled) colorSuccess else colorMutedBright) {
-            openRagManagerDialog()
+        btnRagToggle = makeActionChip("RAG", colorSuccess) {
+            openRagDocsBottomSheet()
         }
 
         btnTuneToggle = TextView(context).apply {
             text = "⚙"
             contentDescription = "AI Sampling & Session Tuning"
-            setTextColor(if (tuningPreset != "balanced") colorAccentText else colorText)
+            setTextColor(colorText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
             gravity = Gravity.CENTER
             minWidth = dp(48)
@@ -458,11 +621,10 @@ class AsmChatPanelController(
         topRow.addView(btnTuneToggle)
         telemetryCard.addView(topRow)
 
-        // Compact Session Strip inside header card
         val sessionRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(8), 0, 0)
+            setPadding(0, dp(6), 0, 0)
         }
         tvSessionTitle = TextView(context).apply {
             text = activeSession.title
@@ -474,14 +636,18 @@ class AsmChatPanelController(
             minHeight = dp(48)
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(8)
+                marginEnd = dp(6)
             }
             setOnClickListener { openHistoryDrawer() }
         }
         val btnHistory = makeActionChip("Chats", colorMutedBright) { openHistoryDrawer() }
         val btnNewChat = makeActionChip("+ New", colorAccentText) { startNewSession() }
-        btnThinkToggle = makeActionChip(if (thinkingEnabled) "Think" else "Fast", if (thinkingEnabled) colorReasoning else colorMutedBright) {
-            thinkingEnabled = !thinkingEnabled
+        btnThinkToggle = makeActionChip("Think", colorReasoning) {
+            thinkingMode = when (thinkingMode) {
+                ThinkingBudgetMode.OFF -> ThinkingBudgetMode.SHORT_256
+                ThinkingBudgetMode.SHORT_256 -> ThinkingBudgetMode.FULL
+                ThinkingBudgetMode.FULL -> ThinkingBudgetMode.OFF
+            }
             saveTuningPrefs()
             updateToggleLabels()
         }
@@ -500,7 +666,7 @@ class AsmChatPanelController(
             bottomMargin = dp(8)
         })
 
-        // 2. Full-Height Messages Scroll Area
+        // 2. Messages Scroll Area
         chatScroll = ScrollView(context).apply {
             isFillViewport = true
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
@@ -513,7 +679,7 @@ class AsmChatPanelController(
         chatScroll.addView(chatList)
         chatHost.addView(chatScroll)
 
-        // 3. Pending Vision + OCR Attachment Strip
+        // 3. Pending Multimodal Attachment Bar (Vision Bitmap / OCR / Audio WAV)
         attachmentRow = makeCardContainer(padH = 12, padV = 8).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -523,7 +689,7 @@ class AsmChatPanelController(
             scaleType = ImageView.ScaleType.CENTER_CROP
             visibility = View.GONE
             background = makeRoundDrawable(colorBg, colorBorder, 8)
-            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38)).apply {
                 marginEnd = dp(8)
             }
         }
@@ -533,16 +699,16 @@ class AsmChatPanelController(
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val btnClearAttach = makeActionChip("Clear", colorMutedBright) {
-            clearPendingImageAttachment()
+            clearPendingAttachments()
         }
         attachmentRow.addView(ivAttachmentThumb)
         attachmentRow.addView(tvAttachmentLabel)
         attachmentRow.addView(btnClearAttach)
         chatHost.addView(attachmentRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            topMargin = dp(8)
+            topMargin = dp(6)
         })
 
-        // 4. Docked Ergonomic Bottom Composer (Camera/Gallery OCR, Voice Mic, Prompt Input, Send/Stop)
+        // 4. Docked Bottom Composer with v5.4 + Context Strip
         val composerCard = makeCardContainer(padH = 12, padV = 10).apply {
             orientation = LinearLayout.VERTICAL
         }
@@ -553,14 +719,19 @@ class AsmChatPanelController(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val btnCamOcr = makeActionChip("Camera OCR", colorMutedBright) { onCaptureCameraImage() }
-        val btnGalOcr = makeActionChip("Gallery OCR", colorMutedBright) { onPickGalleryImage() }
-        val btnRagAdd = makeActionChip("+ .txt RAG", colorReasoning) { onPickRagTxt() }
-        btnMic = makeActionChip("Mic", colorAccentText) { toggleVoiceMic() }
-        quickAttachRow.addView(btnCamOcr, wrapMarginEnd(8))
-        quickAttachRow.addView(btnGalOcr, wrapMarginEnd(8))
-        quickAttachRow.addView(btnRagAdd, wrapMarginEnd(8))
-        quickAttachRow.addView(btnMic)
+        val btnLastShot = makeActionChip("Last Smart Shot", colorCyan) { attachLastSmartScreenshot() }
+        btnAudioClip = makeActionChip("🎙 Audio Clip", colorAccentText) { handleAudioClipOrDictateTap() }
+        val btnClipVault = makeActionChip("Clipboard Vault", colorMutedBright) { openClipboardVaultPickerSheet() }
+        val btnRagDocs = makeActionChip("RAG Docs", colorReasoning) { openRagDocsBottomSheet() }
+        val btnCamOcr = makeActionChip("Camera", colorMutedBright) { onCaptureCameraImage() }
+        val btnGalOcr = makeActionChip("Gallery", colorMutedBright) { onPickGalleryImage() }
+
+        quickAttachRow.addView(btnLastShot, wrapMarginEnd(6))
+        quickAttachRow.addView(btnAudioClip, wrapMarginEnd(6))
+        quickAttachRow.addView(btnClipVault, wrapMarginEnd(6))
+        quickAttachRow.addView(btnRagDocs, wrapMarginEnd(6))
+        quickAttachRow.addView(btnCamOcr, wrapMarginEnd(6))
+        quickAttachRow.addView(btnGalOcr)
         attachScroll.addView(quickAttachRow)
 
         val inputRow = LinearLayout(context).apply {
@@ -568,7 +739,7 @@ class AsmChatPanelController(
             gravity = Gravity.CENTER_VERTICAL
         }
         etPrompt = EditText(context).apply {
-            hint = "Ask offline ARM64 AI..."
+            hint = "Ask Gemma 4 / Qwen3.5 / LFM3 offline..."
             setHintTextColor(colorMuted)
             setTextColor(colorText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
@@ -609,286 +780,638 @@ class AsmChatPanelController(
         })
     }
 
-    /**
-     * Thumb-zone bottom sheet for AI Sampling (Temperature, Top-P, Max Tokens with flanking
-     * 40dp -/+ fine-adjustment steppers), System Prompt, and Session Reset (Safeguards #1, #2, #3).
-     */
-    private fun openTuningBottomSheet() {
-        if (activeTuningDialog?.isShowing == true) {
-            dismissTuningDialog()
+    // -------------------------------------------------------------------------
+    // CHAT CONTEXT INTEGRATIONS (Smart Shot, Audio Clip / Dictation, Clipboard Vault, RAG Docs)
+    // -------------------------------------------------------------------------
+
+    private fun attachLastSmartScreenshot() {
+        val path = prefs.getString(SmartScreenshotController.KEY_LAST_SMART_SHOT_PATH, "")?.trim().orEmpty()
+        val file = if (path.isNotBlank()) File(path) else File(context.cacheDir, "last_smart_shot.png")
+        if (!file.exists() || file.length() < 64L) {
+            Toast.makeText(context, "No Smart Screenshot captured yet. Take a cutout first!", Toast.LENGTH_LONG).show()
             return
         }
-        dismissTuningDialog()
-
-        val dialog = Dialog(context)
-        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
-        dialog.setCanceledOnTouchOutside(true)
-
-        val sheetRoot = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            background = makeTopRoundedDrawable(colorCard, colorBorder, 20)
-            setPadding(dp(16), dp(12), dp(16), dp(16))
-        }
-
-        // Non-compounding IME + navigation bar inset handling (Safeguard #2 & #5)
-        val basePadLeft = sheetRoot.paddingLeft
-        val basePadTop = sheetRoot.paddingTop
-        val basePadRight = sheetRoot.paddingRight
-        val basePadBottom = sheetRoot.paddingBottom
-        ViewCompat.setOnApplyWindowInsetsListener(sheetRoot) { view, insets ->
-            val bottomInset = insets.getInsets(WindowInsetsCompat.Type.navigationBars() or WindowInsetsCompat.Type.ime()).bottom
-            view.setPadding(basePadLeft, basePadTop, basePadRight, basePadBottom + bottomInset)
-            insets
-        }
-
-        // Grab handle
-        sheetRoot.addView(View(context).apply {
-            background = makeRoundDrawable(colorBorder, colorBorder, 4)
-            layoutParams = LinearLayout.LayoutParams(dp(40), dp(4)).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                bottomMargin = dp(12)
-            }
-        })
-
-        // Header row
-        val headerRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(12)
-            }
-        }
-        headerRow.addView(TextView(context).apply {
-            text = "AI Sampling & Session Tuning"
-            setTextColor(colorText)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            typeface = Typeface.DEFAULT_BOLD
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        headerRow.addView(TextView(context).apply {
-            text = "✕"
-            setTextColor(colorMutedBright)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            gravity = Gravity.CENTER
-            minWidth = dp(48)
-            minHeight = dp(48)
-            background = makeRoundDrawable(colorSurface, colorBorder, 12)
-            setOnClickListener { dismissTuningDialog() }
-        })
-        sheetRoot.addView(headerRow)
-
-        val bodyScroll = ScrollView(context).apply {
-            isFillViewport = false
-            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        }
-        val bodyCol = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-
-        // Preset pills
-        val presetRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(16)
-            }
-        }
-        presetChips.clear()
-        listOf("focused" to "Focused", "balanced" to "Balanced", "creative" to "Creative").forEachIndexed { idx, (id, label) ->
-            val chip = makeActionChip(label, colorMutedBright) {
-                applyTuningPreset(id)
-            }.apply {
-                gravity = Gravity.CENTER
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    if (idx < 2) marginEnd = dp(8)
+        netExecutor.execute {
+            val bmp = runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull()
+            mainHandler.post {
+                if (bmp == null) {
+                    Toast.makeText(context, "Could not decode last Smart Screenshot", Toast.LENGTH_SHORT).show()
+                    return@post
                 }
-            }
-            presetChips[id] = chip
-            presetRow.addView(chip)
-        }
-        bodyCol.addView(presetRow)
-
-        // Full-width precision sliders with flanking 40dp -/+ steppers (Safeguard #1)
-        val tempCtrl = buildPrecisionSliderControl(
-            title = "Temperature",
-            initialValueText = String.format(Locale.US, "%.2f", temperature),
-            max = 29,
-            initialProgress = (((temperature - 0.05f) / 0.05f).roundToInt()).coerceIn(0, 29),
-            step = 1,
-            accentColor = colorAccent
-        ) { p, commit ->
-            temperature = (0.05f + p * 0.05f).coerceIn(0.05f, 1.50f)
-            tuningPreset = "custom"
-            tvTempValRef?.text = String.format(Locale.US, "%.2f", temperature)
-            if (commit) saveTuningPrefs()
-            refreshTuningSheetChipStates()
-            updateToggleLabels()
-        }
-        tvTempValRef = tempCtrl.second
-        seekTempRef = tempCtrl.third
-        bodyCol.addView(tempCtrl.first)
-
-        val topPCtrl = buildPrecisionSliderControl(
-            title = "Top-P Nucleus",
-            initialValueText = String.format(Locale.US, "%.2f", topP),
-            max = 12,
-            initialProgress = (((topP - 0.40f) / 0.05f).roundToInt()).coerceIn(0, 12),
-            step = 1,
-            accentColor = colorAccent
-        ) { p, commit ->
-            topP = (0.40f + p * 0.05f).coerceIn(0.40f, 1.00f)
-            tuningPreset = "custom"
-            tvTopPValRef?.text = String.format(Locale.US, "%.2f", topP)
-            if (commit) saveTuningPrefs()
-            refreshTuningSheetChipStates()
-            updateToggleLabels()
-        }
-        tvTopPValRef = topPCtrl.second
-        seekTopPRef = topPCtrl.third
-        bodyCol.addView(topPCtrl.first)
-
-        val maxTokCtrl = buildPrecisionSliderControl(
-            title = "Max Output Tokens",
-            initialValueText = "$maxTokens",
-            max = 30,
-            initialProgress = ((maxTokens - 128) / 64).coerceIn(0, 30),
-            step = 1,
-            accentColor = colorReasoning
-        ) { p, commit ->
-            maxTokens = (128 + p * 64).coerceIn(128, 2048)
-            tuningPreset = "custom"
-            tvMaxTokValRef?.text = "$maxTokens"
-            if (commit) saveTuningPrefs()
-            refreshTuningSheetChipStates()
-            updateToggleLabels()
-        }
-        tvMaxTokValRef = maxTokCtrl.second
-        seekMaxTokRef = maxTokCtrl.third
-        bodyCol.addView(maxTokCtrl.first)
-
-        // System Prompt Preset Section
-        bodyCol.addView(TextView(context).apply {
-            text = "System Prompt Preset"
-            setTextColor(colorMuted)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, dp(4), 0, dp(8))
-        })
-        val sysRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(8)
-            }
-        }
-        sysChips.clear()
-        listOf(
-            "assistant" to "Assistant",
-            "concise" to "Concise",
-            "coder" to "Coder",
-            "custom" to "Custom"
-        ).forEachIndexed { idx, (id, label) ->
-            val chip = makeActionChip(label, colorMutedBright) {
-                systemPromptPreset = id
-                saveTuningPrefs()
-                refreshTuningUi()
-            }.apply {
-                gravity = Gravity.CENTER
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    if (idx < 3) marginEnd = dp(6)
+                val scaled = scaleBitmapIfNeeded(bmp, maxEdge = 1024)
+                if (scaled != bmp && !bmp.isRecycled) runCatching { bmp.recycle() }
+                val prev = pendingOcrBitmap
+                pendingOcrBitmap = scaled
+                if (prev != null && prev != inFlightImageBitmap && !prev.isRecycled) {
+                    runCatching { prev.recycle() }
                 }
+                ivAttachmentThumb.setImageBitmap(scaled)
+                ivAttachmentThumb.visibility = View.VISIBLE
+                val input = InputImage.fromBitmap(scaled, 0)
+                runOcrOnInputImage(input, "Last Smart Screenshot", hasBitmap = true, indexIntoMultimodalRag = true)
             }
-            sysChips[id] = chip
-            sysRow.addView(chip)
         }
-        bodyCol.addView(sysRow)
+    }
 
-        val customPromptInput = EditText(context).apply {
-            hint = "Custom system instruction..."
-            setText(systemPromptCustom)
-            setHintTextColor(colorMuted)
-            setTextColor(colorText)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            minHeight = dp(48)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = makeRoundDrawable(colorSurface, colorBorder, 12)
-            addTextChangedListener(object : TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                    systemPromptCustom = s?.toString().orEmpty()
-                    saveTuningPrefs()
-                }
-                override fun afterTextChanged(s: Editable?) {}
-            })
-        }
-        etCustomSysPromptRef = customPromptInput
-        bodyCol.addView(customPromptInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            bottomMargin = dp(16)
-        })
-
-        // Memory & Session Actions (isolated muted destructive Clear Session)
+    private fun handleAudioClipOrDictateTap() {
         val snap = orchestrator.getSnapshot()
-        if (snap.activeModelId != null) {
-            bodyCol.addView(makeActionChip("Unload Active Model (~${snap.ramUsedMb} MB)", colorWarning) {
-                orchestrator.unloadModelAsync("Unloaded from tuning sheet")
-                Toast.makeText(context, "GGUF RAM released", Toast.LENGTH_SHORT).show()
-                dismissTuningDialog()
-            }.apply {
-                gravity = Gravity.CENTER
+        if (isRecordingAudioFlag.get()) {
+            isRecordingAudioFlag.set(false)
+            updateAudioChipLabel(snap)
+            return
+        }
+        if (snap.hasNativeAudio) {
+            startRawWavAudioClipRecording()
+        } else {
+            // Mandatory v5.4 UX: offline Android SpeechRecognizer dictation fallback on non-audio models (Qwen3.5 / LFM3)
+            toggleOfflineDictationFallback()
+        }
+    }
+
+    private fun startRawWavAudioClipRecording() {
+        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            Toast.makeText(context, "Microphone permission required; falling back to dictation", Toast.LENGTH_SHORT).show()
+            toggleOfflineDictationFallback()
+            return
+        }
+        val sampleRate = 16000
+        val minBuf = AudioRecord.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(4096)
+        val recorder = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                minBuf * 2
+            )
+        } catch (t: Throwable) {
+            Toast.makeText(context, "AudioRecord unavailable: ${t.message}", Toast.LENGTH_SHORT).show()
+            toggleOfflineDictationFallback()
+            return
+        }
+        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            runCatching { recorder.release() }
+            toggleOfflineDictationFallback()
+            return
+        }
+
+        isRecordingAudioFlag.set(true)
+        updateAudioChipLabel(orchestrator.getSnapshot())
+        Toast.makeText(context, "Recording 16 kHz audio for Gemma 4 CPU encoder (tap again to stop)...", Toast.LENGTH_SHORT).show()
+
+        audioExecutor.execute {
+            val pcmOut = ByteArrayOutputStream()
+            val buf = ByteArray(minBuf)
+            val startMs = System.currentTimeMillis()
+            try {
+                recorder.startRecording()
+                while (isRecordingAudioFlag.get() && (System.currentTimeMillis() - startMs) < 28_000L) {
+                    val read = recorder.read(buf, 0, buf.size)
+                    if (read > 0) pcmOut.write(buf, 0, read)
+                }
+            } catch (_: Throwable) {
+            } finally {
+                isRecordingAudioFlag.set(false)
+                runCatching { recorder.stop() }
+                runCatching { recorder.release() }
+            }
+            val pcmBytes = pcmOut.toByteArray()
+            val durSec = (pcmBytes.size / (sampleRate * 2f)).coerceAtLeast(0.1f)
+            val wav = if (pcmBytes.size > 640) wrapPcm16ToWav(pcmBytes, sampleRate) else null
+            mainHandler.post {
+                updateAudioChipLabel(orchestrator.getSnapshot())
+                if (wav != null) {
+                    pendingAudioWav = wav
+                    pendingAudioDurationSec = durSec
+                    refreshAttachmentBanner()
+                    Toast.makeText(
+                        context,
+                        String.format(Locale.US, "Attached %.1fs 16kHz WAV clip for Gemma 4 Audio", durSec),
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    Toast.makeText(context, "Audio clip too short", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun wrapPcm16ToWav(pcm: ByteArray, sampleRate: Int): ByteArray {
+        val totalDataLen = pcm.size + 36
+        val byteRate = sampleRate * 2
+        val header = ByteArray(44)
+        header[0] = 'R'.code.toByte(); header[1] = 'I'.code.toByte(); header[2] = 'F'.code.toByte(); header[3] = 'F'.code.toByte()
+        header[4] = (totalDataLen and 0xff).toByte()
+        header[5] = ((totalDataLen shr 8) and 0xff).toByte()
+        header[6] = ((totalDataLen shr 16) and 0xff).toByte()
+        header[7] = ((totalDataLen shr 24) and 0xff).toByte()
+        header[8] = 'W'.code.toByte(); header[9] = 'A'.code.toByte(); header[10] = 'V'.code.toByte(); header[11] = 'E'.code.toByte()
+        header[12] = 'f'.code.toByte(); header[13] = 'm'.code.toByte(); header[14] = 't'.code.toByte(); header[15] = ' '.code.toByte()
+        header[16] = 16; header[17] = 0; header[18] = 0; header[19] = 0
+        header[20] = 1; header[21] = 0
+        header[22] = 1; header[23] = 0
+        header[24] = (sampleRate and 0xff).toByte()
+        header[25] = ((sampleRate shr 8) and 0xff).toByte()
+        header[26] = ((sampleRate shr 16) and 0xff).toByte()
+        header[27] = ((sampleRate shr 24) and 0xff).toByte()
+        header[28] = (byteRate and 0xff).toByte()
+        header[29] = ((byteRate shr 8) and 0xff).toByte()
+        header[30] = ((byteRate shr 16) and 0xff).toByte()
+        header[31] = ((byteRate shr 24) and 0xff).toByte()
+        header[32] = 2; header[33] = 0
+        header[34] = 16; header[35] = 0
+        header[36] = 'd'.code.toByte(); header[37] = 'a'.code.toByte(); header[38] = 't'.code.toByte(); header[39] = 'a'.code.toByte()
+        header[40] = (pcm.size and 0xff).toByte()
+        header[41] = ((pcm.size shr 8) and 0xff).toByte()
+        header[42] = ((pcm.size shr 16) and 0xff).toByte()
+        header[43] = ((pcm.size shr 24) and 0xff).toByte()
+        return header + pcm
+    }
+
+    private fun toggleOfflineDictationFallback() {
+        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+            Toast.makeText(context, "Offline speech dictation unavailable on this device", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (isListeningMic) {
+            runCatching { speechRecognizer?.stopListening() }
+            isListeningMic = false
+            updateAudioChipLabel(orchestrator.getSnapshot())
+            return
+        }
+        runCatching { speechRecognizer?.destroy() }
+        val sr = SpeechRecognizer.createSpeechRecognizer(context)
+        speechRecognizer = sr
+        sr.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {
+                isListeningMic = true
+                updateAudioChipLabel(orchestrator.getSnapshot())
+            }
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {
+                isListeningMic = false
+                updateAudioChipLabel(orchestrator.getSnapshot())
+            }
+            override fun onError(error: Int) {
+                isListeningMic = false
+                updateAudioChipLabel(orchestrator.getSnapshot())
+            }
+            override fun onResults(results: Bundle?) {
+                isListeningMic = false
+                updateAudioChipLabel(orchestrator.getSnapshot())
+                val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+                if (spoken.isNotBlank()) {
+                    val existing = etPrompt.text.toString().trim()
+                    etPrompt.setText(if (existing.isEmpty()) spoken else "$existing $spoken")
+                    etPrompt.setSelection(etPrompt.text.length)
+                }
+            }
+            override fun onPartialResults(partialResults: Bundle?) {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+        }
+        runCatching { sr.startListening(intent) }
+    }
+
+    private fun openClipboardVaultPickerSheet() {
+        val raw = prefs.getString(FloatingVolumeService.KEY_CLIPBOARD_VAULT_JSON, null)
+        val clips = mutableListOf<String>()
+        if (!raw.isNullOrBlank()) {
+            runCatching {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val t = arr.optJSONObject(i)?.optString("text", "")?.trim().orEmpty()
+                    if (t.isNotEmpty()) clips.add(t)
+                }
+            }
+        }
+        // Also peek live Android system clipboard as top item if not already in vault
+        runCatching {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val live = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+            if (live.isNotEmpty() && !clips.contains(live)) {
+                clips.add(0, live)
+            }
+        }
+
+        openStandardBottomSheet("Insert from Clipboard Vault") { bodyCol ->
+            if (clips.isEmpty()) {
+                bodyCol.addView(TextView(context).apply {
+                    text = "Clipboard Vault is empty. Copy text or enable Clipboard Vault in the Panel tab."
+                    setTextColor(colorMuted)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    setPadding(0, dp(4), 0, dp(8))
+                })
+            } else {
+                clips.take(15).forEach { clip ->
+                    val itemCard = LinearLayout(context).apply {
+                        orientation = LinearLayout.VERTICAL
+                        minimumHeight = dp(48)
+                        setPadding(dp(12), dp(10), dp(12), dp(10))
+                        background = makeRoundDrawable(colorSurface, colorBorder, 12)
+                        setOnClickListener {
+                            val existing = etPrompt.text.toString().trim()
+                            etPrompt.setText(if (existing.isEmpty()) clip else "$existing\n$clip")
+                            etPrompt.setSelection(etPrompt.text.length)
+                            dismissActiveSheetDialog()
+                        }
+                    }
+                    itemCard.addView(TextView(context).apply {
+                        text = clip.take(240)
+                        setTextColor(colorText)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                        maxLines = 3
+                        ellipsize = TextUtils.TruncateAt.END
+                    })
+                    bodyCol.addView(itemCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dp(8)
+                    })
+                }
+            }
+        }
+    }
+
+    private fun openRagDocsBottomSheet() {
+        val docs = store.listRagDocuments()
+        val snap = orchestrator.getSnapshot()
+        openStandardBottomSheet("Local RAG Knowledge") { bodyCol ->
+            val badgeRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(12)
+                }
+            }
+            val embLabel = if (snap.embedderReady) {
+                "Vector: ${snap.activeEmbedderName ?: "EmbeddingGemma 2"}"
+            } else {
+                "BM25 Fallback (Load Slot 2 for Vector)"
+            }
+            badgeRow.addView(makeBadgeView(embLabel, if (snap.embedderReady) colorSuccess else colorWarning))
+            bodyCol.addView(badgeRow)
+
+            val topBtns = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(12)
+                }
+            }
+            topBtns.addView(makeActionChip("+ Import .txt", colorCyan) {
+                dismissActiveSheetDialog()
+                onPickRagTxt()
+            }, wrapMarginEnd(8))
+            topBtns.addView(makeActionChip(if (ragEnabled) "RAG Enabled ✓" else "Enable RAG", if (ragEnabled) colorSuccess else colorMutedBright) {
+                ragEnabled = !ragEnabled
+                updateToggleLabels()
+                dismissActiveSheetDialog()
+                openRagDocsBottomSheet()
+            })
+            bodyCol.addView(topBtns)
+
+            if (docs.isEmpty()) {
+                bodyCol.addView(TextView(context).apply {
+                    text = "No local documents indexed yet. Import .txt files or attach Smart Screenshots (when EmbeddingGemma 2 Vision is active)."
+                    setTextColor(colorMuted)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                })
+            } else {
+                docs.forEach { doc ->
+                    val row = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        minimumHeight = dp(48)
+                        setPadding(dp(10), dp(8), dp(10), dp(8))
+                        background = makeRoundDrawable(colorSurface, colorBorder, 12)
+                    }
+                    val cb = CheckBox(context).apply {
+                        isChecked = doc.enabled
+                        setOnCheckedChangeListener { _, checked ->
+                            store.setDocumentEnabled(doc.id, checked)
+                            updateToggleLabels()
+                        }
+                    }
+                    val info = TextView(context).apply {
+                        val icon = if (doc.docType == "image") "🖼 " else "📄 "
+                        text = "$icon${doc.title} (${doc.chunkCount} ch)"
+                        setTextColor(colorText)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            marginEnd = dp(8)
+                        }
+                    }
+                    val btnDel = makeMutedDestructiveChip("Remove") {
+                        store.deleteRagDocument(doc.id)
+                        updateToggleLabels()
+                        dismissActiveSheetDialog()
+                        openRagDocsBottomSheet()
+                    }
+                    row.addView(cb)
+                    row.addView(info)
+                    row.addView(btnDel)
+                    bodyCol.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dp(8)
+                    })
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // TUNING BOTTOM SHEET (v5.4 Sampling + Thinking Mode + Vision Budget)
+    // -------------------------------------------------------------------------
+
+    private fun openTuningBottomSheet() {
+        openStandardBottomSheet("AI Sampling & Model Tuning") { bodyCol ->
+            // Auto-Apply Model Preset toggle row
+            val autoRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(48)
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                background = makeRoundDrawable(colorSurface, colorBorder, 12)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(12)
+                }
+            }
+            autoRow.addView(TextView(context).apply {
+                text = "Auto-Apply Model Preset on Load"
+                setTextColor(colorText)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                typeface = Typeface.DEFAULT_BOLD
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            val autoPill = makeActionChip(if (autoApplyModelPreset) "ON" else "OFF", if (autoApplyModelPreset) colorSuccess else colorMutedBright) {
+                autoApplyModelPreset = !autoApplyModelPreset
+                saveTuningPrefs()
+                dismissActiveSheetDialog()
+                openTuningBottomSheet()
+            }
+            autoRow.addView(autoPill)
+            bodyCol.addView(autoRow)
+
+            // Thinking Mode pill row (Off / Short 256 / Full)
+            bodyCol.addView(makeSectionLabel("Thinking Mode (Native ThinkingConfig on LiteRT)"))
+            val thinkRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(12)
+                }
+            }
+            thinkModeChips.clear()
+            ThinkingBudgetMode.values().forEachIndexed { idx, mode ->
+                val chip = makeActionChip(mode.label, colorMutedBright) {
+                    thinkingMode = mode
+                    saveTuningPrefs()
+                    refreshTuningUi()
+                    updateToggleLabels()
+                }.apply {
+                    gravity = Gravity.CENTER
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (idx < 2) marginEnd = dp(6)
+                    }
+                }
+                thinkModeChips[mode] = chip
+                thinkRow.addView(chip)
+            }
+            bodyCol.addView(thinkRow)
+
+            // Vision Token Budget pill row (140 / 280 / 560)
+            bodyCol.addView(makeSectionLabel("Vision Token Budget (Image Resize)"))
+            val visRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(14)
+                }
+            }
+            visionBudgetChips.clear()
+            VisionTokenBudget.values().forEachIndexed { idx, vb ->
+                val chip = makeActionChip("${vb.tokens} tok", colorMutedBright) {
+                    visionBudget = vb
+                    saveTuningPrefs()
+                    refreshTuningUi()
+                }.apply {
+                    gravity = Gravity.CENTER
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (idx < 2) marginEnd = dp(6)
+                    }
+                }
+                visionBudgetChips[vb] = chip
+                visRow.addView(chip)
+            }
+            bodyCol.addView(visRow)
+
+            // Quick sampling presets
+            val presetRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(14)
+                }
+            }
+            presetChips.clear()
+            listOf("focused" to "Focused", "balanced" to "Balanced", "creative" to "Creative").forEachIndexed { idx, (id, label) ->
+                val chip = makeActionChip(label, colorMutedBright) {
+                    applyTuningPreset(id)
+                }.apply {
+                    gravity = Gravity.CENTER
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (idx < 2) marginEnd = dp(6)
+                    }
+                }
+                presetChips[id] = chip
+                presetRow.addView(chip)
+            }
+            bodyCol.addView(presetRow)
+
+            // Full-width precision sliders with flanking 40dp -/+ steppers (Safeguard #1)
+            val tempCtrl = buildPrecisionSliderControl(
+                title = "Temperature",
+                initialValueText = String.format(Locale.US, "%.2f", temperature),
+                max = 29,
+                initialProgress = (((temperature - 0.05f) / 0.05f).roundToInt()).coerceIn(0, 29),
+                step = 1,
+                accentColor = colorAccent
+            ) { p, commit ->
+                temperature = (0.05f + p * 0.05f).coerceIn(0.05f, 1.50f)
+                tuningPreset = "custom"
+                tvTempValRef?.text = String.format(Locale.US, "%.2f", temperature)
+                if (commit) saveTuningPrefs()
+                refreshTuningSheetChipStates()
+            }
+            tvTempValRef = tempCtrl.second; seekTempRef = tempCtrl.third
+            bodyCol.addView(tempCtrl.first)
+
+            val topPCtrl = buildPrecisionSliderControl(
+                title = "Top-P Nucleus",
+                initialValueText = String.format(Locale.US, "%.2f", topP),
+                max = 12,
+                initialProgress = (((topP - 0.40f) / 0.05f).roundToInt()).coerceIn(0, 12),
+                step = 1,
+                accentColor = colorAccent
+            ) { p, commit ->
+                topP = (0.40f + p * 0.05f).coerceIn(0.40f, 1.00f)
+                tuningPreset = "custom"
+                tvTopPValRef?.text = String.format(Locale.US, "%.2f", topP)
+                if (commit) saveTuningPrefs()
+                refreshTuningSheetChipStates()
+            }
+            tvTopPValRef = topPCtrl.second; seekTopPRef = topPCtrl.third
+            bodyCol.addView(topPCtrl.first)
+
+            val topKCtrl = buildPrecisionSliderControl(
+                title = "Top-K",
+                initialValueText = "$topK",
+                max = 127,
+                initialProgress = (topK - 1).coerceIn(0, 127),
+                step = 4,
+                accentColor = colorAccent
+            ) { p, commit ->
+                topK = (p + 1).coerceIn(1, 128)
+                tuningPreset = "custom"
+                tvTopKValRef?.text = "$topK"
+                if (commit) saveTuningPrefs()
+                refreshTuningSheetChipStates()
+            }
+            tvTopKValRef = topKCtrl.second; seekTopKRef = topKCtrl.third
+            bodyCol.addView(topKCtrl.first)
+
+            val presCtrl = buildPrecisionSliderControl(
+                title = "Presence Penalty (Qwen3.5 Anti-Loop)",
+                initialValueText = String.format(Locale.US, "%.2f", presencePenalty),
+                max = 20,
+                initialProgress = (presencePenalty * 10f).roundToInt().coerceIn(0, 20),
+                step = 1,
+                accentColor = colorReasoning
+            ) { p, commit ->
+                presencePenalty = (p / 10f).coerceIn(0.0f, 2.0f)
+                tvPresValRef?.text = String.format(Locale.US, "%.2f", presencePenalty)
+                if (commit) saveTuningPrefs()
+            }
+            tvPresValRef = presCtrl.second; seekPresRef = presCtrl.third
+            bodyCol.addView(presCtrl.first)
+
+            val repCtrl = buildPrecisionSliderControl(
+                title = "Repetition Penalty (LFM3 Guard >= 1.10)",
+                initialValueText = String.format(Locale.US, "%.2f", repeatPenalty),
+                max = 11,
+                initialProgress = (((repeatPenalty - 0.85f) / 0.05f).roundToInt()).coerceIn(0, 11),
+                step = 1,
+                accentColor = colorReasoning
+            ) { p, commit ->
+                repeatPenalty = (0.85f + p * 0.05f).coerceIn(0.85f, 1.40f)
+                tvRepValRef?.text = String.format(Locale.US, "%.2f", repeatPenalty)
+                if (commit) saveTuningPrefs()
+            }
+            tvRepValRef = repCtrl.second; seekRepRef = repCtrl.third
+            bodyCol.addView(repCtrl.first)
+
+            val maxTokCtrl = buildPrecisionSliderControl(
+                title = "Max Output Tokens",
+                initialValueText = "$maxTokens",
+                max = 30,
+                initialProgress = ((maxTokens - 128) / 64).coerceIn(0, 30),
+                step = 1,
+                accentColor = colorReasoning
+            ) { p, commit ->
+                maxTokens = (128 + p * 64).coerceIn(128, 2048)
+                tvMaxTokValRef?.text = "$maxTokens"
+                if (commit) saveTuningPrefs()
+            }
+            tvMaxTokValRef = maxTokCtrl.second; seekMaxTokRef = maxTokCtrl.third
+            bodyCol.addView(maxTokCtrl.first)
+
+            // System Prompt Preset Section
+            bodyCol.addView(makeSectionLabel("System Prompt Preset"))
+            val sysRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     bottomMargin = dp(8)
                 }
-            })
-        }
-        bodyCol.addView(makeMutedDestructiveChip("Clear Current Session") {
-            confirmClearCurrentSession()
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        })
-
-        bodyScroll.addView(bodyCol)
-        sheetRoot.addView(bodyScroll)
-
-        dialog.setContentView(sheetRoot)
-        dialog.setOnDismissListener {
-            if (activeTuningDialog == dialog) {
-                activeTuningDialog = null
-                tvTempValRef = null
-                tvTopPValRef = null
-                tvMaxTokValRef = null
-                seekTempRef = null
-                seekTopPRef = null
-                seekMaxTokRef = null
-                etCustomSysPromptRef = null
-                presetChips.clear()
-                sysChips.clear()
-                updateToggleLabels()
             }
+            sysChips.clear()
+            listOf("assistant" to "Assistant", "concise" to "Concise", "coder" to "Coder", "custom" to "Custom").forEachIndexed { idx, (id, label) ->
+                val chip = makeActionChip(label, colorMutedBright) {
+                    systemPromptPreset = id
+                    saveTuningPrefs()
+                    refreshTuningUi()
+                }.apply {
+                    gravity = Gravity.CENTER
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (idx < 3) marginEnd = dp(6)
+                    }
+                }
+                sysChips[id] = chip
+                sysRow.addView(chip)
+            }
+            bodyCol.addView(sysRow)
+
+            val customPromptInput = EditText(context).apply {
+                hint = "Custom system instruction..."
+                setText(systemPromptCustom)
+                setHintTextColor(colorMuted)
+                setTextColor(colorText)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                minHeight = dp(48)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = makeRoundDrawable(colorSurface, colorBorder, 12)
+                addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                        systemPromptCustom = s?.toString().orEmpty()
+                        saveTuningPrefs()
+                    }
+                    override fun afterTextChanged(s: Editable?) {}
+                })
+            }
+            etCustomSysPromptRef = customPromptInput
+            bodyCol.addView(customPromptInput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(14)
+            })
+
+            val snap = orchestrator.getSnapshot()
+            if (snap.activeModelId != null) {
+                bodyCol.addView(makeActionChip("Unload Active Model (~${snap.ramUsedMb} MB)", colorWarning) {
+                    orchestrator.unloadModelAsync("Unloaded from tuning sheet")
+                    Toast.makeText(context, "Model RAM released", Toast.LENGTH_SHORT).show()
+                    dismissActiveSheetDialog()
+                }.apply {
+                    gravity = Gravity.CENTER
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dp(8)
+                    }
+                })
+            }
+            bodyCol.addView(makeMutedDestructiveChip("Clear Current Session") {
+                confirmClearCurrentSession()
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            })
+            refreshTuningUi()
         }
-        dialog.window?.apply {
-            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            setGravity(Gravity.BOTTOM)
-            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-        }
-        activeTuningDialog = dialog
-        refreshTuningUi()
-        dialog.show()
-        updateToggleLabels()
     }
 
     private fun confirmClearCurrentSession() {
         AlertDialog.Builder(context, alertDialogTheme())
             .setTitle("Clear Chat Session?")
-            .setMessage("This removes all messages in '${activeSession.title}' from local storage.")
+            .setMessage("Remove all messages in '${activeSession.title}' from local SQLite storage?")
             .setPositiveButton("Clear Session") { _, _ ->
                 if (isGenerating) orchestrator.cancelGeneration()
                 store.deleteSession(activeSession.id)
                 activeSession = store.ensureDefaultSession()
                 messages = store.getMessages(activeSession.id).toMutableList()
+                orchestrator.onNewConversationStarted()
                 renderChatMessages()
-                dismissTuningDialog()
+                dismissActiveSheetDialog()
                 Toast.makeText(context, "Chat session cleared", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("Cancel", null)
@@ -899,20 +1422,14 @@ class AsmChatPanelController(
         tuningPreset = presetId
         when (presetId) {
             "focused" -> {
-                temperature = 0.15f
-                topP = 0.85f
-                maxTokens = 512
+                temperature = 0.20f; topP = 0.85f; topK = 20; maxTokens = 512
             }
             "creative" -> {
-                temperature = 0.85f
-                topP = 0.95f
-                maxTokens = 1024
+                temperature = 1.00f; topP = 0.95f; topK = 64; maxTokens = 1024
             }
             else -> {
                 tuningPreset = "balanced"
-                temperature = 0.45f
-                topP = 0.90f
-                maxTokens = 768
+                temperature = 0.70f; topP = 0.90f; topK = 40; maxTokens = 768
             }
         }
         saveTuningPrefs()
@@ -924,29 +1441,37 @@ class AsmChatPanelController(
         presetChips.forEach { (id, chip) ->
             val active = tuningPreset == id
             chip.setTextColor(if (active) Color.WHITE else colorMutedBright)
-            chip.background = makeRoundDrawable(
-                if (active) colorAccent else colorSurface,
-                if (active) colorAccent else colorBorder,
-                12
-            )
+            chip.background = makeRoundDrawable(if (active) colorAccent else colorSurface, if (active) colorAccent else colorBorder, 12)
         }
         sysChips.forEach { (id, chip) ->
             val active = systemPromptPreset == id
             chip.setTextColor(if (active) Color.WHITE else colorMutedBright)
-            chip.background = makeRoundDrawable(
-                if (active) colorReasoning else colorSurface,
-                if (active) colorReasoning else colorBorder,
-                12
-            )
+            chip.background = makeRoundDrawable(if (active) colorReasoning else colorSurface, if (active) colorReasoning else colorBorder, 12)
+        }
+        thinkModeChips.forEach { (mode, chip) ->
+            val active = thinkingMode == mode
+            chip.setTextColor(if (active) Color.WHITE else colorMutedBright)
+            chip.background = makeRoundDrawable(if (active) colorReasoning else colorSurface, if (active) colorReasoning else colorBorder, 12)
+        }
+        visionBudgetChips.forEach { (vb, chip) ->
+            val active = visionBudget == vb
+            chip.setTextColor(if (active) Color.WHITE else colorMutedBright)
+            chip.background = makeRoundDrawable(if (active) colorAccent else colorSurface, if (active) colorAccent else colorBorder, 12)
         }
     }
 
     private fun refreshTuningUi() {
         tvTempValRef?.text = String.format(Locale.US, "%.2f", temperature)
         tvTopPValRef?.text = String.format(Locale.US, "%.2f", topP)
+        tvTopKValRef?.text = "$topK"
+        tvPresValRef?.text = String.format(Locale.US, "%.2f", presencePenalty)
+        tvRepValRef?.text = String.format(Locale.US, "%.2f", repeatPenalty)
         tvMaxTokValRef?.text = "$maxTokens"
         seekTempRef?.progress = (((temperature - 0.05f) / 0.05f).roundToInt()).coerceIn(0, 29)
         seekTopPRef?.progress = (((topP - 0.40f) / 0.05f).roundToInt()).coerceIn(0, 12)
+        seekTopKRef?.progress = (topK - 1).coerceIn(0, 127)
+        seekPresRef?.progress = (presencePenalty * 10f).roundToInt().coerceIn(0, 20)
+        seekRepRef?.progress = (((repeatPenalty - 0.85f) / 0.05f).roundToInt()).coerceIn(0, 11)
         seekMaxTokRef?.progress = ((maxTokens - 128) / 64).coerceIn(0, 30)
         refreshTuningSheetChipStates()
         etCustomSysPromptRef?.visibility = if (systemPromptPreset == "custom") View.VISIBLE else View.GONE
@@ -963,16 +1488,24 @@ class AsmChatPanelController(
 
     private fun updateToggleLabels() {
         if (!::btnRagToggle.isInitialized) return
-        val docCount = store.listRagDocuments().size
-        btnThinkToggle.text = if (thinkingEnabled) "Think" else "Fast"
-        btnThinkToggle.setTextColor(if (thinkingEnabled) colorReasoning else colorMutedBright)
-        val tuneOpen = activeTuningDialog?.isShowing == true
-        btnTuneToggle.setTextColor(if (tuneOpen || tuningPreset != "balanced") colorAccentText else colorText)
-        btnRagToggle.text = if (ragEnabled) "RAG ($docCount)" else "RAG Off"
+        val enabledDocs = store.listRagDocuments().count { it.enabled }
+        val snap = orchestrator.getSnapshot()
+        btnThinkToggle.text = when (thinkingMode) {
+            ThinkingBudgetMode.OFF -> "Fast"
+            ThinkingBudgetMode.SHORT_256 -> "Think 256"
+            ThinkingBudgetMode.FULL -> "Think Full"
+        }
+        btnThinkToggle.setTextColor(if (thinkingMode != ThinkingBudgetMode.OFF) colorReasoning else colorMutedBright)
+        val ragKind = if (snap.embedderReady) "Vec" else "BM25"
+        btnRagToggle.text = if (ragEnabled) "$ragKind ($enabledDocs)" else "RAG Off"
         btnRagToggle.setTextColor(if (ragEnabled) colorSuccess else colorMutedBright)
         btnTtsToggle.text = if (ttsAutoRead) "TTS On" else "TTS"
         btnTtsToggle.setTextColor(if (ttsAutoRead) colorSuccess else colorMutedBright)
     }
+
+    // -------------------------------------------------------------------------
+    // MESSAGE RENDERING (Starter Chips, Code Blocks, Thinking Trace, Confirmed App Action Cards)
+    // -------------------------------------------------------------------------
 
     private fun renderChatMessages() {
         chatList.removeAllViews()
@@ -984,28 +1517,53 @@ class AsmChatPanelController(
                 orientation = LinearLayout.VERTICAL
             }
             emptyCard.addView(TextView(context).apply {
-                text = "Offline ARM64 NEON Chat"
+                text = "FloatingVolume v5.4 · Offline Edge AI"
                 setTextColor(colorText)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
                 typeface = Typeface.DEFAULT_BOLD
             })
             emptyCard.addView(TextView(context).apply {
-                text = "100% private GGUF inference directly on your CPU via libllm_asm_jni.so. Load any model in Models, tap ⚙ to tune sampling & system prompt, and chat completely offline."
+                text = "Triple-engine private AI (LiteRT-LM 0.19.1, MediaPipe UniversalEmbedder, llama.cpp + mmproj-F16). Tap a starter chip or attach a Smart Screenshot, Audio Clip, or Clipboard snippet."
                 setTextColor(colorMuted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                setPadding(0, dp(6), 0, 0)
+                setPadding(0, dp(6), 0, dp(12))
             })
+
+            val starters = listOf(
+                "Set media volume to 35%" to "🔊 Volume 35%",
+                "Turn on Extra Dim at 55% for bedtime" to "🌙 Bedtime Dim",
+                "Start a 20 minute audio sleep timer" to "⏱ 20m Sleep Timer",
+                "Switch equalizer to Bass preset" to "🎛 Bass EQ",
+                "Summarize my attached notes concisely" to "📄 Summarize RAG"
+            )
+            val chipWrap = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            starters.forEach { (promptText, chipLabel) ->
+                chipWrap.addView(makeActionChip("$chipLabel · $promptText", colorAccentText) {
+                    prefillPrompt(promptText)
+                    if (orchestrator.isModelLoaded()) {
+                        handleSendOrStop()
+                    }
+                }.apply {
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dp(8)
+                    }
+                })
+            }
+            emptyCard.addView(chipWrap)
             chatList.addView(emptyCard)
             return
         }
 
-        for (msg in messages) {
-            chatList.addView(buildMessageView(msg))
+        messages.forEachIndexed { idx, msg ->
+            chatList.addView(buildMessageView(msg, idx))
         }
         scrollToBottom()
     }
 
-    private fun buildMessageView(msg: AsmChatMessageRecord): View {
+    private fun buildMessageView(msg: AsmChatMessageRecord, msgIndex: Int): View {
         val isUser = msg.role == "user"
         val wrapper = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -1025,14 +1583,14 @@ class AsmChatPanelController(
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
 
-        // Header line (Role / Model / tok/s / Speak / Copy)
+        // Header line with tabular tok/s + per-message actions (Edit & Fork / Retry / Speak / Copy)
         val metaRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         val metaText = TextView(context).apply {
             val tpsLabel = if (msg.tokensPerSec > 0.1f) String.format(Locale.US, " · %.1f tok/s", msg.tokensPerSec) else ""
-            text = if (isUser) "You" else "${msg.modelLabel ?: "ARM64 NEON"}$tpsLabel"
+            text = if (isUser) "You" else "${msg.modelLabel ?: "Edge AI"}$tpsLabel"
             setTextColor(if (isUser) colorAccentText else colorMuted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.MONOSPACE
@@ -1040,92 +1598,374 @@ class AsmChatPanelController(
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         metaRow.addView(metaText)
-        if (!isUser && msg.content.isNotBlank()) {
-            metaRow.addView(TextView(context).apply {
-                text = "Speak"
-                setTextColor(colorAccentText)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                setPadding(dp(10), dp(4), dp(6), dp(4))
-                setOnClickListener { speakText(msg.content) }
-            })
-            metaRow.addView(TextView(context).apply {
-                text = "Copy"
-                setTextColor(colorMutedBright)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                setPadding(dp(6), dp(4), 0, dp(4))
-                setOnClickListener {
-                    copyToClipboard("AI Reply", msg.content)
-                    Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
-                }
-            })
-        }
-        bubble.addView(metaRow)
 
+        if (isUser) {
+            metaRow.addView(makeInlineMiniBtn("Edit & Fork", colorAccentText) {
+                forkFromUserMessage(msg)
+            })
+        } else {
+            val toolCalls = ModelProfileRegistry.extractAppToolCalls(msg.content)
+            val cleanText = ModelProfileRegistry.stripToolCallMarkup(msg.content).ifBlank { msg.content }
+            if (cleanText.isNotBlank()) {
+                metaRow.addView(makeInlineMiniBtn("Speak", colorAccentText) { speakText(cleanText) })
+                metaRow.addView(makeInlineMiniBtn("Copy", colorMutedBright) {
+                    copyToClipboard("AI Reply", cleanText)
+                    Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
+                })
+            }
+            metaRow.addView(makeInlineMiniBtn("Retry", colorReasoning) {
+                retryFromAssistantMessage(msgIndex)
+            })
+            bubble.addView(metaRow)
+
+            if (!msg.attachmentLabel.isNullOrBlank()) {
+                bubble.addView(TextView(context).apply {
+                    text = "Context: ${msg.attachmentLabel}"
+                    setTextColor(colorReasoning)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    setPadding(0, dp(4), 0, 0)
+                })
+            }
+
+            if (msg.ragSources.isNotEmpty()) {
+                bubble.addView(TextView(context).apply {
+                    text = "RAG Sources: ${msg.ragSources.joinToString(", ")}"
+                    setTextColor(colorSuccess)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    setPadding(0, dp(4), 0, 0)
+                })
+            }
+
+            // Collapsible Thinking Trace Accordion (#A78BFA)
+            if (!msg.thinking.isNullOrBlank()) {
+                val thinkBox = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                    background = makeRoundDrawable(colorThinkBg, colorThinkBorder, 10)
+                }
+                val tvThinkBody = TextView(context).apply {
+                    text = msg.thinking
+                    setTextColor(colorThinkBody)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    typeface = Typeface.MONOSPACE
+                    visibility = View.GONE
+                    setPadding(0, dp(6), 0, 0)
+                }
+                val tvThinkToggle = TextView(context).apply {
+                    text = "▸ Reasoning Trace (${msg.thinking.length} chars)"
+                    setTextColor(colorReasoning)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    setOnClickListener {
+                        val expand = tvThinkBody.visibility != View.VISIBLE
+                        tvThinkBody.visibility = if (expand) View.VISIBLE else View.GONE
+                        text = if (expand) "▾ Hide Reasoning Trace" else "▸ Reasoning Trace (${msg.thinking.length} chars)"
+                    }
+                }
+                thinkBox.addView(tvThinkToggle)
+                thinkBox.addView(tvThinkBody)
+                bubble.addView(thinkBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(6)
+                })
+            }
+
+            // Render body with height-capped monospace code blocks + Copy Code / Expand
+            appendFormattedMessageBody(bubble, cleanText.ifBlank { "(Action planned below)" })
+
+            // Render inline confirmed AMOLED [Apply Action] / [Dismiss] cards for parsed low-arity tools
+            toolCalls.forEachIndexed { tIdx, call ->
+                val stateKey = "${msg.id}_$tIdx_${call.name}"
+                bubble.addView(buildConfirmedToolActionCard(call, stateKey))
+            }
+
+            wrapper.addView(bubble)
+            return wrapper
+        }
+
+        bubble.addView(metaRow)
         if (!msg.attachmentLabel.isNullOrBlank()) {
             bubble.addView(TextView(context).apply {
-                text = "OCR: ${msg.attachmentLabel}"
+                text = "Attached: ${msg.attachmentLabel}"
                 setTextColor(colorReasoning)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 setPadding(0, dp(4), 0, 0)
             })
         }
-
-        if (msg.ragSources.isNotEmpty()) {
-            bubble.addView(TextView(context).apply {
-                text = "RAG Sources: ${msg.ragSources.joinToString(", ")}"
-                setTextColor(colorSuccess)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                setPadding(0, dp(4), 0, 0)
-            })
-        }
-
-        // Collapsible Thinking Trace Accordion (#A78BFA)
-        if (!msg.thinking.isNullOrBlank()) {
-            val thinkBox = LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(10), dp(8), dp(10), dp(8))
-                background = makeRoundDrawable(colorThinkBg, colorThinkBorder, 10)
-            }
-            val tvThinkBody = TextView(context).apply {
-                text = msg.thinking
-                setTextColor(colorThinkBody)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                typeface = Typeface.MONOSPACE
-                visibility = View.GONE
-                setPadding(0, dp(6), 0, 0)
-            }
-            val tvThinkToggle = TextView(context).apply {
-                text = "▸ Reasoning Trace (${msg.thinking.length} chars)"
-                setTextColor(colorReasoning)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                typeface = Typeface.DEFAULT_BOLD
-                setOnClickListener {
-                    val expand = tvThinkBody.visibility != View.VISIBLE
-                    tvThinkBody.visibility = if (expand) View.VISIBLE else View.GONE
-                    text = if (expand) "▾ Hide Reasoning Trace" else "▸ Reasoning Trace (${msg.thinking.length} chars)"
-                }
-            }
-            thinkBox.addView(tvThinkToggle)
-            thinkBox.addView(tvThinkBody)
-            bubble.addView(thinkBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(6)
-            })
-        }
-
         bubble.addView(TextView(context).apply {
-            text = msg.content.ifBlank { "(thinking...)" }
+            text = msg.content
             setTextColor(colorText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setLineSpacing(dp(2).toFloat(), 1.05f)
             setPadding(0, dp(6), 0, 0)
         })
-
         wrapper.addView(bubble)
         return wrapper
     }
 
-    private fun clearPendingImageAttachment() {
+    private fun appendFormattedMessageBody(parent: LinearLayout, text: String) {
+        val codeFenceRegex = Regex("(?s)```([a-zA-Z0-9_+-]*)\n?(.*?)```")
+        var cursor = 0
+        val matches = codeFenceRegex.findAll(text).toList()
+        if (matches.isEmpty()) {
+            parent.addView(TextView(context).apply {
+                this.text = text
+                setTextColor(colorText)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                setLineSpacing(dp(2).toFloat(), 1.05f)
+                setPadding(0, dp(6), 0, 0)
+            })
+            return
+        }
+        for (m in matches) {
+            val before = text.substring(cursor, m.range.first).trim()
+            if (before.isNotEmpty()) {
+                parent.addView(TextView(context).apply {
+                    this.text = before
+                    setTextColor(colorText)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    setLineSpacing(dp(2).toFloat(), 1.05f)
+                    setPadding(0, dp(6), 0, dp(4))
+                })
+            }
+            val lang = m.groupValues[1].trim().ifEmpty { "code" }
+            val code = m.groupValues[2].trimEnd()
+            parent.addView(buildHeightCappedCodeBlock(lang, code))
+            cursor = m.range.last + 1
+        }
+        val tail = text.substring(cursor).trim()
+        if (tail.isNotEmpty()) {
+            parent.addView(TextView(context).apply {
+                this.text = tail
+                setTextColor(colorText)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                setLineSpacing(dp(2).toFloat(), 1.05f)
+                setPadding(0, dp(6), 0, 0)
+            })
+        }
+    }
+
+    private fun buildHeightCappedCodeBlock(lang: String, code: String): LinearLayout {
+        val box = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = makeRoundDrawable(colorCodeBg, colorBorder, 10)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(6)
+                bottomMargin = dp(4)
+            }
+        }
+        val hdr = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        hdr.addView(TextView(context).apply {
+            text = lang.uppercase(Locale.US)
+            setTextColor(colorCyan)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.MONOSPACE
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        var expanded = false
+        val codeTv = TextView(context).apply {
+            text = code
+            setTextColor(colorText)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.MONOSPACE
+            maxLines = 12
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(6), 0, 0)
+        }
+        val btnExpand = makeInlineMiniBtn("Expand", colorAccentText) {
+            expanded = !expanded
+            codeTv.maxLines = if (expanded) Integer.MAX_VALUE else 12
+        }
+        btnExpand.setOnClickListener {
+            expanded = !expanded
+            codeTv.maxLines = if (expanded) Integer.MAX_VALUE else 12
+            btnExpand.text = if (expanded) "Collapse" else "Expand"
+        }
+        val btnCopy = makeInlineMiniBtn("Copy Code", colorMutedBright) {
+            copyToClipboard("Code Block", code)
+            Toast.makeText(context, "Code copied", Toast.LENGTH_SHORT).show()
+        }
+        hdr.addView(btnExpand)
+        hdr.addView(btnCopy)
+        box.addView(hdr)
+        box.addView(codeTv)
+        return box
+    }
+
+    private fun buildConfirmedToolActionCard(call: FloatingAppToolCall, stateKey: String): LinearLayout {
+        val currentState = toolActionStates[stateKey] ?: FloatingAppToolCall.STATUS_PENDING
+        val card = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = makeRoundDrawable(
+                if (isDarkTheme) 0xFF0A141E.toInt() else 0xFFF0F9FF.toInt(),
+                if (currentState == FloatingAppToolCall.STATUS_APPLIED) colorSuccess else colorCyan,
+                12
+            )
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(8)
+            }
+        }
+        card.addView(TextView(context).apply {
+            text = "⚡ FloatingVolume App Action · ${call.name}"
+            setTextColor(colorCyan)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.MONOSPACE
+        })
+        card.addView(TextView(context).apply {
+            text = call.summary
+            setTextColor(colorText)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, dp(4), 0, dp(8))
+        })
+
+        val btnRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        when (currentState) {
+            FloatingAppToolCall.STATUS_APPLIED -> {
+                btnRow.addView(makeBadgeView("Applied ✓", colorSuccess))
+            }
+            FloatingAppToolCall.STATUS_DISMISSED -> {
+                btnRow.addView(makeBadgeView("Dismissed", colorMuted))
+            }
+            else -> {
+                btnRow.addView(TextView(context).apply {
+                    text = "Apply Action"
+                    setTextColor(Color.WHITE)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    typeface = Typeface.DEFAULT_BOLD
+                    gravity = Gravity.CENTER
+                    minHeight = dp(48)
+                    setPadding(dp(14), dp(8), dp(14), dp(8))
+                    background = makeRoundDrawable(colorAccent, colorAccent, 10)
+                    setOnClickListener {
+                        executeConfirmedFloatingVolumeTool(call)
+                        toolActionStates[stateKey] = FloatingAppToolCall.STATUS_APPLIED
+                        renderChatMessages()
+                    }
+                }, wrapMarginEnd(8))
+                btnRow.addView(makeActionChip("Dismiss", colorMutedBright) {
+                    toolActionStates[stateKey] = FloatingAppToolCall.STATUS_DISMISSED
+                    renderChatMessages()
+                })
+            }
+        }
+        card.addView(btnRow)
+        return card
+    }
+
+    private fun executeConfirmedFloatingVolumeTool(call: FloatingAppToolCall) {
+        val arg1 = when (call.name) {
+            "set_volume" -> call.args["percent"] ?: call.args["level"] ?: "50"
+            "set_brightness" -> call.args["percent"] ?: call.args["level"] ?: "50"
+            "set_extra_dim" -> call.args["enabled"] ?: "true"
+            "set_sleep_timer" -> call.args["minutes"] ?: "15"
+            "apply_eq_preset" -> call.args["preset"] ?: "flat"
+            "apply_handle_preset" -> call.args["preset"] ?: "gaming"
+            else -> ""
+        }
+        val arg2 = when (call.name) {
+            "set_volume" -> call.args["stream"] ?: "music"
+            "set_extra_dim" -> call.args["intensity"] ?: call.args["opacity"] ?: ""
+            else -> ""
+        }
+
+        if (FloatingVolumeService.isInstanceRunning) {
+            runCatching {
+                ContextCompat.startForegroundService(
+                    context,
+                    Intent(context, FloatingVolumeService::class.java).apply {
+                        action = FloatingVolumeService.ACTION_APPLY_AI_TOOL
+                        putExtra(FloatingVolumeService.EXTRA_AI_TOOL_NAME, call.name)
+                        putExtra(FloatingVolumeService.EXTRA_AI_TOOL_ARG1, arg1)
+                        putExtra(FloatingVolumeService.EXTRA_AI_TOOL_ARG2, arg2)
+                    }
+                )
+            }
+        } else {
+            // Direct fallback when FloatingVolumeService is stopped
+            when (call.name) {
+                "set_volume" -> {
+                    val pct = arg1.toIntOrNull()?.coerceIn(0, 100) ?: 50
+                    val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                    val stream = when (arg2.lowercase(Locale.US)) {
+                        "ring" -> AudioManager.STREAM_RING
+                        "alarm" -> AudioManager.STREAM_ALARM
+                        "voice" -> AudioManager.STREAM_VOICE_CALL
+                        else -> AudioManager.STREAM_MUSIC
+                    }
+                    am?.let {
+                        val maxV = it.getStreamMaxVolume(stream).coerceAtLeast(1)
+                        val target = ((pct / 100f) * maxV).roundToInt().coerceIn(0, maxV)
+                        runCatching { it.setStreamVolume(stream, target, AudioManager.FLAG_SHOW_UI) }
+                    }
+                }
+                "set_brightness" -> {
+                    val pct = arg1.toIntOrNull()?.coerceIn(5, 100) ?: 50
+                    if (Settings.System.canWrite(context)) {
+                        runCatching {
+                            Settings.System.putInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
+                            Settings.System.putInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, ((pct / 100f) * 255f).roundToInt().coerceIn(1, 255))
+                        }
+                    }
+                }
+                "set_extra_dim" -> {
+                    val en = arg1.equals("true", true) || arg1 == "1"
+                    val op = arg2.toIntOrNull()?.coerceIn(5, 85)
+                    val ed = prefs.edit().putBoolean(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED, en)
+                    if (op != null) ed.putInt(FloatingVolumeService.KEY_EXTRA_DIM_OPACITY_PCT, op)
+                    ed.apply()
+                }
+                "set_sleep_timer" -> {
+                    val mins = arg1.toIntOrNull()?.coerceIn(0, 120) ?: 0
+                    prefs.edit().putInt(FloatingVolumeService.KEY_SLEEP_TIMER_MINUTES, mins).apply()
+                }
+                "apply_eq_preset" -> {
+                    prefs.edit()
+                        .putBoolean(FloatingVolumeService.KEY_EQ_ENABLED, true)
+                        .putString(FloatingVolumeService.KEY_EQ_PRESET_ID, arg1.lowercase(Locale.US))
+                        .apply()
+                }
+                "apply_handle_preset" -> {
+                    prefs.edit().putString("active_preset_id", arg1.lowercase(Locale.US)).apply()
+                }
+            }
+        }
+        Toast.makeText(context, "Applied: ${call.summary}", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun forkFromUserMessage(msg: AsmChatMessageRecord) {
+        if (isGenerating) orchestrator.cancelGeneration()
+        store.deleteMessagesFrom(activeSession.id, msg.createdAtMs)
+        messages = store.getMessages(activeSession.id).toMutableList()
+        renderChatMessages()
+        prefillPrompt(msg.content)
+        Toast.makeText(context, "Forked thread — edit prompt & tap Send", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun retryFromAssistantMessage(assistantIdx: Int) {
+        if (isGenerating) return
+        val prevUser = messages.take(assistantIdx).lastOrNull { it.role == "user" } ?: return
+        val targetMsg = messages.getOrNull(assistantIdx) ?: return
+        store.deleteMessagesFrom(activeSession.id, targetMsg.createdAtMs)
+        messages = store.getMessages(activeSession.id).toMutableList()
+        renderChatMessages()
+        prefillPrompt(prevUser.content)
+        store.deleteMessagesFrom(activeSession.id, prevUser.createdAtMs)
+        messages = store.getMessages(activeSession.id).toMutableList()
+        handleSendOrStop()
+    }
+
+    private fun clearPendingAttachments() {
         pendingOcrAttachment = null
+        pendingAudioWav = null
+        pendingAudioDurationSec = 0f
         val old = pendingOcrBitmap
         pendingOcrBitmap = null
         if (::ivAttachmentThumb.isInitialized) {
@@ -1140,27 +1980,56 @@ class AsmChatPanelController(
         }
     }
 
+    private fun refreshAttachmentBanner() {
+        val parts = mutableListOf<String>()
+        pendingOcrAttachment?.first?.let { parts.add(it) }
+        if (pendingAudioWav != null) {
+            parts.add(String.format(Locale.US, "🎙 %.1fs 16kHz WAV", pendingAudioDurationSec))
+        }
+        if (parts.isEmpty() && pendingOcrBitmap == null) {
+            attachmentRow.visibility = View.GONE
+        } else {
+            tvAttachmentLabel.text = parts.joinToString(" · ").ifBlank { "Image attached" }
+            attachmentRow.visibility = View.VISIBLE
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // SEND / STREAMING / SKIP THINKING / KEEP_SCREEN_ON
+    // -------------------------------------------------------------------------
+
     private fun handleSendOrStop() {
         if (isGenerating) {
             orchestrator.cancelGeneration()
             return
         }
         val prompt = etPrompt.text.toString().trim()
-        if (prompt.isEmpty() && pendingOcrAttachment == null && pendingOcrBitmap == null) return
+        if (prompt.isEmpty() && pendingOcrAttachment == null && pendingOcrBitmap == null && pendingAudioWav == null) return
         if (!orchestrator.isModelLoaded()) {
-            Toast.makeText(context, "Load a GGUF model in the Models tab or tap Reload above.", Toast.LENGTH_LONG).show()
+            Toast.makeText(context, "Load a model in the Models tab or tap Reload above.", Toast.LENGTH_LONG).show()
             return
         }
 
         val ocrData = pendingOcrAttachment
         val attachedBmp = pendingOcrBitmap
+        val attachedWav = pendingAudioWav
+        val attachedAudioSec = pendingAudioDurationSec
         pendingOcrAttachment = null
         pendingOcrBitmap = null
+        pendingAudioWav = null
+        pendingAudioDurationSec = 0f
         inFlightImageBitmap = attachedBmp
         ivAttachmentThumb.setImageDrawable(null)
         ivAttachmentThumb.visibility = View.GONE
         attachmentRow.visibility = View.GONE
         etPrompt.setText("")
+
+        val snap = orchestrator.getSnapshot()
+        val route = snap.activeEngineRoute ?: EngineRoute.LLAMACPP_GGUF
+        val attachSummary = buildList {
+            ocrData?.first?.let { add(it) }
+            if (attachedWav != null) add(String.format(Locale.US, "Audio %.1fs", attachedAudioSec))
+        }.joinToString(" · ").ifBlank { null }
 
         val effectivePrompt = buildString {
             if (ocrData != null) {
@@ -1169,104 +2038,159 @@ class AsmChatPanelController(
                     appendLine(ocrData.second.take(1800))
                     appendLine()
                 } else if (attachedBmp != null) {
-                    appendLine("[Attached Visual Image: ${ocrData.first}]")
+                    appendLine("[Attached Image: ${ocrData.first}]")
                     appendLine()
                 }
             }
             append(prompt.ifEmpty {
-                if (orchestrator.hasVisionSupport()) {
-                    "Analyze the attached image and answer clearly."
-                } else {
-                    "Summarize the attached OCR text concisely."
+                when {
+                    attachedWav != null -> "Listen to the attached audio clip and respond helpfully."
+                    orchestrator.hasVisionSupport() && attachedBmp != null -> "Analyze the attached image and answer clearly."
+                    else -> "Summarize the attached context concisely."
                 }
             })
-            if (!thinkingEnabled) {
-                append(" /no_think")
-            }
         }
 
-        val ragHits = if (ragEnabled) store.searchTopChunks(effectivePrompt, topK = 3) else emptyList()
+        // Hybrid Vector (EmbeddingGemma 2 UniversalEmbedder) + BM25 RAG retrieval
+        val queryVec = if (ragEnabled && orchestrator.isEmbedderReady()) {
+            orchestrator.embedTextForRag(effectivePrompt)
+        } else null
+        val ragHits = if (ragEnabled) store.searchTopChunks(effectivePrompt, topK = 3, queryEmbedding = queryVec) else emptyList()
         val ragSources = ragHits.map { it.docTitle }.distinct()
 
         val userRecord = AsmChatMessageRecord(
             id = UUID.randomUUID().toString(),
             sessionId = activeSession.id,
             role = "user",
-            content = prompt.ifEmpty { if (attachedBmp != null) "Analyze attached image" else "Analyze attached OCR image" },
-            attachmentLabel = ocrData?.first,
+            content = prompt.ifEmpty { attachSummary ?: "Analyze attachment" },
+            attachmentLabel = attachSummary,
             ragSources = ragSources
         )
         store.saveMessage(userRecord)
         store.renameSessionIfDefault(activeSession.id, userRecord.content)
         activeSession = store.listSessions().firstOrNull { it.id == activeSession.id } ?: activeSession
+        orchestrator.setSharedSessionId(activeSession.id)
         messages.add(userRecord)
         renderChatMessages()
 
-        // Build streaming placeholder with instant Stop button
+        // Hold FLAG_KEEP_SCREEN_ON strictly during active token generation
         isGenerating = true
+        setKeepScreenOn(true)
         btnSendStop.text = "Stop"
         btnSendStop.background = makeRoundDrawable(0xFFDC2626.toInt(), 0xFFDC2626.toInt(), 12)
         updateModelStatusPill(true)
+        streamingThinkAutoCollapsed = false
 
         val streamCard = makeCardContainer(padH = 12, padV = 10).apply {
             orientation = LinearLayout.VERTICAL
         }
         streamingThinkBox = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(8), dp(6), dp(8), dp(6))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
             background = makeRoundDrawable(colorThinkBg, colorThinkBorder, 10)
             visibility = View.GONE
         }
+        val thinkHdrRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        streamingThinkHeader = TextView(context).apply {
+            text = "▾ Reasoning..."
+            setTextColor(colorReasoning)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                val body = streamingThinkText ?: return@setOnClickListener
+                val nextVis = if (body.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                body.visibility = nextVis
+                text = if (nextVis == View.VISIBLE) "▾ Reasoning..." else "▸ Reasoning (collapsed)"
+            }
+        }
+        val btnSkipThink = makeInlineMiniBtn("Skip Thinking ⏭", colorCyan) {
+            orchestrator.requestSkipThinking()
+            streamingThinkBox?.visibility = View.GONE
+            streamingBubbleText?.text = "Skipping thinking — generating direct answer..."
+        }
+        thinkHdrRow.addView(streamingThinkHeader)
+        thinkHdrRow.addView(btnSkipThink)
         streamingThinkText = TextView(context).apply {
             setTextColor(colorThinkBody)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.MONOSPACE
+            setPadding(0, dp(4), 0, 0)
         }
+        streamingThinkBox?.addView(thinkHdrRow)
         streamingThinkBox?.addView(streamingThinkText)
+
         streamingBubbleText = TextView(context).apply {
-            text = if (attachedBmp != null && orchestrator.hasVisionSupport()) "Encoding image tokens..." else "Generating..."
+            text = when {
+                attachedWav != null -> "Encoding audio clip on CPU backend..."
+                attachedBmp != null && orchestrator.hasVisionSupport() -> "Encoding vision tokens (${visionBudget.tokens} tok)..."
+                else -> "Generating..."
+            }
             setTextColor(colorText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setPadding(0, dp(4), 0, 0)
+            setPadding(0, dp(6), 0, 0)
         }
         streamCard.addView(streamingThinkBox)
         streamCard.addView(streamingBubbleText)
         chatList.addView(streamCard)
         scrollToBottom()
 
-        val systemPrompt = buildString {
+        // Decorate system prompt cleanly:
+        // LiteRT-LM uses native ThinkingConfig (no manual <|think|> injection), GGUF uses manual tags
+        val baseSystem = buildString {
             append(resolveSystemBasePrompt())
-            if (!thinkingEnabled) {
-                append(" Respond directly without chain-of-thought reasoning blocks. /no_think")
-            }
             if (ragHits.isNotEmpty()) {
-                append("\n\nUse these retrieved local document excerpts if relevant:\n")
+                append("\n\nUse these retrieved local knowledge excerpts if relevant:\n")
                 ragHits.forEachIndexed { i, hit ->
                     append("[${i + 1}] (${hit.docTitle}): ${hit.chunkText}\n")
                 }
             }
         }
+        val decoratedSystem = ModelProfileRegistry.decorateSystemPromptForEngine(
+            baseSystemPrompt = baseSystem,
+            route = route,
+            thinkingMode = thinkingMode,
+            includeAppTools = true
+        )
 
         val recentTurns = messages.takeLast(8).dropLast(1).map { it.role to it.content } + ("user" to effectivePrompt)
         val rawAccumulator = StringBuilder()
 
         orchestrator.generateChatAsync(
-            systemPrompt = systemPrompt,
+            sessionKey = activeSession.id,
+            systemPrompt = decoratedSystem,
             history = recentTurns,
             maxTokens = maxTokens,
             temperature = temperature,
             topP = topP,
+            topK = topK,
+            presencePenalty = presencePenalty,
+            repeatPenalty = repeatPenalty,
+            thinkingMode = thinkingMode,
+            visionBudget = visionBudget,
             imageBitmap = attachedBmp,
+            audioWavBytes = attachedWav,
             onToken = { piece, _ ->
                 rawAccumulator.append(piece)
                 val parsed = AsmModelOrchestrator.parseThinkingOutput(rawAccumulator.toString())
-                if (thinkingEnabled && !parsed.thinking.isNullOrBlank()) {
+                if (thinkingMode != ThinkingBudgetMode.OFF && !parsed.thinking.isNullOrBlank()) {
                     streamingThinkBox?.visibility = View.VISIBLE
-                    streamingThinkText?.text = "Thinking: ${parsed.thinking.takeLast(450)}"
+                    streamingThinkText?.text = parsed.thinking.takeLast(450)
+                    // Auto-collapse reasoning once answer tokens begin streaming
+                    if (parsed.answer.isNotBlank() && !streamingThinkAutoCollapsed) {
+                        streamingThinkAutoCollapsed = true
+                        streamingThinkText?.visibility = View.GONE
+                        streamingThinkHeader?.text = "▸ Reasoning trace (${parsed.thinking.length} chars)"
+                    }
                 } else {
                     streamingThinkBox?.visibility = View.GONE
                 }
-                streamingBubbleText?.text = parsed.answer.ifBlank { if (thinkingEnabled) "Reasoning..." else "Generating..." }
+                streamingBubbleText?.text = parsed.answer.ifBlank {
+                    if (thinkingMode != ThinkingBudgetMode.OFF) "Reasoning..." else "Generating..."
+                }
                 scrollToBottom()
             },
             onComplete = { fullRaw, finalTps ->
@@ -1280,6 +2204,7 @@ class AsmChatPanelController(
 
     private fun finishGeneration(fullRaw: String, finalTps: Float, ragSources: List<String>) {
         isGenerating = false
+        setKeepScreenOn(false)
         val doneBmp = inFlightImageBitmap
         inFlightImageBitmap = null
         if (doneBmp != null && doneBmp != pendingOcrBitmap && !doneBmp.isRecycled) {
@@ -1291,6 +2216,7 @@ class AsmChatPanelController(
         streamingBubbleText = null
         streamingThinkText = null
         streamingThinkBox = null
+        streamingThinkHeader = null
 
         val parsed = AsmModelOrchestrator.parseThinkingOutput(fullRaw)
         val snap = orchestrator.getSnapshot()
@@ -1299,16 +2225,17 @@ class AsmChatPanelController(
             sessionId = activeSession.id,
             role = "assistant",
             content = parsed.answer.ifBlank { fullRaw.trim().ifEmpty { "(Empty response)" } },
-            thinking = if (thinkingEnabled) parsed.thinking else null,
+            thinking = if (thinkingMode != ThinkingBudgetMode.OFF) parsed.thinking else null,
             ragSources = ragSources,
-            modelLabel = snap.activeModelName ?: "ARM64 NEON",
+            modelLabel = snap.activeModelName ?: "Edge AI",
             tokensPerSec = finalTps
         )
         store.saveMessage(assistantRecord)
         messages.add(assistantRecord)
         renderChatMessages()
         if (ttsAutoRead) {
-            speakText(assistantRecord.content)
+            val cleanSpeak = ModelProfileRegistry.stripToolCallMarkup(assistantRecord.content)
+            if (cleanSpeak.isNotBlank()) speakText(cleanSpeak)
         }
     }
 
@@ -1316,6 +2243,9 @@ class AsmChatPanelController(
         if (isGenerating) orchestrator.cancelGeneration()
         activeSession = store.createSession("New Offline Chat")
         messages = mutableListOf()
+        orchestrator.setSharedSessionId(activeSession.id)
+        // Mandatory LFM3 Guard #2: recreates LiteRT Engine cleanly on new conversation
+        orchestrator.onNewConversationStarted()
         renderChatMessages()
     }
 
@@ -1327,77 +2257,38 @@ class AsmChatPanelController(
             .setItems(labels) { _, which ->
                 activeSession = sessions[which]
                 messages = store.getMessages(activeSession.id).toMutableList()
+                orchestrator.setSharedSessionId(activeSession.id)
+                orchestrator.onNewConversationStarted()
                 renderChatMessages()
             }
             .setPositiveButton("New Chat") { _, _ -> startNewSession() }
-            .setNeutralButton("Delete Current") { _, _ ->
-                confirmClearCurrentSession()
-            }
-            .setNegativeButton("Close", null)
-            .show()
-    }
-
-    private fun openRagManagerDialog() {
-        val docs = store.listRagDocuments()
-        val container = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(12), dp(16), dp(8))
-        }
-        container.addView(TextView(context).apply {
-            text = if (docs.isEmpty()) {
-                "No .txt documents indexed yet. Import a .txt file to enable offline BM25 search inside chat prompts."
-            } else {
-                "Indexed ${docs.size} local document(s) for offline BM25 retrieval:"
-            }
-            setTextColor(colorMutedBright)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setPadding(0, 0, 0, dp(10))
-        })
-        for (doc in docs) {
-            val row = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(4), 0, dp(4))
-            }
-            row.addView(TextView(context).apply {
-                text = "${doc.title} (${doc.chunkCount} chunks)"
-                setTextColor(colorText)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            })
-            row.addView(makeMutedDestructiveChip("Remove") {
-                store.deleteRagDocument(doc.id)
-                updateToggleLabels()
-                Toast.makeText(context, "Removed ${doc.title}", Toast.LENGTH_SHORT).show()
-            })
-            container.addView(row)
-        }
-        AlertDialog.Builder(context, alertDialogTheme())
-            .setTitle("Offline .txt RAG Knowledge")
-            .setView(container)
-            .setPositiveButton("Import .txt") { _, _ -> onPickRagTxt() }
-            .setNeutralButton(if (ragEnabled) "Disable RAG" else "Enable RAG") { _, _ ->
-                ragEnabled = !ragEnabled
-                updateToggleLabels()
-            }
+            .setNeutralButton("Delete Current") { _, _ -> confirmClearCurrentSession() }
             .setNegativeButton("Close", null)
             .show()
     }
 
     fun handleRagTxtUri(uri: Uri) {
-        try {
-            val name = uri.lastPathSegment?.substringAfterLast('/') ?: "document.txt"
-            val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
-            if (text.isBlank()) {
-                Toast.makeText(context, "Selected .txt file is empty", Toast.LENGTH_SHORT).show()
-                return
+        netExecutor.execute {
+            try {
+                val name = uri.lastPathSegment?.substringAfterLast('/') ?: "document.txt"
+                val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+                if (text.isBlank()) {
+                    mainHandler.post { Toast.makeText(context, "Selected .txt file is empty", Toast.LENGTH_SHORT).show() }
+                    return@execute
+                }
+                val embedFn: ((String) -> FloatArray?)? = if (orchestrator.isEmbedderReady()) {
+                    { chunk -> orchestrator.embedTextForRag(chunk) }
+                } else null
+                val doc = store.ingestTextDocument(name, text, embedFn)
+                ragEnabled = true
+                mainHandler.post {
+                    updateToggleLabels()
+                    val mode = if (embedFn != null) "Vector + BM25" else "BM25"
+                    Toast.makeText(context, "Indexed ${doc.title} (${doc.chunkCount} chunks · $mode)", Toast.LENGTH_LONG).show()
+                }
+            } catch (t: Throwable) {
+                mainHandler.post { Toast.makeText(context, "RAG import failed: ${t.message}", Toast.LENGTH_LONG).show() }
             }
-            val doc = store.ingestTextDocument(name, text)
-            ragEnabled = true
-            updateToggleLabels()
-            Toast.makeText(context, "Indexed ${doc.title} (${doc.chunkCount} chunks)", Toast.LENGTH_LONG).show()
-        } catch (t: Throwable) {
-            Toast.makeText(context, "RAG import failed: ${t.message}", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -1416,11 +2307,11 @@ class AsmChatPanelController(
                     ivAttachmentThumb.setImageBitmap(decoded)
                     ivAttachmentThumb.visibility = View.VISIBLE
                     val input = InputImage.fromBitmap(decoded, 0)
-                    runOcrOnInputImage(input, label, hasBitmap = true)
+                    runOcrOnInputImage(input, label, hasBitmap = true, indexIntoMultimodalRag = false)
                 } else {
                     try {
                         val image = InputImage.fromFilePath(context, uri)
-                        runOcrOnInputImage(image, label, hasBitmap = false)
+                        runOcrOnInputImage(image, label, hasBitmap = false, indexIntoMultimodalRag = false)
                     } catch (t: Throwable) {
                         Toast.makeText(context, "Could not open image: ${t.message}", Toast.LENGTH_SHORT).show()
                     }
@@ -1439,27 +2330,21 @@ class AsmChatPanelController(
         ivAttachmentThumb.setImageBitmap(scaled)
         ivAttachmentThumb.visibility = View.VISIBLE
         val image = InputImage.fromBitmap(scaled, 0)
-        runOcrOnInputImage(image, "Camera Capture", hasBitmap = true)
+        runOcrOnInputImage(image, "Camera Capture", hasBitmap = true, indexIntoMultimodalRag = false)
     }
 
     private fun decodeScaledBitmapFromUri(uri: Uri, maxEdge: Int): Bitmap? {
         return try {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            context.contentResolver.openInputStream(uri)?.use {
-                BitmapFactory.decodeStream(it, null, bounds)
-            }
+            context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
             var sample = 1
             val longest = max(bounds.outWidth, bounds.outHeight)
-            while (longest > 0 && longest / sample > maxEdge * 2) {
-                sample *= 2
-            }
+            while (longest > 0 && longest / sample > maxEdge * 2) sample *= 2
             val opts = BitmapFactory.Options().apply {
                 inSampleSize = sample
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
-            val raw = context.contentResolver.openInputStream(uri)?.use {
-                BitmapFactory.decodeStream(it, null, opts)
-            } ?: return null
+            val raw = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) } ?: return null
             val out = scaleBitmapIfNeeded(raw, maxEdge)
             if (out != raw && !raw.isRecycled) runCatching { raw.recycle() }
             out
@@ -1479,7 +2364,12 @@ class AsmChatPanelController(
         return Bitmap.createScaledBitmap(src, w, h, true)
     }
 
-    private fun runOcrOnInputImage(image: InputImage, label: String, hasBitmap: Boolean) {
+    private fun runOcrOnInputImage(
+        image: InputImage,
+        label: String,
+        hasBitmap: Boolean,
+        indexIntoMultimodalRag: Boolean
+    ) {
         ocrRecognizer.process(image)
             .addOnSuccessListener { result ->
                 val text = result.text.trim()
@@ -1487,87 +2377,38 @@ class AsmChatPanelController(
                 if (text.isEmpty() && !hasBitmap) {
                     Toast.makeText(context, "No readable text found in $label", Toast.LENGTH_SHORT).show()
                 } else if (text.isEmpty()) {
-                    pendingOcrAttachment = label to ""
-                    tvAttachmentLabel.text = if (visionReady) {
-                        "Vision Photo: $label (native pixels)"
-                    } else {
-                        "Image attached: $label (no OCR text · load Vision GGUF)"
-                    }
-                    attachmentRow.visibility = View.VISIBLE
+                    pendingOcrAttachment = (if (visionReady) "Vision: $label" else "Image: $label (load Vision model)") to ""
+                    refreshAttachmentBanner()
                 } else {
                     val words = text.split("\\s+".toRegex()).size
-                    pendingOcrAttachment = "$label ($words words)" to text
-                    tvAttachmentLabel.text = if (visionReady) {
-                        "Vision + OCR: $label · $words words"
-                    } else {
-                        "Attached OCR: $label · $words words"
+                    val prefix = if (visionReady) "Vision + OCR" else "OCR"
+                    pendingOcrAttachment = "$prefix: $label ($words words)" to text
+                    refreshAttachmentBanner()
+                }
+                if (indexIntoMultimodalRag && orchestrator.getSnapshot().embedderHasVision) {
+                    val bmpCopy = pendingOcrBitmap?.takeIf { !it.isRecycled }?.copy(Bitmap.Config.ARGB_8888, false)
+                    if (bmpCopy != null) {
+                        netExecutor.execute {
+                            val vec = orchestrator.embedImageForRag(bmpCopy)
+                            runCatching { bmpCopy.recycle() }
+                            if (vec != null) {
+                                store.ingestImageDocument("SmartShot ${System.currentTimeMillis() % 10000}", text, vec)
+                                mainHandler.post { updateToggleLabels() }
+                            }
+                        }
                     }
-                    attachmentRow.visibility = View.VISIBLE
                 }
             }
-            .addOnFailureListener { err ->
+            .addOnFailureListener {
                 if (hasBitmap) {
-                    pendingOcrAttachment = label to ""
-                    tvAttachmentLabel.text = "Image attached: $label"
-                    attachmentRow.visibility = View.VISIBLE
-                } else {
-                    Toast.makeText(context, "OCR failed: ${err.message}", Toast.LENGTH_SHORT).show()
+                    pendingOcrAttachment = "Image: $label" to ""
+                    refreshAttachmentBanner()
                 }
             }
-    }
-
-    private fun toggleVoiceMic() {
-        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-            Toast.makeText(context, "Speech recognition service unavailable on this device", Toast.LENGTH_SHORT).show()
-            return
-        }
-        if (isListeningMic) {
-            runCatching { speechRecognizer?.stopListening() }
-            isListeningMic = false
-            btnMic.text = "Mic"
-            return
-        }
-        runCatching { speechRecognizer?.destroy() }
-        val sr = SpeechRecognizer.createSpeechRecognizer(context)
-        speechRecognizer = sr
-        sr.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) {
-                isListeningMic = true
-                btnMic.text = "Listening..."
-            }
-            override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(rmsdB: Float) {}
-            override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() {
-                isListeningMic = false
-                btnMic.text = "Mic"
-            }
-            override fun onError(error: Int) {
-                isListeningMic = false
-                btnMic.text = "Mic"
-            }
-            override fun onResults(results: Bundle?) {
-                isListeningMic = false
-                btnMic.text = "Mic"
-                val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
-                if (spoken.isNotBlank()) {
-                    val existing = etPrompt.text.toString().trim()
-                    etPrompt.setText(if (existing.isEmpty()) spoken else "$existing $spoken")
-                    etPrompt.setSelection(etPrompt.text.length)
-                }
-            }
-            override fun onPartialResults(partialResults: Bundle?) {}
-            override fun onEvent(eventType: Int, params: Bundle?) {}
-        })
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-        }
-        runCatching { sr.startListening(intent) }
     }
 
     // -------------------------------------------------------------------------
-    // MODELS TAB (Curated + Live Hugging Face GGUF Search + BYOM + Engine Tuning)
+    // MODELS TAB (Zero-Bloat 6-Slot Lineup + Engine Settings + HF Search + BYOM)
     // -------------------------------------------------------------------------
 
     private fun buildModelsUi() {
@@ -1575,17 +2416,18 @@ class AsmChatPanelController(
         modelsHost.orientation = LinearLayout.VERTICAL
         modelsHost.setBackgroundColor(colorBg)
 
+        // 1. Header Card
         val headerCard = makeCardContainer(padH = 16, padV = 16).apply {
             orientation = LinearLayout.VERTICAL
         }
         headerCard.addView(TextView(context).apply {
-            text = "ARM64 NEON GGUF Hub"
+            text = "v5.4 Triple-Engine Model Hub"
             setTextColor(colorText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             typeface = Typeface.DEFAULT_BOLD
         })
         tvModelsRamBar = TextView(context).apply {
-            text = "Active: Standby | Free OS RAM: ${orchestrator.readAvailableRamMb()} MB"
+            text = "Active: Standby | Free OS: ${orchestrator.readAvailableRamMb()} MB | RAG: BM25 Fallback"
             setTextColor(colorMuted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.MONOSPACE
@@ -1594,21 +2436,96 @@ class AsmChatPanelController(
         }
         headerCard.addView(tvModelsRamBar)
 
-        val actionRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-        val btnImportByom = makeActionChip("Import Local .gguf (BYOM)", colorAccentText) { onPickByomGguf() }
-        val btnUnloadTop = makeMutedDestructiveChip("Unload RAM") {
+        val actionScroll = HorizontalScrollView(context).apply { isHorizontalScrollBarEnabled = false }
+        val actionRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        actionRow.addView(makeActionChip("Import .gguf / .litertlm", colorCyan) { onPickByomGguf() }, wrapMarginEnd(8))
+        actionRow.addView(makeActionChip(if (modelManager.getHfToken().isNotBlank()) "HF Token ✓" else "Set HF Token", colorReasoning) {
+            openHfTokenDialog(null)
+        }, wrapMarginEnd(8))
+        actionRow.addView(makeMutedDestructiveChip("Unload RAM") {
             orchestrator.unloadModelAsync("Unloaded from Models tab")
-        }
-        actionRow.addView(btnImportByom, wrapMarginEnd(8))
-        actionRow.addView(btnUnloadTop)
-        headerCard.addView(actionRow)
+        })
+        actionScroll.addView(actionRow)
+        headerCard.addView(actionScroll)
         modelsHost.addView(headerCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            bottomMargin = dp(16)
+            bottomMargin = dp(12)
         })
 
-        // On-Demand Live Hugging Face GGUF Search Card
+        // 2. Engine Settings Card (Workspace Profile, LiteRT Delegate, Thermal Mode, KV Precision w/ DeltaNet Lock, Ctx & Threads)
+        val engineCard = makeCardContainer(padH = 16, padV = 16).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        engineCard.addView(TextView(context).apply {
+            text = "Engine & Hardware Optimization"
+            setTextColor(colorText)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 0, 0, dp(8))
+        })
+        enginePillHost = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        engineCard.addView(enginePillHost)
+
+        tvKvLockHint = TextView(context).apply {
+            text = "DeltaNet Guard: Qwen3.5 automatically locks KV Cache to F16"
+            setTextColor(colorWarning)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            visibility = View.GONE
+            setPadding(0, dp(2), 0, dp(8))
+        }
+        engineCard.addView(tvKvLockHint)
+
+        val ctxCtrl = buildPrecisionSliderControl(
+            title = "Context Window (Auto-Fit)",
+            initialValueText = "${currentCtx} tok",
+            max = 7,
+            initialProgress = ((currentCtx - 512) / 512).coerceIn(0, 7),
+            step = 1,
+            accentColor = colorAccent
+        ) { p, commit ->
+            currentCtx = 512 + (p * 512)
+            tvCtxValue.text = "${currentCtx} tok"
+            if (commit) orchestrator.updateTuning(currentCtx, currentThreads)
+        }
+        tvCtxValue = ctxCtrl.second
+        engineCard.addView(ctxCtrl.first)
+
+        val threadsCtrl = buildPrecisionSliderControl(
+            title = "CPU Threads (ARM64 NEON)",
+            initialValueText = "${currentThreads} threads",
+            max = 7,
+            initialProgress = (currentThreads - 1).coerceIn(0, 7),
+            step = 1,
+            accentColor = colorAccent
+        ) { p, commit ->
+            currentThreads = p + 1
+            tvThreadsValue.text = "${currentThreads} threads"
+            if (commit) orchestrator.updateTuning(currentCtx, currentThreads)
+        }
+        tvThreadsValue = threadsCtrl.second
+        engineCard.addView(threadsCtrl.first)
+
+        modelsHost.addView(engineCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(12)
+        })
+
+        // 3. Filter Bar (Fits My RAM Only + Filter Pills)
+        filterBarHost = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        modelsHost.addView(filterBarHost, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(12)
+        })
+        rebuildModelFilterBar()
+
+        // 4. Zero-Bloat 6-Slot Curated & BYOM Model Cards
+        modelsListContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        modelsHost.addView(modelsListContainer)
+
+        // 5. On-Demand Live Hugging Face Search (GGUF + LiteRT)
         val hfCard = makeCardContainer(padH = 16, padV = 16).apply {
             orientation = LinearLayout.VERTICAL
         }
@@ -1617,14 +2534,14 @@ class AsmChatPanelController(
             gravity = Gravity.CENTER_VERTICAL
         }
         hfTitleRow.addView(TextView(context).apply {
-            text = "Search Hugging Face GGUF"
+            text = "Search Hugging Face (GGUF & LiteRT)"
             setTextColor(colorText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.DEFAULT_BOLD
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
         hfTitleRow.addView(TextView(context).apply {
-            text = "On-demand"
+            text = "Live API"
             setTextColor(colorMuted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             typeface = Typeface.MONOSPACE
@@ -1637,7 +2554,7 @@ class AsmChatPanelController(
             setPadding(0, dp(10), 0, dp(8))
         }
         etHfQuery = EditText(context).apply {
-            hint = "e.g. Qwen3 0.6B, SmolLM2, Llama-3.2..."
+            hint = "e.g. gemma-4, Qwen3.5, LFM3, litert..."
             setHintTextColor(colorMuted)
             setTextColor(colorText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -1651,7 +2568,7 @@ class AsmChatPanelController(
             }
             setOnEditorActionListener { _, actionId, _ ->
                 if (actionId == EditorInfo.IME_ACTION_SEARCH) {
-                    searchHuggingFaceGguf(text.toString())
+                    searchHuggingFaceModels(text.toString())
                     true
                 } else false
             }
@@ -1666,22 +2583,18 @@ class AsmChatPanelController(
             minHeight = dp(48)
             setPadding(dp(14), dp(10), dp(14), dp(10))
             background = makeRoundDrawable(colorAccent, colorAccent, 12)
-            setOnClickListener { searchHuggingFaceGguf(etHfQuery.text.toString()) }
+            setOnClickListener { searchHuggingFaceModels(etHfQuery.text.toString()) }
         }
         searchRow.addView(etHfQuery)
         searchRow.addView(btnHfSearch)
         hfCard.addView(searchRow)
 
-        val quickChipScroll = HorizontalScrollView(context).apply {
-            isHorizontalScrollBarEnabled = false
-        }
-        val quickChipRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-        listOf("Qwen3.5", "InternVL3.5", "Qwen3 0.6B", "SmolLM2", "Llama-3.2 1B").forEach { tag ->
+        val quickChipScroll = HorizontalScrollView(context).apply { isHorizontalScrollBarEnabled = false }
+        val quickChipRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf("gemma-4 litert", "Qwen3.5 GGUF", "LFM3 LiteRT", "FunctionGemma", "EmbeddingGemma").forEach { tag ->
             quickChipRow.addView(makeActionChip(tag, colorMutedBright) {
                 etHfQuery.setText(tag)
-                searchHuggingFaceGguf(tag)
+                searchHuggingFaceModels(tag)
             }, wrapMarginEnd(8))
         }
         quickChipScroll.addView(quickChipRow)
@@ -1695,62 +2608,120 @@ class AsmChatPanelController(
         }
         hfCard.addView(tvHfStatus)
 
-        hfResultsContainer = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-        }
+        hfResultsContainer = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         hfCard.addView(hfResultsContainer)
 
         modelsHost.addView(hfCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(4)
             bottomMargin = dp(16)
         })
 
-        // Engine Tuning Card (Full-width precision sliders + flanking 40dp -/+ steppers, Safeguard #1)
-        val tuningCard = makeCardContainer(padH = 16, padV = 16).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        val ctxCtrl = buildPrecisionSliderControl(
-            title = "Context Window (Auto-Fit)",
-            initialValueText = "${currentCtx} tok",
-            max = 7,
-            initialProgress = ((currentCtx - 512) / 512).coerceIn(0, 7),
-            step = 1,
-            accentColor = colorAccent
-        ) { p, commit ->
-            currentCtx = 512 + (p * 512)
-            tvCtxValue.text = "${currentCtx} tok"
-            if (commit) orchestrator.updateTuning(currentCtx, currentThreads)
-        }
-        tvCtxValue = ctxCtrl.second
-        tuningCard.addView(ctxCtrl.first)
+        refreshEngineSettingsPills(orchestrator.getSnapshot())
+    }
 
-        val threadsCtrl = buildPrecisionSliderControl(
-            title = "ARM64 NEON Threads",
-            initialValueText = "${currentThreads} threads",
-            max = 7,
-            initialProgress = (currentThreads - 1).coerceIn(0, 7),
-            step = 1,
-            accentColor = colorAccent
-        ) { p, commit ->
-            currentThreads = p + 1
-            tvThreadsValue.text = "${currentThreads} threads"
-            if (commit) orchestrator.updateTuning(currentCtx, currentThreads)
-        }
-        tvThreadsValue = threadsCtrl.second
-        tuningCard.addView(threadsCtrl.first)
+    private fun refreshEngineSettingsPills(snap: AsmRuntimeSnapshot) {
+        if (!::enginePillHost.isInitialized) return
+        enginePillHost.removeAllViews()
 
-        modelsHost.addView(tuningCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            bottomMargin = dp(16)
+        // 1. Workspace Profile
+        enginePillHost.addView(makeSectionLabel("Workspace Profile"))
+        enginePillHost.addView(makeSingleLinePillRow(
+            options = listOf(
+                ModelProfileRegistry.WORKSPACE_AUTO to "Auto",
+                ModelProfileRegistry.WORKSPACE_1GB to "1GB Compact",
+                ModelProfileRegistry.WORKSPACE_3GB to "3GB Standard"
+            ),
+            activeKey = snap.workspaceProfile
+        ) { chosen ->
+            orchestrator.updateEngineSettings(workspace = chosen)
         })
 
-        modelsListContainer = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
+        // 2. LiteRT Delegate
+        enginePillHost.addView(makeSectionLabel("LiteRT-LM 0.19.1 Delegate (Audio Forced CPU)"))
+        enginePillHost.addView(makeSingleLinePillRow(
+            options = listOf(
+                ModelProfileRegistry.DELEGATE_AUTO to "Auto (3s Fallback)",
+                ModelProfileRegistry.DELEGATE_CPU to "CPU",
+                ModelProfileRegistry.DELEGATE_GPU to "GPU"
+            ),
+            activeKey = snap.delegateMode
+        ) { chosen ->
+            orchestrator.updateEngineSettings(delegate = chosen)
+        })
+
+        // 3. Thermal Mode
+        enginePillHost.addView(makeSectionLabel("Thermal Mode"))
+        enginePillHost.addView(makeSingleLinePillRow(
+            options = listOf(
+                ModelProfileRegistry.THERMAL_COOL to "Cool",
+                ModelProfileRegistry.THERMAL_BALANCED to "Balanced",
+                ModelProfileRegistry.THERMAL_FAST to "Fast"
+            ),
+            activeKey = snap.thermalMode
+        ) { chosen ->
+            orchestrator.updateEngineSettings(thermal = chosen)
+        })
+
+        // 4. KV Cache Precision (locked to F16 when DeltaNet model is active)
+        enginePillHost.addView(makeSectionLabel(if (snap.isDeltaNetLocked) "KV Cache Precision (Locked F16 · DeltaNet)" else "KV Cache Precision (GGUF)"))
+        val effectiveKv = if (snap.isDeltaNetLocked) ModelProfileRegistry.KV_F16 else snap.kvPrecision
+        enginePillHost.addView(makeSingleLinePillRow(
+            options = listOf(
+                ModelProfileRegistry.KV_F16 to "F16",
+                ModelProfileRegistry.KV_Q8_0 to "Q8_0",
+                ModelProfileRegistry.KV_Q4_0 to "Q4_0"
+            ),
+            activeKey = effectiveKv
+        ) { chosen ->
+            if (snap.isDeltaNetLocked && chosen != ModelProfileRegistry.KV_F16) {
+                Toast.makeText(context, "DeltaNet Guard: Qwen3.5 requires F16 KV cache", Toast.LENGTH_SHORT).show()
+            } else {
+                orchestrator.updateEngineSettings(kv = chosen)
+            }
+        })
+        if (::tvKvLockHint.isInitialized) {
+            tvKvLockHint.visibility = if (snap.isDeltaNetLocked) View.VISIBLE else View.GONE
         }
-        modelsHost.addView(modelsListContainer)
+    }
+
+    private fun rebuildModelFilterBar() {
+        if (!::filterBarHost.isInitialized) return
+        filterBarHost.removeAllViews()
+        val scroll = HorizontalScrollView(context).apply { isHorizontalScrollBarEnabled = false }
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        val fitsChip = makeActionChip(
+            if (fitsRamOnlyFilter) "✓ Fits My RAM" else "Fits My RAM Only",
+            if (fitsRamOnlyFilter) Color.WHITE else colorSuccess
+        ) {
+            fitsRamOnlyFilter = !fitsRamOnlyFilter
+            rebuildModelFilterBar()
+            renderModelsList()
+        }.apply {
+            if (fitsRamOnlyFilter) background = makeRoundDrawable(colorSuccess, colorSuccess, 12)
+        }
+        row.addView(fitsChip, wrapMarginEnd(6))
+
+        listOf("All", "LiteRT", "Vision", "Audio", "Thinking", "Q4").forEach { tag ->
+            val active = activeModelFilterTag == tag
+            val chip = makeActionChip(tag, if (active) Color.WHITE else colorMutedBright) {
+                activeModelFilterTag = tag
+                rebuildModelFilterBar()
+                renderModelsList()
+            }.apply {
+                if (active) background = makeRoundDrawable(colorAccent, colorAccent, 12)
+            }
+            row.addView(chip, wrapMarginEnd(6))
+        }
+        scroll.addView(row)
+        filterBarHost.addView(scroll)
     }
 
     /**
-     * Safer RAM Fit Math (Safeguard #4):
-     * Evaluates remaining OS headroom (availRamMb - estRamMb) instead of a raw % threshold.
+     * Headroom-based RAM Fit Math (v5.3 Safeguard #4):
      * - >= 1200 MB free left -> Fits RAM (#10B981)
      * - 500..1199 MB free left -> Tight (#F59E0B)
      * - < 500 MB free left -> Exceeds RAM (#EF4444)
@@ -1765,11 +2736,13 @@ class AsmChatPanelController(
         }
     }
 
-    private fun makeRamFitBadgeView(label: String, badgeColor: Int): TextView {
+    private fun makeBadgeView(label: String, badgeColor: Int): TextView {
         val fill = when (badgeColor) {
             colorSuccess -> if (isDarkTheme) 0xFF0A1F18.toInt() else 0xFFECFDF5.toInt()
             colorWarning -> if (isDarkTheme) 0xFF1F1708.toInt() else 0xFFFFFBEB.toInt()
-            else -> if (isDarkTheme) 0xFF1F0E12.toInt() else 0xFFFEF2F2.toInt()
+            colorDanger -> if (isDarkTheme) 0xFF1F0E12.toInt() else 0xFFFEF2F2.toInt()
+            colorReasoning -> if (isDarkTheme) 0xFF1A132D.toInt() else 0xFFF5F3FF.toInt()
+            else -> if (isDarkTheme) 0xFF0A1B26.toInt() else 0xFFE0F2FE.toInt()
         }
         return TextView(context).apply {
             text = label
@@ -1781,30 +2754,432 @@ class AsmChatPanelController(
         }
     }
 
-    private fun extractQuantFromName(filename: String): String {
-        val m = Regex("(IQ[1-4]_[A-Z0-9_]+|Q[2-8]_[A-Z0-9_]+|F16|BF16)", RegexOption.IGNORE_CASE).find(filename)
-        return m?.value?.uppercase(Locale.US) ?: "GGUF"
+    private fun roleTagColor(roleTag: String): Int {
+        return when (roleTag) {
+            "Action Router" -> colorWarning
+            "RAG Embedder" -> colorSuccess
+            "1GB Compact" -> colorCyan
+            "Fast Reasoning" -> colorReasoning
+            "All-in-One" -> colorAccentText
+            "Flagship" -> colorDanger
+            else -> colorMutedBright
+        }
     }
 
-    private fun searchHuggingFaceGguf(rawQuery: String) {
+    private fun matchesModelFilter(preset: LocalModelManager.ModelPreset, freeAfterLoad: Int): Boolean {
+        if (fitsRamOnlyFilter && freeAfterLoad < 500) return false
+        return when (activeModelFilterTag) {
+            "LiteRT" -> preset.fileName.endsWith(".litertlm", ignoreCase = true)
+            "Vision" -> preset.supportsVision
+            "Audio" -> preset.supportsAudio
+            "Thinking" -> preset.isLfm3 || preset.capabilities.contains("Thinking", ignoreCase = true)
+            "Q4" -> preset.fileName.contains("Q4", ignoreCase = true) || preset.fileName.contains("int4", ignoreCase = true)
+            else -> true
+        }
+    }
+
+    fun renderModelsList() {
+        if (!::modelsListContainer.isInitialized) return
+        modelsListContainer.removeAllViews()
+        val snap = orchestrator.getSnapshot()
+        val allPresets = modelManager.getAllModelsIncludingByom()
+        val pinnedId = modelManager.getPinnedModelId()
+
+        // Active custom URL downloads
+        downloadProgressMap.filterKeys { it.startsWith("url_") }.forEach { (key, pct) ->
+            val card = makeCardContainer(padH = 16, padV = 14).apply { orientation = LinearLayout.VERTICAL }
+            card.addView(TextView(context).apply {
+                text = key.removePrefix("url_")
+                setTextColor(colorText)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                typeface = Typeface.DEFAULT_BOLD
+            })
+            card.addView(ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 100; progress = pct
+            })
+            card.addView(TextView(context).apply {
+                text = downloadDetailMap[key] ?: "Downloading ${pct}%..."
+                setTextColor(colorAccentText)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.MONOSPACE
+                fontFeatureSettings = "tnum"
+                setPadding(0, dp(4), 0, dp(8))
+            })
+            card.addView(makeMutedDestructiveChip("Pause / Cancel") {
+                modelManager.cancelDownload()
+                downloadProgressMap.remove(key)
+                downloadDetailMap.remove(key)
+                renderModelsList()
+            })
+            modelsListContainer.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(10)
+            })
+        }
+
+        for (preset in allPresets) {
+            val (fitLabel, fitColor, freeAfterLoad) = computeRamFitBadge(preset.estimatedRamMb)
+            if (!matchesModelFilter(preset, freeAfterLoad)) continue
+
+            val file = modelManager.getModelFile(preset)
+            val mmprojFile = modelManager.getMmprojFile(preset)
+            val mmprojReady = mmprojFile != null
+            val installed = modelManager.isModelInstalled(preset)
+            val isEmbedder = preset.engineRoute == EngineRoute.MEDIAPIPE_EMBEDDER
+            val isActive = if (isEmbedder) {
+                snap.embedderReady && (snap.activeEmbedderName?.contains(preset.fileName.removeSuffix(".litertlm"), true) == true || snap.activeEmbedderName == preset.title)
+            } else {
+                snap.activeFileName == preset.fileName && snap.status != AsmRuntimeStatus.IDLE
+            }
+            val isPinned = !isEmbedder && pinnedId == preset.id
+            val dlPct = downloadProgressMap[preset.id]
+            val dlDetail = downloadDetailMap[preset.id]
+            val cachedBench = orchestrator.getCachedBenchmark(preset.id)
+
+            val card = makeCardContainer(padH = 16, padV = 14).apply {
+                orientation = LinearLayout.VERTICAL
+                if (isActive) {
+                    background = makeRoundDrawable(colorActiveCardBg, if (isEmbedder) colorSuccess else colorAccent, 16)
+                }
+            }
+
+            // Top Pill Row: Single crisp Role Tag + Headroom RAM Compatibility Badge + optional Gated / 12GB+ tag
+            val tagRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(6)
+                }
+            }
+            tagRow.addView(makeBadgeView(preset.roleTag, roleTagColor(preset.roleTag)), wrapMarginEnd(6))
+            tagRow.addView(makeBadgeView(fitLabel, fitColor), wrapMarginEnd(6))
+            if (preset.requiresHfToken) {
+                tagRow.addView(makeBadgeView("HF Token Required", colorWarning), wrapMarginEnd(6))
+            }
+            if (!preset.ramTag.isNullOrBlank()) {
+                tagRow.addView(makeBadgeView(preset.ramTag, colorDanger), wrapMarginEnd(6))
+            }
+            if (isEmbedder) {
+                tagRow.addView(makeBadgeView(if (isActive) "Active Vector Embedder" else "Slot 2 · UniversalEmbedder", if (isActive) colorSuccess else colorMuted))
+            } else if (isPinned) {
+                tagRow.addView(makeBadgeView("Pinned Default", colorCyan))
+            }
+            card.addView(tagRow)
+
+            // Model Title
+            card.addView(TextView(context).apply {
+                text = preset.title
+                setTextColor(colorText)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                typeface = Typeface.DEFAULT_BOLD
+            })
+
+            // Compact Technical Metadata Line
+            val visionPairStatus = when {
+                preset.engineRoute == EngineRoute.LLAMACPP_GGUF && !preset.mmprojFileName.isNullOrBlank() && mmprojReady ->
+                    " · mmproj-F16 READY"
+                preset.engineRoute == EngineRoute.LLAMACPP_GGUF && !preset.mmprojFileName.isNullOrBlank() ->
+                    " · Pairs ${preset.mmprojFileName} (${preset.mmprojSizeLabel ?: "175 MB"})"
+                else -> ""
+            }
+            card.addView(TextView(context).apply {
+                text = "Disk: ${preset.sizeLabel} · Est RAM: ~${preset.estimatedRamMb}MB · ${preset.contextWindow} ctx · ${preset.capabilities}$visionPairStatus"
+                setTextColor(colorMuted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                typeface = Typeface.MONOSPACE
+                fontFeatureSettings = "tnum"
+                setPadding(0, dp(4), 0, dp(8))
+            })
+
+            // Cached 1-Tap Benchmark Readout (if available)
+            if (cachedBench != null) {
+                card.addView(TextView(context).apply {
+                    text = cachedBench.toCompactLabel()
+                    setTextColor(colorCyan)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    typeface = Typeface.MONOSPACE
+                    fontFeatureSettings = "tnum"
+                    setPadding(0, 0, 0, dp(8))
+                })
+            }
+
+            if (dlPct != null) {
+                card.addView(ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+                    max = 100; progress = dlPct
+                })
+                card.addView(TextView(context).apply {
+                    text = dlDetail ?: "Downloading ${dlPct}%..."
+                    setTextColor(colorAccentText)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    typeface = Typeface.MONOSPACE
+                    fontFeatureSettings = "tnum"
+                    setPadding(0, dp(4), 0, dp(8))
+                })
+            }
+
+            val btnScroll = HorizontalScrollView(context).apply { isHorizontalScrollBarEnabled = false }
+            val btnRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+
+            if (dlPct != null) {
+                btnRow.addView(makeMutedDestructiveChip("Pause / Cancel") {
+                    modelManager.cancelDownload()
+                    downloadProgressMap.remove(preset.id)
+                    downloadDetailMap.remove(preset.id)
+                    renderModelsList()
+                })
+            } else if (installed) {
+                if (isEmbedder) {
+                    if (isActive) {
+                        btnRow.addView(makeMutedDestructiveChip("Unload Embedder") {
+                            orchestrator.unloadEmbedderAsync {
+                                Toast.makeText(context, "RAG switched to BM25 Fallback", Toast.LENGTH_SHORT).show()
+                                renderModelsList()
+                            }
+                        }, wrapMarginEnd(8))
+                    } else {
+                        btnRow.addView(makeActionChip("Activate Vector Embedder", colorSuccess) {
+                            Toast.makeText(context, "Loading ${preset.title} via UniversalEmbedder...", Toast.LENGTH_SHORT).show()
+                            orchestrator.loadModelAsync(preset, file, null) { res ->
+                                res.onSuccess {
+                                    Toast.makeText(context, "Active Vector Embedder: ${preset.title}", Toast.LENGTH_SHORT).show()
+                                }.onFailure { err ->
+                                    Toast.makeText(context, err.message ?: "Embedder load failed", Toast.LENGTH_LONG).show()
+                                }
+                                renderModelsList()
+                            }
+                        }, wrapMarginEnd(8))
+                    }
+                } else {
+                    if (isActive) {
+                        btnRow.addView(makeMutedDestructiveChip("Unload") {
+                            orchestrator.unloadModelAsync()
+                        }, wrapMarginEnd(8))
+                        val benchLabel = if (benchmarkingModelId == preset.id) "Benchmarking..." else "⚡ Benchmark"
+                        btnRow.addView(makeActionChip(benchLabel, colorCyan) {
+                            if (benchmarkingModelId != null) return@makeActionChip
+                            benchmarkingModelId = preset.id
+                            renderModelsList()
+                            orchestrator.runQuickBenchmarkAsync(preset, file) { bRes ->
+                                benchmarkingModelId = null
+                                bRes.onSuccess { b ->
+                                    Toast.makeText(context, b.toCompactLabel(), Toast.LENGTH_LONG).show()
+                                }.onFailure { err ->
+                                    Toast.makeText(context, "Benchmark failed: ${err.message}", Toast.LENGTH_SHORT).show()
+                                }
+                                renderModelsList()
+                            }
+                        }, wrapMarginEnd(8))
+                    } else {
+                        btnRow.addView(makeActionChip("Load Model", colorAccentText) {
+                            Toast.makeText(context, "Loading ${preset.title}...", Toast.LENGTH_SHORT).show()
+                            orchestrator.loadModelAsync(preset, file, mmprojFile) { res ->
+                                res.onSuccess {
+                                    prefs.edit().putString("asm_last_loaded_model_file", preset.fileName).apply()
+                                    Toast.makeText(context, "Ready: ${preset.title}", Toast.LENGTH_SHORT).show()
+                                }.onFailure { err ->
+                                    Toast.makeText(context, err.message ?: "Load failed", Toast.LENGTH_LONG).show()
+                                }
+                                renderModelsList()
+                            }
+                        }, wrapMarginEnd(8))
+                    }
+
+                    // Pin as Default (Chat + Orb)
+                    btnRow.addView(makeActionChip(if (isPinned) "Pinned ✓" else "Pin Default", if (isPinned) colorCyan else colorMutedBright) {
+                        modelManager.setPinnedModelId(if (isPinned) "" else preset.id)
+                        renderModelsList()
+                    }, wrapMarginEnd(8))
+
+                    // Explicit 1-tap mmproj-F16.gguf pairing button if weights installed without vision projector
+                    if (preset.engineRoute == EngineRoute.LLAMACPP_GGUF && !preset.mmprojFileName.isNullOrBlank() && !mmprojReady) {
+                        btnRow.addView(makeActionChip("+ Get mmproj-F16", colorReasoning) {
+                            downloadProgressMap[preset.id] = 1
+                            downloadDetailMap[preset.id] = "Fetching ${preset.mmprojFileName}..."
+                            renderModelsList()
+                            modelManager.downloadMmprojOnlyAsync(
+                                preset = preset,
+                                onProgress = { pct, det ->
+                                    mainHandler.post {
+                                        downloadProgressMap[preset.id] = pct
+                                        downloadDetailMap[preset.id] = det
+                                        renderModelsList()
+                                    }
+                                },
+                                onComplete = { _, msg ->
+                                    mainHandler.post {
+                                        downloadProgressMap.remove(preset.id)
+                                        downloadDetailMap.remove(preset.id)
+                                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                        renderModelsList()
+                                    }
+                                }
+                            )
+                        }, wrapMarginEnd(8))
+                    }
+                }
+
+                btnRow.addView(makeMutedDestructiveChip("Delete") {
+                    AlertDialog.Builder(context, alertDialogTheme())
+                        .setTitle("Delete ${preset.title}?")
+                        .setMessage("Remove ${preset.fileName} (${preset.sizeLabel}) from device storage?")
+                        .setPositiveButton("Delete") { _, _ ->
+                            if (isEmbedder && isActive) {
+                                orchestrator.unloadEmbedderAsync()
+                            } else if (isActive) {
+                                orchestrator.unloadModelBlocking()
+                            }
+                            modelManager.deleteModel(preset)
+                            renderModelsList()
+                            onRuntimeStateChanged(orchestrator.getSnapshot())
+                            Toast.makeText(context, "Deleted ${preset.title}", Toast.LENGTH_SHORT).show()
+                        }
+                        .setNegativeButton("Cancel", null)
+                        .show()
+                })
+            } else {
+                val dlLabel = when {
+                    preset.requiresHfToken -> "Download (HF Token)"
+                    preset.engineRoute == EngineRoute.LLAMACPP_GGUF && !preset.mmprojFileName.isNullOrBlank() -> "Download + mmproj-F16"
+                    preset.fileName.endsWith(".litertlm", true) -> "Download LiteRT"
+                    else -> "Download GGUF"
+                }
+                btnRow.addView(makeActionChip(dlLabel, if (preset.requiresHfToken) colorWarning else colorAccentText) {
+                    if (preset.requiresHfToken && modelManager.getHfToken().isBlank()) {
+                        openHfTokenDialog(preset)
+                    } else {
+                        startModelDownload(preset)
+                    }
+                })
+            }
+
+            btnScroll.addView(btnRow)
+            card.addView(btnScroll)
+            modelsListContainer.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(10)
+            })
+        }
+    }
+
+    /**
+     * Mandatory Fix #4: Gated Gemma license HF Bearer token prompt + 1-tap BYOM fallback.
+     */
+    private fun openHfTokenDialog(pendingPreset: LocalModelManager.ModelPreset?) {
+        openStandardBottomSheet("Hugging Face Token (Gated Models)") { bodyCol ->
+            bodyCol.addView(TextView(context).apply {
+                text = "Models under the gated Gemma license (such as FunctionGemma 270M) require a Hugging Face read token after accepting the model license on huggingface.co. You can also import a local .litertlm / .gguf file via BYOM."
+                setTextColor(colorMutedBright)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setPadding(0, 0, 0, dp(12))
+            })
+            val etToken = EditText(context).apply {
+                hint = "hf_xxxxxxxxxxxxxxxxxxxx"
+                setText(modelManager.getHfToken())
+                setHintTextColor(colorMuted)
+                setTextColor(colorText)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                typeface = Typeface.MONOSPACE
+                setSingleLine(true)
+                minHeight = dp(48)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = makeRoundDrawable(colorSurface, colorBorder, 12)
+            }
+            bodyCol.addView(etToken, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(12)
+            })
+            val btnRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+            btnRow.addView(TextView(context).apply {
+                text = if (pendingPreset != null) "Save & Download" else "Save Token"
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                minHeight = dp(48)
+                setPadding(dp(16), dp(10), dp(16), dp(10))
+                background = makeRoundDrawable(colorAccent, colorAccent, 12)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) }
+                setOnClickListener {
+                    modelManager.saveHfToken(etToken.text.toString())
+                    dismissActiveSheetDialog()
+                    Toast.makeText(context, "HF token saved locally", Toast.LENGTH_SHORT).show()
+                    if (pendingPreset != null) startModelDownload(pendingPreset)
+                }
+            })
+            btnRow.addView(makeActionChip("Import Local BYOM", colorCyan) {
+                dismissActiveSheetDialog()
+                onPickByomGguf()
+            })
+            bodyCol.addView(btnRow)
+        }
+    }
+
+    private fun startModelDownload(preset: LocalModelManager.ModelPreset) {
+        downloadProgressMap[preset.id] = 1
+        downloadDetailMap[preset.id] = "Connecting to Hugging Face..."
+        renderModelsList()
+        modelManager.downloadModelAsync(
+            preset = preset,
+            onProgress = { pct, detail ->
+                mainHandler.post {
+                    downloadProgressMap[preset.id] = pct
+                    downloadDetailMap[preset.id] = detail
+                    renderModelsList()
+                }
+            },
+            onComplete = { ok, msg ->
+                mainHandler.post {
+                    downloadProgressMap.remove(preset.id)
+                    downloadDetailMap.remove(preset.id)
+                    if (!ok && msg == "HF_TOKEN_REQUIRED") {
+                        Toast.makeText(context, "Gated model requires Hugging Face Bearer token (401/403)", Toast.LENGTH_LONG).show()
+                        openHfTokenDialog(preset)
+                    } else {
+                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    }
+                    renderModelsList()
+                }
+            }
+        )
+    }
+
+    fun handleByomGgufUri(uri: Uri) {
+        Toast.makeText(context, "Verifying model header & importing...", Toast.LENGTH_SHORT).show()
+        modelManager.importByomGgufAsync(uri) { _, msg ->
+            mainHandler.post {
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                renderModelsList()
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // LIVE HUGGING FACE SEARCH (.gguf & .litertlm)
+    // -------------------------------------------------------------------------
+
+    private fun extractQuantFromName(filename: String): String {
+        val m = Regex("(IQ[1-4]_[A-Z0-9_]+|Q[2-8]_[A-Z0-9_]+|mixed_int4|q8_ekv\\d+|F16|BF16)", RegexOption.IGNORE_CASE).find(filename)
+        return m?.value?.uppercase(Locale.US) ?: if (filename.endsWith(".litertlm", true)) "LITERT" else "GGUF"
+    }
+
+    private fun searchHuggingFaceModels(rawQuery: String) {
         val q = rawQuery.trim()
         if (q.isEmpty() || hfSearching) return
         hfSearching = true
         expandedRepoId = null
         tvHfStatus.visibility = View.VISIBLE
         tvHfStatus.setTextColor(colorAccentText)
-        tvHfStatus.text = "Searching huggingface.co for $q GGUF..."
+        tvHfStatus.text = "Searching huggingface.co for $q..."
         hfResultsContainer.removeAllViews()
 
         netExecutor.execute {
             var conn: HttpURLConnection? = null
             try {
                 val encoded = URLEncoder.encode(q, "UTF-8")
-                val url = URL("https://huggingface.co/api/models?search=$encoded&filter=gguf&sort=downloads&direction=-1&limit=8")
+                val url = URL("https://huggingface.co/api/models?search=$encoded&sort=downloads&direction=-1&limit=8")
                 conn = (url.openConnection() as HttpURLConnection).apply {
                     connectTimeout = 12_000
                     readTimeout = 15_000
-                    setRequestProperty("User-Agent", "Ferrite-ARM64-Studio/5.3")
+                    setRequestProperty("User-Agent", "FloatingVolume-v5.4-Android")
+                    val tok = modelManager.getHfToken()
+                    if (tok.isNotBlank()) setRequestProperty("Authorization", "Bearer $tok")
                 }
                 val code = conn.responseCode
                 if (code !in 200..299) throw IllegalStateException("HTTP $code")
@@ -1815,13 +3190,7 @@ class AsmChatPanelController(
                     val obj = arr.optJSONObject(i) ?: continue
                     val id = obj.optString("id", "").trim()
                     if (id.isNotEmpty()) {
-                        parsed.add(
-                            HfRepoSummary(
-                                id = id,
-                                downloads = obj.optLong("downloads", 0L),
-                                likes = obj.optInt("likes", 0)
-                            )
-                        )
+                        parsed.add(HfRepoSummary(id, obj.optLong("downloads", 0L), obj.optInt("likes", 0)))
                     }
                 }
                 mainHandler.post {
@@ -1829,7 +3198,7 @@ class AsmChatPanelController(
                     hfRepos = parsed
                     if (parsed.isEmpty()) {
                         tvHfStatus.setTextColor(colorMutedBright)
-                        tvHfStatus.text = "No public GGUF repos matched '$q'."
+                        tvHfStatus.text = "No repos matched '$q'."
                     } else {
                         tvHfStatus.visibility = View.GONE
                     }
@@ -1839,7 +3208,7 @@ class AsmChatPanelController(
                 mainHandler.post {
                     hfSearching = false
                     tvHfStatus.setTextColor(colorWarning)
-                    tvHfStatus.text = "Could not query huggingface.co: ${t.message ?: "network error"}"
+                    tvHfStatus.text = "HF search error: ${t.message ?: "network error"}"
                 }
             } finally {
                 runCatching { conn?.disconnect() }
@@ -1867,32 +3236,28 @@ class AsmChatPanelController(
                 conn = (url.openConnection() as HttpURLConnection).apply {
                     connectTimeout = 12_000
                     readTimeout = 15_000
-                    setRequestProperty("User-Agent", "Ferrite-ARM64-Studio/5.3")
+                    setRequestProperty("User-Agent", "FloatingVolume-v5.4-Android")
+                    val tok = modelManager.getHfToken()
+                    if (tok.isNotBlank()) setRequestProperty("Authorization", "Bearer $tok")
                 }
                 val code = conn.responseCode
                 if (code !in 200..299) throw IllegalStateException("HTTP $code")
                 val body = conn.inputStream.bufferedReader().use { it.readText() }
                 val root = JSONObject(body)
                 val siblings = root.optJSONArray("siblings") ?: JSONArray()
-                val ggufs = mutableListOf<HfGgufBlob>()
+                val blobs = mutableListOf<HfModelBlob>()
                 for (i in 0 until siblings.length()) {
                     val s = siblings.optJSONObject(i) ?: continue
                     val rf = s.optString("rfilename", "")
-                    if (rf.endsWith(".gguf", ignoreCase = true)) {
+                    if (rf.endsWith(".gguf", true) || rf.endsWith(".litertlm", true)) {
                         val lfsObj = s.optJSONObject("lfs")
                         val sizeBytes = lfsObj?.optLong("size", 0L)?.takeIf { it > 0L } ?: s.optLong("size", 0L)
-                        ggufs.add(
-                            HfGgufBlob(
-                                rfilename = rf,
-                                sizeBytes = sizeBytes,
-                                quantLabel = extractQuantFromName(rf)
-                            )
-                        )
+                        blobs.add(HfModelBlob(rf, sizeBytes, extractQuantFromName(rf)))
                     }
                 }
-                ggufs.sortBy { it.sizeBytes }
+                blobs.sortBy { it.sizeBytes }
                 mainHandler.post {
-                    repoFilesMap[repoId] = ggufs
+                    repoFilesMap[repoId] = blobs
                     renderHfResults()
                 }
             } catch (t: Throwable) {
@@ -1954,14 +3319,14 @@ class AsmChatPanelController(
                 val blobs = repoFilesMap[repo.id]
                 if (blobs == null) {
                     box.addView(TextView(context).apply {
-                        text = "Loading .gguf files..."
+                        text = "Loading .gguf / .litertlm files..."
                         setTextColor(colorMutedBright)
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                         setPadding(0, dp(6), 0, 0)
                     })
                 } else if (blobs.isEmpty()) {
                     box.addView(TextView(context).apply {
-                        text = "No standalone .gguf files in this repo."
+                        text = "No standalone .gguf or .litertlm files in this repo."
                         setTextColor(colorMuted)
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                         setPadding(0, dp(6), 0, 0)
@@ -1981,17 +3346,11 @@ class AsmChatPanelController(
                         }
                         val infoCol = LinearLayout(context).apply {
                             orientation = LinearLayout.VERTICAL
-                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                                marginEnd = dp(8)
-                            }
+                            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) }
                         }
-                        val isMmproj = blob.rfilename.contains("mmproj", ignoreCase = true)
+                        val isMmproj = blob.rfilename.contains("mmproj", true)
                         infoCol.addView(TextView(context).apply {
-                            text = if (isMmproj) {
-                                "Vision mmproj (${blob.quantLabel}) · $sizeLabel"
-                            } else {
-                                "${blob.quantLabel} · $sizeLabel · ~${estRam}MB RAM"
-                            }
+                            text = if (isMmproj) "Vision mmproj (${blob.quantLabel}) · $sizeLabel" else "${blob.quantLabel} · $sizeLabel · ~${estRam}MB RAM"
                             setTextColor(if (isMmproj) colorReasoning else colorText)
                             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                             typeface = Typeface.MONOSPACE
@@ -2003,13 +3362,9 @@ class AsmChatPanelController(
                             setPadding(0, dp(4), 0, 0)
                         }
                         if (isMmproj) {
-                            badgeRow.addView(TextView(context).apply {
-                                text = "Vision projector · pairs with model"
-                                setTextColor(colorReasoning)
-                                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-                            })
+                            badgeRow.addView(makeBadgeView("Vision mmproj", colorReasoning))
                         } else {
-                            badgeRow.addView(makeRamFitBadgeView(fitLabel, fitColor))
+                            badgeRow.addView(makeBadgeView(fitLabel, fitColor))
                         }
                         infoCol.addView(badgeRow)
                         row.addView(infoCol)
@@ -2047,219 +3402,156 @@ class AsmChatPanelController(
                     renderModelsList()
                 }
             },
-            onComplete = { _, msg ->
+            onComplete = { ok, msg ->
                 mainHandler.post {
                     downloadProgressMap.remove(dlKey)
                     downloadDetailMap.remove(dlKey)
-                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    if (!ok && msg == "HF_TOKEN_REQUIRED") {
+                        openHfTokenDialog(null)
+                    } else {
+                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    }
                     renderModelsList()
                 }
             }
         )
     }
 
-    fun renderModelsList() {
-        if (!::modelsListContainer.isInitialized) return
-        modelsListContainer.removeAllViews()
-        val snap = orchestrator.getSnapshot()
-        val allPresets = modelManager.getAllModelsIncludingByom()
+    // -------------------------------------------------------------------------
+    // SHARED BOTTOM SHEET & ERGONOMIC AMOLED / LIGHT UI HELPERS
+    // -------------------------------------------------------------------------
 
-        // Active Hugging Face custom URL downloads (if any)
-        downloadProgressMap.filterKeys { it.startsWith("url_") }.forEach { (key, pct) ->
-            val card = makeCardContainer(padH = 16, padV = 14).apply {
-                orientation = LinearLayout.VERTICAL
-            }
-            card.addView(TextView(context).apply {
-                text = key.removePrefix("url_")
-                setTextColor(colorText)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-                typeface = Typeface.DEFAULT_BOLD
-            })
-            card.addView(ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
-                max = 100
-                progress = pct
-            })
-            card.addView(TextView(context).apply {
-                text = downloadDetailMap[key] ?: "Downloading ${pct}%..."
-                setTextColor(colorAccentText)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                typeface = Typeface.MONOSPACE
-                fontFeatureSettings = "tnum"
-                setPadding(0, dp(4), 0, dp(8))
-            })
-            card.addView(makeMutedDestructiveChip("Pause / Cancel") {
-                modelManager.cancelDownload()
-                downloadProgressMap.remove(key)
-                downloadDetailMap.remove(key)
-                renderModelsList()
-            })
-            modelsListContainer.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(12)
-            })
+    private fun openStandardBottomSheet(title: String, populateBody: (LinearLayout) -> Unit) {
+        dismissActiveSheetDialog()
+        val dialog = Dialog(context)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.setCanceledOnTouchOutside(true)
+
+        val sheetRoot = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = makeTopRoundedDrawable(colorCard, colorBorder, 20)
+            setPadding(dp(16), dp(12), dp(16), dp(16))
         }
 
-        for (preset in allPresets) {
-            val file = modelManager.getModelFile(preset)
-            val mmprojFile = modelManager.getMmprojFile(preset)
-            val mmprojReady = mmprojFile != null
-            val installed = modelManager.isModelInstalled(preset)
-            val isActive = snap.activeFileName == preset.fileName && snap.status != AsmRuntimeStatus.IDLE
-            val dlPct = downloadProgressMap[preset.id]
-            val dlDetail = downloadDetailMap[preset.id]
-            val (fitLabel, fitColor, _) = computeRamFitBadge(preset.estimatedRamMb)
+        // Non-compounding IME + navigation bar inset handling (Safeguard #2 & #5)
+        val basePadLeft = sheetRoot.paddingLeft
+        val basePadTop = sheetRoot.paddingTop
+        val basePadRight = sheetRoot.paddingRight
+        val basePadBottom = sheetRoot.paddingBottom
+        ViewCompat.setOnApplyWindowInsetsListener(sheetRoot) { view, insets ->
+            val bottomInset = insets.getInsets(WindowInsetsCompat.Type.navigationBars() or WindowInsetsCompat.Type.ime()).bottom
+            view.setPadding(basePadLeft, basePadTop, basePadRight, basePadBottom + bottomInset)
+            insets
+        }
 
-            val card = makeCardContainer(padH = 16, padV = 14).apply {
-                orientation = LinearLayout.VERTICAL
-                if (isActive) {
-                    background = makeRoundDrawable(colorActiveCardBg, colorAccent, 16)
-                }
+        sheetRoot.addView(View(context).apply {
+            background = makeRoundDrawable(colorBorder, colorBorder, 4)
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(4)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(12)
             }
+        })
 
-            // Title + RAM Compatibility Pill Badge (Safeguard #4)
-            val titleRow = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
+        val headerRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(12)
             }
-            titleRow.addView(TextView(context).apply {
-                text = preset.title
-                setTextColor(colorText)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                typeface = Typeface.DEFAULT_BOLD
+        }
+        headerRow.addView(TextView(context).apply {
+            text = title
+            setTextColor(colorText)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        headerRow.addView(TextView(context).apply {
+            text = "✕"
+            setTextColor(colorMutedBright)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            gravity = Gravity.CENTER
+            minWidth = dp(48)
+            minHeight = dp(48)
+            background = makeRoundDrawable(colorSurface, colorBorder, 12)
+            setOnClickListener { dismissActiveSheetDialog() }
+        })
+        sheetRoot.addView(headerRow)
+
+        val bodyScroll = ScrollView(context).apply {
+            isFillViewport = false
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        val bodyCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        populateBody(bodyCol)
+        bodyScroll.addView(bodyCol)
+        sheetRoot.addView(bodyScroll)
+
+        dialog.setContentView(sheetRoot)
+        dialog.setOnDismissListener {
+            if (activeSheetDialog == dialog) {
+                activeSheetDialog = null
+                updateToggleLabels()
+            }
+        }
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setGravity(Gravity.BOTTOM)
+            setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        }
+        activeSheetDialog = dialog
+        dialog.show()
+    }
+
+    private fun makeSingleLinePillRow(
+        options: List<Pair<String, String>>,
+        activeKey: String,
+        onSelect: (String) -> Unit
+    ): LinearLayout {
+        val row = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(10)
+            }
+        }
+        options.forEachIndexed { idx, (key, label) ->
+            val active = activeKey == key
+            val chip = makeActionChip(label, if (active) Color.WHITE else colorMutedBright) {
+                onSelect(key)
+            }.apply {
+                gravity = Gravity.CENTER
+                if (active) background = makeRoundDrawable(colorAccent, colorAccent, 12)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    marginEnd = dp(8)
+                    if (idx < options.lastIndex) marginEnd = dp(6)
                 }
-            })
-            titleRow.addView(makeRamFitBadgeView(fitLabel, fitColor))
-            card.addView(titleRow)
+            }
+            row.addView(chip)
+        }
+        return row
+    }
 
-            val visionTag = when {
-                mmprojReady -> " · Vision mmproj READY"
-                preset.supportsVision -> " · Includes Vision mmproj (${preset.mmprojSizeLabel ?: "mmproj"})"
-                else -> ""
-            }
-            card.addView(TextView(context).apply {
-                text = "Disk: ${preset.sizeLabel} · Est RAM: ~${preset.estimatedRamMb}MB · ${preset.contextWindow} ctx · ${preset.capabilities}$visionTag"
-                setTextColor(colorMuted)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                typeface = Typeface.MONOSPACE
-                fontFeatureSettings = "tnum"
-                setPadding(0, dp(4), 0, dp(10))
-            })
-
-            if (dlPct != null) {
-                val bar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
-                    max = 100
-                    progress = dlPct
-                }
-                card.addView(bar)
-                card.addView(TextView(context).apply {
-                    text = dlDetail ?: "Downloading ${dlPct}%..."
-                    setTextColor(colorAccentText)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                    typeface = Typeface.MONOSPACE
-                    fontFeatureSettings = "tnum"
-                    setPadding(0, dp(4), 0, dp(8))
-                })
-            }
-
-            val btnRow = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-            }
-            if (dlPct != null) {
-                btnRow.addView(makeMutedDestructiveChip("Pause / Cancel") {
-                    modelManager.cancelDownload()
-                    downloadProgressMap.remove(preset.id)
-                    downloadDetailMap.remove(preset.id)
-                    renderModelsList()
-                })
-            } else if (installed) {
-                if (isActive) {
-                    btnRow.addView(makeMutedDestructiveChip("Unload") {
-                        orchestrator.unloadModelAsync()
-                    }, wrapMarginEnd(8))
-                } else {
-                    btnRow.addView(makeActionChip("Load Model", colorAccentText) {
-                        Toast.makeText(context, "Mapping ${preset.title}...", Toast.LENGTH_SHORT).show()
-                        orchestrator.loadModelAsync(preset, file, mmprojFile) { res ->
-                            res.onSuccess {
-                                prefs.edit().putString("asm_last_loaded_model_file", preset.fileName).apply()
-                                val msg = if (orchestrator.hasVisionSupport()) {
-                                    "Loaded ${preset.title} (+ Vision)"
-                                } else {
-                                    "Loaded ${preset.title}"
-                                }
-                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                            }.onFailure { err ->
-                                Toast.makeText(context, err.message ?: "Load failed", Toast.LENGTH_LONG).show()
-                            }
-                            renderModelsList()
-                        }
-                    }, wrapMarginEnd(8))
-                }
-                // Confirmation-gated muted Delete action
-                btnRow.addView(makeMutedDestructiveChip("Delete") {
-                    AlertDialog.Builder(context, alertDialogTheme())
-                        .setTitle("Delete ${preset.title}?")
-                        .setMessage("Remove this local GGUF model (${preset.sizeLabel}) from device storage?")
-                        .setPositiveButton("Delete") { _, _ ->
-                            if (isActive) orchestrator.unloadModelBlocking()
-                            modelManager.deleteModel(preset)
-                            renderModelsList()
-                            onRuntimeStateChanged(orchestrator.getSnapshot())
-                            Toast.makeText(context, "Deleted ${preset.title}", Toast.LENGTH_SHORT).show()
-                        }
-                        .setNegativeButton("Cancel", null)
-                        .show()
-                })
-            } else {
-                btnRow.addView(makeActionChip(if (preset.supportsVision) "Download Model + Vision" else "Download GGUF", colorAccentText) {
-                    startModelDownload(preset)
-                })
-            }
-            card.addView(btnRow)
-            modelsListContainer.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(12)
-            })
+    private fun makeSectionLabel(label: String): TextView {
+        return TextView(context).apply {
+            text = label
+            setTextColor(colorMuted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, dp(2), 0, dp(6))
         }
     }
 
-    private fun startModelDownload(preset: LocalModelManager.ModelPreset) {
-        downloadProgressMap[preset.id] = 1
-        downloadDetailMap[preset.id] = "Connecting to public mirror..."
-        renderModelsList()
-        modelManager.downloadModelAsync(
-            preset = preset,
-            onProgress = { pct, detail ->
-                mainHandler.post {
-                    downloadProgressMap[preset.id] = pct
-                    downloadDetailMap[preset.id] = detail
-                    renderModelsList()
-                }
-            },
-            onComplete = { _, msg ->
-                mainHandler.post {
-                    downloadProgressMap.remove(preset.id)
-                    downloadDetailMap.remove(preset.id)
-                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                    renderModelsList()
-                }
-            }
-        )
-    }
-
-    fun handleByomGgufUri(uri: Uri) {
-        Toast.makeText(context, "Verifying GGUF magic header & importing...", Toast.LENGTH_SHORT).show()
-        modelManager.importByomGgufAsync(uri) { _, msg ->
-            mainHandler.post {
-                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                renderModelsList()
-            }
+    private fun makeInlineMiniBtn(label: String, textColor: Int, onClick: () -> Unit): TextView {
+        return TextView(context).apply {
+            text = label
+            setTextColor(textColor)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(8), dp(4), dp(4), dp(4))
+            setOnClickListener { onClick() }
         }
     }
-
-    // -------------------------------------------------------------------------
-    // Tonal AMOLED / Light Ergonomic UI Helpers
-    // -------------------------------------------------------------------------
 
     private fun alertDialogTheme(): Int {
         return if (isDarkTheme) {
@@ -2392,9 +3684,7 @@ class AsmChatPanelController(
         val progressClip = ClipDrawable(progressFill, Gravity.START, ClipDrawable.HORIZONTAL)
         progressClip.level = if (seekBar.max > 0) {
             ((seekBar.progress.toLong() * 10000L) / seekBar.max).toInt().coerceIn(0, 10000)
-        } else {
-            0
-        }
+        } else 0
         val layer = LayerDrawable(arrayOf(trackBg, progressClip)).apply {
             setId(0, android.R.id.background)
             setId(1, android.R.id.progress)
