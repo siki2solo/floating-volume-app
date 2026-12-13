@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_screen">#000000</color>
+    <color name="card_bg">#0A0A0D</color>
+    <color name="card_border">#1E1E26</color>
+    <color name="surface_inset">#121217</color>
+    <color name="text_primary">#F4F4F5</color>
+    <color name="text_secondary">#94A3B8</color>
+    <color name="divider_line">#1E1E26</color>
+    <color name="ic_launcher_bg">#2563EB</color>
+</resources>
