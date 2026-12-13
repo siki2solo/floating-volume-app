@@ -3166,7 +3166,7 @@ class LocalAiAgentController(
 
         const val DEFAULT_ORB_ENABLED = true
         const val DEFAULT_ORB_SIZE_DP = 60
-        const val DEFAULT_ORB_OPACITY = 100
+        const val DEFAULT_ORB_OPACITY = 85
         const val DEFAULT_ORB_COLOR = "#F59E0B"
         const val DEFAULT_ORB_SKIN = "slime"
         const val DEFAULT_ORB_COLOR_MODE = "rgb"

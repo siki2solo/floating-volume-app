@@ -1837,7 +1837,7 @@ class AsmChatPanelController(
             FloatingAppToolCall.STATUS_APPLIED -> {
                 btnRow.addView(makeBadgeView("Applied ✓", colorSuccess), wrapMarginEnd(8))
                 if (activeUndoSnap != null) {
-                    btnRow.addView(makeActionChip("Undo / Revert", colorWarn) {
+                    btnRow.addView(makeActionChip("Undo / Revert", colorWarning) {
                         Tier0CommandRouter.revertSnapshot(context, prefs, activeUndoSnap)
                         toolUndoSnapshots.remove(stateKey)
                         toolActionStates[stateKey] = FloatingAppToolCall.STATUS_DISMISSED
@@ -2058,10 +2058,28 @@ class AsmChatPanelController(
                     args = tier0Parsed.args,
                     customSummary = tier0Parsed.humanSummary
                 )
-                val userMsg = store.saveMessage(activeSession.id, "user", prompt)
+                val nowMs = System.currentTimeMillis()
+                val userMsg = AsmChatMessageRecord(
+                    id = UUID.randomUUID().toString(),
+                    sessionId = activeSession.id,
+                    role = "user",
+                    content = prompt,
+                    createdAtMs = nowMs
+                )
+                store.saveMessage(userMsg)
+                store.renameSessionIfDefault(activeSession.id, userMsg.content)
+                activeSession = store.listSessions().firstOrNull { it.id == activeSession.id } ?: activeSession
                 messages.add(userMsg)
                 if (tier0Res.needsWriteSettingsPermission) {
-                    val reply = store.saveMessage(activeSession.id, "assistant", "⚡ Tier-0 Fast-Path: ${tier0Res.summary}")
+                    val reply = AsmChatMessageRecord(
+                        id = UUID.randomUUID().toString(),
+                        sessionId = activeSession.id,
+                        role = "assistant",
+                        content = "⚡ Tier-0 Fast-Path: ${tier0Res.summary}",
+                        modelLabel = "Tier-0 Fast-Path",
+                        createdAtMs = nowMs + 1L
+                    )
+                    store.saveMessage(reply)
                     messages.add(reply)
                     renderChatMessages()
                     Tier0CommandRouter.openWriteSettingsPermission(context)
@@ -2069,11 +2087,15 @@ class AsmChatPanelController(
                 }
                 val argsJson = tier0Parsed.args.entries.joinToString(",") { (k, v) -> "\"$k\":\"$v\"" }
                 val toolTag = "<tool_call>{\"name\":\"${tier0Parsed.toolName}\",\"arguments\":{$argsJson}}</tool_call>"
-                val reply = store.saveMessage(
-                    activeSession.id,
-                    "assistant",
-                    "⚡ Tier-0 (<5ms · 0 LLM wake): ${tier0Res.summary}\n$toolTag"
+                val reply = AsmChatMessageRecord(
+                    id = UUID.randomUUID().toString(),
+                    sessionId = activeSession.id,
+                    role = "assistant",
+                    content = "⚡ Tier-0 (<5ms · 0 LLM wake): ${tier0Res.summary}\n$toolTag",
+                    modelLabel = "Tier-0 Fast-Path",
+                    createdAtMs = nowMs + 1L
                 )
+                store.saveMessage(reply)
                 val stateKey = "${reply.id}_0_${tier0Parsed.toolName}"
                 toolActionStates[stateKey] = FloatingAppToolCall.STATUS_APPLIED
                 if (tier0Res.snapshot != null) {

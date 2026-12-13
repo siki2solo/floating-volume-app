@@ -177,7 +177,7 @@
                             android:layout_height="wrap_content"
                             android:fontFamily="monospace"
                             android:fontFeatureSettings="tnum"
-                            android:text="100%"
+                            android:text="85%"
                             android:textColor="@color/text_primary"
                             android:textSize="13sp"
                             android:textStyle="bold" />
@@ -214,7 +214,7 @@
                             android:layout_marginStart="8dp"
                             android:layout_marginEnd="8dp"
                             android:max="75"
-                            android:progress="75" />
+                            android:progress="60" />
 
                         <Button
                             android:id="@+id/btnPlusOrbOpacity"

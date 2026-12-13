@@ -5664,7 +5664,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val STREAM_ALARM = "alarm"
         const val STREAM_VOICE = "voice"
         const val DEFAULT_STREAM = "music"
-        const val DEFAULT_DISPLAY_MODE = "minimal"
+        const val DEFAULT_DISPLAY_MODE = "percent_badge"
         const val DEFAULT_SINGLE_TAP_BEHAVIOR = "open_panel"
         const val DEFAULT_HANDLE_ICON_STYLE = "arrows"
         const val DEFAULT_AVOID_SAFE_ZONES = true
