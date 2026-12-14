@@ -19,6 +19,7 @@ import android.graphics.PixelFormat
 import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
@@ -28,6 +29,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -41,6 +43,7 @@ import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
@@ -96,6 +99,12 @@ class LocalAiAgentController(
     private val orbInferenceExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "OrbAsmInference").apply { isDaemon = true }
     }
+    private val ragTelemetryExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "SlimeRagTelemetry").apply { isDaemon = true }
+    }
+    @Volatile
+    private var isDestroyed: Boolean = false
+    private var isScreenInteractive: Boolean = true
     private val ocrRecognizer by lazy {
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     }
@@ -114,6 +123,13 @@ class LocalAiAgentController(
     private var cardRoot: BackInterceptCardLayout? = null
     private var cardParams: WindowManager.LayoutParams? = null
     private var cardAvatarView: SlimeOrbCanvasView? = null
+    private var insideSlimeStripView: LinearLayout? = null
+    private var insideSlimeTextView: TextView? = null
+    private var btnInsideSlimeRecall: TextView? = null
+    private var recallDrawerView: LinearLayout? = null
+    private var isRecallDrawerExpanded: Boolean = false
+    private var cachedEnabledMemoryCount: Int = 0
+    private var cachedRecentMemories: List<AsmRagDocument> = emptyList()
     private var bodyScrollView: MaxHeightScrollView? = null
     private var chatContainer: LinearLayout? = null
     private var statusBadgeView: TextView? = null
@@ -182,16 +198,24 @@ class LocalAiAgentController(
 
     private val slimeFeedListener: (String) -> Unit = { _ ->
         handler.post {
-            orbView?.evolutionForm = evolutionManager.getActiveForm()
-            orbView?.triggerEatingMemory()
-            cardAvatarView?.evolutionForm = evolutionManager.getActiveForm()
-            cardAvatarView?.triggerEatingMemory()
+            if (isDestroyed) return@post
+            val activeForm = evolutionManager.getActiveForm()
+            val cardVisible = cardRoot != null && cardRoot?.visibility == View.VISIBLE
+            if (cardVisible) {
+                cardAvatarView?.evolutionForm = activeForm
+                cardAvatarView?.triggerEatingMemory()
+            } else {
+                orbView?.evolutionForm = activeForm
+                orbView?.triggerEatingMemory()
+            }
+            refreshInsideSlimeTelemetryAsync()
         }
     }
 
     private val orchestratorStateListener = object : AsmModelOrchestrator.StateListener {
         override fun onRuntimeStateChanged(snapshot: AsmRuntimeSnapshot) {
             handler.post {
+                if (isDestroyed) return@post
                 if (sharedOrchestrator.isDizzyEvictedOrOom()) {
                     orbView?.setMood(SlimeOrbCanvasView.SlimeMood.DIZZY_ERROR)
                     cardAvatarView?.setMood(SlimeOrbCanvasView.SlimeMood.DIZZY_ERROR)
@@ -199,6 +223,8 @@ class LocalAiAgentController(
                     applyContextualIdleMood(orbView)
                     applyContextualIdleMood(cardAvatarView)
                 }
+                syncSlimeBrainState(orbView)
+                syncSlimeBrainState(cardAvatarView)
                 refreshHeaderStatus()
             }
         }
@@ -207,6 +233,7 @@ class LocalAiAgentController(
     init {
         FeedMemoryCatcher.registerSlimeFeedListener(slimeFeedListener)
         sharedOrchestrator.addListener(orchestratorStateListener)
+        refreshInsideSlimeTelemetryAsync()
     }
 
     private val orbAutoFadeRunnable = Runnable {
@@ -238,13 +265,19 @@ class LocalAiAgentController(
         context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
     fun onScreenInteractiveChanged(interactive: Boolean) {
-        orbView?.setScreenInteractive(interactive)
-        cardAvatarView?.setScreenInteractive(interactive)
+        isScreenInteractive = interactive
+        val cardVisible = cardRoot != null && cardRoot?.visibility == View.VISIBLE
+        orbView?.setScreenInteractive(interactive && !cardVisible)
+        cardAvatarView?.setScreenInteractive(interactive && cardVisible)
         if (!interactive) {
             dismissPokeSpeechBubble()
             evolutionManager.onSessionActiveEnd()
-        } else if (orbView != null && !lastForceHidden) {
-            applyContextualIdleMood(orbView)
+        } else {
+            if (cardVisible) {
+                applyContextualIdleMood(cardAvatarView)
+            } else if (orbView != null && !lastForceHidden) {
+                applyContextualIdleMood(orbView)
+            }
         }
     }
 
@@ -253,6 +286,7 @@ class LocalAiAgentController(
         val enabled = prefs.getBoolean(KEY_AI_ORB_ENABLED, DEFAULT_ORB_ENABLED)
         if (!enabled || forceHidden) {
             if (forceHidden) {
+                cardAvatarView?.setScreenInteractive(false)
                 cardRoot?.visibility = View.GONE
             }
             removeOrbOnly()
@@ -261,7 +295,9 @@ class LocalAiAgentController(
         if (cardRoot != null) {
             cardRoot?.visibility = View.VISIBLE
             removeOrbOnly()
+            cardAvatarView?.setScreenInteractive(isScreenInteractive)
             refreshHeaderStatus()
+            refreshInsideSlimeTelemetryAsync()
             return
         }
         if (orbView == null) {
@@ -343,6 +379,7 @@ class LocalAiAgentController(
     }
 
     fun destroy() {
+        isDestroyed = true
         FeedMemoryCatcher.unregisterSlimeFeedListener(slimeFeedListener)
         sharedOrchestrator.removeListener(orchestratorStateListener)
         handler.removeCallbacks(orbAutoFadeRunnable)
@@ -360,6 +397,159 @@ class LocalAiAgentController(
         closeFloatingCard(restoreOrb = false)
         removeOrbOnly()
         clearAttachedContext()
+        runCatching { ragTelemetryExecutor.shutdownNow() }
+    }
+
+    private fun isDeviceThermallyWarm(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        return try {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            (pm?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE) >= PowerManager.THERMAL_STATUS_MODERATE
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun syncSlimeBrainState(target: SlimeOrbCanvasView?) {
+        val v = target ?: return
+        val loaded = sharedOrchestrator.isModelLoaded()
+        val thinking = isRunningInference || sharedOrchestrator.isCurrentlyThinking()
+        val warm = isDeviceThermallyWarm()
+        val cozyDim = evolutionManager.isSleepyEnvironment() ||
+            prefs.getBoolean(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED, false)
+        v.setBrainState(loaded = loaded, thinking = thinking, warm = warm, cozyDim = cozyDim)
+        v.setMemoryCount(cachedEnabledMemoryCount)
+    }
+
+    private fun refreshInsideSlimeTelemetryAsync() {
+        if (isDestroyed || ragTelemetryExecutor.isShutdown) return
+        try {
+            ragTelemetryExecutor.execute {
+                if (isDestroyed) return@execute
+                val enabledDocs = runCatching {
+                    ragStore.listRagDocuments().filter { it.enabled }
+                }.getOrDefault(emptyList())
+                val enabledCount = enabledDocs.size
+                val top3 = enabledDocs.take(3)
+                handler.post {
+                    if (isDestroyed) return@post
+                    cachedEnabledMemoryCount = enabledCount
+                    cachedRecentMemories = top3
+                    orbView?.let { v ->
+                        if (v.isAttachedToWindow) {
+                            v.setMemoryCount(enabledCount)
+                            syncSlimeBrainState(v)
+                        }
+                    }
+                    cardAvatarView?.let { av ->
+                        if (av.isAttachedToWindow) {
+                            av.setMemoryCount(enabledCount)
+                            syncSlimeBrainState(av)
+                        }
+                    }
+                    updateInsideSlimeStripUi()
+                    if (isRecallDrawerExpanded && recallDrawerView?.isAttachedToWindow == true) {
+                        renderRecallDrawerRows()
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun updateInsideSlimeStripUi() {
+        val snap = sharedOrchestrator.getSnapshot()
+        val brainLabel = if (sharedOrchestrator.isModelLoaded()) {
+            snap.activeModelName?.trim()?.ifBlank { "Local LLM" }?.take(20) ?: "Local LLM"
+        } else {
+            "Empty"
+        }
+        val memNoun = if (cachedEnabledMemoryCount == 1) "memory" else "memories"
+        insideSlimeTextView?.text = "Brain: $brainLabel · Belly: $cachedEnabledMemoryCount $memNoun"
+        btnInsideSlimeRecall?.text = if (isRecallDrawerExpanded) "Recall ▴" else "Recall ▾"
+    }
+
+    private fun renderRecallDrawerRows() {
+        val drawer = recallDrawerView ?: return
+        drawer.removeAllViews()
+        if (!isRecallDrawerExpanded) {
+            drawer.visibility = View.GONE
+            return
+        }
+        drawer.visibility = View.VISIBLE
+        if (cachedRecentMemories.isEmpty()) {
+            val emptyTv = TextView(context).apply {
+                text = "Belly is empty — share text/screenshots or save notes in RAG to recall them here."
+                textSize = 10.5f
+                setTextColor(Color.parseColor("#8A8A98"))
+                setPadding(dp(8f), dp(6f), dp(8f), dp(6f))
+            }
+            drawer.addView(emptyTv)
+            return
+        }
+
+        cachedRecentMemories.take(3).forEachIndexed { idx, doc ->
+            val isVisual = doc.docType.equals("image", ignoreCase = true) ||
+                doc.docType.equals("screenshot", ignoreCase = true) ||
+                doc.charCount <= 0
+            val icon = if (isVisual) "🖼" else "📄"
+            val cleanTitle = doc.title.trim().ifBlank {
+                if (isVisual) "Saved Screenshot" else "Saved Memory"
+            }
+            val meta = if (isVisual) "Visual capture" else "${doc.chunkCount} ch"
+
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(8f), dp(6f), dp(8f), dp(6f))
+                background = GradientDrawable().apply {
+                    cornerRadius = dpF(9f)
+                    setColor(Color.parseColor("#121219"))
+                    setStroke(dp(1f), Color.parseColor("#242432"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    if (idx > 0) topMargin = dp(4f)
+                }
+                setOnClickListener {
+                    if (isRunningInference || sharedOrchestrator.isCurrentlyThinking()) {
+                        Toast.makeText(context, "Wait for current reply to finish", Toast.LENGTH_SHORT).show()
+                        return@setOnClickListener
+                    }
+                    val prompt = if (isVisual) {
+                        "Recall what you saved from my visual capture '$cleanTitle' and summarize the key details."
+                    } else {
+                        "Recall the key points from my saved memory '$cleanTitle'."
+                    }
+                    isRecallDrawerExpanded = false
+                    renderRecallDrawerRows()
+                    updateInsideSlimeStripUi()
+                    inputField?.setText(prompt)
+                    inputField?.setSelection(prompt.length)
+                    submitUserPrompt(prompt)
+                }
+            }
+
+            val titleTv = TextView(context).apply {
+                text = "$icon $cleanTitle"
+                textSize = 10.8f
+                setTextColor(Color.parseColor("#E2E8F0"))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val metaTv = TextView(context).apply {
+                text = meta
+                textSize = 9.5f
+                typeface = Typeface.MONOSPACE
+                setTextColor(Color.parseColor("#00E5FF"))
+                setPadding(dp(6f), 0, 0, 0)
+            }
+            row.addView(titleTv)
+            row.addView(metaTv)
+            drawer.addView(row)
+        }
     }
 
     private fun applyContextualIdleMood(target: SlimeOrbCanvasView?) {
@@ -373,6 +563,7 @@ class LocalAiAgentController(
         } else if (v.currentMood == SlimeOrbCanvasView.SlimeMood.SLEEPY || v.currentMood == SlimeOrbCanvasView.SlimeMood.DIZZY_ERROR) {
             v.setMood(SlimeOrbCanvasView.SlimeMood.IDLE_PEEK)
         }
+        syncSlimeBrainState(v)
     }
 
     private fun createOrbWindow() {
@@ -538,7 +729,9 @@ class LocalAiAgentController(
             windowManager.addView(view, params)
             orbView = view
             orbParams = params
+            view.setScreenInteractive(isScreenInteractive)
             applyContextualIdleMood(view)
+            refreshInsideSlimeTelemetryAsync()
             wakeOrbAndScheduleFade(scheduleFade = true)
         } catch (_: Exception) {}
     }
@@ -919,8 +1112,11 @@ class LocalAiAgentController(
     private fun openFloatingCard() {
         removeToolDock()
         if (cardRoot != null) {
+            orbView?.setScreenInteractive(false)
             cardRoot?.visibility = View.VISIBLE
+            cardAvatarView?.setScreenInteractive(isScreenInteractive)
             refreshHeaderStatus()
+            refreshInsideSlimeTelemetryAsync()
             return
         }
         removeOrbOnly()
@@ -963,7 +1159,12 @@ class LocalAiAgentController(
             setPadding(dp(4f), dp(2f), dp(2f), dp(6f))
         }
 
-        // Interactive 32dp Slime Avatar in card header (tap = zero-LLM Poke squish + local quip)
+        // Interactive 36dp Slime Avatar in card header (tap = zero-LLM Poke squish; rub = tactile pet reaction)
+        val avatarTouchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+        var avDownX = 0f
+        var avDownY = 0f
+        var avPetting = false
+        var avLastHapticMs = 0L
         val avatar = SlimeOrbCanvasView(context).apply {
             skin = prefs.getString(KEY_AI_ORB_SKIN, DEFAULT_ORB_SKIN) ?: DEFAULT_ORB_SKIN
             colorMode = prefs.getString(KEY_AI_ORB_COLOR_MODE, DEFAULT_ORB_COLOR_MODE) ?: DEFAULT_ORB_COLOR_MODE
@@ -971,12 +1172,57 @@ class LocalAiAgentController(
             reactivity = prefs.getString(KEY_AI_ORB_REACTIVITY, DEFAULT_ORB_REACTIVITY) ?: DEFAULT_ORB_REACTIVITY
             evolutionForm = evolutionManager.getActiveForm()
             accentColor = parseColorSafe(prefs.getString(KEY_AI_ORB_COLOR, DEFAULT_ORB_COLOR), Color.parseColor("#38BDF8"))
-            layoutParams = LinearLayout.LayoutParams(dp(32f), dp(32f)).apply { marginEnd = dp(6f) }
-            setOnClickListener {
-                triggerSlimePokeInteraction(this, cardParams)
+            layoutParams = LinearLayout.LayoutParams(dp(36f), dp(36f)).apply { marginEnd = dp(6f) }
+            setOnTouchListener { v, ev ->
+                val self = v as SlimeOrbCanvasView
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        avDownX = ev.x
+                        avDownY = ev.y
+                        avPetting = false
+                        v.parent?.requestDisallowInterceptTouchEvent(true)
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = ev.x - avDownX
+                        val dy = ev.y - avDownY
+                        if (!avPetting && hypot(dx.toDouble(), dy.toDouble()) > avatarTouchSlop * 0.55) {
+                            avPetting = true
+                        }
+                        if (avPetting && v.width > 0 && v.height > 0) {
+                            val nx = (((ev.x / v.width.toFloat()) - 0.5f) * 2f).coerceIn(-1f, 1f)
+                            val ny = (((ev.y / v.height.toFloat()) - 0.5f) * 2f).coerceIn(-1f, 1f)
+                            self.onPetTouch(nx, ny, true)
+                            val now = SystemClock.uptimeMillis()
+                            if (now - avLastHapticMs >= 145L) {
+                                avLastHapticMs = now
+                                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            }
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        v.parent?.requestDisallowInterceptTouchEvent(false)
+                        if (avPetting) {
+                            self.onPetTouch(0f, 0f, false)
+                            avPetting = false
+                        } else {
+                            triggerSlimePokeInteraction(self, cardParams)
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        v.parent?.requestDisallowInterceptTouchEvent(false)
+                        self.onPetTouch(0f, 0f, false)
+                        avPetting = false
+                        true
+                    }
+                    else -> false
+                }
             }
         }
         cardAvatarView = avatar
+        avatar.setScreenInteractive(isScreenInteractive)
         applyContextualIdleMood(avatar)
         header.addView(avatar)
 
@@ -1131,6 +1377,73 @@ class LocalAiAgentController(
             }
         }
         root.addView(header)
+
+        // 1a. v5.8 "Inside Slime" Compact Status Strip + Inline 3-Memory Recall Drawer
+        val insideStrip = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(9f), dp(5f), dp(6f), dp(5f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(11f)
+                setColor(Color.parseColor("#16161D"))
+                setStroke(dp(1f), Color.parseColor("#2A2A38"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(5f) }
+        }
+        val tvInsideSlime = TextView(context).apply {
+            text = "Brain: Empty · Belly: 0 memories"
+            textSize = 9.8f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.parseColor("#CBD5E1"))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnRecall = TextView(context).apply {
+            text = "Recall ▾"
+            textSize = 9.8f
+            setTextColor(Color.parseColor("#00E5FF"))
+            setPadding(dp(8f), dp(3f), dp(8f), dp(3f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(Color.parseColor("#1E00E5FF"))
+                setStroke(dp(1f), Color.parseColor("#4400E5FF"))
+            }
+            setOnClickListener {
+                isRecallDrawerExpanded = !isRecallDrawerExpanded
+                renderRecallDrawerRows()
+                updateInsideSlimeStripUi()
+                if (isRecallDrawerExpanded) {
+                    refreshInsideSlimeTelemetryAsync()
+                }
+            }
+        }
+        insideSlimeStripView = insideStrip
+        insideSlimeTextView = tvInsideSlime
+        btnInsideSlimeRecall = btnRecall
+        insideStrip.addView(tvInsideSlime)
+        insideStrip.addView(btnRecall)
+        root.addView(insideStrip)
+
+        val recallDrawer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(6f), dp(5f), dp(6f), dp(5f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(11f)
+                setColor(Color.parseColor("#0D0D14"))
+                setStroke(dp(1f), Color.parseColor("#242434"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6f) }
+        }
+        recallDrawerView = recallDrawer
+        root.addView(recallDrawer)
 
         // Bounded scrollable middle body so Header + Quick Actions + Input Bar stay pinned on screen
         val bodyScroll = MaxHeightScrollView(context, maxBodyH).apply {
@@ -1781,6 +2094,7 @@ class LocalAiAgentController(
                 .start()
             evolutionManager.onSessionActiveStart()
             refreshHeaderStatus()
+            refreshInsideSlimeTelemetryAsync()
             renderVisualHeroUi()
             updateContextBarUi()
             if (messages.isEmpty() && !isVisualLoading && latestVisualResult == null) {
@@ -1837,6 +2151,8 @@ class LocalAiAgentController(
         stopVoiceRecognition()
         stopSpeakingTts()
         hideKeyboard()
+        cardAvatarView?.onPetTouch(0f, 0f, false)
+        cardAvatarView?.setScreenInteractive(false)
         cardRoot?.let {
             try {
                 it.animate().cancel()
@@ -1846,6 +2162,11 @@ class LocalAiAgentController(
         cardRoot = null
         cardParams = null
         cardAvatarView = null
+        insideSlimeStripView = null
+        insideSlimeTextView = null
+        btnInsideSlimeRecall = null
+        recallDrawerView = null
+        isRecallDrawerExpanded = false
         bodyScrollView = null
         chatContainer = null
         statusBadgeView = null
@@ -1912,6 +2233,9 @@ class LocalAiAgentController(
         val badge = getOrchestratorStatusBadge()
         statusBadgeView?.text = "$formLabel · $badge"
         unloadBtnView?.visibility = if (sharedOrchestrator.isModelLoaded()) View.VISIBLE else View.GONE
+        syncSlimeBrainState(orbView)
+        syncSlimeBrainState(cardAvatarView)
+        updateInsideSlimeStripUi()
     }
 
     private fun clearAttachedContext() {
@@ -2592,6 +2916,8 @@ class LocalAiAgentController(
         isRunningInference = true
         orbView?.setMood(SlimeOrbCanvasView.SlimeMood.THINKING)
         cardAvatarView?.setMood(SlimeOrbCanvasView.SlimeMood.THINKING)
+        syncSlimeBrainState(orbView)
+        syncSlimeBrainState(cardAvatarView)
         updateSendButtonState()
 
         val fgPkg = attachedForegroundPkg.ifBlank {
@@ -2974,6 +3300,12 @@ class LocalAiAgentController(
                     imageBitmap = attachedBitmap,
                     onToken = { chunk, _ ->
                         sb.append(chunk)
+                        val activeSlime = if (cardRoot != null && cardRoot?.visibility == View.VISIBLE) {
+                            cardAvatarView
+                        } else {
+                            orbView
+                        }
+                        activeSlime?.onTokenPulse()
                         val snap = sb.toString()
                         handler.post { onTokenChunk(snap) }
                     }

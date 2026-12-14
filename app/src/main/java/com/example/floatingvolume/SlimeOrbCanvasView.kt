@@ -18,6 +18,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.view.View
 import android.view.animation.LinearInterpolator
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -27,20 +28,18 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Dedicated modular Canvas renderer for the Living Floating Slime Orb (and legacy skins).
+ * FloatingVolume v5.8 Living Slime Orb Canvas Renderer (6-Layer Translucent Jelly Anatomy):
+ * - Layer 1: Volume-preserving organic contour Path + clipPath(bodyPath)
+ * - Layer 2: Cached Fresnel Jelly Body (~35% center -> ~85% edge) + unclipped 1.5dp rim stroke (Guard #1)
+ * - Layer 3: Spring-lagged internal "Brain Core" (~28% r) with deterministic telemetry priority (Guard #4)
+ * - Layer 4: 4-7 form- & RAG-scaled suspended motes + emerald feeding pellet -> core drop -> 3 sparkles
+ * - Layer 5: Top-left wet specular crescent + pinpoint glare dot + bottom inner bounce caustic
+ * - Layer 6: 3D parallax face (opposite lagging core), blush ovals, compact micro-mouths (w, o, ‿)
  *
- * Implements the 7-state SlimeMood physics & emotion engine:
- * - IDLE_PEEK: occasional blink every 5-8s, pauses animator completely when edge-tucked or screen off.
- * - DRAG_CURIOUS: velocity-tracked pupils + velocity-scaled squash-and-stretch edge spring bounce.
- * - THINKING: gentle breathing wobble, focused squinted eyes, soft #A78BFA trace-violet core pulse.
- * - EATING_MEMORY: round 'o' gulp inward squish -> auto-transitions into HAPPY.
- * - HAPPY: '^ ^' curved eyes + double-hop bounce.
- * - SLEEPY: half-lidded eyes + flattened jelly melt (Extra Dim / Sleep Timer / battery < 15%).
- * - DIZZY_ERROR: tilted/spiral eyes + amber wobble ring (model evicted / OOM -> tap to Reload).
- *
- * Zero-idle battery & thermal safeguards:
- * - Halts all ValueAnimator callbacks on edge tuck, ACTION_SCREEN_OFF, or !PowerManager.isInteractive.
- * - Hooks PowerManager.addThermalStatusListener (API 29+) to step down to Cool mode when warm.
+ * Strict Zero-Allocation onDraw() & Zero-Idle-Drain Guarantees:
+ * - All Paint, Path, RectF, FloatArray scratch buffers pre-allocated; RadialGradients cached & guarded by radius > 1f.
+ * - ValueAnimator auto-stops immediately once springs settle in IDLE_PEEK; wakes only on 5-8s blink, touch/pet, token pulse, or feed.
+ * - Zero-motion scale fallback (Guard #5) and AtomicLong >=60ms main-thread-safe onTokenPulse (Guard #2).
  */
 class SlimeOrbCanvasView(context: Context) : View(context) {
 
@@ -56,6 +55,7 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
 
     var skin: String = LocalAiAgentController.SKIN_SLIME
         set(value) {
+            if (field == value) return
             field = value
             refreshAnimationLoop()
             invalidate()
@@ -63,19 +63,24 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
 
     var colorMode: String = LocalAiAgentController.COLOR_MODE_SINGLE
         set(value) {
+            if (field == value) return
             field = value
+            invalidateCachedShaders()
             refreshAnimationLoop()
             invalidate()
         }
 
     var accentColor: Int = Color.parseColor("#38BDF8")
         set(value) {
+            if (field == value) return
             field = value
+            invalidateCachedShaders()
             invalidate()
         }
 
     var animateWhileAwake: Boolean = true
         set(value) {
+            if (field == value) return
             field = value
             refreshAnimationLoop()
             invalidate()
@@ -83,6 +88,7 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
 
     var reactivity: String = LocalAiAgentController.REACTIVITY_BALANCED
         set(value) {
+            if (field == value) return
             field = value
             refreshAnimationLoop()
             invalidate()
@@ -90,6 +96,7 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
 
     var evolutionForm: SlimeEvolutionManager.SlimeForm = SlimeEvolutionManager.SlimeForm.PLAYFUL_L1
         set(value) {
+            if (field == value) return
             field = value
             invalidate()
         }
@@ -101,6 +108,11 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
         set(value) {
             if (field == value) return
             field = value
+            if (value) {
+                cancelIdleBlinkSchedule()
+            } else {
+                scheduleNextIdleBlink()
+            }
             refreshAnimationLoop()
             invalidate()
         }
@@ -111,26 +123,76 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
     @Volatile
     private var thermalCoolMode: Boolean = false
 
+    // Ambient Brain Core telemetry state (Guard #4)
+    private var brainLoaded: Boolean = false
+    private var brainThinking: Boolean = false
+    private var brainWarm: Boolean = false
+    private var brainCozyDim: Boolean = false
+    private var memoryCount: Int = 0
+    private var activeMoteCount: Int = 4
+    private var memoryGlowScale: Float = 0f
+
+    // Guard #2: Main-thread-safe token pulse throttle (>= 60ms)
+    private val lastTokenPulseAtMs = AtomicLong(0L)
+    private var tokenPulseEnergy: Float = 0f
+
+    // Tactile Pet / Rub state
+    private var petActive: Boolean = false
+    private var petNormX: Float = 0f
+    private var petNormY: Float = 0f
+    private var petGlowUntilMs: Long = 0L
+
+    // Damped spring physics (core lag + volume-preserving squash)
+    private var coreOffsetX: Float = 0f
+    private var coreOffsetY: Float = 0f
+    private var coreVelX: Float = 0f
+    private var coreVelY: Float = 0f
+    private var squishSpring: Float = 0f
+    private var squishVel: Float = 0f
+    private var lastPhysicsStepMs: Long = 0L
+
     private var dragVelX: Float = 0f
     private var dragVelY: Float = 0f
     private var dragTiltX: Float = 0f
     private var springVelocityMag: Float = 0f
     private var edgeBounceUntilMs: Long = 0L
+    private var eatingStartedMs: Long = 0L
     private var eatingUntilMs: Long = 0L
     private var happyUntilMs: Long = 0L
     private var pokeSquishUntilMs: Long = 0L
     private var animTickMs: Long = 0L
-    private var nextBlinkAtMs: Long = 0L
+
+    // Event-driven blink impulse (strictly zero-idle at rest in IDLE_PEEK)
+    private var blinkEndMs: Long = 0L
+    private var idleBlinkRunnable: Runnable? = null
+    private var blinkEndRunnable: Runnable? = null
+
     private var awakeAnimator: ValueAnimator? = null
     private var thermalListener: Any? = null
     private val moodHandler = Handler(Looper.getMainLooper())
     private var transientMoodResetRunnable: Runnable? = null
     private var pokeResetRunnable: Runnable? = null
-    private var edgeBounceResetRunnable: Runnable? = null
+    private var petResetRunnable: Runnable? = null
     private var restingMoodBeforeTransient: SlimeMood = SlimeMood.IDLE_PEEK
 
     private val density = context.resources.displayMetrics.density
+
+    // Zero-allocation pre-allocated Paints, Paths, RectF, and particle buffers
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val auraPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val corePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val coreRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val glossPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val causticPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val motePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val pelletPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val eyePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -138,16 +200,56 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
     }
     private val blushPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.parseColor("#66FB7185")
+        color = Color.parseColor("#78FB7185")
     }
     private val whitePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
         color = Color.WHITE
     }
+
     private val slimePath = Path()
+    private val motePath = Path()
+    private val mouthPath = Path()
     private val rectTmp = RectF()
+    private val hsvScratch = FloatArray(3)
+    private val colorPairScratch = IntArray(2)
+
+    // Pre-allocated suspended internal motes (up to 7) & feeding sparkle burst (3)
+    private val moteBaseAngle = floatArrayOf(0.45f, 1.52f, 2.68f, 3.85f, 4.92f, 5.75f, 2.10f)
+    private val moteRadialFrac = floatArrayOf(0.48f, 0.56f, 0.42f, 0.60f, 0.50f, 0.36f, 0.64f)
+    private val moteSpeed = floatArrayOf(0.55f, -0.42f, 0.68f, -0.50f, 0.38f, -0.62f, 0.48f)
+    private val moteSizeFrac = floatArrayOf(0.055f, 0.044f, 0.060f, 0.040f, 0.052f, 0.038f, 0.046f)
+    private val motePhaseOffset = floatArrayOf(0.0f, 1.3f, 2.7f, 4.1f, 0.9f, 3.4f, 5.1f)
+    private val sparkleAngles = floatArrayOf(-2.25f, -0.90f, 0.45f)
+
+    // Cached shaders (Guard #1: rebuilt ONLY when radius > 1f and key changes)
+    private var cachedFresnelShader: RadialGradient? = null
+    private var fresnelRadiusKey: Float = -1f
+    private var fresnelCxKey: Float = -1f
+    private var fresnelCyKey: Float = -1f
+    private var fresnelC1Key: Int = 0
+    private var fresnelC2Key: Int = 0
+
+    private var cachedCoreShader: RadialGradient? = null
+    private var coreRadiusKey: Float = -1f
+    private var coreColorKey: Int = 0
+
+    private var cachedCausticShader: RadialGradient? = null
+    private var causticRadiusKey: Float = -1f
+    private var causticColorKey: Int = 0
+
+    private var cachedAuraShader: RadialGradient? = null
+    private var auraRadiusKey: Float = -1f
+    private var auraColorKey: Int = 0
 
     private fun dpF(v: Float): Float = v * density
+
+    private fun invalidateCachedShaders() {
+        cachedFresnelShader = null
+        cachedCoreShader = null
+        cachedCausticShader = null
+        cachedAuraShader = null
+    }
 
     private fun isAnimatorScaleZero(): Boolean {
         val scaleZero = runCatching {
@@ -161,13 +263,51 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
         return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !ValueAnimator.areAnimatorsEnabled()
     }
 
+    private fun cancelIdleBlinkSchedule() {
+        idleBlinkRunnable?.let { moodHandler.removeCallbacks(it) }
+        idleBlinkRunnable = null
+        blinkEndRunnable?.let { moodHandler.removeCallbacks(it) }
+        blinkEndRunnable = null
+        blinkEndMs = 0L
+    }
+
+    private fun scheduleNextIdleBlink() {
+        cancelIdleBlinkSchedule()
+        if (!isAttachedToWindow || !isScreenInteractive || isSleepingTucked) return
+        if (skin != LocalAiAgentController.SKIN_SLIME || !animateWhileAwake) return
+        val delayMs = 5200L + (SystemClock.uptimeMillis() % 2600L)
+        val r = Runnable {
+            idleBlinkRunnable = null
+            if (!isAttachedToWindow || !isScreenInteractive || isSleepingTucked) return@Runnable
+            if (currentMood == SlimeMood.IDLE_PEEK && !petActive) {
+                val now = SystemClock.uptimeMillis()
+                blinkEndMs = now + 155L
+                invalidate()
+                // Guard #5: deterministic blink end even when Animator scale == 0
+                val endR = Runnable {
+                    blinkEndRunnable = null
+                    blinkEndMs = 0L
+                    invalidate()
+                    scheduleNextIdleBlink()
+                }
+                blinkEndRunnable = endR
+                moodHandler.postDelayed(endR, 160L)
+            } else {
+                scheduleNextIdleBlink()
+            }
+        }
+        idleBlinkRunnable = r
+        moodHandler.postDelayed(r, delayMs)
+    }
+
     private fun cancelTransientFallbacks() {
         transientMoodResetRunnable?.let { moodHandler.removeCallbacks(it) }
         transientMoodResetRunnable = null
         pokeResetRunnable?.let { moodHandler.removeCallbacks(it) }
         pokeResetRunnable = null
-        edgeBounceResetRunnable?.let { moodHandler.removeCallbacks(it) }
-        edgeBounceResetRunnable = null
+        petResetRunnable?.let { moodHandler.removeCallbacks(it) }
+        petResetRunnable = null
+        cancelIdleBlinkSchedule()
     }
 
     private fun scheduleTransientMoodFallback(delayMs: Long, nextAction: () -> Unit) {
@@ -180,11 +320,131 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
         moodHandler.postDelayed(r, delayMs)
     }
 
+    /**
+     * Scales internal suspended motes (4..7) and subtle glow luminosity from RAG memory count.
+     */
+    fun setMemoryCount(count: Int) {
+        val safe = count.coerceAtLeast(0)
+        val apply = {
+            if (memoryCount != safe) {
+                memoryCount = safe
+                activeMoteCount = when {
+                    safe >= 15 -> 7
+                    safe >= 5 -> 6
+                    safe >= 1 -> 5
+                    else -> 4
+                }
+                memoryGlowScale = (safe.coerceAtMost(24) / 24f)
+                invalidate()
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) apply() else post { apply() }
+    }
+
+    /**
+     * Guard #4: Deterministic ambient Brain Core telemetry state.
+     * Priority: DIZZY_ERROR > thinking > warm > !loaded (hollow ring) > cozyDim > loaded (cyan).
+     */
+    fun setBrainState(loaded: Boolean, thinking: Boolean, warm: Boolean, cozyDim: Boolean) {
+        val apply = {
+            val changed = brainLoaded != loaded ||
+                brainThinking != thinking ||
+                brainWarm != warm ||
+                brainCozyDim != cozyDim
+            if (changed) {
+                brainLoaded = loaded
+                brainThinking = thinking
+                brainWarm = warm
+                brainCozyDim = cozyDim
+                cachedCoreShader = null
+                cachedCausticShader = null
+                refreshAnimationLoop()
+                invalidate()
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) apply() else post { apply() }
+    }
+
+    /**
+     * Guard #2: Main-thread-safe, AtomicLong-throttled (>= 60ms) token pulse for THINKING mode.
+     */
+    fun onTokenPulse() {
+        val now = SystemClock.uptimeMillis()
+        val prev = lastTokenPulseAtMs.get()
+        if (now - prev < 60L) return
+        if (!lastTokenPulseAtMs.compareAndSet(prev, now)) return
+
+        val apply = {
+            if (isAttachedToWindow && isScreenInteractive && !isSleepingTucked) {
+                tokenPulseEnergy = 1.0f
+                squishVel += 0.35f * amplitudeMultiplier()
+                if (isAnimatorScaleZero()) {
+                    // Guard #5: zero-motion immediate feedback
+                    invalidate()
+                } else {
+                    refreshAnimationLoop()
+                    invalidate()
+                }
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) apply() else post { apply() }
+    }
+
+    /**
+     * Gentle tactile Pet / Rub physics reaction (soft directional squish, blush cheeks, ^ ^ eyes).
+     * Calling with active = false (on ACTION_UP and ACTION_CANCEL) cleanly releases springs back to zero-idle rest.
+     */
+    fun onPetTouch(normX: Float, normY: Float, active: Boolean) {
+        val clampedX = normX.coerceIn(-1f, 1f)
+        val clampedY = normY.coerceIn(-1f, 1f)
+        if (active) {
+            petActive = true
+            petNormX = clampedX
+            petNormY = clampedY
+            petGlowUntilMs = SystemClock.uptimeMillis() + 520L
+            petResetRunnable?.let { moodHandler.removeCallbacks(it) }
+            petResetRunnable = null
+            squishSpring = (squishSpring * 0.65f) + 0.055f
+            if (isAnimatorScaleZero()) {
+                invalidate()
+            } else {
+                refreshAnimationLoop()
+                invalidate()
+            }
+        } else {
+            val wasActive = petActive
+            petActive = false
+            petNormX = 0f
+            petNormY = 0f
+            if (wasActive) {
+                val now = SystemClock.uptimeMillis()
+                petGlowUntilMs = now + 420L
+                squishVel -= 0.45f
+                petResetRunnable?.let { moodHandler.removeCallbacks(it) }
+                val pr = Runnable {
+                    petResetRunnable = null
+                    petGlowUntilMs = 0L
+                    refreshAnimationLoop()
+                    invalidate()
+                }
+                petResetRunnable = pr
+                moodHandler.postDelayed(pr, 440L)
+                refreshAnimationLoop()
+                invalidate()
+            }
+        }
+    }
+
     fun setScreenInteractive(interactive: Boolean) {
         if (isScreenInteractive == interactive) return
         isScreenInteractive = interactive
         if (!interactive) {
+            petActive = false
+            petNormX = 0f
+            petNormY = 0f
             cancelTransientFallbacks()
+        } else {
+            scheduleNextIdleBlink()
         }
         refreshAnimationLoop()
         if (interactive) invalidate()
@@ -205,13 +465,17 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
         val now = SystemClock.uptimeMillis()
         when (mood) {
             SlimeMood.EATING_MEMORY -> {
-                eatingUntilMs = now + 650L
-                happyUntilMs = now + 1600L
-                scheduleTransientMoodFallback(650L) {
+                eatingStartedMs = now
+                eatingUntilMs = now + 760L
+                happyUntilMs = now + 1680L
+                squishVel -= 0.7f
+                // Guard #5: deterministic Handler fallback ensures EATING_MEMORY -> HAPPY -> resting even at 0x animator scale
+                scheduleTransientMoodFallback(760L) {
                     if (currentMood == SlimeMood.EATING_MEMORY) {
                         currentMood = SlimeMood.HAPPY
+                        squishVel += 0.65f
                         invalidate()
-                        scheduleTransientMoodFallback(950L) {
+                        scheduleTransientMoodFallback(920L) {
                             if (currentMood == SlimeMood.HAPPY) {
                                 currentMood = restingMoodBeforeTransient
                                 refreshAnimationLoop()
@@ -222,8 +486,9 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
                 }
             }
             SlimeMood.HAPPY -> {
-                happyUntilMs = now + 950L
-                scheduleTransientMoodFallback(950L) {
+                happyUntilMs = now + 920L
+                squishVel += 0.55f
+                scheduleTransientMoodFallback(920L) {
                     if (currentMood == SlimeMood.HAPPY) {
                         currentMood = restingMoodBeforeTransient
                         refreshAnimationLoop()
@@ -245,6 +510,7 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
         val now = SystemClock.uptimeMillis()
         pokeSquishUntilMs = now + 520L
         happyUntilMs = max(happyUntilMs, now + 900L)
+        squishVel += 1.05f
         if (currentMood == SlimeMood.SLEEPY || currentMood == SlimeMood.IDLE_PEEK) {
             restingMoodBeforeTransient = currentMood
         }
@@ -286,6 +552,9 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
         val now = SystemClock.uptimeMillis()
         springVelocityMag = (abs(releaseSpeedPx) / 22f).coerceIn(0.45f, 1.85f)
         edgeBounceUntilMs = now + 620L
+        squishVel -= springVelocityMag * 0.95f
+        coreVelX += (dragVelX * 0.45f).coerceIn(-20f, 20f)
+        coreVelY += (dragVelY * 0.45f).coerceIn(-20f, 20f)
         dragVelX = 0f
         dragVelY = 0f
         dragTiltX = 0f
@@ -329,34 +598,107 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
         }
     }
 
+    private fun areSpringsSettled(): Boolean {
+        return abs(coreOffsetX) < 0.08f &&
+            abs(coreOffsetY) < 0.08f &&
+            abs(coreVelX) < 0.08f &&
+            abs(coreVelY) < 0.08f &&
+            abs(squishSpring) < 0.004f &&
+            abs(squishVel) < 0.004f &&
+            tokenPulseEnergy < 0.01f
+    }
+
     private fun shouldRunAnimator(): Boolean {
         if (!isAttachedToWindow || !isScreenInteractive || isSleepingTucked) return false
         if (isAnimatorScaleZero()) return false
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
         if (pm != null && !pm.isInteractive) return false
         val now = SystemClock.uptimeMillis()
-        val hasTransient = now < edgeBounceUntilMs || now < eatingUntilMs || now < happyUntilMs || now < pokeSquishUntilMs
+        val hasTransient = now < edgeBounceUntilMs ||
+            now < eatingUntilMs ||
+            now < happyUntilMs ||
+            now < pokeSquishUntilMs ||
+            now < petGlowUntilMs ||
+            petActive
         if (hasTransient) return true
         if (currentMood == SlimeMood.THINKING || currentMood == SlimeMood.DRAG_CURIOUS || currentMood == SlimeMood.DIZZY_ERROR) {
             return true
+        }
+        if (!areSpringsSettled()) return true
+        if (skin == LocalAiAgentController.SKIN_SLIME) {
+            // Strict zero-idle rest posture: stop completely in IDLE_PEEK / SLEEPY once springs settle
+            return false
         }
         if (!animateWhileAwake) return false
         return skin != LocalAiAgentController.SKIN_CLASSIC || colorMode == LocalAiAgentController.COLOR_MODE_RGB
     }
 
+    private fun stepSprings(nowMs: Long, radius: Float) {
+        val dtSec = if (lastPhysicsStepMs == 0L) {
+            0.016f
+        } else {
+            ((nowMs - lastPhysicsStepMs).coerceIn(4L, 48L) / 1000f)
+        }
+        lastPhysicsStepMs = nowMs
+
+        val maxLag = radius * 0.22f
+        val targetCoreX = when {
+            petActive -> (-petNormX * maxLag * 0.65f)
+            currentMood == SlimeMood.DRAG_CURIOUS -> ((-dragVelX / 24f).coerceIn(-1f, 1f) * maxLag)
+            else -> 0f
+        }
+        val targetCoreY = when {
+            petActive -> (-petNormY * maxLag * 0.55f)
+            currentMood == SlimeMood.DRAG_CURIOUS -> ((-dragVelY / 24f).coerceIn(-1f, 1f) * maxLag)
+            else -> 0f
+        }
+
+        // Critically/slightly underdamped spring for fluid core lag
+        val stiffness = 135f
+        val damping = 14.5f
+        val ax = (targetCoreX - coreOffsetX) * stiffness - coreVelX * damping
+        val ay = (targetCoreY - coreOffsetY) * stiffness - coreVelY * damping
+        coreVelX += ax * dtSec
+        coreVelY += ay * dtSec
+        coreOffsetX = (coreOffsetX + coreVelX * dtSec).coerceIn(-maxLag, maxLag)
+        coreOffsetY = (coreOffsetY + coreVelY * dtSec).coerceIn(-maxLag, maxLag)
+
+        // Volume-preserving squash spring
+        val targetSquish = if (petActive) 0.11f else 0f
+        val sAcc = (targetSquish - squishSpring) * 180f - squishVel * 13.5f
+        squishVel += sAcc * dtSec
+        squishSpring = (squishSpring + squishVel * dtSec).coerceIn(-0.22f, 0.24f)
+
+        // Token pulse exponential decay
+        if (tokenPulseEnergy > 0f) {
+            tokenPulseEnergy = (tokenPulseEnergy - dtSec * 3.2f).coerceAtLeast(0f)
+        }
+
+        if (!petActive && currentMood != SlimeMood.DRAG_CURIOUS && areSpringsSettled()) {
+            coreOffsetX = 0f
+            coreOffsetY = 0f
+            coreVelX = 0f
+            coreVelY = 0f
+            squishSpring = 0f
+            squishVel = 0f
+            tokenPulseEnergy = 0f
+        }
+    }
+
     fun refreshAnimationLoop() {
         val wantAnim = shouldRunAnimator()
         if (wantAnim && awakeAnimator == null) {
+            lastPhysicsStepMs = SystemClock.uptimeMillis()
             val animator = ValueAnimator.ofFloat(0f, 1f).apply {
                 duration = 1000L
                 repeatCount = ValueAnimator.INFINITE
                 interpolator = LinearInterpolator()
                 addUpdateListener {
                     val now = SystemClock.uptimeMillis()
-                    // In thermal cool mode, throttle canvas invalidation to ~20 fps
                     if (thermalCoolMode && now - animTickMs < 48L) return@addUpdateListener
                     animTickMs = now
-                    // Handle automatic mood transitions (EATING_MEMORY -> HAPPY -> resting mood)
+                    val r = max(12f, min(width, height) / 2f - dpF(3f))
+                    stepSprings(now, r)
                     if (currentMood == SlimeMood.EATING_MEMORY && now >= eatingUntilMs) {
                         currentMood = SlimeMood.HAPPY
                     } else if (currentMood == SlimeMood.HAPPY && now >= happyUntilMs) {
@@ -365,6 +707,7 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
                     if (!shouldRunAnimator()) {
                         awakeAnimator?.cancel()
                         awakeAnimator = null
+                        lastPhysicsStepMs = 0L
                         invalidate()
                         return@addUpdateListener
                     }
@@ -376,22 +719,27 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
         } else if (!wantAnim && awakeAnimator != null) {
             awakeAnimator?.cancel()
             awakeAnimator = null
+            lastPhysicsStepMs = 0L
             invalidate()
         }
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        nextBlinkAtMs = SystemClock.uptimeMillis() + 5400L
         registerThermalListener()
+        scheduleNextIdleBlink()
         refreshAnimationLoop()
     }
 
     override fun onDetachedFromWindow() {
+        petActive = false
+        petNormX = 0f
+        petNormY = 0f
         cancelTransientFallbacks()
         unregisterThermalListener()
         awakeAnimator?.cancel()
         awakeAnimator = null
+        lastPhysicsStepMs = 0L
         super.onDetachedFromWindow()
     }
 
@@ -404,7 +752,11 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
                 val warm = status >= PowerManager.THERMAL_STATUS_MODERATE
                 if (thermalCoolMode != warm) {
                     thermalCoolMode = warm
-                    post { refreshAnimationLoop() }
+                    post {
+                        cachedCoreShader = null
+                        refreshAnimationLoop()
+                        invalidate()
+                    }
                 }
             }
             pm.addThermalStatusListener(listener)
@@ -422,26 +774,161 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
         }
     }
 
-    private fun resolveColors(nowMs: Long): Pair<Int, Int> {
+    // Zero-allocation color resolution using scratch IntArray + FloatArray
+    private fun resolveColorsIntoScratch(nowMs: Long) {
         val animating = shouldRunAnimator()
         if (colorMode == LocalAiAgentController.COLOR_MODE_RGB) {
             val hue = if (animating) ((nowMs * 0.06f * speedMultiplier()) % 360f) else 200f
-            val c1 = Color.HSVToColor(floatArrayOf(hue, 0.80f, 0.98f))
-            val c2 = Color.HSVToColor(floatArrayOf((hue + 50f) % 360f, 0.85f, 0.82f))
-            return c1 to c2
+            hsvScratch[0] = hue
+            hsvScratch[1] = 0.80f
+            hsvScratch[2] = 0.98f
+            val c1 = Color.HSVToColor(hsvScratch)
+            hsvScratch[0] = (hue + 50f) % 360f
+            hsvScratch[1] = 0.85f
+            hsvScratch[2] = 0.82f
+            val c2 = Color.HSVToColor(hsvScratch)
+            colorPairScratch[0] = c1
+            colorPairScratch[1] = c2
+            return
         }
-        val hsv = FloatArray(3)
-        Color.colorToHSV(accentColor, hsv)
-        val secondary = Color.HSVToColor(
-            floatArrayOf((hsv[0] + 18f) % 360f, min(1f, hsv[1] * 1.15f), max(0.32f, hsv[2] * 0.65f))
+        Color.colorToHSV(accentColor, hsvScratch)
+        hsvScratch[0] = (hsvScratch[0] + 18f) % 360f
+        hsvScratch[1] = min(1f, hsvScratch[1] * 1.15f)
+        hsvScratch[2] = max(0.32f, hsvScratch[2] * 0.65f)
+        colorPairScratch[0] = accentColor
+        colorPairScratch[1] = Color.HSVToColor(hsvScratch)
+    }
+
+    /**
+     * Guard #4: Strict deterministic Brain Core telemetry priority:
+     * DIZZY_ERROR > thinking (violet) > warm (orange-amber) > !loaded (hollow ring) > cozyDim (warm amber) > loaded (cyan)
+     */
+    private fun resolveCoreTelemetryColor(): Int {
+        val isThinkingNow = currentMood == SlimeMood.THINKING || brainThinking
+        val isWarmNow = brainWarm || thermalCoolMode
+        val isCozyNow = brainCozyDim || currentMood == SlimeMood.SLEEPY || isSleepingTucked
+        return when {
+            currentMood == SlimeMood.DIZZY_ERROR -> COLOR_AMBER_ALERT
+            isThinkingNow -> COLOR_TRACE_VIOLET
+            isWarmNow -> COLOR_THERMAL_ORANGE
+            !brainLoaded -> COLOR_HOLLOW_SLATE
+            isCozyNow -> COLOR_COZY_AMBER
+            else -> COLOR_READY_CYAN
+        }
+    }
+
+    private fun isCoreHollowRing(): Boolean {
+        val isThinkingNow = currentMood == SlimeMood.THINKING || brainThinking
+        val isWarmNow = brainWarm || thermalCoolMode
+        if (currentMood == SlimeMood.DIZZY_ERROR) return true
+        if (isThinkingNow || isWarmNow) return false
+        return !brainLoaded
+    }
+
+    // Guard #1: All cached RadialGradients strictly guarded by radius > 1f
+    private fun ensureFresnelShader(cx: Float, cy: Float, radius: Float, c1: Int, c2: Int): RadialGradient? {
+        if (radius <= 1f) return null
+        if (cachedFresnelShader != null &&
+            fresnelRadiusKey == radius &&
+            fresnelCxKey == cx &&
+            fresnelCyKey == cy &&
+            fresnelC1Key == c1 &&
+            fresnelC2Key == c2
+        ) {
+            return cachedFresnelShader
+        }
+        val centerAlpha = (c1 and 0x00FFFFFF) or 0x59000000 // ~35% alpha center
+        val midAlpha = (c1 and 0x00FFFFFF) or 0x9E000000.toInt() // ~62% mid
+        val edgeAlpha = (c2 and 0x00FFFFFF) or 0xD9000000.toInt() // ~85% outer edge
+        val shader = RadialGradient(
+            cx - radius * 0.14f,
+            cy - radius * 0.14f,
+            max(1.5f, radius * 1.06f),
+            intArrayOf(centerAlpha, midAlpha, edgeAlpha),
+            floatArrayOf(0f, 0.56f, 1f),
+            Shader.TileMode.CLAMP
         )
-        return accentColor to secondary
+        cachedFresnelShader = shader
+        fresnelRadiusKey = radius
+        fresnelCxKey = cx
+        fresnelCyKey = cy
+        fresnelC1Key = c1
+        fresnelC2Key = c2
+        return shader
+    }
+
+    private fun ensureCoreShader(coreR: Float, coreColor: Int): RadialGradient? {
+        if (coreR <= 1f) return null
+        if (cachedCoreShader != null && coreRadiusKey == coreR && coreColorKey == coreColor) {
+            return cachedCoreShader
+        }
+        val brightCenter = Color.argb(
+            235,
+            min(255, Color.red(coreColor) + 60),
+            min(255, Color.green(coreColor) + 60),
+            min(255, Color.blue(coreColor) + 60)
+        )
+        val mid = (coreColor and 0x00FFFFFF) or 0xB8000000.toInt()
+        val edge = (coreColor and 0x00FFFFFF) or 0x00000000
+        val shader = RadialGradient(
+            0f,
+            0f,
+            max(1.5f, coreR * 1.45f),
+            intArrayOf(brightCenter, mid, edge),
+            floatArrayOf(0f, 0.52f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        cachedCoreShader = shader
+        coreRadiusKey = coreR
+        coreColorKey = coreColor
+        return shader
+    }
+
+    private fun ensureCausticShader(radius: Float, causticColor: Int): RadialGradient? {
+        if (radius <= 1f) return null
+        if (cachedCausticShader != null && causticRadiusKey == radius && causticColorKey == causticColor) {
+            return cachedCausticShader
+        }
+        val bright = (causticColor and 0x00FFFFFF) or 0x6E000000
+        val shader = RadialGradient(
+            0f,
+            0f,
+            max(1.5f, radius * 0.62f),
+            intArrayOf(bright, Color.TRANSPARENT),
+            floatArrayOf(0f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        cachedCausticShader = shader
+        causticRadiusKey = radius
+        causticColorKey = causticColor
+        return shader
+    }
+
+    private fun ensureAuraShader(radius: Float, auraColor: Int): RadialGradient? {
+        if (radius <= 1f) return null
+        if (cachedAuraShader != null && auraRadiusKey == radius && auraColorKey == auraColor) {
+            return cachedAuraShader
+        }
+        val shader = RadialGradient(
+            0f,
+            0f,
+            max(1.5f, radius),
+            intArrayOf((auraColor and 0x00FFFFFF) or 0x58000000, Color.TRANSPARENT),
+            floatArrayOf(0.48f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        cachedAuraShader = shader
+        auraRadiusKey = radius
+        auraColorKey = auraColor
+        return shader
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val nowMs = if (shouldRunAnimator()) SystemClock.uptimeMillis() else 0L
-        val (c1, c2) = resolveColors(nowMs)
+        val nowMs = SystemClock.uptimeMillis()
+        resolveColorsIntoScratch(nowMs)
+        val c1 = colorPairScratch[0]
+        val c2 = colorPairScratch[1]
         val cx = width / 2f
         val cy = height / 2f
         val radius = min(width, height) / 2f - dpF(3f)
@@ -480,258 +967,426 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
         val pokeProg = if (pokeRem > 0L) 1f - (pokeRem / 520f) else 0f
         val pokeWave = if (pokeRem > 0L) (sin(pokeProg * PI * 3.0) * (1f - pokeProg)).toFloat() else 0f
 
-        val eatRem = if (animating && currentMood == SlimeMood.EATING_MEMORY) (eatingUntilMs - nowMs).coerceAtLeast(0L) else 0L
-        val eatSquish = if (eatRem > 0L) sin((1f - eatRem / 650f) * PI).toFloat() * 0.14f else 0f
+        val eatRem = if (currentMood == SlimeMood.EATING_MEMORY) (eatingUntilMs - nowMs).coerceAtLeast(0L) else 0L
+        val eatProg = if (currentMood == SlimeMood.EATING_MEMORY) {
+            if (animating) (1f - eatRem / 760f).coerceIn(0f, 1f) else 0.42f
+        } else 0f
+        val eatSquish = if (eatRem > 0L && animating) sin(eatProg * PI).toFloat() * 0.13f else 0f
 
         val happyRem = if (animating && currentMood == SlimeMood.HAPPY) (happyUntilMs - nowMs).coerceAtLeast(0L) else 0L
-        val happyProg = if (happyRem > 0L) 1f - (happyRem / 950f) else 0f
+        val happyProg = if (happyRem > 0L) 1f - (happyRem / 920f) else 0f
         val happyHop = if (happyRem > 0L) {
-            -abs(sin(happyProg * PI * 2.0)).toFloat() * radius * 0.16f * amp
+            -abs(sin(happyProg * PI * 2.0)).toFloat() * radius * 0.15f * amp
         } else 0f
 
         val isSleepy = currentMood == SlimeMood.SLEEPY || isSleepingTucked
-        val sleepyMeltX = if (isSleepy) 0.11f else 0f
-        val sleepyMeltY = if (isSleepy) -0.14f else 0f
+        val isPetted = petActive || (nowMs < petGlowUntilMs)
+        val sleepyMeltX = if (isSleepy) 0.10f else 0f
+        val sleepyMeltY = if (isSleepy) -0.12f else 0f
 
-        val idleBreath = when {
+        val activeBreath = when {
             !animating -> 0f
-            currentMood == SlimeMood.THINKING -> sin(phase * 1.4f) * 0.06f * amp
-            isSleepy -> sin(phase * 0.5f) * 0.025f * amp
-            else -> sin(phase) * 0.04f * amp
+            currentMood == SlimeMood.THINKING -> sin(phase * 1.4f) * 0.055f * amp
+            else -> 0f
         }
 
-        val pressSquish = if (isPressed) 0.14f else 0f
-        val sx = (1f + idleBreath + sleepyMeltX + pressSquish - edgeSpring * 0.14f * amp + pokeWave * 0.16f - eatSquish)
+        val pressSquish = if (isPressed) 0.12f else 0f
+        val rawSx = (1f + activeBreath + sleepyMeltX + pressSquish + squishSpring - edgeSpring * 0.13f * amp + pokeWave * 0.15f - eatSquish)
             .coerceIn(0.76f, 1.28f)
-        val sy = (1f - idleBreath + sleepyMeltY - pressSquish + edgeSpring * 0.16f * amp - pokeWave * 0.14f + eatSquish * 0.8f)
-            .coerceIn(0.72f, 1.26f)
+        // Volume-preserving inverse Y squash-and-stretch
+        val sx = rawSx
+        val sy = ((1f / rawSx) + sleepyMeltY).coerceIn(0.74f, 1.28f)
 
-        val hopOffsetY = happyHop + if (animating && currentMood == SlimeMood.IDLE_PEEK) {
-            -abs(sin(phase)) * radius * 0.04f * amp
-        } else 0f
-
-        val baseY = cy + radius * 0.88f + hopOffsetY
+        val baseY = cy + radius * 0.88f + happyHop
         val dizzyTilt = if (currentMood == SlimeMood.DIZZY_ERROR && animating) sin(phase * 2.2f) * 0.11f else 0f
-        val tiltSkew = ((dragTiltX / 16f) * 0.14f * amp) + dizzyTilt
+        val petSkew = if (petActive) petNormX * 0.12f else 0f
+        val tiltSkew = ((dragTiltX / 16f) * 0.14f * amp) + dizzyTilt + petSkew
 
-        // Outer mood aura (#A78BFA violet core pulse while THINKING, #F59E0B amber on DIZZY_ERROR)
-        val auraColor = when (currentMood) {
-            SlimeMood.THINKING -> Color.parseColor("#A78BFA")
-            SlimeMood.DIZZY_ERROR -> Color.parseColor("#F59E0B")
+        val coreColor = resolveCoreTelemetryColor()
+        val auraColor = when {
+            currentMood == SlimeMood.THINKING || brainThinking -> COLOR_TRACE_VIOLET
+            currentMood == SlimeMood.DIZZY_ERROR -> COLOR_AMBER_ALERT
             else -> c1
         }
-        val auraPulse = if (currentMood == SlimeMood.THINKING && animating) {
-            1.02f + (0.09f * (0.5f + 0.5f * sin(phase * 2f)))
-        } else 1.04f
+        val auraPulse = if ((currentMood == SlimeMood.THINKING || brainThinking) && animating) {
+            1.02f + (0.07f * (0.5f + 0.5f * sin(phase * 2f))) + tokenPulseEnergy * 0.06f
+        } else 1.03f
 
-        fillPaint.shader = RadialGradient(
-            cx, cy + hopOffsetY, radius * auraPulse,
-            intArrayOf((auraColor and 0x00FFFFFF) or 0x66000000, Color.TRANSPARENT),
-            floatArrayOf(0.52f, 1f),
-            Shader.TileMode.CLAMP
-        )
-        canvas.drawCircle(cx, cy + hopOffsetY, radius * auraPulse, fillPaint)
-        fillPaint.shader = null
+        // Soft ambient outer aura (cached shader translated to center)
+        val auraShader = ensureAuraShader(radius, auraColor)
+        if (auraShader != null) {
+            auraPaint.shader = auraShader
+            canvas.save()
+            canvas.translate(cx, cy + happyHop)
+            canvas.scale(auraPulse, auraPulse)
+            canvas.drawCircle(0f, 0f, radius, auraPaint)
+            canvas.restore()
+            auraPaint.shader = null
+        }
 
-        canvas.save()
+        val outerSave = canvas.save()
         canvas.translate(cx, baseY)
         canvas.scale(sx, sy)
         canvas.skew(tiltSkew, 0f)
         canvas.translate(-cx, -baseY)
 
-        // Plump jelly slime silhouette
+        // LAYER 1: Volume-preserving organic jelly contour Path
         val topY = cy - radius * 0.80f
         val bottomY = cy + radius * 0.82f
         val wHalf = radius * 0.94f
+        val wobbleTop = if (animating && !isSleepy) sin(phase * 1.5f) * radius * 0.025f * amp else 0f
         slimePath.reset()
-        slimePath.moveTo(cx, topY)
+        slimePath.moveTo(cx + wobbleTop, topY)
         slimePath.cubicTo(cx + wHalf * 0.62f, topY, cx + wHalf, cy - radius * 0.05f, cx + wHalf * 0.96f, cy + radius * 0.44f)
         slimePath.cubicTo(cx + wHalf * 0.92f, bottomY + radius * 0.06f, cx + wHalf * 0.44f, bottomY, cx, bottomY)
         slimePath.cubicTo(cx - wHalf * 0.44f, bottomY, cx - wHalf * 0.92f, bottomY + radius * 0.06f, cx - wHalf * 0.96f, cy + radius * 0.44f)
-        slimePath.cubicTo(cx - wHalf, cy - radius * 0.05f, cx - wHalf * 0.62f, topY, cx, topY)
+        slimePath.cubicTo(cx - wHalf, cy - radius * 0.05f, cx - wHalf * 0.62f, topY, cx + wobbleTop, topY)
         slimePath.close()
 
-        fillPaint.shader = RadialGradient(
-            cx - radius * 0.24f, cy - radius * 0.30f, radius * 1.25f,
-            intArrayOf(
-                (c1 and 0x00FFFFFF) or 0xEC000000.toInt(),
-                (c1 and 0x00FFFFFF) or 0xD8000000.toInt(),
-                (c2 and 0x00FFFFFF) or 0xEF000000.toInt()
-            ),
-            floatArrayOf(0f, 0.58f, 1f),
-            Shader.TileMode.CLAMP
-        )
-        canvas.drawPath(slimePath, fillPaint)
-        fillPaint.shader = null
+        // Clip all internal jelly layers strictly inside bodyPath
+        val clipSave = canvas.save()
+        canvas.clipPath(slimePath)
 
-        // THINKING soft #A78BFA violet inner core pulse
-        if (currentMood == SlimeMood.THINKING) {
-            val coreAlpha = if (animating) (85 + (60 * (0.5f + 0.5f * sin(phase * 2.2f))).roundToInt()) else 110
-            fillPaint.shader = RadialGradient(
-                cx, cy + radius * 0.05f, radius * 0.68f,
-                intArrayOf(Color.argb(coreAlpha, 167, 139, 250), Color.TRANSPARENT),
-                floatArrayOf(0f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawCircle(cx, cy + radius * 0.05f, radius * 0.68f, fillPaint)
+        // LAYER 2: Cached Fresnel Jelly Body (~35% alpha center -> ~85% alpha edge)
+        val fresnelShader = ensureFresnelShader(cx, cy, radius, c1, c2)
+        if (fresnelShader != null) {
+            fillPaint.shader = fresnelShader
+            canvas.drawPath(slimePath, fillPaint)
             fillPaint.shader = null
         }
 
-        // Rim highlight (Lv.2 Utility gets crisp #00E5FF tactical rim accent)
-        strokePaint.shader = null
-        strokePaint.color = when {
-            currentMood == SlimeMood.THINKING -> Color.parseColor("#D8A78BFA")
-            currentMood == SlimeMood.DIZZY_ERROR -> Color.parseColor("#E6F59E0B")
-            evolutionForm == SlimeEvolutionManager.SlimeForm.UTILITY_L2 -> Color.parseColor("#D800E5FF")
-            else -> Color.parseColor("#B8FFFFFF")
+        // LAYER 3: Lagged Internal "Brain Core" (~28% radius)
+        val coreBaseR = radius * 0.28f
+        val tokenScale = 1f + tokenPulseEnergy * 0.22f +
+            if ((currentMood == SlimeMood.THINKING || brainThinking) && animating) {
+                0.08f * (0.5f + 0.5f * sin(phase * 2.2f))
+            } else 0f
+        val coreX = cx + coreOffsetX
+        val coreY = cy + radius * 0.12f + coreOffsetY
+
+        if (isCoreHollowRing()) {
+            coreRingPaint.color = (coreColor and 0x00FFFFFF) or 0xA6000000.toInt()
+            coreRingPaint.strokeWidth = max(dpF(1.4f), radius * 0.06f)
+            canvas.drawCircle(coreX, coreY, coreBaseR * 0.92f, coreRingPaint)
+            coreRingPaint.color = (coreColor and 0x00FFFFFF) or 0x38000000
+            coreRingPaint.strokeWidth = max(dpF(3.0f), radius * 0.12f)
+            canvas.drawCircle(coreX, coreY, coreBaseR * 0.92f, coreRingPaint)
+        } else {
+            val coreShader = ensureCoreShader(coreBaseR, coreColor)
+            if (coreShader != null) {
+                corePaint.shader = coreShader
+                canvas.save()
+                canvas.translate(coreX, coreY)
+                canvas.scale(tokenScale, tokenScale)
+                canvas.drawCircle(0f, 0f, coreBaseR * 1.45f, corePaint)
+                canvas.restore()
+                corePaint.shader = null
+            }
         }
-        strokePaint.strokeWidth = dpF(if (evolutionForm == SlimeEvolutionManager.SlimeForm.UTILITY_L2) 1.7f else 1.4f)
-        canvas.drawPath(slimePath, strokePaint)
 
-        // Glossy crescent specular highlight
-        strokePaint.color = Color.parseColor("#CCFFFFFF")
-        strokePaint.strokeWidth = max(dpF(2.0f), radius * 0.10f)
-        strokePaint.strokeCap = Paint.Cap.ROUND
-        rectTmp.set(cx - wHalf * 0.60f, topY + radius * 0.16f, cx + wHalf * 0.45f, cy + radius * 0.35f)
-        canvas.drawArc(rectTmp, 206f, 58f, false, strokePaint)
-        strokePaint.strokeCap = Paint.Cap.BUTT
+        // LAYER 4: 4-7 Suspended Internal Motes (Form + RAG Memory Scaled)
+        drawSuspendedMotes(canvas, cx, cy, radius, coreColor, phase, animating)
 
-        whitePaint.alpha = 215
-        canvas.drawCircle(cx - wHalf * 0.48f, cy - radius * 0.04f, max(dpF(1.3f), radius * 0.062f), whitePaint)
+        // LAYER 4b: Upgraded EATING_MEMORY Emerald Pellet -> Mouth -> Core Drop -> 3 Sparkles
+        if (currentMood == SlimeMood.EATING_MEMORY) {
+            drawFeedingPelletSequence(canvas, cx, cy, radius, coreX, coreY, eatProg)
+        }
+
+        // LAYER 5: Bottom Inner Bounce Caustic + Wet Top-Left Specular Crescent + Pinpoint Glare
+        val causticColor = if (isCoreHollowRing()) c1 else coreColor
+        val causticShader = ensureCausticShader(radius, causticColor)
+        if (causticShader != null) {
+            causticPaint.shader = causticShader
+            canvas.save()
+            canvas.translate(cx - coreOffsetX * 0.35f, bottomY - radius * 0.16f)
+            canvas.scale(1.25f, 0.52f)
+            canvas.drawCircle(0f, 0f, radius * 0.62f, causticPaint)
+            canvas.restore()
+            causticPaint.shader = null
+        }
+
+        glossPaint.color = Color.parseColor("#D6FFFFFF")
+        glossPaint.strokeWidth = max(dpF(2.0f), radius * 0.095f)
+        rectTmp.set(cx - wHalf * 0.62f, topY + radius * 0.16f, cx + wHalf * 0.42f, cy + radius * 0.34f)
+        canvas.drawArc(rectTmp, 206f, 56f, false, glossPaint)
+
+        whitePaint.alpha = 225
+        canvas.drawCircle(cx - wHalf * 0.49f, cy - radius * 0.02f, max(dpF(1.3f), radius * 0.058f), whitePaint)
         whitePaint.alpha = 255
 
-        // Cheek blush (softened in Utility mode, warm in Playful/Anime)
-        if (evolutionForm != SlimeEvolutionManager.SlimeForm.UTILITY_L2) {
-            canvas.drawCircle(cx - radius * 0.40f, cy + radius * 0.24f, radius * 0.11f, blushPaint)
-            canvas.drawCircle(cx + radius * 0.40f, cy + radius * 0.24f, radius * 0.11f, blushPaint)
+        // LAYER 6: 3D Parallax Face (offset forward opposite the lagging Brain Core)
+        val faceParallaxX = when {
+            petActive -> petNormX * radius * 0.08f
+            currentMood == SlimeMood.DRAG_CURIOUS -> (dragVelX / 30f).coerceIn(-1f, 1f) * radius * 0.11f
+            else -> (-coreOffsetX * 0.45f).coerceIn(-radius * 0.09f, radius * 0.09f)
+        }
+        val faceParallaxY = when {
+            petActive -> petNormY * radius * 0.06f
+            currentMood == SlimeMood.DRAG_CURIOUS -> (dragVelY / 30f).coerceIn(-1f, 1f) * radius * 0.08f
+            else -> (-coreOffsetY * 0.45f).coerceIn(-radius * 0.07f, radius * 0.07f)
+        }
+        val faceCx = cx + faceParallaxX
+        val faceCy = cy + faceParallaxY
+
+        // Subtle blush ovals (stronger in HAPPY / EATING_MEMORY / petted states)
+        val showStrongBlush = currentMood == SlimeMood.HAPPY || currentMood == SlimeMood.EATING_MEMORY || isPetted
+        if (showStrongBlush || evolutionForm != SlimeEvolutionManager.SlimeForm.UTILITY_L2) {
+            blushPaint.alpha = if (showStrongBlush) 145 else 78
+            val blushRx = radius * 0.135f
+            val blushRy = radius * 0.078f
+            val blushY = faceCy + radius * 0.22f
+            rectTmp.set(faceCx - radius * 0.41f - blushRx, blushY - blushRy, faceCx - radius * 0.41f + blushRx, blushY + blushRy)
+            canvas.drawOval(rectTmp, blushPaint)
+            rectTmp.set(faceCx + radius * 0.41f - blushRx, blushY - blushRy, faceCx + radius * 0.41f + blushRx, blushY + blushRy)
+            canvas.drawOval(rectTmp, blushPaint)
         }
 
-        // Occasional blink every 5-8s during IDLE_PEEK
-        var isBlinking = false
-        if (animating && currentMood == SlimeMood.IDLE_PEEK) {
-            if (nowMs >= nextBlinkAtMs + 150L) {
-                nextBlinkAtMs = nowMs + 5200L + (nowMs % 2800L)
-            }
-            isBlinking = nowMs in nextBlinkAtMs..(nextBlinkAtMs + 145L)
-        }
-
-        val eyeY = cy + radius * 0.05f
-        val eyeSep = radius * 0.28f
-        val eyeW = radius * 0.11f
-        val eyeH = radius * 0.185f
+        val isBlinking = nowMs < blinkEndMs
+        val eyeY = faceCy + radius * 0.04f
+        val eyeSep = radius * 0.27f
+        val eyeW = radius * 0.105f
+        val eyeH = radius * 0.175f
 
         when {
-            currentMood == SlimeMood.HAPPY -> {
-                // ^ ^ curved happy eyes + happy smile
-                strokePaint.color = Color.parseColor("#0F172A")
-                strokePaint.strokeWidth = max(dpF(1.7f), radius * 0.085f)
+            currentMood == SlimeMood.HAPPY || isPetted -> {
+                // ^ ^ curved happy/petted eyes + compact ‿ micro-mouth
+                strokePaint.color = COLOR_FACE_INK
+                strokePaint.strokeWidth = max(dpF(1.65f), radius * 0.082f)
                 strokePaint.strokeCap = Paint.Cap.ROUND
-                rectTmp.set(cx - eyeSep - eyeW, eyeY - eyeW * 0.5f, cx - eyeSep + eyeW, eyeY + eyeW * 1.1f)
+                rectTmp.set(faceCx - eyeSep - eyeW, eyeY - eyeW * 0.5f, faceCx - eyeSep + eyeW, eyeY + eyeW * 1.1f)
                 canvas.drawArc(rectTmp, 200f, 140f, false, strokePaint)
-                rectTmp.set(cx + eyeSep - eyeW, eyeY - eyeW * 0.5f, cx + eyeSep + eyeW, eyeY + eyeW * 1.1f)
+                rectTmp.set(faceCx + eyeSep - eyeW, eyeY - eyeW * 0.5f, faceCx + eyeSep + eyeW, eyeY + eyeW * 1.1f)
                 canvas.drawArc(rectTmp, 200f, 140f, false, strokePaint)
-                rectTmp.set(cx - radius * 0.11f, cy + radius * 0.21f, cx + radius * 0.11f, cy + radius * 0.35f)
+                rectTmp.set(faceCx - radius * 0.11f, faceCy + radius * 0.21f, faceCx + radius * 0.11f, faceCy + radius * 0.34f)
                 canvas.drawArc(rectTmp, 20f, 140f, false, strokePaint)
                 strokePaint.strokeCap = Paint.Cap.BUTT
             }
             currentMood == SlimeMood.EATING_MEMORY -> {
                 // Wide curious eyes + round 'o' gulp mouth
-                rectTmp.set(cx - eyeSep - eyeW, eyeY - eyeH * 0.9f, cx - eyeSep + eyeW, eyeY + eyeH * 0.9f)
+                rectTmp.set(faceCx - eyeSep - eyeW, eyeY - eyeH * 0.9f, faceCx - eyeSep + eyeW, eyeY + eyeH * 0.9f)
                 canvas.drawOval(rectTmp, eyePaint)
-                rectTmp.set(cx + eyeSep - eyeW, eyeY - eyeH * 0.9f, cx + eyeSep + eyeW, eyeY + eyeH * 0.9f)
+                rectTmp.set(faceCx + eyeSep - eyeW, eyeY - eyeH * 0.9f, faceCx + eyeSep + eyeW, eyeY + eyeH * 0.9f)
                 canvas.drawOval(rectTmp, eyePaint)
-                val mouthR = radius * (0.12f + eatSquish * 0.25f)
-                canvas.drawCircle(cx, cy + radius * 0.30f, mouthR, eyePaint)
-                canvas.drawCircle(cx - eyeSep - eyeW * 0.2f, eyeY - eyeH * 0.3f, max(dpF(1.3f), radius * 0.045f), whitePaint)
-                canvas.drawCircle(cx + eyeSep - eyeW * 0.2f, eyeY - eyeH * 0.3f, max(dpF(1.3f), radius * 0.045f), whitePaint)
+                val mouthR = radius * (0.115f + eatSquish * 0.25f)
+                canvas.drawCircle(faceCx, faceCy + radius * 0.29f, mouthR, eyePaint)
+                canvas.drawCircle(faceCx - eyeSep - eyeW * 0.2f, eyeY - eyeH * 0.3f, max(dpF(1.25f), radius * 0.044f), whitePaint)
+                canvas.drawCircle(faceCx + eyeSep - eyeW * 0.2f, eyeY - eyeH * 0.3f, max(dpF(1.25f), radius * 0.044f), whitePaint)
             }
             currentMood == SlimeMood.DIZZY_ERROR -> {
-                // Tilted X / spiral dizzy eyes + wavy mouth
-                strokePaint.color = Color.parseColor("#0F172A")
-                strokePaint.strokeWidth = max(dpF(1.7f), radius * 0.08f)
+                // Tilted X dizzy eyes + wavy frown
+                strokePaint.color = COLOR_FACE_INK
+                strokePaint.strokeWidth = max(dpF(1.65f), radius * 0.078f)
                 strokePaint.strokeCap = Paint.Cap.ROUND
-                val d = eyeW * 0.95f
-                canvas.drawLine(cx - eyeSep - d, eyeY - d, cx - eyeSep + d, eyeY + d, strokePaint)
-                canvas.drawLine(cx - eyeSep + d, eyeY - d, cx - eyeSep - d, eyeY + d, strokePaint)
-                canvas.drawLine(cx + eyeSep - d, eyeY - d, cx + eyeSep + d, eyeY + d, strokePaint)
-                canvas.drawLine(cx + eyeSep + d, eyeY - d, cx + eyeSep - d, eyeY + d, strokePaint)
-                rectTmp.set(cx - radius * 0.12f, cy + radius * 0.28f, cx + radius * 0.12f, cy + radius * 0.40f)
+                val d = eyeW * 0.92f
+                canvas.drawLine(faceCx - eyeSep - d, eyeY - d, faceCx - eyeSep + d, eyeY + d, strokePaint)
+                canvas.drawLine(faceCx - eyeSep + d, eyeY - d, faceCx - eyeSep - d, eyeY + d, strokePaint)
+                canvas.drawLine(faceCx + eyeSep - d, eyeY - d, faceCx + eyeSep + d, eyeY + d, strokePaint)
+                canvas.drawLine(faceCx + eyeSep + d, eyeY - d, faceCx + eyeSep - d, eyeY + d, strokePaint)
+                rectTmp.set(faceCx - radius * 0.12f, faceCy + radius * 0.27f, faceCx + radius * 0.12f, faceCy + radius * 0.39f)
                 canvas.drawArc(rectTmp, 200f, 140f, false, strokePaint)
                 strokePaint.strokeCap = Paint.Cap.BUTT
             }
             currentMood == SlimeMood.THINKING -> {
-                // Focused squinted eyes looking gently side-to-side
                 val glanceX = if (animating) cos(phase * 1.6f) * radius * 0.055f else 0f
-                val squintH = eyeH * 0.56f
-                rectTmp.set(cx - eyeSep - eyeW + glanceX, eyeY - squintH, cx - eyeSep + eyeW + glanceX, eyeY + squintH)
+                val squintH = eyeH * 0.54f
+                rectTmp.set(faceCx - eyeSep - eyeW + glanceX, eyeY - squintH, faceCx - eyeSep + eyeW + glanceX, eyeY + squintH)
                 canvas.drawRoundRect(rectTmp, dpF(3f), dpF(3f), eyePaint)
-                rectTmp.set(cx + eyeSep - eyeW + glanceX, eyeY - squintH, cx + eyeSep + eyeW + glanceX, eyeY + squintH)
+                rectTmp.set(faceCx + eyeSep - eyeW + glanceX, eyeY - squintH, faceCx + eyeSep + eyeW + glanceX, eyeY + squintH)
                 canvas.drawRoundRect(rectTmp, dpF(3f), dpF(3f), eyePaint)
-                // Focused flat mouth dot
-                canvas.drawCircle(cx + radius * 0.03f, cy + radius * 0.28f, max(dpF(1.4f), radius * 0.045f), eyePaint)
+                canvas.drawCircle(faceCx + radius * 0.03f, faceCy + radius * 0.27f, max(dpF(1.35f), radius * 0.044f), eyePaint)
             }
             isSleepy || isBlinking -> {
-                // Half-lidded / calm closed eyes
-                strokePaint.color = Color.parseColor("#0F172A")
-                strokePaint.strokeWidth = max(dpF(1.6f), radius * 0.075f)
+                strokePaint.color = COLOR_FACE_INK
+                strokePaint.strokeWidth = max(dpF(1.55f), radius * 0.074f)
                 strokePaint.strokeCap = Paint.Cap.ROUND
                 if (currentMood == SlimeMood.SLEEPY && !isSleepingTucked) {
-                    // Half-lidded drowsy arcs
-                    rectTmp.set(cx - eyeSep - eyeW, eyeY - eyeW * 0.4f, cx - eyeSep + eyeW, eyeY + eyeW * 0.8f)
+                    rectTmp.set(faceCx - eyeSep - eyeW, eyeY - eyeW * 0.4f, faceCx - eyeSep + eyeW, eyeY + eyeW * 0.8f)
                     canvas.drawArc(rectTmp, 15f, 150f, false, strokePaint)
-                    rectTmp.set(cx + eyeSep - eyeW, eyeY - eyeW * 0.4f, cx + eyeSep + eyeW, eyeY + eyeW * 0.8f)
+                    rectTmp.set(faceCx + eyeSep - eyeW, eyeY - eyeW * 0.4f, faceCx + eyeSep + eyeW, eyeY + eyeW * 0.8f)
                     canvas.drawArc(rectTmp, 15f, 150f, false, strokePaint)
                 } else {
-                    canvas.drawLine(cx - eyeSep - eyeW, eyeY, cx - eyeSep + eyeW, eyeY, strokePaint)
-                    canvas.drawLine(cx + eyeSep - eyeW, eyeY, cx + eyeSep + eyeW, eyeY, strokePaint)
+                    canvas.drawLine(faceCx - eyeSep - eyeW, eyeY, faceCx - eyeSep + eyeW, eyeY, strokePaint)
+                    canvas.drawLine(faceCx + eyeSep - eyeW, eyeY, faceCx + eyeSep + eyeW, eyeY, strokePaint)
                 }
                 strokePaint.strokeCap = Paint.Cap.BUTT
             }
             else -> {
-                // IDLE_PEEK or DRAG_CURIOUS: velocity-tracked pupils!
-                val trackX = if (currentMood == SlimeMood.DRAG_CURIOUS) {
-                    (dragVelX / 30f).coerceIn(-1f, 1f) * radius * 0.11f
-                } else 0f
-                val trackY = if (currentMood == SlimeMood.DRAG_CURIOUS) {
-                    (dragVelY / 30f).coerceIn(-1f, 1f) * radius * 0.09f
-                } else 0f
-
-                rectTmp.set(cx - eyeSep - eyeW + trackX, eyeY - eyeH + trackY, cx - eyeSep + eyeW + trackX, eyeY + eyeH + trackY)
+                // IDLE_PEEK or DRAG_CURIOUS: 3D parallax eyes + compact micro-mouth ('w' or '‿')
+                rectTmp.set(faceCx - eyeSep - eyeW, eyeY - eyeH, faceCx - eyeSep + eyeW, eyeY + eyeH)
                 canvas.drawOval(rectTmp, eyePaint)
-                rectTmp.set(cx + eyeSep - eyeW + trackX, eyeY - eyeH + trackY, cx + eyeSep + eyeW + trackX, eyeY + eyeH + trackY)
+                rectTmp.set(faceCx + eyeSep - eyeW, eyeY - eyeH, faceCx + eyeSep + eyeW, eyeY + eyeH)
                 canvas.drawOval(rectTmp, eyePaint)
 
-                val sparkleR = max(dpF(1.3f), radius * 0.048f)
-                canvas.drawCircle(cx - eyeSep - eyeW * 0.25f + trackX, eyeY - eyeH * 0.36f + trackY, sparkleR, whitePaint)
-                canvas.drawCircle(cx + eyeSep - eyeW * 0.25f + trackX, eyeY - eyeH * 0.36f + trackY, sparkleR, whitePaint)
+                val sparkleR = max(dpF(1.25f), radius * 0.046f)
+                canvas.drawCircle(faceCx - eyeSep - eyeW * 0.25f, eyeY - eyeH * 0.36f, sparkleR, whitePaint)
+                canvas.drawCircle(faceCx + eyeSep - eyeW * 0.25f, eyeY - eyeH * 0.36f, sparkleR, whitePaint)
 
-                // Lv.3 Anime Slime secondary lower star-spark eye highlights
                 if (evolutionForm == SlimeEvolutionManager.SlimeForm.ANIME_L3) {
                     val miniR = max(dpF(0.9f), radius * 0.028f)
-                    canvas.drawCircle(cx - eyeSep + eyeW * 0.24f + trackX, eyeY + eyeH * 0.34f + trackY, miniR, whitePaint)
-                    canvas.drawCircle(cx + eyeSep + eyeW * 0.24f + trackX, eyeY + eyeH * 0.34f + trackY, miniR, whitePaint)
+                    canvas.drawCircle(faceCx - eyeSep + eyeW * 0.24f, eyeY + eyeH * 0.34f, miniR, whitePaint)
+                    canvas.drawCircle(faceCx + eyeSep + eyeW * 0.24f, eyeY + eyeH * 0.34f, miniR, whitePaint)
                 }
+
+                // Compact micro-mouth: playful 'w' for Lv.1/Lv.3, clean '‿' for Lv.2 Utility
+                strokePaint.color = COLOR_FACE_INK
+                strokePaint.strokeWidth = max(dpF(1.25f), radius * 0.056f)
+                strokePaint.strokeCap = Paint.Cap.ROUND
+                strokePaint.strokeJoin = Paint.Join.ROUND
+                if (evolutionForm == SlimeEvolutionManager.SlimeForm.UTILITY_L2) {
+                    rectTmp.set(faceCx - radius * 0.085f, faceCy + radius * 0.22f, faceCx + radius * 0.085f, faceCy + radius * 0.31f)
+                    canvas.drawArc(rectTmp, 22f, 136f, false, strokePaint)
+                } else {
+                    val my = faceCy + radius * 0.255f
+                    val mw = radius * 0.085f
+                    val mh = radius * 0.045f
+                    mouthPath.reset()
+                    mouthPath.moveTo(faceCx - mw, my)
+                    mouthPath.quadTo(faceCx - mw * 0.5f, my + mh * 1.45f, faceCx, my + mh * 0.25f)
+                    mouthPath.quadTo(faceCx + mw * 0.5f, my + mh * 1.45f, faceCx + mw, my)
+                    canvas.drawPath(mouthPath, strokePaint)
+                }
+                strokePaint.strokeCap = Paint.Cap.BUTT
             }
         }
 
-        canvas.restore()
+        // Exit clipPath(bodyPath) BEFORE drawing the rim stroke
+        canvas.restoreToCount(clipSave)
 
-        // Lv.3 Anime Slime floating awake sparkle motes (disabled when tucked/cool mode)
-        if (evolutionForm == SlimeEvolutionManager.SlimeForm.ANIME_L3 && animating && !thermalCoolMode && !isSleepy) {
-            val spAlpha = (140 + (95 * abs(sin(phase * 1.5f))).roundToInt()).coerceIn(90, 235)
-            whitePaint.alpha = spAlpha
-            val sx1 = cx + radius * 0.72f * cos(phase)
-            val sy1 = cy - radius * 0.72f + sin(phase * 2f) * dpF(2.5f)
-            canvas.drawCircle(sx1, sy1, dpF(1.8f), whitePaint)
-            whitePaint.alpha = 255
+        // Guard #1: Unclipped 1.5dp translucent inner rim stroke drawn AFTER canvas.restore() to mask clipPath edge aliasing
+        rimPaint.color = when {
+            currentMood == SlimeMood.THINKING || brainThinking -> Color.parseColor("#D8A78BFA")
+            currentMood == SlimeMood.DIZZY_ERROR -> Color.parseColor("#E6F59E0B")
+            evolutionForm == SlimeEvolutionManager.SlimeForm.UTILITY_L2 -> Color.parseColor("#D800E5FF")
+            else -> Color.parseColor("#BDFFFFFF")
+        }
+        rimPaint.strokeWidth = dpF(1.5f)
+        canvas.drawPath(slimePath, rimPaint)
+
+        canvas.restoreToCount(outerSave)
+    }
+
+    private fun drawSuspendedMotes(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        radius: Float,
+        coreColor: Int,
+        phase: Float,
+        animating: Boolean
+    ) {
+        val count = activeMoteCount.coerceIn(4, 7)
+        val baseAlpha = (95 + (memoryGlowScale * 85f).roundToInt()).coerceIn(90, 200)
+        for (i in 0 until count) {
+            val drift = if (animating) phase * moteSpeed[i] else 0f
+            val angle = moteBaseAngle[i] + drift
+            val rDist = radius * moteRadialFrac[i]
+            val bobY = if (animating) sin(phase * 0.85f + motePhaseOffset[i]) * radius * 0.055f else 0f
+            val mx = cx + cos(angle) * rDist + coreOffsetX * 0.55f
+            val my = cy + sin(angle) * rDist * 0.78f + bobY + coreOffsetY * 0.55f
+            val mSize = max(dpF(1.4f), radius * moteSizeFrac[i] * (1f + memoryGlowScale * 0.18f))
+
+            when (evolutionForm) {
+                SlimeEvolutionManager.SlimeForm.PLAYFUL_L1 -> {
+                    // Lv.1 soft translucent bubbles
+                    motePaint.color = Color.argb(baseAlpha, 255, 255, 255)
+                    canvas.drawCircle(mx, my, mSize, motePaint)
+                    motePaint.color = Color.argb((baseAlpha * 0.55f).roundToInt(), Color.red(coreColor), Color.green(coreColor), Color.blue(coreColor))
+                    canvas.drawCircle(mx - mSize * 0.25f, my - mSize * 0.25f, mSize * 0.45f, motePaint)
+                }
+                SlimeEvolutionManager.SlimeForm.UTILITY_L2 -> {
+                    // Lv.2 crisp diamond/hex data sparks
+                    motePaint.color = Color.argb(
+                        (baseAlpha + 25).coerceAtMost(230),
+                        if (i % 2 == 0) 0 else 235,
+                        if (i % 2 == 0) 229 else 248,
+                        255
+                    )
+                    motePath.reset()
+                    motePath.moveTo(mx, my - mSize * 1.25f)
+                    motePath.lineTo(mx + mSize * 0.95f, my)
+                    motePath.lineTo(mx, my + mSize * 1.25f)
+                    motePath.lineTo(mx - mSize * 0.95f, my)
+                    motePath.close()
+                    canvas.drawPath(motePath, motePaint)
+                }
+                SlimeEvolutionManager.SlimeForm.ANIME_L3 -> {
+                    // Lv.3 shimmering 4-point star-motes
+                    val shimmer = if (animating) (0.70f + 0.30f * abs(sin(phase * 1.6f + motePhaseOffset[i]))) else 0.90f
+                    motePaint.color = Color.argb((baseAlpha * shimmer + 35f).roundToInt().coerceIn(85, 240), 255, 255, 255)
+                    val outer = mSize * 1.45f
+                    val inner = mSize * 0.42f
+                    motePath.reset()
+                    motePath.moveTo(mx, my - outer)
+                    motePath.lineTo(mx + inner, my - inner)
+                    motePath.lineTo(mx + outer, my)
+                    motePath.lineTo(mx + inner, my + inner)
+                    motePath.lineTo(mx, my + outer)
+                    motePath.lineTo(mx - inner, my + inner)
+                    motePath.lineTo(mx - outer, my)
+                    motePath.lineTo(mx - inner, my - inner)
+                    motePath.close()
+                    canvas.drawPath(motePath, motePaint)
+                }
+            }
         }
     }
 
+    private fun drawFeedingPelletSequence(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        radius: Float,
+        coreX: Float,
+        coreY: Float,
+        prog: Float
+    ) {
+        val mouthX = cx
+        val mouthY = cy + radius * 0.29f
+        when {
+            prog < 0.46f -> {
+                // Phase 1: Glowing emerald data pellet travels into the 'o' mouth
+                val t = (prog / 0.46f).coerceIn(0f, 1f)
+                val px = (cx + radius * 0.72f) + (mouthX - (cx + radius * 0.72f)) * t
+                val py = (cy - radius * 0.28f) + (mouthY - (cy - radius * 0.28f)) * t - sin(t * PI).toFloat() * radius * 0.18f
+                val pr = max(dpF(2.4f), radius * 0.11f * (1f - t * 0.2f))
+                pelletPaint.color = COLOR_EMERALD_GLOW
+                canvas.drawCircle(px, py, pr * 1.7f, pelletPaint)
+                pelletPaint.color = COLOR_EMERALD_CORE
+                canvas.drawCircle(px, py, pr, pelletPaint)
+            }
+            prog < 0.74f -> {
+                // Phase 2: Pellet drops from mouth into inner Brain Core
+                val t = ((prog - 0.46f) / 0.28f).coerceIn(0f, 1f)
+                val px = mouthX + (coreX - mouthX) * t
+                val py = mouthY + (coreY - mouthY) * t
+                val pr = max(dpF(2.0f), radius * 0.09f * (1f - t * 0.35f))
+                pelletPaint.color = COLOR_EMERALD_GLOW
+                canvas.drawCircle(px, py, pr * 1.9f, pelletPaint)
+                pelletPaint.color = COLOR_EMERALD_CORE
+                canvas.drawCircle(px, py, pr, pelletPaint)
+            }
+            else -> {
+                // Phase 3: Bursts into 3 short-lived internal sparkles inside the jelly
+                val t = ((prog - 0.74f) / 0.26f).coerceIn(0f, 1f)
+                val alpha = ((1f - t) * 235f).roundToInt().coerceIn(0, 235)
+                val dist = radius * (0.14f + t * 0.36f)
+                val sr = max(dpF(1.6f), radius * 0.068f * (1f - t * 0.4f))
+                pelletPaint.color = Color.argb(alpha, 52, 211, 153)
+                for (i in 0 until 3) {
+                    val sx = coreX + cos(sparkleAngles[i]) * dist
+                    val sy = coreY + sin(sparkleAngles[i]) * dist
+                    canvas.drawCircle(sx, sy, sr, pelletPaint)
+                }
+            }
+        }
+    }
+
+    // Guard #4: Non-Slime orb skins kept completely unaffected
     private fun drawCyberRing(canvas: Canvas, cx: Float, cy: Float, radius: Float, c1: Int, c2: Int, nowMs: Long) {
         val animating = shouldRunAnimator()
         val angle = if (animating) (nowMs * 0.14f * speedMultiplier()) % 360f else 0f
         fillPaint.shader = RadialGradient(
-            cx, cy, radius,
+            cx, cy, max(1.5f, radius),
             intArrayOf(Color.parseColor("#111827"), Color.parseColor("#05080F")),
             null, Shader.TileMode.CLAMP
         )
@@ -744,17 +1399,17 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
         canvas.drawCircle(cx, cy, radius * 0.84f, strokePaint)
         strokePaint.shader = null
         canvas.restore()
-        fillPaint.color = if (currentMood == SlimeMood.THINKING) Color.parseColor("#A78BFA") else c1
+        fillPaint.color = if (currentMood == SlimeMood.THINKING) COLOR_TRACE_VIOLET else c1
         canvas.drawCircle(cx, cy, radius * 0.28f, fillPaint)
     }
 
     private fun drawPlasmaBlob(canvas: Canvas, cx: Float, cy: Float, radius: Float, c1: Int, c2: Int, nowMs: Long) {
         val animating = shouldRunAnimator()
         val phase = if (animating) (nowMs % 2000L) / 2000f * 2f * PI.toFloat() else 0f
-        val r = radius * (0.90f + if (animating) sin(phase) * 0.05f else 0f)
+        val r = max(1.5f, radius * (0.90f + if (animating) sin(phase) * 0.05f else 0f))
         fillPaint.shader = RadialGradient(
             cx, cy, r,
-            intArrayOf(Color.WHITE, if (currentMood == SlimeMood.THINKING) Color.parseColor("#A78BFA") else c1, c2),
+            intArrayOf(Color.WHITE, if (currentMood == SlimeMood.THINKING) COLOR_TRACE_VIOLET else c1, c2),
             floatArrayOf(0f, 0.45f, 1f),
             Shader.TileMode.CLAMP
         )
@@ -764,8 +1419,8 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
 
     private fun drawClassicOrb(canvas: Canvas, cx: Float, cy: Float, radius: Float, c1: Int, c2: Int, nowMs: Long) {
         fillPaint.shader = RadialGradient(
-            cx - radius * 0.25f, cy - radius * 0.25f, radius * 1.15f,
-            intArrayOf(if (currentMood == SlimeMood.THINKING) Color.parseColor("#A78BFA") else c1, c2),
+            cx - radius * 0.25f, cy - radius * 0.25f, max(1.5f, radius * 1.15f),
+            intArrayOf(if (currentMood == SlimeMood.THINKING) COLOR_TRACE_VIOLET else c1, c2),
             null, Shader.TileMode.CLAMP
         )
         canvas.drawCircle(cx, cy, radius * 0.92f, fillPaint)
@@ -774,5 +1429,17 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
         strokePaint.color = Color.parseColor("#AAFFFFFF")
         strokePaint.strokeWidth = dpF(1.3f)
         canvas.drawCircle(cx, cy, radius * 0.90f, strokePaint)
+    }
+
+    companion object {
+        private val COLOR_READY_CYAN = Color.parseColor("#00E5FF")
+        private val COLOR_TRACE_VIOLET = Color.parseColor("#A78BFA")
+        private val COLOR_THERMAL_ORANGE = Color.parseColor("#FB923C")
+        private val COLOR_COZY_AMBER = Color.parseColor("#D97706")
+        private val COLOR_AMBER_ALERT = Color.parseColor("#F59E0B")
+        private val COLOR_HOLLOW_SLATE = Color.parseColor("#94A3B8")
+        private val COLOR_EMERALD_CORE = Color.parseColor("#10B981")
+        private val COLOR_EMERALD_GLOW = Color.parseColor("#6610B981")
+        private val COLOR_FACE_INK = Color.parseColor("#0F172A")
     }
 }

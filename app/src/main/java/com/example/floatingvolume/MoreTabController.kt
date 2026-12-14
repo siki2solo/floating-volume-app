@@ -737,8 +737,8 @@ class MoreTabController(
                 val perms = readPermissionsState()
                 val permSummary = perms.joinToString(", ") { "${it.first}=${if (it.second) "OK" else "MISSING"}" }
                 val versionName = runCatching {
-                    activity.packageManager.getPackageInfo(activity.packageName, 0).versionName ?: "5.7"
-                }.getOrDefault("5.7")
+                    activity.packageManager.getPackageInfo(activity.packageName, 0).versionName ?: "5.8"
+                }.getOrDefault("5.8")
                 val thermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
                     pm?.currentThermalStatus?.toString() ?: "0"

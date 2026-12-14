@@ -2,24 +2,33 @@ package com.example.floatingvolume
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import java.util.concurrent.Executors
+import kotlin.math.abs
 
 /**
- * Dedicated controller for FloatingVolume v5.7 Customize tab (Handle | Orbs | Panel):
- * - 88dp live mini-preview strips (including tap-only, zero-XP SlimeOrbCanvasView)
+ * Dedicated controller for FloatingVolume v5.8 Customize tab (Handle | Orbs | Panel):
+ * - 88dp live mini-preview strips (including slop-gated pet/rub, zero-XP SlimeOrbCanvasView)
  * - Master switches that collapse dependent cards when OFF
  * - Confirmation-gated scoped "Reset This Tab" buttons with full post-reset resync
  */
@@ -31,12 +40,16 @@ class CustomizeTabController(
 ) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val bgExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "CustomizeOrbsPreview").apply { isDaemon = true }
+    }
 
     @Volatile
     private var isDetached = false
     private var isDarkTheme = true
     private var isUpdatingSwitches = false
     private var isOrbsPreviewCurrentlyVisible = false
+    private var previewEnabledMemoryCount = 0
 
     // Guard #1: strong field reference so Android's WeakHashMap cannot GC listener
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
@@ -117,21 +130,86 @@ class CustomizeTabController(
 
         prefs.registerOnSharedPreferenceChangeListener(prefListener)
         refresh()
+        refreshPreviewTelemetryAsync()
     }
 
-    // Guard #10: preview-only SlimeOrbCanvasView — tap-only (no ScrollView drag intercept), zero XP awarded
+    // Guard #3 & #10: preview-only SlimeOrbCanvasView — slop-gated horizontal rub (vertical ScrollView safe), zero XP awarded
     private fun setupPreviewSlimeOrb() {
         val host = previewOrbsHost ?: return
         host.removeAllViews()
+        val touchSlop = ViewConfiguration.get(activity).scaledTouchSlop.toFloat()
+        var downX = 0f
+        var downY = 0f
+        var rubLocked = false
+        var scrollRejected = false
+        var lastHapticMs = 0L
+
         val slime = SlimeOrbCanvasView(activity).apply {
             layoutParams = FrameLayout.LayoutParams(dp(56), dp(56), Gravity.CENTER)
             isClickable = true
             isFocusable = true
             setScreenInteractive(false)
             isSleepingTucked = true
-            setOnClickListener {
-                // Visual squish feedback only — NEVER calls slimeEvolutionManager.recordInteractionXp()
-                triggerPokeSquish()
+            setOnTouchListener { v, ev ->
+                val self = v as SlimeOrbCanvasView
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = ev.x
+                        downY = ev.y
+                        rubLocked = false
+                        scrollRejected = false
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = ev.x - downX
+                        val dy = ev.y - downY
+                        if (!rubLocked && !scrollRejected) {
+                            if (abs(dx) > touchSlop || abs(dy) > touchSlop) {
+                                if (abs(dx) > abs(dy)) {
+                                    rubLocked = true
+                                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                                } else {
+                                    scrollRejected = true
+                                    v.parent?.requestDisallowInterceptTouchEvent(false)
+                                    self.onPetTouch(0f, 0f, false)
+                                    return@setOnTouchListener false
+                                }
+                            }
+                        }
+                        if (rubLocked && v.width > 0 && v.height > 0) {
+                            val nx = (((ev.x / v.width.toFloat()) - 0.5f) * 2f).coerceIn(-1f, 1f)
+                            val ny = (((ev.y / v.height.toFloat()) - 0.5f) * 2f).coerceIn(-1f, 1f)
+                            self.onPetTouch(nx, ny, true)
+                            val now = SystemClock.uptimeMillis()
+                            if (now - lastHapticMs >= 140L) {
+                                lastHapticMs = now
+                                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            }
+                            return@setOnTouchListener true
+                        }
+                        !scrollRejected
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        v.parent?.requestDisallowInterceptTouchEvent(false)
+                        if (rubLocked) {
+                            self.onPetTouch(0f, 0f, false)
+                        } else if (!scrollRejected) {
+                            // Visual squish feedback only — NEVER calls slimeEvolutionManager.recordInteractionXp()
+                            self.triggerPokeSquish()
+                        }
+                        rubLocked = false
+                        scrollRejected = false
+                        true
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        v.parent?.requestDisallowInterceptTouchEvent(false)
+                        self.onPetTouch(0f, 0f, false)
+                        rubLocked = false
+                        scrollRejected = false
+                        true
+                    }
+                    else -> false
+                }
             }
         }
         host.addView(slime)
@@ -149,9 +227,54 @@ class CustomizeTabController(
             prefs.getBoolean(SmartScreenshotController.KEY_SMART_SHOT_ENABLED, SmartScreenshotController.DEFAULT_ENABLED)
         )
         previewSlimeView?.apply {
+            if (!active) {
+                onPetTouch(0f, 0f, false)
+            }
             isSleepingTucked = !active
             setScreenInteractive(active)
         }
+        if (active) {
+            refreshPreviewTelemetryAsync()
+        }
+    }
+
+    private fun refreshPreviewTelemetryAsync() {
+        if (isDetached || bgExecutor.isShutdown) return
+        try {
+            bgExecutor.execute {
+                if (isDetached) return@execute
+                val enabledCount = runCatching {
+                    AsmChatRagStore(activity.applicationContext).listRagDocuments().count { it.enabled }
+                }.getOrDefault(0)
+                mainHandler.post {
+                    if (isDetached || activity.isFinishing || activity.isDestroyed) return@post
+                    previewEnabledMemoryCount = enabledCount
+                    previewSlimeView?.let { slime ->
+                        if (slime.isAttachedToWindow) {
+                            syncPreviewBrainState(slime)
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun syncPreviewBrainState(slime: SlimeOrbCanvasView) {
+        val orchestrator = AsmModelOrchestrator.getInstance(activity.applicationContext)
+        val loaded = orchestrator.isModelLoaded()
+        val thinking = orchestrator.isCurrentlyThinking()
+        val warm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                (pm?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE) >= PowerManager.THERMAL_STATUS_MODERATE
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+        val cozyDim = slimeEvolutionManager.isSleepyEnvironment() ||
+            prefs.getBoolean(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED, false)
+        slime.setBrainState(loaded = loaded, thinking = thinking, warm = warm, cozyDim = cozyDim)
+        slime.setMemoryCount(previewEnabledMemoryCount)
     }
 
     private fun wireMasterSwitches() {
@@ -409,9 +532,10 @@ class CustomizeTabController(
         slime.alpha = (opacity.coerceIn(25, 100)) / 100f
         val previewPx = dp(((sizeDp * 0.92f).toInt()).coerceIn(40, 66))
         slime.layoutParams = FrameLayout.LayoutParams(previewPx, previewPx, Gravity.CENTER)
+        syncPreviewBrainState(slime)
         slime.invalidate()
 
-        tvPreviewOrbsMeta?.text = "Tap to squish · ${form.shortLabel} · ${sizeDp}dp · ${skin.replaceFirstChar { it.uppercase() }}"
+        tvPreviewOrbsMeta?.text = "Tap or rub · ${form.shortLabel} · ${sizeDp}dp · ${skin.replaceFirstChar { it.uppercase() }}"
     }
 
     private fun updatePanelPreview() {
@@ -466,9 +590,11 @@ class CustomizeTabController(
         isDetached = true
         runCatching { prefs.unregisterOnSharedPreferenceChangeListener(prefListener) }
         previewSlimeView?.apply {
+            onPetTouch(0f, 0f, false)
             isSleepingTucked = true
             setScreenInteractive(false)
         }
+        runCatching { bgExecutor.shutdownNow() }
     }
 
     private fun dp(value: Int): Int =
