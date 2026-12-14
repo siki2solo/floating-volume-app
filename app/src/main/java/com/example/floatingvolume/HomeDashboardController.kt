@@ -746,8 +746,9 @@ class HomeDashboardController(
         styleReadinessPill(btnHomeAiStatePill, pillLabel, pillOk)
 
         val targetModel = installed.firstOrNull {
-            (!snap.activeModelName.isNullOrBlank() && (it.name == snap.activeModelName || it.id == snap.activeModelName)) ||
-                (pinnedId.isNotBlank() && it.id == pinnedId)
+            (!snap.activeModelName.isNullOrBlank() && (it.name == snap.activeModelName || it.path.endsWith(snap.activeModelName))) ||
+                (pinnedId.isNotBlank() && (it.name.contains(pinnedId, ignoreCase = true) || it.path.contains(pinnedId, ignoreCase = true))) ||
+                it.isActive
         } ?: installed.firstOrNull()
         val estModelRamMb = when {
             snap.ramUsedMb > 128 -> snap.ramUsedMb
