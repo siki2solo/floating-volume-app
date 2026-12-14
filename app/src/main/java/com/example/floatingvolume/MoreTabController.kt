@@ -728,17 +728,19 @@ class MoreTabController(
     private fun copyDiagnosticsAsync() {
         if (isDetached) return
         bgExecutor.execute {
-            val ragCount = runCatching {
-                AsmChatRagStore(activity.applicationContext).getDocumentCount()
-            }.getOrDefault(0)
+            val ragStore = AsmChatRagStore(activity.applicationContext)
+            val ragCount = runCatching { ragStore.getDocumentCount() }.getOrDefault(0)
+            val coreFactsCount = runCatching { ragStore.getCoreFactCount() }.getOrDefault(0)
+            val vaultCount = runCatching { ragStore.getClipboardVaultCount() }.getOrDefault(0)
+            val ftsLabel = runCatching { ragStore.getFtsEngineLabel() }.getOrDefault("BM25+RRF")
             mainHandler.post {
                 if (isDetached || activity.isFinishing || activity.isDestroyed) return@post
                 val snap = AsmModelOrchestrator.getInstance(activity.applicationContext).getSnapshot()
                 val perms = readPermissionsState()
                 val permSummary = perms.joinToString(", ") { "${it.first}=${if (it.second) "OK" else "MISSING"}" }
                 val versionName = runCatching {
-                    activity.packageManager.getPackageInfo(activity.packageName, 0).versionName ?: "5.8"
-                }.getOrDefault("5.8")
+                    activity.packageManager.getPackageInfo(activity.packageName, 0).versionName ?: "6.0"
+                }.getOrDefault("6.0")
                 val thermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
                     pm?.currentThermalStatus?.toString() ?: "0"
@@ -751,7 +753,9 @@ class MoreTabController(
                     appendLine("Edge Handle: ${prefs.getBoolean(FloatingVolumeService.KEY_EDGE_HANDLE_ENABLED, true)} | Custom Panel: ${prefs.getBoolean(FloatingVolumeService.KEY_CUSTOM_PANEL_ENABLED, true)}")
                     appendLine("AI Runtime: ${snap.status} | Model: ${snap.activeModelName ?: "none"} | Backend: ${snap.backendLabel}")
                     appendLine("RAM: free=${snap.freeOsRamMb}MB / total=${snap.totalOsRamMb}MB | ceiling=${snap.ramCeilingMb}MB | thermal=$thermal")
-                    appendLine("RAG Memories: $ragCount / ${AsmChatRagStore.MAX_RAG_DOCUMENTS}")
+                    appendLine("RAG Memories: $ragCount / ${AsmChatRagStore.MAX_RAG_DOCUMENTS} | Core Facts: $coreFactsCount | Vault Clips: $vaultCount | Search: $ftsLabel")
+                    // Wave 2 Guard #3: Redacted MCP summary (mcp_bearer_token is NEVER printed)
+                    appendLine(LocalMcpBridgeClient.redactedDiagnosticsSummary(prefs))
                     appendLine("Permissions: $permSummary")
                 }
 

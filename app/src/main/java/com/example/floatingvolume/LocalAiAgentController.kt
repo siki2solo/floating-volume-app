@@ -63,7 +63,10 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -127,8 +130,16 @@ class LocalAiAgentController(
     private var insideSlimeTextView: TextView? = null
     private var btnInsideSlimeRecall: TextView? = null
     private var recallDrawerView: LinearLayout? = null
+    private var clipboardNudgeStripView: LinearLayout? = null
+    private var reactConfirmBannerView: LinearLayout? = null
+    private var reactConfirmTextView: TextView? = null
+    private var reactConfirmAllowBtn: TextView? = null
+    private var reactConfirmDenyBtn: TextView? = null
+    private var pendingReactConfirmCallback: ((Boolean) -> Unit)? = null
     private var isRecallDrawerExpanded: Boolean = false
     private var cachedEnabledMemoryCount: Int = 0
+    private var cachedCoreFactCount: Int = 0
+    private var cachedVaultClips: List<ClipboardVaultEntry> = emptyList()
     private var cachedRecentMemories: List<AsmRagDocument> = emptyList()
     private var bodyScrollView: MaxHeightScrollView? = null
     private var chatContainer: LinearLayout? = null
@@ -230,9 +241,57 @@ class LocalAiAgentController(
         }
     }
 
+    // v6.0 Wave 1 & Wave 2 modular engines (zero new Gradle dependencies)
+    private val salienceSensor = SlimeSalienceSensor()
+    private val mcpClient = LocalMcpBridgeClient()
+    private val agentToolEngine by lazy {
+        AgentToolEngine(context, prefs, ragStore, salienceSensor, mcpClient)
+    }
+    private val voiceLoopController by lazy {
+        AgentVoiceLoopController(
+            context = context,
+            prefs = prefs,
+            onStateChanged = { state, label ->
+                handler.post {
+                    isListeningVoice = (state == AgentVoiceLoopController.VoiceState.LISTENING)
+                    updateMicUi()
+                    if (label.isNotBlank()) {
+                        statusBadgeView?.text = label
+                    } else {
+                        refreshHeaderStatus()
+                    }
+                    if (state == AgentVoiceLoopController.VoiceState.SPEAKING) {
+                        orbView?.setMood(SlimeOrbCanvasView.SlimeMood.THINKING)
+                        cardAvatarView?.setMood(SlimeOrbCanvasView.SlimeMood.THINKING)
+                    } else if (state == AgentVoiceLoopController.VoiceState.IDLE && !isRunningInference) {
+                        applyContextualIdleMood(orbView)
+                        applyContextualIdleMood(cardAvatarView)
+                    }
+                }
+            },
+            onFinalTranscript = { spoken ->
+                handler.post {
+                    inputField?.setText(spoken)
+                    submitUserPrompt(spoken)
+                }
+            },
+            onRmsPulse = { rms ->
+                if (rms > 0.22f) {
+                    val target = if (cardRoot != null && cardRoot?.visibility == View.VISIBLE) cardAvatarView else orbView
+                    target?.onTokenPulse()
+                }
+            }
+        )
+    }
+
     init {
         FeedMemoryCatcher.registerSlimeFeedListener(slimeFeedListener)
         sharedOrchestrator.addListener(orchestratorStateListener)
+        salienceSensor.registerAudioSensor(context, handler) { connected ->
+            if (!isDestroyed) {
+                syncHardwareSalience(audioGearOverride = connected)
+            }
+        }
         refreshInsideSlimeTelemetryAsync()
     }
 
@@ -380,6 +439,12 @@ class LocalAiAgentController(
 
     fun destroy() {
         isDestroyed = true
+        // Wave 1 Guard #3: Unregister AudioDeviceCallback cleanly in destroy()
+        salienceSensor.unregisterAudioSensor(context)
+        agentToolEngine.cancel()
+        pendingReactConfirmCallback?.invoke(false)
+        pendingReactConfirmCallback = null
+        voiceLoopController.destroy()
         FeedMemoryCatcher.unregisterSlimeFeedListener(slimeFeedListener)
         sharedOrchestrator.removeListener(orchestratorStateListener)
         handler.removeCallbacks(orbAutoFadeRunnable)
@@ -421,6 +486,17 @@ class LocalAiAgentController(
         v.setMemoryCount(cachedEnabledMemoryCount)
     }
 
+    private fun syncHardwareSalience(audioGearOverride: Boolean? = null) {
+        val hw = salienceSensor.evaluateHardwareState(context, prefs)
+        val audioOn = audioGearOverride ?: hw.audioGearConnected
+        val sensorsEnabled = SlimeSalienceSensor.isProactiveSensorsEnabled(prefs)
+        val warmCue = sensorsEnabled && hw.isThermalWarm
+        val lowBatCue = sensorsEnabled && hw.isLowBattery
+        val audioCue = sensorsEnabled && audioOn
+        orbView?.setHardwareSalience(audioGearConnected = audioCue, isWarm = warmCue, isLowBattery = lowBatCue)
+        cardAvatarView?.setHardwareSalience(audioGearConnected = audioCue, isWarm = warmCue, isLowBattery = lowBatCue)
+    }
+
     private fun refreshInsideSlimeTelemetryAsync() {
         if (isDestroyed || ragTelemetryExecutor.isShutdown) return
         try {
@@ -429,12 +505,17 @@ class LocalAiAgentController(
                 val enabledDocs = runCatching {
                     ragStore.listRagDocuments().filter { it.enabled }
                 }.getOrDefault(emptyList())
+                val factCount = runCatching { ragStore.getCoreFactCount() }.getOrDefault(0)
+                val vaultClips = runCatching { ragStore.listClipboardVault(3) }.getOrDefault(emptyList())
                 val enabledCount = enabledDocs.size
                 val top3 = enabledDocs.take(3)
                 handler.post {
                     if (isDestroyed) return@post
                     cachedEnabledMemoryCount = enabledCount
+                    cachedCoreFactCount = factCount
+                    cachedVaultClips = vaultClips
                     cachedRecentMemories = top3
+                    syncHardwareSalience()
                     orbView?.let { v ->
                         if (v.isAttachedToWindow) {
                             v.setMemoryCount(enabledCount)
@@ -459,12 +540,11 @@ class LocalAiAgentController(
     private fun updateInsideSlimeStripUi() {
         val snap = sharedOrchestrator.getSnapshot()
         val brainLabel = if (sharedOrchestrator.isModelLoaded()) {
-            snap.activeModelName?.trim()?.ifBlank { "Local LLM" }?.take(20) ?: "Local LLM"
+            snap.activeModelName?.trim()?.ifBlank { "Local LLM" }?.take(18) ?: "Local LLM"
         } else {
             "Empty"
         }
-        val memNoun = if (cachedEnabledMemoryCount == 1) "memory" else "memories"
-        insideSlimeTextView?.text = "Brain: $brainLabel · Belly: $cachedEnabledMemoryCount $memNoun"
+        insideSlimeTextView?.text = "Brain: $brainLabel · Belly: $cachedEnabledMemoryCount · Facts: $cachedCoreFactCount"
         btnInsideSlimeRecall?.text = if (isRecallDrawerExpanded) "Recall ▴" else "Recall ▾"
     }
 
@@ -476,15 +556,54 @@ class LocalAiAgentController(
             return
         }
         drawer.visibility = View.VISIBLE
-        if (cachedRecentMemories.isEmpty()) {
+        if (cachedRecentMemories.isEmpty() && cachedVaultClips.isEmpty()) {
             val emptyTv = TextView(context).apply {
-                text = "Belly is empty — share text/screenshots or save notes in RAG to recall them here."
+                text = "Belly is empty — share text/screenshots, use Extract & Clip, or say 'remember ...' to store memories."
                 textSize = 10.5f
                 setTextColor(Color.parseColor("#8A8A98"))
                 setPadding(dp(8f), dp(6f), dp(8f), dp(6f))
             }
             drawer.addView(emptyTv)
             return
+        }
+        // Latest Clipboard Vault entry quick-copy row (v6.0 Wave 1)
+        cachedVaultClips.firstOrNull()?.let { latestClip ->
+            val vRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(8f), dp(5f), dp(8f), dp(5f))
+                background = GradientDrawable().apply {
+                    cornerRadius = dpF(8f)
+                    setColor(Color.parseColor("#161B26"))
+                    setStroke(dp(1f), Color.parseColor("#33F59E0B"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(4f) }
+                setOnClickListener {
+                    val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cb?.setPrimaryClip(ClipData.newPlainText("Vault Clip", latestClip.rawText))
+                    Toast.makeText(context, "Copied Vault clip (${latestClip.summary})", Toast.LENGTH_SHORT).show()
+                }
+            }
+            val tvV = TextView(context).apply {
+                text = "📋 Vault (${latestClip.summary}): ${latestClip.rawText.replace("\n", " ").take(42)}"
+                textSize = 10f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setTextColor(Color.parseColor("#FDE68A"))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val tvCopy = TextView(context).apply {
+                text = "Copy"
+                textSize = 9.5f
+                setTextColor(Color.parseColor("#F59E0B"))
+                setPadding(dp(6f), dp(2f), dp(4f), dp(2f))
+            }
+            vRow.addView(tvV)
+            vRow.addView(tvCopy)
+            drawer.addView(vRow)
         }
 
         cachedRecentMemories.take(3).forEachIndexed { idx, doc ->
@@ -609,11 +728,18 @@ class LocalAiAgentController(
         var moved = false
         var longPressTriggered = false
         val slop = dpF(8f)
-        // Stationary long-press (~420ms) = zero-LLM Slime Poke (never adds double-tap delay to single-tap!)
+        // Wave 1 Guard #4: Orbs ALWAYS long-press -> Agent Chat; Personality uses selectable Agent Chat | Slime Poke
         val longPressRunnable = Runnable {
             if (!moved) {
                 longPressTriggered = true
-                triggerSlimePokeInteraction(view, params)
+                val lpAction = AgentCompanionRegistry.resolveLongPressAction(view.skin, prefs)
+                if (lpAction == AgentCompanionRegistry.LONG_PRESS_CHAT_CARD) {
+                    view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    removeToolDock()
+                    openFloatingCard()
+                } else {
+                    triggerSlimePokeInteraction(view, params)
+                }
             }
         }
 
@@ -825,7 +951,7 @@ class LocalAiAgentController(
         val (sw, sh) = screenSize()
         val dockW = min(dp(224f), sw - dp(28f))
         val activeSkin = prefs.getString(KEY_AI_ORB_SKIN, DEFAULT_ORB_SKIN) ?: DEFAULT_ORB_SKIN
-        val isPersonality = activeSkin == SKIN_SLIME
+        val companionSpec = AgentCompanionRegistry.resolve(activeSkin)
 
         val dockRoot = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -847,7 +973,7 @@ class LocalAiAgentController(
             ).apply { bottomMargin = dp(6f) }
         }
         val tvDockTitle = TextView(context).apply {
-            text = if (isPersonality) "✦ Slime Tools" else "✦ Agent Tools"
+            text = companionSpec.dockTitle
             textSize = 11.5f
             setTextColor(Color.parseColor("#DDD6FE"))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -955,6 +1081,43 @@ class LocalAiAgentController(
             dockRoot.addView(row)
         }
 
+        // v6.0 Wave 1: Quick-launch editable offline Skill Packs row in Tool Dock
+        val quickPacks = SkillPackRepository.loadEnabled(prefs).take(3)
+        if (quickPacks.isNotEmpty()) {
+            val packRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(6f) }
+            }
+            quickPacks.forEachIndexed { pIdx, pack ->
+                val chip = TextView(context).apply {
+                    text = "${pack.icon} ${pack.name.take(10)}"
+                    textSize = 9.5f
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.parseColor("#00E5FF"))
+                    setPadding(dp(5f), dp(5f), dp(5f), dp(5f))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dpF(8f)
+                        setColor(Color.parseColor("#111A24"))
+                        setStroke(dp(1f), Color.parseColor("#4400E5FF"))
+                    }
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (pIdx < quickPacks.size - 1) marginEnd = dp(4f)
+                    }
+                    setOnClickListener {
+                        removeToolDock()
+                        runSkillPackFromOverlay(pack)
+                    }
+                }
+                packRow.addView(chip)
+            }
+            dockRoot.addView(packRow)
+        }
+
         val orbCenterX = op.x + op.width / 2
         val targetX = if (orbCenterX > sw / 2) {
             (op.x - dockW - dp(8f)).coerceAtLeast(dp(8f))
@@ -1018,6 +1181,31 @@ class LocalAiAgentController(
         toolDockParams = null
     }
 
+    private fun runSkillPackFromOverlay(pack: SkillPackRepository.SkillPack) {
+        val result = SkillPackRepository.executePack(context, prefs, pack)
+        orbView?.triggerHappyBounce()
+        cardAvatarView?.triggerHappyBounce()
+        if (result.requiresScreenRead || !result.followUpPrompt.isNullOrBlank()) {
+            openFloatingCard()
+            appendMessage(isUser = false, text = "⚡ ${result.summary}", badge = "Skill Pack")
+            result.undoSnapshot?.let { showUndoBanner("Skill: ${pack.name}", it) }
+            handler.postDelayed({
+                if (result.requiresScreenRead) {
+                    triggerReadCurrentScreen(result.followUpPrompt ?: "Summarize this screen concisely.")
+                } else if (!result.followUpPrompt.isNullOrBlank()) {
+                    submitUserPrompt(result.followUpPrompt)
+                }
+            }, 160L)
+        } else {
+            Toast.makeText(context, "${pack.icon} ${result.summary}", Toast.LENGTH_SHORT).show()
+            if (cardRoot != null && cardRoot?.visibility == View.VISIBLE) {
+                appendMessage(isUser = false, text = "⚡ ${result.summary}", badge = "Skill Pack")
+                result.undoSnapshot?.let { showUndoBanner("Skill: ${pack.name}", it) }
+            }
+            wakeOrbAndScheduleFade(scheduleFade = true)
+        }
+    }
+
     private fun triggerClipScreenOcrToVault() {
         onRequestHideAllOverlays(true)
         handler.postDelayed({
@@ -1028,10 +1216,7 @@ class LocalAiAgentController(
                         if (bmp == null || bmp.isRecycled) {
                             val fallbackText = uiNodes.joinToString("\n").trim()
                             if (fallbackText.isNotBlank()) {
-                                val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                cb?.setPrimaryClip(ClipData.newPlainText("Screen Text", fallbackText))
-                                Toast.makeText(context, "Copied screen labels to clipboard", Toast.LENGTH_SHORT).show()
-                                FeedMemoryCatcher.offerTextFeed(context, "Screen Extract", fallbackText)
+                                saveExtractedTextToClipboardVault("Screen Extract", fallbackText)
                             } else {
                                 Toast.makeText(context, "Unable to capture screen text", Toast.LENGTH_SHORT).show()
                             }
@@ -1044,11 +1229,7 @@ class LocalAiAgentController(
                             if (combined.isBlank()) {
                                 Toast.makeText(context, "No readable text found on screen", Toast.LENGTH_SHORT).show()
                             } else {
-                                val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                cb?.setPrimaryClip(ClipData.newPlainText("Ferrite Screen Extract", combined))
-                                val words = combined.split(Regex("\\s+")).count { it.isNotBlank() }
-                                Toast.makeText(context, "Copied $words words from screen", Toast.LENGTH_SHORT).show()
-                                FeedMemoryCatcher.offerTextFeed(context, "Screen Extract", combined)
+                                saveExtractedTextToClipboardVault("Screen Extract", combined)
                             }
                             wakeOrbAndScheduleFade(scheduleFade = true)
                         }
@@ -1056,6 +1237,26 @@ class LocalAiAgentController(
                 }
             }
         }, 120L)
+    }
+
+    // Wave 1 Guard #4: Structured Extract & Clip (links, numbers, emails, text) persisted to Clipboard Vault
+    private fun saveExtractedTextToClipboardVault(sourceLabel: String, rawText: String) {
+        val structured = AsmChatRagStore.extractStructuredClip(rawText)
+        val clipPayload = buildString {
+            if (structured.links.isNotEmpty()) appendLine("Links: " + structured.links.joinToString(", "))
+            if (structured.emails.isNotEmpty()) appendLine("Emails: " + structured.emails.joinToString(", "))
+            if (structured.numbers.isNotEmpty()) appendLine("Numbers: " + structured.numbers.joinToString(", "))
+            if (isNotEmpty()) appendLine()
+            append(rawText)
+        }.trim()
+        val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cb?.setPrimaryClip(ClipData.newPlainText("Ferrite Vault Extract", clipPayload))
+        ragTelemetryExecutor.execute {
+            runCatching { ragStore.saveClipboardVaultEntry(sourceLabel, rawText) }
+            handler.post { refreshInsideSlimeTelemetryAsync() }
+        }
+        Toast.makeText(context, "Saved to Vault · ${structured.summaryLine}", Toast.LENGTH_SHORT).show()
+        FeedMemoryCatcher.offerTextFeed(context, sourceLabel, rawText)
     }
 
     private fun updateOrbAppearance() {
@@ -1125,9 +1326,11 @@ class LocalAiAgentController(
         val cardW = min(dp(324f), sw - dp(20f))
         val maxBodyH = (sh * 0.58f).roundToInt().coerceIn(dp(220f), dp(520f))
 
-        val root = BackInterceptCardLayout(context) {
-            closeFloatingCard(restoreOrb = true)
-        }.apply {
+        val root = BackInterceptCardLayout(
+            ctx = context,
+            onBack = { closeFloatingCard(restoreOrb = true) },
+            onWindowFocusGained = { handleFloatingCardFocusGained() }
+        ).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
                 cornerRadius = dpF(20f)
@@ -1444,6 +1647,87 @@ class LocalAiAgentController(
         }
         recallDrawerView = recallDrawer
         root.addView(recallDrawer)
+
+        // Wave 1 Guard #2: Focus-gated zero-toast Clipboard Nudge & Proactive Hardware Suggestion Strip
+        val nudgeStrip = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(dp(8f), dp(6f), dp(8f), dp(6f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(11f)
+                setColor(Color.parseColor("#131722"))
+                setStroke(dp(1f), Color.parseColor("#5500E5FF"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6f) }
+        }
+        clipboardNudgeStripView = nudgeStrip
+        root.addView(nudgeStrip)
+
+        // Wave 2 Guard #2: Inline 1-tap ReAct Confirmation Card for UI taps/typing/intents/MCP calls
+        val confirmBanner = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(9f), dp(7f), dp(9f), dp(7f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(11f)
+                setColor(Color.parseColor("#1A1326"))
+                setStroke(dp(1.2f), Color.parseColor("#A78BFA"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6f) }
+        }
+        val tvConfirm = TextView(context).apply {
+            textSize = 11f
+            setTextColor(Color.parseColor("#F2F2F5"))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6f) }
+        }
+        val confirmBtnRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val btnAllow = TextView(context).apply {
+            text = "✓ Confirm"
+            textSize = 10.5f
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#041218"))
+            setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(Color.parseColor("#00E5FF"))
+            }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6f)
+            }
+        }
+        val btnDeny = TextView(context).apply {
+            text = "✕ Cancel"
+            textSize = 10.5f
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(Color.parseColor("#262635"))
+            }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        confirmBtnRow.addView(btnAllow)
+        confirmBtnRow.addView(btnDeny)
+        confirmBanner.addView(tvConfirm)
+        confirmBanner.addView(confirmBtnRow)
+        reactConfirmBannerView = confirmBanner
+        reactConfirmTextView = tvConfirm
+        reactConfirmAllowBtn = btnAllow
+        reactConfirmDenyBtn = btnDeny
+        root.addView(confirmBanner)
 
         // Bounded scrollable middle body so Header + Quick Actions + Input Bar stay pinned on screen
         val bodyScroll = MaxHeightScrollView(context, maxBodyH).apply {
@@ -2166,6 +2450,13 @@ class LocalAiAgentController(
         insideSlimeTextView = null
         btnInsideSlimeRecall = null
         recallDrawerView = null
+        clipboardNudgeStripView = null
+        reactConfirmBannerView = null
+        reactConfirmTextView = null
+        reactConfirmAllowBtn = null
+        reactConfirmDenyBtn = null
+        pendingReactConfirmCallback?.invoke(false)
+        pendingReactConfirmCallback = null
         isRecallDrawerExpanded = false
         bodyScrollView = null
         chatContainer = null
@@ -2351,13 +2642,191 @@ class LocalAiAgentController(
         }
     }
 
+    // Wave 1 Guard #2: Called ONLY after BackInterceptCardLayout gains window focus (onWindowFocusChanged(true))
+    private fun handleFloatingCardFocusGained() {
+        val strip = clipboardNudgeStripView ?: return
+        val nudge = salienceSensor.inspectClipboardOnWindowFocus(context, prefs)
+        if (nudge != null) {
+            strip.removeAllViews()
+            val textCol = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(6f)
+                }
+            }
+            val tvBadge = TextView(context).apply {
+                text = nudge.badge
+                textSize = 9.5f
+                setTextColor(Color.parseColor("#00E5FF"))
+            }
+            val tvPrev = TextView(context).apply {
+                text = nudge.preview
+                textSize = 10.5f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setTextColor(Color.parseColor("#F1F5F9"))
+            }
+            textCol.addView(tvBadge)
+            textCol.addView(tvPrev)
+
+            val btnAct = TextView(context).apply {
+                text = nudge.primaryActionLabel
+                textSize = 9.8f
+                setTextColor(Color.parseColor("#041218"))
+                setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
+                background = GradientDrawable().apply {
+                    cornerRadius = dpF(8f)
+                    setColor(Color.parseColor("#00E5FF"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(4f) }
+                setOnClickListener {
+                    strip.visibility = View.GONE
+                    when (nudge.kind) {
+                        SlimeSalienceSensor.ClipboardNudgeKind.MATH -> {
+                            val ans = nudge.mathAnswer.orEmpty()
+                            if (ans.isNotBlank()) {
+                                val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cb?.setPrimaryClip(ClipData.newPlainText("Math Answer", ans))
+                                Toast.makeText(context, "Copied $ans", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                        SlimeSalienceSensor.ClipboardNudgeKind.URL,
+                        SlimeSalienceSensor.ClipboardNudgeKind.STRUCTURED -> {
+                            saveExtractedTextToClipboardVault("Clipboard Nudge", nudge.rawText)
+                        }
+                        SlimeSalienceSensor.ClipboardNudgeKind.LONG_TEXT -> {
+                            submitUserPrompt(nudge.suggestedPrompt)
+                        }
+                    }
+                }
+            }
+            val btnDismiss = TextView(context).apply {
+                text = "✕"
+                textSize = 10.5f
+                setTextColor(Color.parseColor("#94A3B8"))
+                setPadding(dp(5f), dp(3f), dp(4f), dp(3f))
+                setOnClickListener { strip.visibility = View.GONE }
+            }
+            strip.addView(textCol)
+            strip.addView(btnAct)
+            strip.addView(btnDismiss)
+            strip.visibility = View.VISIBLE
+            return
+        }
+
+        // Proactive Hardware Suggestion (low battery / warm phone -> dismissible Extra Dim chip)
+        val hw = salienceSensor.evaluateHardwareState(context, prefs)
+        val suggestion = hw.suggestionText
+        if (suggestion != null && !prefs.getBoolean(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED, false)) {
+            strip.removeAllViews()
+            val tvHint = TextView(context).apply {
+                text = suggestion
+                textSize = 10f
+                setTextColor(Color.parseColor("#FDE68A"))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(6f)
+                }
+            }
+            val btnDim = TextView(context).apply {
+                text = "Extra Dim"
+                textSize = 9.8f
+                setTextColor(Color.parseColor("#041218"))
+                setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
+                background = GradientDrawable().apply {
+                    cornerRadius = dpF(8f)
+                    setColor(Color.parseColor("#F59E0B"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(4f) }
+                setOnClickListener {
+                    strip.visibility = View.GONE
+                    prefs.edit().putBoolean(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED, true).apply()
+                    Toast.makeText(context, "Extra Dim enabled", Toast.LENGTH_SHORT).show()
+                }
+            }
+            val btnDismiss = TextView(context).apply {
+                text = "✕"
+                textSize = 10.5f
+                setTextColor(Color.parseColor("#94A3B8"))
+                setPadding(dp(5f), dp(3f), dp(4f), dp(3f))
+                setOnClickListener { strip.visibility = View.GONE }
+            }
+            strip.addView(tvHint)
+            strip.addView(btnDim)
+            strip.addView(btnDismiss)
+            strip.visibility = View.VISIBLE
+        }
+    }
+
+    private fun showReactConfirmCard(call: AgentToolCall, onRespond: (Boolean) -> Unit) {
+        val banner = reactConfirmBannerView ?: run {
+            onRespond(false)
+            return
+        }
+        pendingReactConfirmCallback = onRespond
+        reactConfirmTextView?.text = "⚡ Confirm Agent Action:\n${call.summary}"
+        reactConfirmAllowBtn?.setOnClickListener {
+            banner.visibility = View.GONE
+            val cb = pendingReactConfirmCallback
+            pendingReactConfirmCallback = null
+            cb?.invoke(true)
+        }
+        reactConfirmDenyBtn?.setOnClickListener {
+            banner.visibility = View.GONE
+            val cb = pendingReactConfirmCallback
+            pendingReactConfirmCallback = null
+            cb?.invoke(false)
+        }
+        banner.visibility = View.VISIBLE
+    }
+
+    /**
+     * Wave 2 Guard #1: Temporarily hides the floating card (~150ms) before dispatching taps/text
+     * so our own floating window never intercepts its own Accessibility gesture, then restores it cleanly.
+     */
+    private fun hideOverlayBrieflyForGesture(actionAfterHide: () -> Boolean): Boolean {
+        val resultRef = AtomicBoolean(false)
+        val latch = CountDownLatch(1)
+        handler.post {
+            val root = cardRoot
+            val wasVisible = root != null && root.visibility == View.VISIBLE
+            if (wasVisible) {
+                root?.visibility = View.INVISIBLE
+            }
+            handler.postDelayed({
+                val ok = runCatching { actionAfterHide() }.getOrDefault(false)
+                resultRef.set(ok)
+                handler.postDelayed({
+                    if (wasVisible && !isDestroyed) {
+                        root?.visibility = View.VISIBLE
+                    }
+                    latch.countDown()
+                }, 140L)
+            }, 150L)
+        }
+        runCatching { latch.await(4L, TimeUnit.SECONDS) }
+        return resultRef.get()
+    }
+
     private fun handleSendOrStopClick() {
         if (isRunningInference) {
+            // Wave 2 Guard #2: Immediate [Stop Agent] cancellation
+            agentToolEngine.cancel()
+            pendingReactConfirmCallback?.invoke(false)
+            pendingReactConfirmCallback = null
+            reactConfirmBannerView?.visibility = View.GONE
+            voiceLoopController.stopAll()
             sharedOrchestrator.cancelGeneration()
             isRunningInference = false
             applyContextualIdleMood(orbView)
             applyContextualIdleMood(cardAvatarView)
             updateSendButtonState()
+            refreshHeaderStatus()
             return
         }
         val text = inputField?.text?.toString()?.trim().orEmpty()
@@ -2369,6 +2838,7 @@ class LocalAiAgentController(
 
     private fun updateSendButtonState() {
         sendButton?.text = if (isRunningInference) "■" else "↑"
+        sendButton?.contentDescription = if (isRunningInference) "Stop Agent" else "Send"
         sendButton?.background = GradientDrawable().apply {
             cornerRadius = dpF(9f)
             setColor(if (isRunningInference) Color.parseColor("#DC2626") else Color.parseColor("#7C3AED"))
@@ -2849,6 +3319,29 @@ class LocalAiAgentController(
             renderChatMessages(scrollToBottom = true)
         }
 
+        // 0. v6.0 Wave 1: Editable Skill Packs slash/keyword command fast-path (/skill <name>)
+        val matchedPack = SkillPackRepository.findByCommand(prefs, cleanPrompt)
+        if (matchedPack != null) {
+            evolutionManager.recordInteractionXp(1)
+            runSkillPackFromOverlay(matchedPack)
+            return
+        }
+
+        // 0b. v6.0 Wave 1: Zero-LLM Mem0 Core Fact auto-extractor ("remember ...", "my name is ...")
+        ragTelemetryExecutor.execute {
+            val savedFact = runCatching { ragStore.tryAutoExtractCoreFact(cleanPrompt) }.getOrNull()
+            if (savedFact != null) {
+                handler.post {
+                    if (!isDestroyed) {
+                        orbView?.triggerEatingMemory()
+                        cardAvatarView?.triggerEatingMemory()
+                        Toast.makeText(context, "✦ Pinned to Core Brain", Toast.LENGTH_SHORT).show()
+                        refreshInsideSlimeTelemetryAsync()
+                    }
+                }
+            }
+        }
+
         // 1. Tier-0 Deterministic Command Fast-Path (<5 ms, <40 chars, bypassed if any image/audio/RAG attachment active)
         val hasActiveAttachment = attachedCropBitmap != null ||
             attachedOcrText.isNotBlank() ||
@@ -3107,8 +3600,9 @@ class LocalAiAgentController(
         }
     }
 
+    // Wave 2 Guard #4: Echo-Free Sentence-Chunked Voice Loop toggle
     private fun toggleOfflineVoiceInput() {
-        if (isListeningVoice) {
+        if (voiceLoopController.isVoiceLoopActive() || isListeningVoice) {
             stopVoiceRecognition()
             return
         }
@@ -3122,62 +3616,13 @@ class LocalAiAgentController(
             Toast.makeText(context, "Offline SpeechRecognizer unavailable on this device", Toast.LENGTH_SHORT).show()
             return
         }
-        try {
-            stopVoiceRecognition()
-            val sr = SpeechRecognizer.createSpeechRecognizer(context)
-            sr.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {
-                    isListeningVoice = true
-                    updateMicUi()
-                }
-                override fun onBeginningOfSpeech() {}
-                override fun onRmsChanged(rmsdB: Float) {}
-                override fun onBufferReceived(buffer: ByteArray?) {}
-                override fun onEndOfSpeech() {
-                    isListeningVoice = false
-                    updateMicUi()
-                }
-                override fun onError(error: Int) {
-                    isListeningVoice = false
-                    updateMicUi()
-                    Toast.makeText(context, "Voice input stopped (code $error)", Toast.LENGTH_SHORT).show()
-                }
-                override fun onResults(results: Bundle?) {
-                    isListeningVoice = false
-                    updateMicUi()
-                    val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim()
-                    if (!spoken.isNullOrBlank()) {
-                        inputField?.setText(spoken)
-                        submitUserPrompt(spoken)
-                    }
-                }
-                override fun onPartialResults(partialResults: Bundle?) {
-                    val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                    if (!partial.isNullOrBlank()) {
-                        inputField?.setText(partial)
-                    }
-                }
-                override fun onEvent(eventType: Int, params: Bundle?) {}
-            })
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-                }
-            }
-            speechRecognizer = sr
-            isListeningVoice = true
-            updateMicUi()
-            sr.startListening(intent)
-        } catch (_: Exception) {
-            isListeningVoice = false
-            updateMicUi()
-        }
+        stopSpeakingTts()
+        voiceLoopController.startVoiceTurn()
     }
 
     private fun stopVoiceRecognition() {
         isListeningVoice = false
+        voiceLoopController.stopAll()
         try { speechRecognizer?.stopListening() } catch (_: Exception) {}
         try { speechRecognizer?.destroy() } catch (_: Exception) {}
         speechRecognizer = null
@@ -3211,7 +3656,8 @@ class LocalAiAgentController(
 
     private inner class BackInterceptCardLayout(
         ctx: Context,
-        private val onBack: () -> Unit
+        private val onBack: () -> Unit,
+        private val onWindowFocusGained: () -> Unit
     ) : LinearLayout(ctx) {
         override fun dispatchKeyEvent(event: KeyEvent?): Boolean {
             if (event?.keyCode == KeyEvent.KEYCODE_BACK) {
@@ -3221,6 +3667,14 @@ class LocalAiAgentController(
                 return true
             }
             return super.dispatchKeyEvent(event)
+        }
+
+        // Wave 1 Guard #2: Trigger clipboard metadata check ONLY after floating card gains window focus
+        override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+            super.onWindowFocusChanged(hasWindowFocus)
+            if (hasWindowFocus) {
+                onWindowFocusGained()
+            }
         }
     }
 
@@ -3269,6 +3723,7 @@ class LocalAiAgentController(
                         } else {
                             "No local LLM downloaded yet. Open the Models tab to download Qwen3.5-0.8B or Gemma 4 E2B, or use instant Tier-0 commands like 'volume 40'."
                         }
+                        voiceLoopController.onStreamComplete(fallback)
                         handler.post { onComplete(fallback) }
                         return@execute
                     }
@@ -3278,12 +3733,25 @@ class LocalAiAgentController(
                     val loadRes = sharedOrchestrator.loadModelBlocking(preset, candidateFile, mmprojFile)
                     if (loadRes.isFailure) {
                         val err = loadRes.exceptionOrNull()?.message ?: "Failed to load model"
-                        handler.post { onComplete("Unable to load local model: $err") }
+                        val errMsg = "Unable to load local model: $err"
+                        voiceLoopController.onStreamComplete(errMsg)
+                        handler.post { onComplete(errMsg) }
                         return@execute
                     }
                 }
 
+                // Wave 1: Inject Mem0 Core Facts + Hybrid FTS+RRF RAG memories
+                val workingMem = runCatching { ragStore.buildWorkingMemoryBlock(userPrompt) }.getOrDefault("")
+                val ragChunks = runCatching { ragStore.searchTopChunks(userPrompt, 3) }.getOrDefault(emptyList())
                 val ctxParts = mutableListOf<String>()
+                if (workingMem.isNotBlank()) ctxParts.add(workingMem)
+                if (ragChunks.isNotEmpty()) {
+                    ctxParts.add(
+                        "Relevant Local Memories:\n" + ragChunks.joinToString("\n") { c ->
+                            "- [${c.docTitle}] ${c.content.take(260)}"
+                        }
+                    )
+                }
                 if (foregroundPkg.isNotBlank()) ctxParts.add("Foreground app: $foregroundPkg")
                 if (screenOcrText.isNotBlank()) ctxParts.add("Screen OCR:\n${screenOcrText.take(1400)}")
                 if (uiNodes.isNotEmpty()) ctxParts.add("Visible UI:\n${uiNodes.take(28).joinToString("\n")}")
@@ -3291,30 +3759,57 @@ class LocalAiAgentController(
                     "${ctxParts.joinToString("\n\n")}\n\nUser request: $userPrompt"
                 } else userPrompt
 
+                val modelIdOrName = sharedOrchestrator.getSnapshot().activeModelName.orEmpty()
                 val sysPrompt = "You are Ferrite, a fast offline Android floating AI assistant. Be accurate and concise."
-                val sb = StringBuilder()
-                val res = sharedOrchestrator.generateChatBlocking(
-                    systemPrompt = sysPrompt,
-                    history = listOf("user" to fullUserMsg),
-                    maxTokens = 384,
-                    imageBitmap = attachedBitmap,
-                    onToken = { chunk, _ ->
-                        sb.append(chunk)
-                        val activeSlime = if (cardRoot != null && cardRoot?.visibility == View.VISIBLE) {
-                            cardAvatarView
-                        } else {
-                            orbView
-                        }
-                        activeSlime?.onTokenPulse()
-                        val snap = sb.toString()
-                        handler.post { onTokenChunk(snap) }
+
+                // Wave 2 Guard #2: Bounded 4-Step ReAct Tool Engine using model-native tool syntax
+                val finalOutput = agentToolEngine.runBoundedReActLoop(
+                    initialPrompt = fullUserMsg,
+                    modelIdOrName = modelIdOrName,
+                    generateStep = { stepPrompt, stepIndex, onDelta ->
+                        val stepSb = StringBuilder()
+                        val res = sharedOrchestrator.generateChatBlocking(
+                            systemPrompt = sysPrompt,
+                            history = listOf("user" to stepPrompt),
+                            maxTokens = 384,
+                            imageBitmap = if (stepIndex == 1) attachedBitmap else null,
+                            onToken = { chunk, _ ->
+                                stepSb.append(chunk)
+                                val activeSlime = if (cardRoot != null && cardRoot?.visibility == View.VISIBLE) {
+                                    cardAvatarView
+                                } else {
+                                    orbView
+                                }
+                                activeSlime?.onTokenPulse()
+                                onDelta(chunk)
+                                val visibleSoFar = AgentToolParser.stripToolMarkup(stepSb.toString())
+                                if (visibleSoFar.isNotBlank()) {
+                                    handler.post { onTokenChunk(visibleSoFar) }
+                                }
+                            }
+                        )
+                        res.getOrNull()?.first?.trim()?.ifBlank { stepSb.toString().trim() }
+                            ?: ("Local inference error: " + (res.exceptionOrNull()?.message ?: "unknown"))
+                    },
+                    onStepStatus = { badgeText ->
+                        statusBadgeView?.text = badgeText
+                    },
+                    onStreamChunk = { chunk ->
+                        voiceLoopController.onStreamToken(chunk)
+                    },
+                    onRequestConfirm = { call, respond ->
+                        showReactConfirmCard(call, respond)
+                    },
+                    hideOverlayBeforeGesture = { actionAfterHide ->
+                        hideOverlayBrieflyForGesture(actionAfterHide)
                     }
                 )
-                val outText = res.getOrNull()?.first?.trim()?.ifBlank { sb.toString().trim() }
-                    ?: ("Local inference error: " + (res.exceptionOrNull()?.message ?: "unknown"))
-                handler.post { onComplete(outText) }
+                voiceLoopController.onStreamComplete(finalOutput)
+                handler.post { onComplete(finalOutput) }
             } catch (e: Exception) {
-                handler.post { onComplete("Inference error: ${e.message ?: "unknown"}") }
+                val errMsg = "Inference error: ${e.message ?: "unknown"}"
+                voiceLoopController.onStreamComplete(errMsg)
+                handler.post { onComplete(errMsg) }
             }
         }
     }
@@ -3507,7 +4002,7 @@ class LocalAiAgentController(
         const val DEFAULT_ORB_AUTO_FADE = true
         const val DEFAULT_ORB_FADE_DELAY_MIN = 2
         const val DEFAULT_ORB_SHRINK_PCT = 10
-        const val DEFAULT_TAP_MODE = "chat_card"
+        const val DEFAULT_TAP_MODE = "tool_dock"
         const val DEFAULT_AUTO_READ_SCREEN = true
         const val DEFAULT_ALLOW_AUTOMATION = true
         const val DEFAULT_CIRCLE_TO_SEARCH = false

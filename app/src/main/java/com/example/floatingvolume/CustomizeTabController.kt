@@ -71,7 +71,7 @@ class CustomizeTabController(
     private var tvPreviewHandleMeta: TextView? = null
     private var btnResetCustomizeHandle: View? = null
 
-    // Orbs sub-tab views
+    // Agent sub-tab views
     private var switchMasterOrbs: Switch? = null
     private var tvMasterOrbsHint: TextView? = null
     private var layoutCustomizeOrbsBody: View? = null
@@ -80,6 +80,16 @@ class CustomizeTabController(
     private var previewSlimeView: SlimeOrbCanvasView? = null
     private var tvPreviewOrbsMeta: TextView? = null
     private var btnResetCustomizeOrbs: View? = null
+    // v6.0 Agent Intelligence & Bridge views (kept out of MainActivity.kt)
+    private var btnPersonalityLongPressChat: TextView? = null
+    private var btnPersonalityLongPressPoke: TextView? = null
+    private var switchProactiveSensors: Switch? = null
+    private var switchClipboardNudge: Switch? = null
+    private var switchVoiceAutoContinue: Switch? = null
+    private var btnManageSkillPacks: View? = null
+    private var btnOpenClipboardVault: View? = null
+    private var switchMcpBridgeEnabled: Switch? = null
+    private var btnConfigureMcpBridge: View? = null
 
     // Panel sub-tab views
     private var switchMasterPanel: Switch? = null
@@ -112,6 +122,15 @@ class CustomizeTabController(
         previewOrbsHost = activity.findViewById(R.id.previewOrbsHost)
         tvPreviewOrbsMeta = activity.findViewById(R.id.tvPreviewOrbsMeta)
         btnResetCustomizeOrbs = activity.findViewById(R.id.btnResetCustomizeOrbs)
+        btnPersonalityLongPressChat = activity.findViewById(R.id.btnPersonalityLongPressChat)
+        btnPersonalityLongPressPoke = activity.findViewById(R.id.btnPersonalityLongPressPoke)
+        switchProactiveSensors = activity.findViewById(R.id.switchProactiveSensors)
+        switchClipboardNudge = activity.findViewById(R.id.switchClipboardNudge)
+        switchVoiceAutoContinue = activity.findViewById(R.id.switchVoiceAutoContinue)
+        btnManageSkillPacks = activity.findViewById(R.id.btnManageSkillPacks)
+        btnOpenClipboardVault = activity.findViewById(R.id.btnOpenClipboardVault)
+        switchMcpBridgeEnabled = activity.findViewById(R.id.switchMcpBridgeEnabled)
+        btnConfigureMcpBridge = activity.findViewById(R.id.btnConfigureMcpBridge)
 
         switchMasterPanel = activity.findViewById(R.id.switchMasterPanel)
         tvMasterPanelHint = activity.findViewById(R.id.tvMasterPanelHint)
@@ -126,11 +145,192 @@ class CustomizeTabController(
 
         setupPreviewSlimeOrb()
         wireMasterSwitches()
+        wireV60AgentControls()
         wireScopedResets()
 
         prefs.registerOnSharedPreferenceChangeListener(prefListener)
         refresh()
         refreshPreviewTelemetryAsync()
+    }
+
+    private fun wireV60AgentControls() {
+        btnPersonalityLongPressChat?.setOnClickListener {
+            prefs.edit().putString(
+                AgentCompanionRegistry.KEY_PERSONALITY_LONG_PRESS,
+                AgentCompanionRegistry.LONG_PRESS_CHAT_CARD
+            ).apply()
+            refreshV60AgentUi()
+        }
+        btnPersonalityLongPressPoke?.setOnClickListener {
+            prefs.edit().putString(
+                AgentCompanionRegistry.KEY_PERSONALITY_LONG_PRESS,
+                AgentCompanionRegistry.LONG_PRESS_SLIME_POKE
+            ).apply()
+            refreshV60AgentUi()
+        }
+        switchProactiveSensors?.setOnCheckedChangeListener { _, isChecked ->
+            if (isUpdatingSwitches) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(SlimeSalienceSensor.KEY_PROACTIVE_SENSORS_ENABLED, isChecked).apply()
+        }
+        switchClipboardNudge?.setOnCheckedChangeListener { _, isChecked ->
+            if (isUpdatingSwitches) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(SlimeSalienceSensor.KEY_CLIPBOARD_NUDGE_ENABLED, isChecked).apply()
+        }
+        switchVoiceAutoContinue?.setOnCheckedChangeListener { _, isChecked ->
+            if (isUpdatingSwitches) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(AgentVoiceLoopController.KEY_VOICE_AUTO_CONTINUE, isChecked).apply()
+        }
+        btnManageSkillPacks?.setOnClickListener {
+            SkillPackRepository.showEditorDialog(activity, prefs, isDarkTheme) {
+                refresh()
+            }
+        }
+        btnOpenClipboardVault?.setOnClickListener {
+            showClipboardVaultDialog()
+        }
+        switchMcpBridgeEnabled?.setOnCheckedChangeListener { _, isChecked ->
+            if (isUpdatingSwitches) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(LocalMcpBridgeClient.KEY_MCP_ENABLED, isChecked).apply()
+        }
+        btnConfigureMcpBridge?.setOnClickListener {
+            showMcpBridgeConfigDialog()
+        }
+    }
+
+    private fun refreshV60AgentUi() {
+        val lp = prefs.getString(
+            AgentCompanionRegistry.KEY_PERSONALITY_LONG_PRESS,
+            AgentCompanionRegistry.LONG_PRESS_SLIME_POKE
+        ) ?: AgentCompanionRegistry.LONG_PRESS_SLIME_POKE
+        styleSimplePill(btnPersonalityLongPressChat, lp == AgentCompanionRegistry.LONG_PRESS_CHAT_CARD)
+        styleSimplePill(btnPersonalityLongPressPoke, lp != AgentCompanionRegistry.LONG_PRESS_CHAT_CARD)
+        switchProactiveSensors?.isChecked = SlimeSalienceSensor.isProactiveSensorsEnabled(prefs)
+        switchClipboardNudge?.isChecked = SlimeSalienceSensor.isClipboardNudgeEnabled(prefs)
+        switchVoiceAutoContinue?.isChecked = AgentVoiceLoopController.isAutoContinueEnabled(prefs)
+        switchMcpBridgeEnabled?.isChecked = LocalMcpBridgeClient.isEnabled(prefs)
+    }
+
+    private fun styleSimplePill(tv: TextView?, active: Boolean) {
+        if (tv == null) return
+        val bg = if (active) Color.parseColor("#00E5FF") else Color.parseColor(if (isDarkTheme) "#121217" else "#E2E8F0")
+        val txt = if (active) Color.parseColor("#041218") else Color.parseColor(if (isDarkTheme) "#CBD5E1" else "#334155")
+        val stroke = if (active) Color.parseColor("#00E5FF") else Color.parseColor(if (isDarkTheme) "#1E1E26" else "#CBD5E1")
+        tv.setTextColor(txt)
+        tv.background = GradientDrawable().apply {
+            cornerRadius = dp(10).toFloat()
+            setColor(bg)
+            setStroke(dp(1), stroke)
+        }
+    }
+
+    private fun showClipboardVaultDialog() {
+        if (isDetached || activity.isFinishing || activity.isDestroyed) return
+        bgExecutor.execute {
+            val store = AsmChatRagStore(activity.applicationContext)
+            val clips = runCatching { store.listClipboardVault(25) }.getOrDefault(emptyList())
+            mainHandler.post {
+                if (isDetached || activity.isFinishing || activity.isDestroyed) return@post
+                if (clips.isEmpty()) {
+                    AlertDialog.Builder(activity)
+                        .setTitle("Clipboard Vault (0)")
+                        .setMessage("No clips saved yet. Use Extract & Clip from the Floating Tool Dock or tap Save Vault on a Clipboard Nudge.")
+                        .setPositiveButton("Close", null)
+                        .show()
+                    return@post
+                }
+                val labels = clips.map { c ->
+                    "[${c.summary}] ${c.rawText.replace("\n", " ").take(68)}"
+                }.toTypedArray()
+                AlertDialog.Builder(activity)
+                    .setTitle("Clipboard Vault (${clips.size})")
+                    .setItems(labels) { _, which ->
+                        val picked = clips.getOrNull(which) ?: return@setItems
+                        val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("Vault Clip", picked.rawText))
+                        Toast.makeText(activity, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+                    }
+                    .setNeutralButton("Clear Vault") { _, _ ->
+                        bgExecutor.execute {
+                            runCatching { AsmChatRagStore(activity.applicationContext).clearClipboardVault() }
+                            mainHandler.post {
+                                Toast.makeText(activity, "Clipboard Vault cleared", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                    .setPositiveButton("Close", null)
+                    .show()
+            }
+        }
+    }
+
+    private fun showMcpBridgeConfigDialog() {
+        if (isDetached || activity.isFinishing || activity.isDestroyed) return
+        val form = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(12), dp(18), dp(6))
+        }
+        val textPrimary = Color.parseColor(if (isDarkTheme) "#F2F2F5" else "#0F172A")
+        val hintColor = Color.parseColor(if (isDarkTheme) "#64748B" else "#94A3B8")
+
+        val tvNote = TextView(activity).apply {
+            text = "Cleartext HTTP is permitted only on localhost / 127.0.0.1. Use https:// for LAN hosts or 'adb reverse tcp:8787 tcp:8787'. Bearer token is redacted from Backups & Diagnostics."
+            textSize = 11.5f
+            setTextColor(hintColor)
+            setPadding(0, 0, 0, dp(8))
+        }
+        val etEndpoint = android.widget.EditText(activity).apply {
+            hint = "http://127.0.0.1:8787/mcp"
+            setText(prefs.getString(LocalMcpBridgeClient.KEY_MCP_ENDPOINT, LocalMcpBridgeClient.DEFAULT_MCP_ENDPOINT))
+            setTextColor(textPrimary)
+            setHintTextColor(hintColor)
+            textSize = 13f
+        }
+        val etToken = android.widget.EditText(activity).apply {
+            hint = "Optional Bearer Token (stored locally only)"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setText(prefs.getString(LocalMcpBridgeClient.KEY_MCP_BEARER_TOKEN, ""))
+            setTextColor(textPrimary)
+            setHintTextColor(hintColor)
+            textSize = 13f
+        }
+        form.addView(tvNote)
+        form.addView(etEndpoint)
+        form.addView(etToken)
+
+        AlertDialog.Builder(activity)
+            .setTitle("Local MCP Bridge")
+            .setView(form)
+            .setPositiveButton("Save") { _, _ ->
+                val ep = etEndpoint.text.toString().trim().ifBlank { LocalMcpBridgeClient.DEFAULT_MCP_ENDPOINT }
+                val tok = etToken.text.toString().trim()
+                prefs.edit()
+                    .putString(LocalMcpBridgeClient.KEY_MCP_ENDPOINT, ep)
+                    .putString(LocalMcpBridgeClient.KEY_MCP_BEARER_TOKEN, tok)
+                    .apply()
+                Toast.makeText(activity, "MCP settings saved", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("Test MCP") { _, _ ->
+                val ep = etEndpoint.text.toString().trim().ifBlank { LocalMcpBridgeClient.DEFAULT_MCP_ENDPOINT }
+                val tok = etToken.text.toString().trim()
+                prefs.edit()
+                    .putString(LocalMcpBridgeClient.KEY_MCP_ENDPOINT, ep)
+                    .putString(LocalMcpBridgeClient.KEY_MCP_BEARER_TOKEN, tok)
+                    .apply()
+                Toast.makeText(activity, "Testing MCP server…", Toast.LENGTH_SHORT).show()
+                LocalMcpBridgeClient().testConnectionAsync(prefs) { res ->
+                    mainHandler.post {
+                        if (!isDetached && !activity.isFinishing && !activity.isDestroyed) {
+                            AlertDialog.Builder(activity)
+                                .setTitle(if (res.ok) "MCP Connected" else "MCP Connection Failed")
+                                .setMessage(res.summary)
+                                .setPositiveButton("OK", null)
+                                .show()
+                        }
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     // Guard #3 & #10: preview-only SlimeOrbCanvasView — slop-gated horizontal rub (vertical ScrollView safe), zero XP awarded
@@ -339,7 +539,7 @@ class CustomizeTabController(
         }
 
         btnResetCustomizeOrbs?.setOnClickListener {
-            confirmReset("Reset Orbs Tab?", "Resets Floating AI Slime Orb and Smart Screenshot Orb styling to defaults.") {
+            confirmReset("Reset Agent Tab?", "Resets Floating AI Agent, Slime Companion, Smart Screenshot Orb, and v6.0 sensor defaults.") {
                 prefs.edit()
                     .putBoolean(LocalAiAgentController.KEY_AI_ORB_ENABLED, LocalAiAgentController.DEFAULT_ORB_ENABLED)
                     .putString(LocalAiAgentController.KEY_AI_ORB_SKIN, LocalAiAgentController.DEFAULT_ORB_SKIN)
@@ -353,6 +553,11 @@ class CustomizeTabController(
                     .putInt(LocalAiAgentController.KEY_AI_ORB_FADE_DELAY_MIN, LocalAiAgentController.DEFAULT_ORB_FADE_DELAY_MIN)
                     .putInt(LocalAiAgentController.KEY_AI_ORB_SHRINK_PCT, LocalAiAgentController.DEFAULT_ORB_SHRINK_PCT)
                     .putString(LocalAiAgentController.KEY_AI_TAP_MODE, LocalAiAgentController.DEFAULT_TAP_MODE)
+                    .putString(AgentCompanionRegistry.KEY_PERSONALITY_LONG_PRESS, AgentCompanionRegistry.LONG_PRESS_SLIME_POKE)
+                    .putBoolean(SlimeSalienceSensor.KEY_PROACTIVE_SENSORS_ENABLED, SlimeSalienceSensor.DEFAULT_PROACTIVE_SENSORS)
+                    .putBoolean(SlimeSalienceSensor.KEY_CLIPBOARD_NUDGE_ENABLED, SlimeSalienceSensor.DEFAULT_CLIPBOARD_NUDGE)
+                    .putBoolean(AgentVoiceLoopController.KEY_VOICE_AUTO_CONTINUE, AgentVoiceLoopController.DEFAULT_VOICE_AUTO_CONTINUE)
+                    .putBoolean(LocalMcpBridgeClient.KEY_MCP_ENABLED, false)
                     .putBoolean(SmartScreenshotController.KEY_SMART_SHOT_ENABLED, SmartScreenshotController.DEFAULT_ENABLED)
                     .putInt(SmartScreenshotController.KEY_ORB_SIZE_DP, SmartScreenshotController.DEFAULT_ORB_SIZE_DP)
                     .putInt(SmartScreenshotController.KEY_ORB_OPACITY, SmartScreenshotController.DEFAULT_ORB_OPACITY)
@@ -360,7 +565,7 @@ class CustomizeTabController(
                     .putBoolean(SmartScreenshotController.KEY_ORB_AUTO_FADE, SmartScreenshotController.DEFAULT_ORB_AUTO_FADE)
                     .putBoolean(SmartScreenshotController.KEY_MAGNIFIER_ENABLED, SmartScreenshotController.DEFAULT_MAGNIFIER_ENABLED)
                     .apply()
-                Toast.makeText(activity, "Orbs settings reset to defaults", Toast.LENGTH_SHORT).show()
+                Toast.makeText(activity, "Agent settings reset to defaults", Toast.LENGTH_SHORT).show()
                 onFullResync()
                 refresh()
             }
@@ -422,6 +627,7 @@ class CustomizeTabController(
             switchMasterPanel?.isChecked = panelOn
             layoutCustomizePanelBody?.visibility = if (panelOn) View.VISIBLE else View.GONE
             tvMasterPanelHint?.visibility = if (panelOn) View.GONE else View.VISIBLE
+            refreshV60AgentUi()
         } finally {
             isUpdatingSwitches = false
         }

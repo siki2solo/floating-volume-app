@@ -197,6 +197,188 @@ class FloatingAccessibilityService : AccessibilityService() {
             return results.toList()
         }
 
+        /**
+         * Wave 2 Guard #1: Lightweight metadata snapshot for Indexed UI Automation [1..48].
+         * NEVER holds raw AccessibilityNodeInfo references across confirmation dialogs.
+         */
+        data class IndexedUiNode(
+            val index: Int,
+            val label: String,
+            val role: String,
+            val left: Int,
+            val top: Int,
+            val right: Int,
+            val bottom: Int,
+            val isClickable: Boolean,
+            val isEditable: Boolean,
+            val isScrollable: Boolean,
+            val viewIdResName: String,
+            val packageName: String
+        )
+
+        /**
+         * Wave 2 Guard #1: Collects up to 48 visible interactive UI controls with strict
+         * node.isPassword redaction so password contents are NEVER exposed to the LLM.
+         */
+        fun inspectInteractiveNodes(ignorePackage: String, maxItems: Int = 48): List<IndexedUiNode> {
+            val svc = instance ?: return emptyList()
+            val root = try { svc.rootInActiveWindow } catch (_: Exception) { null } ?: return emptyList()
+            val cap = maxItems.coerceIn(1, 48)
+            val results = mutableListOf<IndexedUiNode>()
+            val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+            queue.add(root to 0)
+            val bounds = Rect()
+            var visited = 0
+
+            while (queue.isNotEmpty() && results.size < cap && visited < 420) {
+                val (node, depth) = queue.removeFirst()
+                visited++
+                try {
+                    val pkgName = node.packageName?.toString()?.trim().orEmpty()
+                    if (pkgName == "com.android.systemui" || (ignorePackage.isNotBlank() && pkgName == ignorePackage)) {
+                        continue
+                    }
+                    if (node.isVisibleToUser && (node.isClickable || node.isEditable || node.isScrollable)) {
+                        node.getBoundsInScreen(bounds)
+                        if (!bounds.isEmpty && bounds.width() >= 12 && bounds.height() >= 12) {
+                            // Guard #1: Redact password fields strictly
+                            val safeLabel = if (node.isPassword) {
+                                "[REDACTED_PASSWORD]"
+                            } else {
+                                val t = node.text?.toString()?.trim().orEmpty()
+                                val d = node.contentDescription?.toString()?.trim().orEmpty()
+                                val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                    node.hintText?.toString()?.trim().orEmpty()
+                                } else ""
+                                t.ifBlank { d.ifBlank { hint.ifBlank { node.className?.toString()?.substringAfterLast('.') ?: "Control" } } }
+                                    .take(64)
+                            }
+                            val role = when {
+                                node.isPassword -> "PasswordField"
+                                node.isEditable -> "Input"
+                                node.isClickable -> "Button"
+                                else -> "ScrollArea"
+                            }
+                            val resId = node.viewIdResourceName?.trim().orEmpty()
+                            results.add(
+                                IndexedUiNode(
+                                    index = results.size + 1,
+                                    label = safeLabel,
+                                    role = role,
+                                    left = bounds.left,
+                                    top = bounds.top,
+                                    right = bounds.right,
+                                    bottom = bounds.bottom,
+                                    isClickable = node.isClickable,
+                                    isEditable = node.isEditable,
+                                    isScrollable = node.isScrollable,
+                                    viewIdResName = resId,
+                                    packageName = pkgName
+                                )
+                            )
+                        }
+                    }
+                    if (depth < 16) {
+                        for (i in 0 until node.childCount) {
+                            val child = node.getChild(i)
+                            if (child != null) queue.add(child to (depth + 1))
+                        }
+                    }
+                } catch (_: Exception) {}
+            }
+            return results
+        }
+
+        /**
+         * Wave 2 Guard #1: Re-resolves a fresh AccessibilityNodeInfo at execution time from lightweight
+         * IndexedUiNode metadata and falls back to dispatchGesture coordinates cleanly.
+         */
+        fun tapIndexedNodeFresh(target: IndexedUiNode): Boolean {
+            val fresh = resolveFreshNodeForMetadata(target)
+            if (fresh != null) {
+                var clickable: AccessibilityNodeInfo? = fresh
+                var hops = 0
+                while (clickable != null && !clickable.isClickable && hops < 4) {
+                    clickable = clickable.parent
+                    hops++
+                }
+                if (clickable != null && clickable.isClickable) {
+                    val ok = runCatching { clickable.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
+                    if (ok) return true
+                }
+                val r = Rect()
+                fresh.getBoundsInScreen(r)
+                if (!r.isEmpty) {
+                    return tapAtCoordinates(r.centerX().toFloat(), r.centerY().toFloat())
+                }
+            }
+            val cx = (target.left + target.right) / 2f
+            val cy = (target.top + target.bottom) / 2f
+            return if (cx > 0f && cy > 0f) tapAtCoordinates(cx, cy) else false
+        }
+
+        /**
+         * Wave 2 Guard #1: Re-resolves a fresh editable AccessibilityNodeInfo at execution time.
+         */
+        fun typeIntoIndexedNodeFresh(target: IndexedUiNode, text: String): Boolean {
+            val fresh = resolveFreshNodeForMetadata(target)
+            if (fresh != null && fresh.isEditable) {
+                runCatching { fresh.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+                val args = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                }
+                val ok = runCatching { fresh.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) }.getOrDefault(false)
+                if (ok) return true
+            }
+            // Fallback: tap bounds to focus then type into focused input
+            val cx = (target.left + target.right) / 2f
+            val cy = (target.top + target.bottom) / 2f
+            if (cx > 0f && cy > 0f) {
+                tapAtCoordinates(cx, cy)
+            }
+            return typeTextIntoFocused(text)
+        }
+
+        private fun resolveFreshNodeForMetadata(target: IndexedUiNode): AccessibilityNodeInfo? {
+            val svc = instance ?: return null
+            val root = try { svc.rootInActiveWindow } catch (_: Exception) { null } ?: return null
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            queue.add(root)
+            val bounds = Rect()
+            var bestFallback: AccessibilityNodeInfo? = null
+            var visited = 0
+            while (queue.isNotEmpty() && visited < 420) {
+                val node = queue.removeFirst()
+                visited++
+                try {
+                    if (node.isVisibleToUser) {
+                        node.getBoundsInScreen(bounds)
+                        val sameBounds = kotlin.math.abs(bounds.centerX() - (target.left + target.right) / 2) <= 36 &&
+                            kotlin.math.abs(bounds.centerY() - (target.top + target.bottom) / 2) <= 36
+                        val resId = node.viewIdResourceName?.trim().orEmpty()
+                        val txt = if (node.isPassword) "[REDACTED_PASSWORD]" else {
+                            node.text?.toString()?.trim().orEmpty()
+                                .ifBlank { node.contentDescription?.toString()?.trim().orEmpty() }
+                        }
+                        if (sameBounds && (target.viewIdResName.isNotBlank() && resId == target.viewIdResName)) {
+                            return node
+                        }
+                        if (sameBounds && txt.equals(target.label, ignoreCase = true)) {
+                            return node
+                        }
+                        if (sameBounds && bestFallback == null && (node.isClickable || node.isEditable)) {
+                            bestFallback = node
+                        }
+                    }
+                    for (i in 0 until node.childCount) {
+                        val child = node.getChild(i)
+                        if (child != null) queue.add(child)
+                    }
+                } catch (_: Exception) {}
+            }
+            return bestFallback
+        }
+
         fun tapNodeByText(query: String): Boolean {
             val svc = instance ?: return false
             val root = try { svc.rootInActiveWindow } catch (_: Exception) { null } ?: return false

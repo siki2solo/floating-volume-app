@@ -1,0 +1,573 @@
+package com.example.floatingvolume
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.media.AudioManager
+import android.os.Handler
+import android.os.Looper
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * FloatingVolume v6.0 Wave 2 Multi-Format ReAct Tool Call & Bounded 4-Step Engine (Guard #2).
+ *
+ * - Prompts each model using its native syntax from ModelProfileRegistry (Gemma 4 DSL, Qwen3.5 <tool_call>, generic <tool>).
+ * - Parses <tool>{...}</tool>, <tool_call>{...}</tool_call>, and Gemma 4 <|tool_call>call:name{...}.
+ * - Safety posture: Auto-runs safe read/status/volume/dim/search tools; pauses for 1-tap Confirm on UI taps/typing/intents/MCP calls.
+ * - Immediate cancellation via AtomicBoolean [Stop Agent].
+ */
+data class AgentToolCall(
+    val id: String,
+    val name: String,
+    val args: Map<String, String>,
+    val rawFormat: String,
+    val requiresConfirmation: Boolean,
+    val summary: String
+)
+
+data class AgentToolResult(
+    val ok: Boolean,
+    val toolName: String,
+    val observation: String,
+    val isMutating: Boolean = false
+)
+
+object AgentToolParser {
+
+    private val TOOL_TAG_RX = Regex("""<tool>\s*(\{[\s\S]*?\})\s*</tool>""", RegexOption.IGNORE_CASE)
+    private val TOOL_CALL_TAG_RX = Regex("""<tool_call>\s*(\{[\s\S]*?\})\s*</tool_call>""", RegexOption.IGNORE_CASE)
+    private val GEMMA4_CALL_RX = Regex("""<\|tool_call>\s*call:([a-zA-Z0-9_]+)\s*(\{[\s\S]*?\})(?:\s*<tool_call\|>)?""")
+    private val GEMMA_KV_QUOTED_RX = Regex("""([a-zA-Z0-9_]+)\s*:\s*<\|"\|>([\s\S]*?)<\|"\|>""")
+    private val GEMMA_KV_PLAIN_RX = Regex("""([a-zA-Z0-9_]+)\s*:\s*([^,}]+)""")
+
+    private val STRIP_ALL_TOOLS_RX = Regex(
+        """(<tool>[\s\S]*?</tool>|<tool_call>[\s\S]*?</tool_call>|<\|tool_call>[\s\S]*?(?:<tool_call\|>|$))""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val CONFIRM_REQUIRED_TOOLS = setOf(
+        "ui_tap",
+        "ui_type",
+        "ui_scroll",
+        "intent_alarm",
+        "intent_timer",
+        "intent_calendar",
+        "intent_launch_app",
+        "mcp_call"
+    )
+
+    fun requiresConfirmation(toolName: String): Boolean {
+        return toolName.trim().lowercase(Locale.US) in CONFIRM_REQUIRED_TOOLS
+    }
+
+    /**
+     * Builds a compact model-native ReAct tool prompt aligned to ModelProfileRegistry.
+     */
+    fun buildNativeToolSystemPrompt(
+        modelIdOrName: String,
+        mcpEnabled: Boolean,
+        accessibilityConnected: Boolean
+    ): String {
+        val family = ModelProfileRegistry.detectFamily(modelIdOrName)
+        val syntaxHint = when (family) {
+            ModelFamily.GEMMA_4, ModelFamily.FUNCTION_GEMMA ->
+                "To call a tool emit: <|tool_call>call:TOOL_NAME{arg:<|"|>value<|"|>}<tool_call|>"
+            ModelFamily.QWEN_3_5 ->
+                "To call a tool emit: <tool_call>{"name":"TOOL_NAME","arguments":{"arg":"value"}}</tool_call>"
+            else ->
+                "To call a tool emit: <tool>{"name":"TOOL_NAME","arguments":{"arg":"value"}}</tool>"
+        }
+        val sb = StringBuilder()
+        sb.appendLine("You have offline device tools (max 4 steps). Call ONE tool at a time only when needed; otherwise answer directly.")
+        sb.appendLine(syntaxHint)
+        sb.appendLine("Tools:")
+        sb.appendLine("- device_status(): battery, volume, extra dim, headphones")
+        sb.appendLine("- rag_search(query): search saved local memories & notes")
+        sb.appendLine("- core_fact_save(fact): save a durable personal fact to Core Brain")
+        sb.appendLine("- clipboard_vault_list(): list latest structured clips")
+        sb.appendLine("- set_volume(percent: 0..100), set_extra_dim(enabled: true|false), set_sleep_timer(minutes: 0..120), apply_eq_preset(preset: flat|bass|vocal|treble)")
+        if (accessibilityConnected) {
+            sb.appendLine("- ui_inspect(): inspect numbered [1..48] visible UI controls on screen")
+            sb.appendLine("- ui_tap(index): tap numbered control from ui_inspect (user confirms)")
+            sb.appendLine("- ui_type(index, text): type text into numbered field (user confirms)")
+            sb.appendLine("- ui_scroll(direction: down|up): scroll current screen (user confirms)")
+        }
+        sb.appendLine("- intent_alarm(hour: 0..23, minute: 0..59, label), intent_timer(seconds, label), intent_calendar(title, minutes_from_now), intent_launch_app(app_name)")
+        if (mcpEnabled) {
+            sb.appendLine("- mcp_list_tools(), mcp_call(tool_name, args_json)")
+        }
+        return sb.toString().trim()
+    }
+
+    /**
+     * Parses the first valid tool call from model output supporting:
+     * 1) <tool>{...}</tool>
+     * 2) <tool_call>{...}</tool_call>
+     * 3) Gemma 4 <|tool_call>call:name{...}<tool_call|>
+     */
+    fun parseFirstToolCall(rawOutput: String): AgentToolCall? {
+        if (rawOutput.isBlank()) return null
+
+        // 1. Gemma 4 native DSL: <|tool_call>call:name{...}
+        GEMMA4_CALL_RX.find(rawOutput)?.let { m ->
+            val name = m.groupValues[1].trim().lowercase(Locale.US)
+            val body = m.groupValues[2].trim()
+            val args = parseFlexibleArgs(body)
+            if (name.isNotBlank()) {
+                return buildCall(name, args, "gemma4")
+            }
+        }
+
+        // 2. Qwen3.5 / standard <tool_call>{...}</tool_call>
+        TOOL_CALL_TAG_RX.find(rawOutput)?.let { m ->
+            parseJsonToolBlock(m.groupValues[1], "tool_call")?.let { return it }
+        }
+
+        // 3. Generic <tool>{...}</tool>
+        TOOL_TAG_RX.find(rawOutput)?.let { m ->
+            parseJsonToolBlock(m.groupValues[1], "tool")?.let { return it }
+        }
+
+        return null
+    }
+
+    fun stripToolMarkup(raw: String): String {
+        return STRIP_ALL_TOOLS_RX.replace(raw, "").trim()
+    }
+
+    private fun parseJsonToolBlock(jsonStr: String, rawFormat: String): AgentToolCall? {
+        val obj = runCatching { JSONObject(jsonStr.trim()) }.getOrNull() ?: return null
+        val name = (obj.optString("name", "").ifBlank { obj.optString("tool", "") })
+            .trim()
+            .lowercase(Locale.US)
+        if (name.isBlank()) return null
+
+        val args = linkedMapOf<String, String>()
+        val argsObj = obj.optJSONObject("arguments") ?: obj.optJSONObject("args")
+        if (argsObj != null) {
+            val keys = argsObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                args[k] = argsObj.opt(k)?.toString()?.trim().orEmpty()
+            }
+        } else {
+            // Support flat JSON tool blocks: {"name":"set_volume","percent":40}
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                if (k != "name" && k != "tool") {
+                    args[k] = obj.opt(k)?.toString()?.trim().orEmpty()
+                }
+            }
+        }
+        return buildCall(name, args, rawFormat)
+    }
+
+    private fun parseFlexibleArgs(body: String): Map<String, String> {
+        val args = linkedMapOf<String, String>()
+        val trimmed = body.trim()
+        if (trimmed == "{}" || trimmed.isBlank()) return args
+
+        // Try standard JSON object first
+        val jsonObj = runCatching { JSONObject(trimmed) }.getOrNull()
+        if (jsonObj != null) {
+            val keys = jsonObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                args[k] = jsonObj.opt(k)?.toString()?.trim().orEmpty()
+            }
+            return args
+        }
+
+        // Fallback: Gemma 4 DSL key:<|"|>value<|"|> or key:value
+        val inner = trimmed.removePrefix("{").removeSuffix("}")
+        val consumedKeys = mutableSetOf<String>()
+        for (m in GEMMA_KV_QUOTED_RX.findAll(inner)) {
+            val k = m.groupValues[1].trim()
+            val v = m.groupValues[2].trim()
+            if (k.isNotBlank()) {
+                args[k] = v
+                consumedKeys.add(k)
+            }
+        }
+        val stripped = GEMMA_KV_QUOTED_RX.replace(inner, "")
+        for (m in GEMMA_KV_PLAIN_RX.findAll(stripped)) {
+            val k = m.groupValues[1].trim()
+            val v = m.groupValues[2].trim().trim('"', '\'')
+            if (k.isNotBlank() && k !in consumedKeys) {
+                args[k] = v
+            }
+        }
+        return args
+    }
+
+    private fun buildCall(name: String, args: Map<String, String>, rawFormat: String): AgentToolCall {
+        val summary = when (name) {
+            "ui_inspect" -> "Inspect numbered controls [1..48] on screen"
+            "ui_tap" -> "Tap UI control #${args["index"] ?: "?"}"
+            "ui_type" -> "Type into UI control #${args["index"] ?: "?"}: ${(args["text"] ?: "").take(28)}"
+            "ui_scroll" -> "Scroll screen ${args["direction"] ?: "down"}"
+            "rag_search" -> "Search local memory: ${(args["query"] ?: "").take(32)}"
+            "core_fact_save" -> "Pin Core Fact: ${(args["fact"] ?: "").take(32)}"
+            "clipboard_vault_list" -> "Read recent Clipboard Vault clips"
+            "device_status" -> "Read device battery, volume & thermal status"
+            "set_volume" -> "Set media volume to ${args["percent"] ?: "50"}%"
+            "set_extra_dim" -> "Set Extra Dim ${if (args["enabled"] == "false") "OFF" else "ON"}"
+            "set_sleep_timer" -> "Set Sleep Timer (${args["minutes"] ?: "20"}m)"
+            "apply_eq_preset" -> "Apply ${args["preset"] ?: "flat"} EQ preset"
+            "intent_alarm" -> "Set Alarm ${args["hour"] ?: "7"}:${(args["minute"] ?: "0").padStart(2, '0')} ${args["label"].orEmpty()}".trim()
+            "intent_timer" -> "Set Timer (${args["seconds"] ?: "300"}s) ${args["label"].orEmpty()}".trim()
+            "intent_calendar" -> "Create Calendar Event: ${(args["title"] ?: "Reminder").take(30)}"
+            "intent_launch_app" -> "Launch app: ${(args["app_name"] ?: args["app"] ?: "").take(28)}"
+            "mcp_list_tools" -> "List tools from Local MCP server"
+            "mcp_call" -> "Call MCP tool ${args["tool_name"] ?: args["name"] ?: "?"}"
+            else -> "$name(${args.entries.joinToString(", ") { "${it.key}=${it.value.take(18)}" }})"
+        }
+        return AgentToolCall(
+            id = "tc_" + UUID.randomUUID().toString().take(8),
+            name = name,
+            args = args,
+            rawFormat = rawFormat,
+            requiresConfirmation = requiresConfirmation(name),
+            summary = summary
+        )
+    }
+}
+
+class AgentToolEngine(
+    private val context: Context,
+    private val prefs: SharedPreferences,
+    private val ragStore: AsmChatRagStore,
+    private val salienceSensor: SlimeSalienceSensor,
+    private val mcpClient: LocalMcpBridgeClient
+) {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val cancelled = AtomicBoolean(false)
+
+    // Guard #1: Store ONLY lightweight metadata snapshots, NEVER raw AccessibilityNodeInfo instances!
+    @Volatile
+    private var lastIndexedSnapshot: List<FloatingAccessibilityService.IndexedUiNode> = emptyList()
+
+    fun resetCancellation() {
+        cancelled.set(false)
+    }
+
+    fun cancel() {
+        cancelled.set(true)
+    }
+
+    fun isCancelled(): Boolean = cancelled.get()
+
+    /**
+     * Executes a single parsed AgentToolCall.
+     * For UI automation (ui_tap / ui_type / ui_scroll), temporarily hides the floating card (~150ms)
+     * via hideOverlayBeforeGesture so our own floating window never intercepts the dispatched gesture (Guard #1).
+     */
+    fun executeTool(
+        call: AgentToolCall,
+        hideOverlayBeforeGesture: (actionAfterHide: () -> Boolean) -> Boolean
+    ): AgentToolResult {
+        if (cancelled.get()) {
+            return AgentToolResult(false, call.name, "Cancelled by user.")
+        }
+        return when (call.name) {
+            "device_status" -> {
+                val hw = salienceSensor.evaluateHardwareState(context, prefs)
+                val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                val volPct = if (am != null) {
+                    val maxV = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                    (am.getStreamVolume(AudioManager.STREAM_MUSIC) * 100) / maxV
+                } else -1
+                val dimOn = prefs.getBoolean("extra_dim_enabled", false)
+                val obs = "MediaVol=$volPct%, ExtraDim=$dimOn, Battery=${hw.batteryPct}%, Warm=${hw.isThermalWarm}, AudioGear=${hw.audioGearConnected}, Mode=${ragStore.getFtsEngineLabel()}"
+                AgentToolResult(true, call.name, obs, isMutating = false)
+            }
+
+            "rag_search" -> {
+                val q = call.args["query"].orEmpty().trim()
+                val chunks = ragStore.searchTopChunks(q, 3)
+                val facts = ragStore.buildWorkingMemoryBlock(q)
+                val body = buildString {
+                    if (facts.isNotBlank()) appendLine(facts)
+                    if (chunks.isEmpty()) {
+                        append("No matching local memories found.")
+                    } else {
+                        chunks.forEachIndexed { idx, c ->
+                            appendLine("[${idx + 1}] ${c.docTitle}: ${c.content.take(220)}")
+                        }
+                    }
+                }.trim()
+                AgentToolResult(true, call.name, body, isMutating = false)
+            }
+
+            "core_fact_save" -> {
+                val fact = call.args["fact"].orEmpty().trim()
+                if (fact.length < 3) {
+                    AgentToolResult(false, call.name, "Fact text was empty.")
+                } else {
+                    val saved = ragStore.upsertCoreFact(fact, category = "agent", pinned = true)
+                    AgentToolResult(saved != null, call.name, if (saved != null) "Pinned fact to Core Brain: $fact" else "Could not save fact.", isMutating = true)
+                }
+            }
+
+            "clipboard_vault_list" -> {
+                val clips = ragStore.listClipboardVault(5)
+                if (clips.isEmpty()) {
+                    AgentToolResult(true, call.name, "Clipboard Vault is currently empty.")
+                } else {
+                    val text = clips.mapIndexed { idx, c ->
+                        "[${idx + 1}] (${c.kind}) ${c.summary}: ${c.rawText.take(120)}"
+                    }.joinToString("\n")
+                    AgentToolResult(true, call.name, text)
+                }
+            }
+
+            "set_volume" -> {
+                val pct = call.args["percent"]?.toIntOrNull()?.coerceIn(0, 100) ?: 50
+                val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                if (am != null) {
+                    val maxV = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                    am.setStreamVolume(AudioManager.STREAM_MUSIC, (pct * maxV) / 100, 0)
+                    AgentToolResult(true, call.name, "Set media volume to $pct%.", isMutating = true)
+                } else {
+                    AgentToolResult(false, call.name, "AudioManager unavailable.")
+                }
+            }
+
+            "set_extra_dim" -> {
+                val enabled = call.args["enabled"]?.lowercase(Locale.US) != "false"
+                prefs.edit().putBoolean("extra_dim_enabled", enabled).apply()
+                AgentToolResult(true, call.name, "Extra Dim set to ${if (enabled) "ON" else "OFF"}.", isMutating = true)
+            }
+
+            "set_sleep_timer" -> {
+                val mins = call.args["minutes"]?.toIntOrNull()?.coerceIn(0, 180) ?: 20
+                val endMs = if (mins > 0) System.currentTimeMillis() + mins * 60_000L else 0L
+                prefs.edit().putLong("sleep_timer_end_ms", endMs).apply()
+                AgentToolResult(true, call.name, if (mins > 0) "Sleep Timer armed for ${mins}m." else "Sleep Timer cancelled.", isMutating = true)
+            }
+
+            "apply_eq_preset" -> {
+                val preset = call.args["preset"]?.trim()?.lowercase(Locale.US)
+                    ?.takeIf { it in setOf("flat", "bass", "vocal", "treble") } ?: "flat"
+                prefs.edit().putString("eq_preset", preset).apply()
+                AgentToolResult(true, call.name, "Applied $preset EQ preset.", isMutating = true)
+            }
+
+            "ui_inspect" -> {
+                if (!FloatingAccessibilityService.isConnected()) {
+                    AgentToolResult(false, call.name, "Accessibility Service is not enabled. Enable FloatingVolume Accessibility first.")
+                } else {
+                    val nodes = FloatingAccessibilityService.inspectInteractiveNodes(context.packageName, 48)
+                    lastIndexedSnapshot = nodes
+                    if (nodes.isEmpty()) {
+                        AgentToolResult(true, call.name, "No interactive UI controls detected on the current screen.")
+                    } else {
+                        val mapText = nodes.joinToString("\n") { n ->
+                            val tags = buildList {
+                                if (n.isClickable) add("tap")
+                                if (n.isEditable) add("edit")
+                                if (n.isScrollable) add("scroll")
+                            }.joinToString("/")
+                            "[${n.index}] ${n.role} "${n.label}" ($tags)"
+                        }
+                        AgentToolResult(true, call.name, "Indexed ${nodes.size} controls (passwords redacted):\n$mapText")
+                    }
+                }
+            }
+
+            "ui_tap" -> {
+                val idx = call.args["index"]?.toIntOrNull()
+                val target = lastIndexedSnapshot.firstOrNull { it.index == idx }
+                if (!FloatingAccessibilityService.isConnected()) {
+                    AgentToolResult(false, call.name, "Accessibility Service is not enabled.")
+                } else if (target == null) {
+                    AgentToolResult(false, call.name, "UI index #$idx not found. Run ui_inspect first.")
+                } else {
+                    val ok = hideOverlayBeforeGesture {
+                        FloatingAccessibilityService.tapIndexedNodeFresh(target)
+                    }
+                    AgentToolResult(ok, call.name, if (ok) "Tapped [${target.index}] "${target.label}"." else "Failed to tap [${target.index}].", isMutating = true)
+                }
+            }
+
+            "ui_type" -> {
+                val idx = call.args["index"]?.toIntOrNull()
+                val text = call.args["text"].orEmpty()
+                val target = lastIndexedSnapshot.firstOrNull { it.index == idx }
+                if (!FloatingAccessibilityService.isConnected()) {
+                    AgentToolResult(false, call.name, "Accessibility Service is not enabled.")
+                } else if (target == null) {
+                    AgentToolResult(false, call.name, "UI index #$idx not found. Run ui_inspect first.")
+                } else {
+                    val ok = hideOverlayBeforeGesture {
+                        FloatingAccessibilityService.typeIntoIndexedNodeFresh(target, text)
+                    }
+                    AgentToolResult(ok, call.name, if (ok) "Entered text into [${target.index}] "${target.label}"." else "Could not type into [${target.index}].", isMutating = true)
+                }
+            }
+
+            "ui_scroll" -> {
+                val dir = call.args["direction"]?.lowercase(Locale.US)?.ifBlank { "down" } ?: "down"
+                if (!FloatingAccessibilityService.isConnected()) {
+                    AgentToolResult(false, call.name, "Accessibility Service is not enabled.")
+                } else {
+                    val ok = hideOverlayBeforeGesture {
+                        FloatingAccessibilityService.scrollScreen(dir)
+                    }
+                    AgentToolResult(ok, call.name, if (ok) "Scrolled $dir." else "Could not scroll $dir.", isMutating = true)
+                }
+            }
+
+            "intent_alarm" -> {
+                val hour = call.args["hour"]?.toIntOrNull()?.coerceIn(0, 23) ?: 7
+                val min = call.args["minute"]?.toIntOrNull()?.coerceIn(0, 59) ?: 0
+                val label = call.args["label"].orEmpty().ifBlank { "FloatingVolume Alarm" }
+                val res = AndroidIntentActionRunner.setAlarm(context, hour, min, label)
+                AgentToolResult(res.first, call.name, res.second, isMutating = true)
+            }
+
+            "intent_timer" -> {
+                val secs = call.args["seconds"]?.toIntOrNull()?.coerceIn(5, 86400) ?: 300
+                val label = call.args["label"].orEmpty().ifBlank { "FloatingVolume Timer" }
+                val res = AndroidIntentActionRunner.setTimer(context, secs, label)
+                AgentToolResult(res.first, call.name, res.second, isMutating = true)
+            }
+
+            "intent_calendar" -> {
+                val title = call.args["title"].orEmpty().ifBlank { "Reminder" }
+                val offsetMin = call.args["minutes_from_now"]?.toIntOrNull()?.coerceIn(0, 43200) ?: 60
+                val res = AndroidIntentActionRunner.addCalendarEvent(context, title, offsetMin, 30)
+                AgentToolResult(res.first, call.name, res.second, isMutating = true)
+            }
+
+            "intent_launch_app" -> {
+                val query = (call.args["app_name"] ?: call.args["app"]).orEmpty()
+                val res = AndroidIntentActionRunner.launchAppByName(context, query)
+                AgentToolResult(res.first, call.name, res.second, isMutating = true)
+            }
+
+            "mcp_list_tools" -> {
+                if (!LocalMcpBridgeClient.isEnabled(prefs)) {
+                    AgentToolResult(false, call.name, "Local MCP Bridge is OFF. Enable it in Customize -> Agent -> Advanced.")
+                } else {
+                    val res = mcpClient.listToolsSync(prefs)
+                    AgentToolResult(res.ok, call.name, res.summary)
+                }
+            }
+
+            "mcp_call" -> {
+                if (!LocalMcpBridgeClient.isEnabled(prefs)) {
+                    AgentToolResult(false, call.name, "Local MCP Bridge is OFF.")
+                } else {
+                    val tName = (call.args["tool_name"] ?: call.args["name"]).orEmpty().trim()
+                    val argsJson = call.args["args_json"].orEmpty().ifBlank { "{}" }
+                    val res = mcpClient.callToolSync(prefs, tName, argsJson)
+                    AgentToolResult(res.ok, call.name, res.summary, isMutating = true)
+                }
+            }
+
+            else -> AgentToolResult(false, call.name, "Unknown tool: ${call.name}")
+        }
+    }
+
+    /**
+     * Runs a bounded ReAct loop (max 4 tool calls) off the UI thread.
+     * Supports immediate cancellation via cancel() ([Stop Agent]) and synchronous user confirmation latch
+     * when a confirm-required tool is parsed.
+     */
+    fun runBoundedReActLoop(
+        initialPrompt: String,
+        modelIdOrName: String,
+        generateStep: (stepPrompt: String, stepIndex: Int, onChunk: (String) -> Unit) -> String,
+        onStepStatus: (String) -> Unit,
+        onStreamChunk: (String) -> Unit,
+        onRequestConfirm: (call: AgentToolCall, respond: (Boolean) -> Unit) -> Unit,
+        hideOverlayBeforeGesture: (actionAfterHide: () -> Boolean) -> Boolean
+    ): String {
+        resetCancellation()
+        val mcpEnabled = LocalMcpBridgeClient.isEnabled(prefs)
+        val a11yConnected = FloatingAccessibilityService.isConnected()
+        val toolHeader = AgentToolParser.buildNativeToolSystemPrompt(modelIdOrName, mcpEnabled, a11yConnected)
+
+        val transcript = StringBuilder()
+        transcript.appendLine(toolHeader)
+        transcript.appendLine()
+        transcript.appendLine("User request: $initialPrompt")
+
+        var finalAnswer = ""
+        for (step in 1..MAX_REACT_STEPS) {
+            if (cancelled.get()) {
+                return if (finalAnswer.isNotBlank()) finalAnswer else "Stopped by user."
+            }
+            mainHandler.post { onStepStatus("Step $step/$MAX_REACT_STEPS · Thinking…") }
+
+            val rawReply = generateStep(transcript.toString(), step) { chunk ->
+                if (!cancelled.get()) {
+                    onStreamChunk(chunk)
+                }
+            }
+            if (cancelled.get()) {
+                return AgentToolParser.stripToolMarkup(rawReply).ifBlank { "Stopped by user." }
+            }
+
+            val parsedCall = AgentToolParser.parseFirstToolCall(rawReply)
+            if (parsedCall == null) {
+                finalAnswer = AgentToolParser.stripToolMarkup(rawReply)
+                break
+            }
+
+            if (step == MAX_REACT_STEPS) {
+                finalAnswer = AgentToolParser.stripToolMarkup(rawReply)
+                    .ifBlank { "Reached 4-step tool limit before executing ${parsedCall.name}." }
+                break
+            }
+
+            // Safety gate: Auto-run safe tools; confirm mutating UI/Intent/MCP actions
+            var approved = !parsedCall.requiresConfirmation
+            if (parsedCall.requiresConfirmation) {
+                mainHandler.post { onStepStatus("Step $step/$MAX_REACT_STEPS · Awaiting confirm: ${parsedCall.summary}") }
+                val latch = CountDownLatch(1)
+                val decision = AtomicBoolean(false)
+                mainHandler.post {
+                    onRequestConfirm(parsedCall) { ok ->
+                        decision.set(ok)
+                        latch.countDown()
+                    }
+                }
+                while (!cancelled.get()) {
+                    if (latch.await(250L, TimeUnit.MILLISECONDS)) break
+                }
+                if (cancelled.get()) {
+                    return "Agent stopped while waiting for confirmation."
+                }
+                approved = decision.get()
+            }
+
+            if (!approved) {
+                transcript.appendLine("Assistant called: ${parsedCall.name}")
+                transcript.appendLine("Tool observation (${parsedCall.name}): User declined action.")
+                transcript.appendLine("Briefly acknowledge and finish without retrying the declined action.")
+                continue
+            }
+
+            mainHandler.post { onStepStatus("Step $step/$MAX_REACT_STEPS · Running ${parsedCall.name}…") }
+            val result = executeTool(parsedCall, hideOverlayBeforeGesture)
+            transcript.appendLine("Assistant called: ${parsedCall.name}(${parsedCall.args})")
+            transcript.appendLine("Tool observation (${parsedCall.name}): ${result.observation.take(1200)}")
+            transcript.appendLine("Continue with the next tool if needed, or give the concise final answer.")
+            finalAnswer = result.observation
+        }
+        return finalAnswer.trim()
+    }
+
+    companion object {
+        const val MAX_REACT_STEPS = 4
+    }
+}

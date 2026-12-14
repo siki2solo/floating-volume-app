@@ -132,6 +132,13 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
     private var activeMoteCount: Int = 4
     private var memoryGlowScale: Float = 0f
 
+    // v6.0 Proactive Hardware Salience Sensor visuals (Guard #3: zero alloc, auto-paused in sleep/screen-off)
+    private var sensorAudioAuraActive: Boolean = false
+    private var sensorThermalSweat: Boolean = false
+    private var sensorLowBatteryDrowsy: Boolean = false
+    private var audioAuraUntilMs: Long = 0L
+    private var audioAuraResetRunnable: Runnable? = null
+
     // Guard #2: Main-thread-safe token pulse throttle (>= 60ms)
     private val lastTokenPulseAtMs = AtomicLong(0L)
     private var tokenPulseEnergy: Float = 0f
@@ -210,7 +217,10 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
     private val slimePath = Path()
     private val motePath = Path()
     private val mouthPath = Path()
+    private val sweatPath = Path()
     private val rectTmp = RectF()
+    private val orbArcRect = RectF()
+    private val sensorPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val hsvScratch = FloatArray(3)
     private val colorPairScratch = IntArray(2)
 
@@ -222,7 +232,7 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
     private val motePhaseOffset = floatArrayOf(0.0f, 1.3f, 2.7f, 4.1f, 0.9f, 3.4f, 5.1f)
     private val sparkleAngles = floatArrayOf(-2.25f, -0.90f, 0.45f)
 
-    // Cached shaders (Guard #1: rebuilt ONLY when radius > 1f and key changes)
+    // Cached shaders (Guard #1 & #3: rebuilt ONLY when radius > 1f and key changes; zero onDraw allocations)
     private var cachedFresnelShader: RadialGradient? = null
     private var fresnelRadiusKey: Float = -1f
     private var fresnelCxKey: Float = -1f
@@ -242,6 +252,31 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
     private var auraRadiusKey: Float = -1f
     private var auraColorKey: Int = 0
 
+    private var cachedClassicShader: RadialGradient? = null
+    private var classicKeyRadius: Float = -1f
+    private var classicKeyCx: Float = -1f
+    private var classicKeyCy: Float = -1f
+    private var classicKeyC1: Int = 0
+    private var classicKeyC2: Int = 0
+
+    private var cachedCyberBgShader: RadialGradient? = null
+    private var cyberBgKeyRadius: Float = -1f
+    private var cyberBgKeyCx: Float = -1f
+    private var cyberBgKeyCy: Float = -1f
+
+    private var cachedCyberSweepShader: SweepGradient? = null
+    private var cyberSweepKeyCx: Float = -1f
+    private var cyberSweepKeyCy: Float = -1f
+    private var cyberSweepKeyC1: Int = 0
+    private var cyberSweepKeyC2: Int = 0
+
+    private var cachedPlasmaShader: RadialGradient? = null
+    private var plasmaKeyRadius: Float = -1f
+    private var plasmaKeyCx: Float = -1f
+    private var plasmaKeyCy: Float = -1f
+    private var plasmaKeyMid: Int = 0
+    private var plasmaKeyC2: Int = 0
+
     private fun dpF(v: Float): Float = v * density
 
     private fun invalidateCachedShaders() {
@@ -249,6 +284,10 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
         cachedCoreShader = null
         cachedCausticShader = null
         cachedAuraShader = null
+        cachedClassicShader = null
+        cachedCyberBgShader = null
+        cachedCyberSweepShader = null
+        cachedPlasmaShader = null
     }
 
     private fun isAnimatorScaleZero(): Boolean {
@@ -307,6 +346,9 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
         pokeResetRunnable = null
         petResetRunnable?.let { moodHandler.removeCallbacks(it) }
         petResetRunnable = null
+        audioAuraResetRunnable?.let { moodHandler.removeCallbacks(it) }
+        audioAuraResetRunnable = null
+        audioAuraUntilMs = 0L
         cancelIdleBlinkSchedule()
     }
 
@@ -358,6 +400,45 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
                 brainCozyDim = cozyDim
                 cachedCoreShader = null
                 cachedCausticShader = null
+                refreshAnimationLoop()
+                invalidate()
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) apply() else post { apply() }
+    }
+
+    /**
+     * v6.0 Guard #3: Proactive Hardware Salience cues (Audio Gear Aura, Thermal Sweat, Low-Battery Drowsy).
+     * Automatically pauses all animations when sleeping/screen-off/zero-motion.
+     */
+    fun setHardwareSalience(audioGearConnected: Boolean, isWarm: Boolean, isLowBattery: Boolean) {
+        val apply = {
+            val audioJustConnected = !sensorAudioAuraActive && audioGearConnected
+            val changed = sensorAudioAuraActive != audioGearConnected ||
+                sensorThermalSweat != isWarm ||
+                sensorLowBatteryDrowsy != isLowBattery
+            sensorAudioAuraActive = audioGearConnected
+            sensorThermalSweat = isWarm
+            sensorLowBatteryDrowsy = isLowBattery
+            if (audioJustConnected && isAttachedToWindow && isScreenInteractive && !isSleepingTucked) {
+                audioAuraUntilMs = SystemClock.uptimeMillis() + 5200L
+                audioAuraResetRunnable?.let { moodHandler.removeCallbacks(it) }
+                val rr = Runnable {
+                    audioAuraResetRunnable = null
+                    audioAuraUntilMs = 0L
+                    refreshAnimationLoop()
+                    invalidate()
+                }
+                audioAuraResetRunnable = rr
+                moodHandler.postDelayed(rr, 5250L)
+                refreshAnimationLoop()
+                invalidate()
+            } else if (changed) {
+                if (!audioGearConnected) {
+                    audioAuraResetRunnable?.let { moodHandler.removeCallbacks(it) }
+                    audioAuraResetRunnable = null
+                    audioAuraUntilMs = 0L
+                }
                 refreshAnimationLoop()
                 invalidate()
             }
@@ -619,6 +700,7 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
             now < happyUntilMs ||
             now < pokeSquishUntilMs ||
             now < petGlowUntilMs ||
+            (skin == LocalAiAgentController.SKIN_SLIME && now < audioAuraUntilMs) ||
             petActive
         if (hasTransient) return true
         if (currentMood == SlimeMood.THINKING || currentMood == SlimeMood.DRAG_CURIOUS || currentMood == SlimeMood.DIZZY_ERROR) {
@@ -629,8 +711,9 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
             // Strict zero-idle rest posture: stop completely in IDLE_PEEK / SLEEPY once springs settle
             return false
         }
-        if (!animateWhileAwake) return false
-        return skin != LocalAiAgentController.SKIN_CLASSIC || colorMode == LocalAiAgentController.COLOR_MODE_RGB
+        // Guard #3 & #4: Orbs (Classic halo, Cyber Ring dual-arcs, Plasma breathing) animate cleanly while awake
+        // and immediately halt when animateWhileAwake == false, sleeping, screen-off, or zero-motion.
+        return animateWhileAwake
     }
 
     private fun stepSprings(nowMs: Long, radius: Float) {
@@ -920,6 +1003,107 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
         cachedAuraShader = shader
         auraRadiusKey = radius
         auraColorKey = auraColor
+        return shader
+    }
+
+    private fun ensureClassicShader(cx: Float, cy: Float, radius: Float, topColor: Int, c2: Int): RadialGradient? {
+        if (radius <= 1f) return null
+        if (cachedClassicShader != null &&
+            classicKeyRadius == radius &&
+            classicKeyCx == cx &&
+            classicKeyCy == cy &&
+            classicKeyC1 == topColor &&
+            classicKeyC2 == c2
+        ) {
+            return cachedClassicShader
+        }
+        val shader = RadialGradient(
+            cx - radius * 0.25f,
+            cy - radius * 0.25f,
+            max(1.5f, radius * 1.15f),
+            intArrayOf(topColor, c2),
+            null,
+            Shader.TileMode.CLAMP
+        )
+        cachedClassicShader = shader
+        classicKeyRadius = radius
+        classicKeyCx = cx
+        classicKeyCy = cy
+        classicKeyC1 = topColor
+        classicKeyC2 = c2
+        return shader
+    }
+
+    private fun ensureCyberBgShader(cx: Float, cy: Float, radius: Float): RadialGradient? {
+        if (radius <= 1f) return null
+        if (cachedCyberBgShader != null &&
+            cyberBgKeyRadius == radius &&
+            cyberBgKeyCx == cx &&
+            cyberBgKeyCy == cy
+        ) {
+            return cachedCyberBgShader
+        }
+        val shader = RadialGradient(
+            cx,
+            cy,
+            max(1.5f, radius),
+            intArrayOf(COLOR_CYBER_INNER, COLOR_CYBER_OUTER),
+            null,
+            Shader.TileMode.CLAMP
+        )
+        cachedCyberBgShader = shader
+        cyberBgKeyRadius = radius
+        cyberBgKeyCx = cx
+        cyberBgKeyCy = cy
+        return shader
+    }
+
+    private fun ensureCyberSweepShader(cx: Float, cy: Float, c1: Int, c2: Int): SweepGradient {
+        val existing = cachedCyberSweepShader
+        if (existing != null &&
+            cyberSweepKeyCx == cx &&
+            cyberSweepKeyCy == cy &&
+            cyberSweepKeyC1 == c1 &&
+            cyberSweepKeyC2 == c2
+        ) {
+            return existing
+        }
+        val shader = SweepGradient(cx, cy, intArrayOf(c1, c2, Color.WHITE, c1), null)
+        cachedCyberSweepShader = shader
+        cyberSweepKeyCx = cx
+        cyberSweepKeyCy = cy
+        cyberSweepKeyC1 = c1
+        cyberSweepKeyC2 = c2
+        return shader
+    }
+
+    private fun ensurePlasmaShader(cx: Float, cy: Float, radius: Float, midColor: Int, c2: Int): RadialGradient? {
+        if (radius <= 1f) return null
+        // Bucket radius to 0.5px increments to prevent per-frame shader churn during breathing
+        val rBucket = (radius * 2f).roundToInt() / 2f
+        if (cachedPlasmaShader != null &&
+            plasmaKeyRadius == rBucket &&
+            plasmaKeyCx == cx &&
+            plasmaKeyCy == cy &&
+            plasmaKeyMid == midColor &&
+            plasmaKeyC2 == c2
+        ) {
+            return cachedPlasmaShader
+        }
+        val shader = RadialGradient(
+            cx,
+            cy,
+            max(1.5f, rBucket),
+            intArrayOf(Color.WHITE, midColor, c2),
+            floatArrayOf(0f, 0.45f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        cachedPlasmaShader = shader
+        plasmaKeyRadius = rBucket
+        plasmaKeyCx = cx
+        plasmaKeyCy = cy
+        plasmaKeyMid = midColor
+        plasmaKeyC2 = c2
         return shader
     }
 
@@ -1262,7 +1446,72 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
         rimPaint.strokeWidth = dpF(1.5f)
         canvas.drawPath(slimePath, rimPaint)
 
+        // v6.0 Proactive Hardware Salience visual cues (zero allocations, respects sleep/zero-motion)
+        drawSlimeHardwareSensorCues(canvas, cx, cy, radius, topY, wHalf, phase, animating, nowMs)
+
         canvas.restoreToCount(outerSave)
+    }
+
+    private fun drawSlimeHardwareSensorCues(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        radius: Float,
+        topY: Float,
+        wHalf: Float,
+        phase: Float,
+        animating: Boolean,
+        nowMs: Long
+    ) {
+        // 1. Hardware Audio Gear Aura (Bluetooth/wired headphones headband + tiny pulsing wave)
+        if (sensorAudioAuraActive && !isSleepingTucked) {
+            sensorPaint.style = Paint.Style.STROKE
+            sensorPaint.strokeCap = Paint.Cap.ROUND
+            sensorPaint.strokeWidth = max(dpF(1.6f), radius * 0.068f)
+            sensorPaint.color = COLOR_AUDIO_AURA
+            val bandR = radius * 0.98f
+            orbArcRect.set(cx - bandR, cy - bandR * 0.92f, cx + bandR, cy + bandR * 0.92f)
+            canvas.drawArc(orbArcRect, 206f, 128f, false, sensorPaint)
+
+            // Subtle ear-cup capsules at left & right temples
+            sensorPaint.style = Paint.Style.FILL
+            sensorPaint.color = COLOR_READY_CYAN
+            val cupR = max(dpF(2.0f), radius * 0.105f)
+            canvas.drawCircle(cx - wHalf * 0.96f, cy - radius * 0.14f, cupR, sensorPaint)
+            canvas.drawCircle(cx + wHalf * 0.96f, cy - radius * 0.14f, cupR, sensorPaint)
+
+            if (nowMs < audioAuraUntilMs && animating) {
+                val pulse = 0.5f + 0.5f * sin(phase * 2.5f)
+                sensorPaint.style = Paint.Style.STROKE
+                sensorPaint.strokeWidth = max(dpF(1.1f), radius * 0.042f)
+                sensorPaint.color = Color.argb((75 + (pulse * 125f).roundToInt()).coerceIn(60, 210), 0, 229, 255)
+                val waveR = radius * (1.07f + pulse * 0.05f)
+                orbArcRect.set(cx - waveR, cy - waveR * 0.92f, cx + waveR, cy + waveR * 0.92f)
+                canvas.drawArc(orbArcRect, 224f, 92f, false, sensorPaint)
+            }
+        }
+
+        // 2. Thermal Sweat Droplet (subtle cyan-white teardrop near top-right cheek)
+        if ((sensorThermalSweat || thermalCoolMode) && !isSleepingTucked) {
+            val dropX = cx + wHalf * 0.64f
+            val dropY = topY + radius * 0.42f
+            val dropR = max(dpF(2.0f), radius * 0.092f)
+            sweatPath.reset()
+            sweatPath.moveTo(dropX, dropY - dropR * 1.45f)
+            sweatPath.quadTo(dropX + dropR * 1.15f, dropY + dropR * 0.25f, dropX, dropY + dropR * 1.05f)
+            sweatPath.quadTo(dropX - dropR * 1.15f, dropY + dropR * 0.25f, dropX, dropY - dropR * 1.45f)
+            sweatPath.close()
+            sensorPaint.style = Paint.Style.FILL
+            sensorPaint.color = COLOR_SWEAT_DROP
+            canvas.drawPath(sweatPath, sensorPaint)
+        }
+
+        // 3. Low-Battery Drowsy Warm Amber Crest Dot
+        if (sensorLowBatteryDrowsy && !isSleepingTucked) {
+            sensorPaint.style = Paint.Style.FILL
+            sensorPaint.color = COLOR_COZY_AMBER
+            canvas.drawCircle(cx, topY + radius * 0.14f, max(dpF(1.8f), radius * 0.068f), sensorPaint)
+        }
     }
 
     private fun drawSuspendedMotes(
@@ -1381,54 +1630,110 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
         }
     }
 
-    // Guard #4: Non-Slime orb skins kept completely unaffected
+    // Guard #3 & #4: Restored Orbs skins with Calm | Balanced | Lively reactivity & zero onDraw allocations
     private fun drawCyberRing(canvas: Canvas, cx: Float, cy: Float, radius: Float, c1: Int, c2: Int, nowMs: Long) {
         val animating = shouldRunAnimator()
-        val angle = if (animating) (nowMs * 0.14f * speedMultiplier()) % 360f else 0f
-        fillPaint.shader = RadialGradient(
-            cx, cy, max(1.5f, radius),
-            intArrayOf(Color.parseColor("#111827"), Color.parseColor("#05080F")),
-            null, Shader.TileMode.CLAMP
-        )
-        canvas.drawCircle(cx, cy, radius * 0.90f, fillPaint)
-        fillPaint.shader = null
+        val spd = speedMultiplier()
+        val outerAngle = if (animating) (nowMs * 0.14f * spd) % 360f else 0f
+        val innerAngle = if (animating) (360f - ((nowMs * 0.19f * spd) % 360f)) else 45f
+
+        val bgShader = ensureCyberBgShader(cx, cy, radius)
+        if (bgShader != null) {
+            fillPaint.shader = bgShader
+            canvas.drawCircle(cx, cy, radius * 0.90f, fillPaint)
+            fillPaint.shader = null
+        }
+
+        // Outer clockwise sweep ring
         canvas.save()
-        canvas.rotate(angle, cx, cy)
-        strokePaint.shader = SweepGradient(cx, cy, intArrayOf(c1, c2, Color.WHITE, c1), null)
-        strokePaint.strokeWidth = max(dpF(2.4f), radius * 0.12f)
-        canvas.drawCircle(cx, cy, radius * 0.84f, strokePaint)
+        canvas.rotate(outerAngle, cx, cy)
+        strokePaint.shader = ensureCyberSweepShader(cx, cy, c1, c2)
+        strokePaint.strokeWidth = max(dpF(2.4f), radius * 0.115f)
+        strokePaint.strokeCap = Paint.Cap.ROUND
+        canvas.drawCircle(cx, cy, radius * 0.85f, strokePaint)
         strokePaint.shader = null
         canvas.restore()
-        fillPaint.color = if (currentMood == SlimeMood.THINKING) COLOR_TRACE_VIOLET else c1
-        canvas.drawCircle(cx, cy, radius * 0.28f, fillPaint)
+
+        // Inner counter-rotating dual arcs (Guard #4)
+        canvas.save()
+        canvas.rotate(innerAngle, cx, cy)
+        strokePaint.color = if (currentMood == SlimeMood.THINKING || brainThinking) COLOR_TRACE_VIOLET else c1
+        strokePaint.strokeWidth = max(dpF(1.5f), radius * 0.062f)
+        strokePaint.strokeCap = Paint.Cap.ROUND
+        val innerR = radius * 0.62f
+        orbArcRect.set(cx - innerR, cy - innerR, cx + innerR, cy + innerR)
+        canvas.drawArc(orbArcRect, 18f, 124f, false, strokePaint)
+        canvas.drawArc(orbArcRect, 198f, 124f, false, strokePaint)
+        strokePaint.strokeCap = Paint.Cap.BUTT
+        canvas.restore()
+
+        fillPaint.color = if (currentMood == SlimeMood.THINKING || brainThinking) COLOR_TRACE_VIOLET else c1
+        canvas.drawCircle(cx, cy, radius * 0.27f, fillPaint)
     }
 
     private fun drawPlasmaBlob(canvas: Canvas, cx: Float, cy: Float, radius: Float, c1: Int, c2: Int, nowMs: Long) {
         val animating = shouldRunAnimator()
-        val phase = if (animating) (nowMs % 2000L) / 2000f * 2f * PI.toFloat() else 0f
-        val r = max(1.5f, radius * (0.90f + if (animating) sin(phase) * 0.05f else 0f))
-        fillPaint.shader = RadialGradient(
-            cx, cy, r,
-            intArrayOf(Color.WHITE, if (currentMood == SlimeMood.THINKING) COLOR_TRACE_VIOLET else c1, c2),
-            floatArrayOf(0f, 0.45f, 1f),
-            Shader.TileMode.CLAMP
-        )
-        canvas.drawCircle(cx, cy, r, fillPaint)
-        fillPaint.shader = null
+        val spd = speedMultiplier()
+        val amp = amplitudeMultiplier()
+        val periodMs = (2050f / spd).roundToInt().coerceAtLeast(680)
+        val phase = if (animating) (nowMs % periodMs) / periodMs.toFloat() * (2f * PI.toFloat()) else 0f
+        val pulseDelta = if (animating) sin(phase) * 0.055f * amp else 0f
+        val r = max(1.5f, radius * (0.89f + pulseDelta))
+        val midColor = if (currentMood == SlimeMood.THINKING || brainThinking) COLOR_TRACE_VIOLET else c1
+
+        // Subtle outer plasma aura scaled by reactivity
+        val auraShader = ensureAuraShader(radius, midColor)
+        if (auraShader != null) {
+            auraPaint.shader = auraShader
+            canvas.save()
+            canvas.translate(cx, cy)
+            val auraScale = 1.0f + (if (animating) cos(phase) * 0.04f * amp else 0f)
+            canvas.scale(auraScale, auraScale)
+            canvas.drawCircle(0f, 0f, radius, auraPaint)
+            canvas.restore()
+            auraPaint.shader = null
+        }
+
+        val plasmaShader = ensurePlasmaShader(cx, cy, r, midColor, c2)
+        if (plasmaShader != null) {
+            fillPaint.shader = plasmaShader
+            canvas.drawCircle(cx, cy, r, fillPaint)
+            fillPaint.shader = null
+        }
     }
 
     private fun drawClassicOrb(canvas: Canvas, cx: Float, cy: Float, radius: Float, c1: Int, c2: Int, nowMs: Long) {
-        fillPaint.shader = RadialGradient(
-            cx - radius * 0.25f, cy - radius * 0.25f, max(1.5f, radius * 1.15f),
-            intArrayOf(if (currentMood == SlimeMood.THINKING) COLOR_TRACE_VIOLET else c1, c2),
-            null, Shader.TileMode.CLAMP
-        )
-        canvas.drawCircle(cx, cy, radius * 0.92f, fillPaint)
-        fillPaint.shader = null
+        val animating = shouldRunAnimator()
+        val spd = speedMultiplier()
+        val amp = amplitudeMultiplier()
+        val periodMs = (2400f / spd).roundToInt().coerceAtLeast(800)
+        val phase = if (animating) (nowMs % periodMs) / periodMs.toFloat() * (2f * PI.toFloat()) else 0f
+        val haloScale = if (animating) 0.96f + 0.05f * amp * (0.5f + 0.5f * sin(phase)) else 0.96f
+        val topColor = if (currentMood == SlimeMood.THINKING || brainThinking) COLOR_TRACE_VIOLET else c1
+
+        // Guard #4: Reactivity-scaled outer ambient halo pulse
+        val auraShader = ensureAuraShader(radius, topColor)
+        if (auraShader != null) {
+            auraPaint.shader = auraShader
+            canvas.save()
+            canvas.translate(cx, cy)
+            canvas.scale(haloScale, haloScale)
+            canvas.drawCircle(0f, 0f, radius, auraPaint)
+            canvas.restore()
+            auraPaint.shader = null
+        }
+
+        val classicShader = ensureClassicShader(cx, cy, radius, topColor, c2)
+        if (classicShader != null) {
+            fillPaint.shader = classicShader
+            canvas.drawCircle(cx, cy, radius * 0.88f, fillPaint)
+            fillPaint.shader = null
+        }
+
         strokePaint.shader = null
-        strokePaint.color = Color.parseColor("#AAFFFFFF")
-        strokePaint.strokeWidth = dpF(1.3f)
-        canvas.drawCircle(cx, cy, radius * 0.90f, strokePaint)
+        strokePaint.color = Color.parseColor("#B8FFFFFF")
+        strokePaint.strokeWidth = dpF(1.35f)
+        canvas.drawCircle(cx, cy, radius * 0.86f, strokePaint)
     }
 
     companion object {
@@ -1441,5 +1746,9 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
         private val COLOR_EMERALD_CORE = Color.parseColor("#10B981")
         private val COLOR_EMERALD_GLOW = Color.parseColor("#6610B981")
         private val COLOR_FACE_INK = Color.parseColor("#0F172A")
+        private val COLOR_AUDIO_AURA = Color.parseColor("#D400E5FF")
+        private val COLOR_SWEAT_DROP = Color.parseColor("#D8BAE6FD")
+        private val COLOR_CYBER_INNER = Color.parseColor("#111827")
+        private val COLOR_CYBER_OUTER = Color.parseColor("#05080F")
     }
 }

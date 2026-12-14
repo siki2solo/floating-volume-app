@@ -5,6 +5,7 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.example.floatingvolume.data.engine.EmbeddingGemmaEngineImpl
+import org.json.JSONArray
 import java.io.File
 import java.io.FileInputStream
 import java.nio.ByteBuffer
@@ -57,10 +58,39 @@ data class AsmRagHit(
     val usedVector: Boolean = false
 )
 
+data class CoreFactRecord(
+    val id: String,
+    val category: String,
+    val factText: String,
+    val pinned: Boolean,
+    val createdAtMs: Long,
+    val updatedAtMs: Long
+)
+
+data class StructuredClipExtraction(
+    val links: List<String>,
+    val numbers: List<String>,
+    val emails: List<String>,
+    val summaryLine: String
+)
+
+data class ClipboardVaultEntry(
+    val id: String,
+    val sourceLabel: String,
+    val rawText: String,
+    val links: List<String>,
+    val numbers: List<String>,
+    val emails: List<String>,
+    val createdAtMs: Long
+)
+
 /**
- * Native SQLite store (zero Room/KSP overhead) persisting multi-session chat history
- * (shared between Chat tab and Floating Agent Orb) and offline RAG documents indexed
- * with EmbeddingGemma 2 UniversalEmbedder L2-normalized vectors + BM25 lexical fallback.
+ * Native SQLite DB v4 store (zero Room/KSP/third-party overhead):
+ * - Shared chat sessions & messages (Chat tab + Floating Agent Overlay)
+ * - Hybrid RAG: probed FTS5 -> FTS4 -> Kotlin BM25 fused via Reciprocal Rank Fusion (RRF) with EmbeddingGemma vectors
+ * - Guard #1: atomic transactional FTS index synchronization on insert, delete, clear, and 200-doc pruning
+ * - Mem0-style core_facts working memory (cap 40) with zero-LLM auto-extraction + Pin to Brain
+ * - Persistent clipboard_vault (cap 50) storing structured links, numbers, emails, and screen extracts
  */
 class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
     context.applicationContext,
@@ -69,10 +99,20 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
     DB_VERSION
 ) {
 
+    enum class FtsEngineMode { FTS5, FTS4, NONE }
+
+    @Volatile
+    private var ftsMode: FtsEngineMode = FtsEngineMode.NONE
+
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         runCatching { db.setForeignKeyConstraintsEnabled(true) }
         runCatching { db.enableWriteAheadLogging() }
+    }
+
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        detectExistingFtsMode(db)
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -131,6 +171,8 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
             """.trimIndent()
         )
         db.execSQL("CREATE INDEX IF NOT EXISTS idx_rag_doc ON rag_chunks(doc_id)")
+        createV4Tables(db)
+        ensureFtsVirtualTableLocked(db, backfill = false)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -143,6 +185,124 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
         if (oldVersion < 3) {
             runCatching { db.execSQL("ALTER TABLE rag_documents ADD COLUMN content_sha256 TEXT") }
             runCatching { db.execSQL("CREATE INDEX IF NOT EXISTS idx_rag_doc_sha256 ON rag_documents(content_sha256)") }
+        }
+        if (oldVersion < 4) {
+            createV4Tables(db)
+            ensureFtsVirtualTableLocked(db, backfill = true)
+        }
+    }
+
+    private fun createV4Tables(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS core_facts (
+                id TEXT PRIMARY KEY,
+                category TEXT NOT NULL DEFAULT 'fact',
+                fact_text TEXT NOT NULL,
+                content_hash TEXT UNIQUE,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_core_facts_order ON core_facts(pinned DESC, updated_at DESC)")
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS clipboard_vault (
+                id TEXT PRIMARY KEY,
+                source_label TEXT NOT NULL,
+                raw_text TEXT NOT NULL,
+                extracted_links_json TEXT NOT NULL,
+                extracted_numbers_json TEXT NOT NULL,
+                extracted_emails_json TEXT NOT NULL,
+                content_hash TEXT UNIQUE,
+                created_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_clipboard_vault_created ON clipboard_vault(created_at DESC)")
+    }
+
+    private fun detectExistingFtsMode(db: SQLiteDatabase) {
+        val sql = runCatching {
+            db.rawQuery(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'rag_chunks_fts' LIMIT 1",
+                null
+            ).use { c -> if (c.moveToFirst()) c.getString(0).orEmpty() else "" }
+        }.getOrDefault("")
+        ftsMode = when {
+            sql.contains("fts5", ignoreCase = true) -> FtsEngineMode.FTS5
+            sql.contains("fts4", ignoreCase = true) -> FtsEngineMode.FTS4
+            else -> FtsEngineMode.NONE
+        }
+    }
+
+    /**
+     * Guard #1: Stock Android SQLite frequently omits fts5.
+     * Probe fts5 -> fall back to native fts4 -> fall back cleanly to Kotlin BM25.
+     */
+    private fun ensureFtsVirtualTableLocked(db: SQLiteDatabase, backfill: Boolean) {
+        detectExistingFtsMode(db)
+        if (ftsMode == FtsEngineMode.NONE) {
+            val fts5Ok = runCatching {
+                db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS rag_chunks_fts USING fts5(doc_title, body)")
+                true
+            }.getOrDefault(false)
+            if (fts5Ok) {
+                ftsMode = FtsEngineMode.FTS5
+            } else {
+                val fts4Ok = runCatching {
+                    db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS rag_chunks_fts USING fts4(doc_title, body)")
+                    true
+                }.getOrDefault(false)
+                ftsMode = if (fts4Ok) FtsEngineMode.FTS4 else FtsEngineMode.NONE
+            }
+        }
+        if (backfill && ftsMode != FtsEngineMode.NONE) {
+            rebuildFtsIndexLocked(db)
+        }
+    }
+
+    private fun rebuildFtsIndexLocked(db: SQLiteDatabase) {
+        if (ftsMode == FtsEngineMode.NONE) return
+        runCatching {
+            db.execSQL("DELETE FROM rag_chunks_fts")
+            db.execSQL("INSERT INTO rag_chunks_fts(rowid, doc_title, body) SELECT id, doc_title, body FROM rag_chunks")
+        }
+    }
+
+    private fun syncInsertFtsChunkLocked(db: SQLiteDatabase, rowId: Long, docTitle: String, body: String) {
+        if (ftsMode == FtsEngineMode.NONE || rowId <= 0L) return
+        runCatching {
+            db.execSQL(
+                "INSERT INTO rag_chunks_fts(rowid, doc_title, body) VALUES (?, ?, ?)",
+                arrayOf<Any>(rowId, docTitle, body)
+            )
+        }
+    }
+
+    private fun syncDeleteFtsForDocLocked(db: SQLiteDatabase, docId: String) {
+        if (ftsMode == FtsEngineMode.NONE) return
+        runCatching {
+            db.execSQL(
+                "DELETE FROM rag_chunks_fts WHERE rowid IN (SELECT id FROM rag_chunks WHERE doc_id = ?)",
+                arrayOf<Any>(docId)
+            )
+        }
+    }
+
+    private fun syncClearFtsLocked(db: SQLiteDatabase) {
+        if (ftsMode == FtsEngineMode.NONE) return
+        runCatching { db.execSQL("DELETE FROM rag_chunks_fts") }
+    }
+
+    fun getFtsModeLabel(): String {
+        runCatching { readableDatabase }
+        return when (ftsMode) {
+            FtsEngineMode.FTS5 -> "FTS5+RRF"
+            FtsEngineMode.FTS4 -> "FTS4+RRF"
+            FtsEngineMode.NONE -> "BM25+RRF"
         }
     }
 
@@ -357,7 +517,7 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
             )
             chunks.forEachIndexed { idx, chunk ->
                 val vec = chunkEmbeddings[idx]
-                db.insert(
+                val chunkRowId = db.insert(
                     "rag_chunks",
                     null,
                     ContentValues().apply {
@@ -370,6 +530,7 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
                         }
                     }
                 )
+                syncInsertFtsChunkLocked(db, chunkRowId, cleanTitle, chunk)
             }
             pruneOldestDocumentsLocked(db)
             db.setTransactionSuccessful()
@@ -431,7 +592,7 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
                     put("content_sha256", digest)
                 }
             )
-            db.insert(
+            val chunkRowId = db.insert(
                 "rag_chunks",
                 null,
                 ContentValues().apply {
@@ -444,6 +605,7 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
                     }
                 }
             )
+            syncInsertFtsChunkLocked(db, chunkRowId, cleanTitle, body)
             pruneOldestDocumentsLocked(db)
             db.setTransactionSuccessful()
         } finally {
@@ -474,8 +636,8 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
     }
 
     /**
-     * Enforces MAX_RAG_DOCUMENTS (200) inside the active write transaction,
-     * explicitly deleting both pruned rag_chunks and rag_documents rows.
+     * Guard #1: Enforces MAX_RAG_DOCUMENTS (200) inside the active write transaction,
+     * atomically deleting stale FTS rows BEFORE deleting rag_chunks and rag_documents.
      */
     private fun pruneOldestDocumentsLocked(db: SQLiteDatabase) {
         val staleIds = mutableListOf<String>()
@@ -488,6 +650,7 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
             }
         }
         for (staleId in staleIds) {
+            syncDeleteFtsForDocLocked(db, staleId)
             db.delete("rag_chunks", "doc_id = ?", arrayOf(staleId))
             db.delete("rag_documents", "id = ?", arrayOf(staleId))
         }
@@ -557,8 +720,15 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
 
     fun deleteRagDocument(docId: String) {
         val db = writableDatabase
-        db.delete("rag_chunks", "doc_id = ?", arrayOf(docId))
-        db.delete("rag_documents", "id = ?", arrayOf(docId))
+        db.beginTransaction()
+        try {
+            syncDeleteFtsForDocLocked(db, docId)
+            db.delete("rag_chunks", "doc_id = ?", arrayOf(docId))
+            db.delete("rag_documents", "id = ?", arrayOf(docId))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     fun getDocumentCount(): Int {
@@ -569,15 +739,306 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
 
     fun clearAllRagDocuments() {
         val db = writableDatabase
-        db.delete("rag_chunks", null, null)
-        db.delete("rag_documents", null, null)
+        db.beginTransaction()
+        try {
+            syncClearFtsLocked(db)
+            db.delete("rag_chunks", null, null)
+            db.delete("rag_documents", null, null)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    // =========================================================================
+    // Mem0-Style Core Facts Working Memory (DB v4, cap 40)
+    // =========================================================================
+
+    fun upsertCoreFact(
+        factText: String,
+        category: String = "fact",
+        pinned: Boolean = false
+    ): Pair<CoreFactRecord, Boolean> {
+        val clean = factText.trim().replace("\\s+".toRegex(), " ").take(240)
+        val safeCat = when (category.lowercase(Locale.US)) {
+            "preference", "profile", "routine", "fact" -> category.lowercase(Locale.US)
+            else -> "fact"
+        }
+        val hash = computeSha256Text("fact:" + clean.lowercase(Locale.US))
+        val now = System.currentTimeMillis()
+        val db = writableDatabase
+
+        val existing = db.rawQuery(
+            "SELECT id, category, fact_text, pinned, created_at, updated_at FROM core_facts WHERE content_hash = ? LIMIT 1",
+            arrayOf(hash)
+        ).use { c ->
+            if (!c.moveToFirst()) null else CoreFactRecord(
+                id = c.getString(0),
+                category = c.getString(1),
+                factText = c.getString(2),
+                pinned = c.getInt(3) != 0,
+                createdAtMs = c.getLong(4),
+                updatedAtMs = c.getLong(5)
+            )
+        }
+
+        if (existing != null) {
+            val nextPinned = existing.pinned || pinned
+            db.update(
+                "core_facts",
+                ContentValues().apply {
+                    put("pinned", if (nextPinned) 1 else 0)
+                    put("updated_at", now)
+                },
+                "id = ?",
+                arrayOf(existing.id)
+            )
+            return existing.copy(pinned = nextPinned, updatedAtMs = now) to true
+        }
+
+        val id = UUID.randomUUID().toString()
+        db.beginTransaction()
+        try {
+            db.insert(
+                "core_facts",
+                null,
+                ContentValues().apply {
+                    put("id", id)
+                    put("category", safeCat)
+                    put("fact_text", clean)
+                    put("content_hash", hash)
+                    put("pinned", if (pinned) 1 else 0)
+                    put("created_at", now)
+                    put("updated_at", now)
+                }
+            )
+            val staleIds = mutableListOf<String>()
+            db.rawQuery(
+                "SELECT id FROM core_facts ORDER BY pinned DESC, updated_at DESC LIMIT -1 OFFSET ?",
+                arrayOf(MAX_CORE_FACTS.toString())
+            ).use { c ->
+                while (c.moveToNext()) staleIds.add(c.getString(0))
+            }
+            for (sid in staleIds) {
+                db.delete("core_facts", "id = ?", arrayOf(sid))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return CoreFactRecord(id, safeCat, clean, pinned, now, now) to false
     }
 
     /**
-     * Hybrid Vector + BM25 offline retrieval across enabled RAG documents.
-     * Uses EmbeddingGemma 2 L2-normalized cosine similarity when queryEmbedding & chunk vectors exist,
-     * falling back cleanly to BM25 lexical scoring otherwise.
+     * Zero-LLM atomic fact extractor for explicit user memory intents
+     * ("remember that ...", "my locker code is ...", "i prefer ...", "always ...").
      */
+    fun tryAutoExtractCoreFact(userPrompt: String): CoreFactRecord? {
+        val raw = userPrompt.trim()
+        if (raw.length !in 10..220 || raw.endsWith("?")) return null
+        val lower = raw.lowercase(Locale.US)
+        val (cat, body) = when {
+            lower.startsWith("remember that ") -> "fact" to raw.substring(14).trim()
+            lower.startsWith("remember: ") -> "fact" to raw.substring(10).trim()
+            lower.startsWith("remember ") -> "fact" to raw.substring(9).trim()
+            lower.startsWith("note that ") -> "fact" to raw.substring(10).trim()
+            lower.startsWith("i prefer ") -> "preference" to raw
+            lower.startsWith("always reply ") || lower.startsWith("always answer ") -> "preference" to raw
+            lower.startsWith("call me ") -> "profile" to raw
+            lower.startsWith("my ") && (lower.contains(" is ") || lower.contains(" are ")) && raw.length <= 120 -> "fact" to raw
+            else -> return null
+        }
+        if (body.length < 5) return null
+        return runCatching { upsertCoreFact(body, cat, pinned = cat == "profile").first }.getOrNull()
+    }
+
+    fun listCoreFacts(limit: Int = MAX_CORE_FACTS): List<CoreFactRecord> {
+        val out = mutableListOf<CoreFactRecord>()
+        readableDatabase.rawQuery(
+            "SELECT id, category, fact_text, pinned, created_at, updated_at FROM core_facts ORDER BY pinned DESC, updated_at DESC LIMIT ?",
+            arrayOf(limit.coerceIn(1, MAX_CORE_FACTS).toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    CoreFactRecord(
+                        id = c.getString(0),
+                        category = c.getString(1),
+                        factText = c.getString(2),
+                        pinned = c.getInt(3) != 0,
+                        createdAtMs = c.getLong(4),
+                        updatedAtMs = c.getLong(5)
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    fun setCoreFactPinned(factId: String, pinned: Boolean) {
+        writableDatabase.update(
+            "core_facts",
+            ContentValues().apply {
+                put("pinned", if (pinned) 1 else 0)
+                put("updated_at", System.currentTimeMillis())
+            },
+            "id = ?",
+            arrayOf(factId)
+        )
+    }
+
+    fun deleteCoreFact(factId: String) {
+        writableDatabase.delete("core_facts", "id = ?", arrayOf(factId))
+    }
+
+    fun getCoreFactCount(): Int {
+        return readableDatabase.rawQuery("SELECT COUNT(*) FROM core_facts", null).use { c ->
+            if (c.moveToFirst()) c.getInt(0) else 0
+        }
+    }
+
+    fun buildWorkingMemoryBlock(query: String, maxFacts: Int = 6): String {
+        val allFacts = listCoreFacts(MAX_CORE_FACTS)
+        if (allFacts.isEmpty()) return ""
+        val qTerms = tokenize(query).toSet()
+        val pinned = allFacts.filter { it.pinned }
+        val scoredOthers = allFacts.filter { !it.pinned }
+            .map { fact ->
+                val fTerms = tokenize(fact.factText)
+                val overlap = if (qTerms.isEmpty()) 0 else fTerms.count { it in qTerms }
+                fact to overlap
+            }
+            .sortedWith(compareByDescending<Pair<CoreFactRecord, Int>> { it.second }.thenByDescending { it.first.updatedAtMs })
+            .map { it.first }
+
+        val selected = (pinned + scoredOthers).distinctBy { it.id }.take(maxFacts)
+        if (selected.isEmpty()) return ""
+        return buildString {
+            appendLine("[User Core Memory]")
+            for (f in selected) {
+                appendLine("- [${f.category}] ${f.factText}")
+            }
+        }.trim()
+    }
+
+    // =========================================================================
+    // Persistent Structured Clipboard Vault (DB v4, cap 50)
+    // =========================================================================
+
+    fun saveClipboardVaultEntry(sourceLabel: String, rawText: String): Pair<ClipboardVaultEntry, Boolean> {
+        val cleanText = rawText.trim().take(2400)
+        val cleanLabel = sourceLabel.trim().ifBlank { "Screen Clip" }.take(48)
+        val extracted = extractStructuredClip(cleanText)
+        val hash = computeSha256Text("clip:" + cleanText.replace("\\s+".toRegex(), " "))
+        val now = System.currentTimeMillis()
+        val db = writableDatabase
+
+        val existing = db.rawQuery(
+            "SELECT id, source_label, raw_text, extracted_links_json, extracted_numbers_json, extracted_emails_json, created_at FROM clipboard_vault WHERE content_hash = ? LIMIT 1",
+            arrayOf(hash)
+        ).use { c ->
+            if (!c.moveToFirst()) null else ClipboardVaultEntry(
+                id = c.getString(0),
+                sourceLabel = c.getString(1),
+                rawText = c.getString(2),
+                links = decodeStringArray(c.getString(3)),
+                numbers = decodeStringArray(c.getString(4)),
+                emails = decodeStringArray(c.getString(5)),
+                createdAtMs = c.getLong(6)
+            )
+        }
+        if (existing != null) {
+            db.update(
+                "clipboard_vault",
+                ContentValues().apply { put("created_at", now) },
+                "id = ?",
+                arrayOf(existing.id)
+            )
+            return existing.copy(createdAtMs = now) to true
+        }
+
+        val id = UUID.randomUUID().toString()
+        db.beginTransaction()
+        try {
+            db.insert(
+                "clipboard_vault",
+                null,
+                ContentValues().apply {
+                    put("id", id)
+                    put("source_label", cleanLabel)
+                    put("raw_text", cleanText)
+                    put("extracted_links_json", encodeStringArray(extracted.links))
+                    put("extracted_numbers_json", encodeStringArray(extracted.numbers))
+                    put("extracted_emails_json", encodeStringArray(extracted.emails))
+                    put("content_hash", hash)
+                    put("created_at", now)
+                }
+            )
+            val staleIds = mutableListOf<String>()
+            db.rawQuery(
+                "SELECT id FROM clipboard_vault ORDER BY created_at DESC LIMIT -1 OFFSET ?",
+                arrayOf(MAX_CLIPBOARD_VAULT.toString())
+            ).use { c ->
+                while (c.moveToNext()) staleIds.add(c.getString(0))
+            }
+            for (sid in staleIds) {
+                db.delete("clipboard_vault", "id = ?", arrayOf(sid))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return ClipboardVaultEntry(
+            id = id,
+            sourceLabel = cleanLabel,
+            rawText = cleanText,
+            links = extracted.links,
+            numbers = extracted.numbers,
+            emails = extracted.emails,
+            createdAtMs = now
+        ) to false
+    }
+
+    fun listClipboardVault(limit: Int = 30): List<ClipboardVaultEntry> {
+        val out = mutableListOf<ClipboardVaultEntry>()
+        readableDatabase.rawQuery(
+            "SELECT id, source_label, raw_text, extracted_links_json, extracted_numbers_json, extracted_emails_json, created_at FROM clipboard_vault ORDER BY created_at DESC LIMIT ?",
+            arrayOf(limit.coerceIn(1, MAX_CLIPBOARD_VAULT).toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    ClipboardVaultEntry(
+                        id = c.getString(0),
+                        sourceLabel = c.getString(1),
+                        rawText = c.getString(2),
+                        links = decodeStringArray(c.getString(3)),
+                        numbers = decodeStringArray(c.getString(4)),
+                        emails = decodeStringArray(c.getString(5)),
+                        createdAtMs = c.getLong(6)
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    fun deleteClipboardVaultEntry(entryId: String) {
+        writableDatabase.delete("clipboard_vault", "id = ?", arrayOf(entryId))
+    }
+
+    fun clearClipboardVault() {
+        writableDatabase.delete("clipboard_vault", null, null)
+    }
+
+    fun getClipboardVaultCount(): Int {
+        return readableDatabase.rawQuery("SELECT COUNT(*) FROM clipboard_vault", null).use { c ->
+            if (c.moveToFirst()) c.getInt(0) else 0
+        }
+    }
+
+    // =========================================================================
+    // Hybrid FTS5 -> FTS4 -> BM25 + Cosine Vector Reciprocal Rank Fusion (RRF)
+    // =========================================================================
+
     fun searchTopChunks(
         query: String,
         topK: Int = 3,
@@ -586,7 +1047,49 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
         val qTerms = tokenize(query).distinct()
         if (qTerms.isEmpty() && queryEmbedding == null) return emptyList()
 
+        val db = readableDatabase
+
+        // 1. Fast native SQLite FTS5/FTS4 rank map (if available)
+        val ftsRankByRowId = LinkedHashMap<Long, Int>()
+        if (ftsMode != FtsEngineMode.NONE && qTerms.isNotEmpty()) {
+            val ftsMatchExpr = qTerms.take(8).joinToString(" OR ") { term ->
+                val safe = term.replace("[^a-z0-9]".toRegex(), "")
+                if (ftsMode == FtsEngineMode.FTS5) "$safe*" else "$safe*"
+            }
+            if (ftsMatchExpr.isNotBlank()) {
+                val ftsSql = if (ftsMode == FtsEngineMode.FTS5) {
+                    """
+                    SELECT f.rowid
+                    FROM rag_chunks_fts f
+                    INNER JOIN rag_chunks c ON c.id = f.rowid
+                    INNER JOIN rag_documents d ON d.id = c.doc_id
+                    WHERE d.enabled = 1 AND rag_chunks_fts MATCH ?
+                    ORDER BY bm25(rag_chunks_fts)
+                    LIMIT 28
+                    """.trimIndent()
+                } else {
+                    """
+                    SELECT f.docid
+                    FROM rag_chunks_fts f
+                    INNER JOIN rag_chunks c ON c.id = f.docid
+                    INNER JOIN rag_documents d ON d.id = c.doc_id
+                    WHERE d.enabled = 1 AND rag_chunks_fts MATCH ?
+                    LIMIT 28
+                    """.trimIndent()
+                }
+                runCatching {
+                    db.rawQuery(ftsSql, arrayOf(ftsMatchExpr)).use { c ->
+                        var r = 1
+                        while (c.moveToNext()) {
+                            ftsRankByRowId[c.getLong(0)] = r++
+                        }
+                    }
+                }
+            }
+        }
+
         data class RawChunk(
+            val rowId: Long,
             val docTitle: String,
             val body: String,
             val tokens: List<String>,
@@ -595,22 +1098,23 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
 
         val docs = mutableListOf<RawChunk>()
         val sql = """
-            SELECT c.doc_title, c.body, c.embedding_blob
+            SELECT c.id, c.doc_title, c.body, c.embedding_blob
             FROM rag_chunks c
             INNER JOIN rag_documents d ON d.id = c.doc_id
             WHERE d.enabled = 1
         """.trimIndent()
 
-        readableDatabase.rawQuery(sql, null).use { c ->
+        db.rawQuery(sql, null).use { c ->
             while (c.moveToNext()) {
-                val body = c.getString(1)
-                val blob = c.getBlob(2)
+                val body = c.getString(2)
+                val blob = c.getBlob(3)
                 val vec = if (blob != null && blob.size >= 4) decodeFloatArray(blob) else null
-                docs.add(RawChunk(c.getString(0), body, tokenize(body), vec))
+                docs.add(RawChunk(c.getLong(0), c.getString(1), body, tokenize(body), vec))
             }
         }
         if (docs.isEmpty()) return emptyList()
 
+        // 2. Kotlin BM25 lexical fallback + vector cosine scores
         val n = docs.size.toDouble()
         val avgDl = docs.sumOf { it.tokens.size }.toDouble() / n.coerceAtLeast(1.0)
         val k1 = 1.5
@@ -625,7 +1129,9 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
             df[term] = count
         }
 
-        val scored = mutableListOf<AsmRagHit>()
+        val bm25Scores = HashMap<Long, Double>(docs.size)
+        val vecScores = HashMap<Long, Double>(docs.size)
+
         for (d in docs) {
             val dl = d.tokens.size.toDouble().coerceAtLeast(1.0)
             var bm25 = 0.0
@@ -637,22 +1143,73 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
                 val denom = tf + k1 * (1.0 - b + b * (dl / avgDl.coerceAtLeast(1.0)))
                 bm25 += idf * ((tf * (k1 + 1.0)) / denom)
             }
-            val cos = if (queryEmbedding != null && d.vec != null && d.vec.size == queryEmbedding.size) {
-                EmbeddingGemmaEngineImpl.cosineSimilarity(queryEmbedding, d.vec)
-            } else {
-                Double.NaN
-            }
-            val usedVec = !cos.isNaN()
-            val finalScore = if (usedVec) {
-                (cos * 3.0) + (bm25 * 0.25)
-            } else {
-                bm25
-            }
-            if ((usedVec && cos > 0.22) || finalScore > 0.05) {
-                scored.add(AsmRagHit(d.docTitle, d.body, finalScore, usedVec))
+            if (bm25 > 0.0) bm25Scores[d.rowId] = bm25
+
+            if (queryEmbedding != null && d.vec != null && d.vec.size == queryEmbedding.size) {
+                val cos = EmbeddingGemmaEngineImpl.cosineSimilarity(queryEmbedding, d.vec)
+                if (!cos.isNaN() && cos > 0.18) {
+                    vecScores[d.rowId] = cos
+                }
             }
         }
+
+        // Build lexical rank map (prefer FTS5 rank when present, else Kotlin BM25 rank)
+        val bm25RankByRowId = bm25Scores.entries
+            .sortedByDescending { it.value }
+            .mapIndexed { idx, entry -> entry.key to (idx + 1) }
+            .toMap()
+
+        val vecRankByRowId = vecScores.entries
+            .sortedByDescending { it.value }
+            .mapIndexed { idx, entry -> entry.key to (idx + 1) }
+            .toMap()
+
+        // 3. Reciprocal Rank Fusion (RRF, k = 60)
+        val rrfK = 60.0
+        val scored = mutableListOf<AsmRagHit>()
+        for (d in docs) {
+            val ftsRank = ftsRankByRowId[d.rowId]
+            val bm25Rank = bm25RankByRowId[d.rowId]
+            val lexRank = when {
+                ftsMode == FtsEngineMode.FTS5 && ftsRank != null -> ftsRank
+                ftsRank != null && bm25Rank != null -> minOf(ftsRank, bm25Rank)
+                ftsRank != null -> ftsRank
+                else -> bm25Rank
+            }
+            val vecRank = vecRankByRowId[d.rowId]
+            if (lexRank == null && vecRank == null) continue
+
+            var rrfScore = 0.0
+            if (lexRank != null) rrfScore += 1.0 / (rrfK + lexRank.toDouble())
+            if (vecRank != null) rrfScore += 1.25 / (rrfK + vecRank.toDouble())
+            if (ftsRank != null && bm25Scores[d.rowId] != null) {
+                // Slight tie-breaker boost for exact multi-term FTS + BM25 agreement
+                rrfScore += (bm25Scores[d.rowId] ?: 0.0).coerceAtMost(8.0) * 0.0005
+            }
+            scored.add(
+                AsmRagHit(
+                    docTitle = d.docTitle,
+                    chunkText = d.body,
+                    score = rrfScore,
+                    usedVector = vecRank != null
+                )
+            )
+        }
         return scored.sortedByDescending { it.score }.take(topK)
+    }
+
+    private fun encodeStringArray(items: List<String>): String {
+        val arr = JSONArray()
+        items.forEach { arr.put(it) }
+        return arr.toString()
+    }
+
+    private fun decodeStringArray(json: String?): List<String> {
+        if (json.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(json)
+            List(arr.length()) { i -> arr.optString(i) }.filter { it.isNotBlank() }
+        }.getOrDefault(emptyList())
     }
 
     private fun encodeFloatArray(arr: FloatArray): ByteArray {
@@ -691,7 +1248,38 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DB_NAME = "ferrite_asm_chat_rag.db"
-        private const val DB_VERSION = 3
+        private const val DB_VERSION = 4
         const val MAX_RAG_DOCUMENTS = 200
+        const val MAX_CORE_FACTS = 40
+        const val MAX_CLIPBOARD_VAULT = 50
+
+        private val URL_REGEX = Regex("""(?:https?://|www\.)[^\s<>"{}|\\\x60\[\]]+""", RegexOption.IGNORE_CASE)
+        private val EMAIL_REGEX = Regex("""[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}""")
+        private val NUMBER_REGEX = Regex("""(?:\+?\d[\d\s().-]{6,16}\d|(?:\$|€|£|¥)\s?\d[\d,]*(?:\.\d{1,2})?|#[A-Za-z0-9-]{4,18}|\b\d{4,16}\b)""")
+
+        fun extractStructuredClip(rawText: String): StructuredClipExtraction {
+            val links = URL_REGEX.findAll(rawText)
+                .map { it.value.trimEnd('.', ',', ';', ')', ']') }
+                .distinct()
+                .take(8)
+                .toList()
+            val emails = EMAIL_REGEX.findAll(rawText)
+                .map { it.value }
+                .distinct()
+                .take(6)
+                .toList()
+            val numbers = NUMBER_REGEX.findAll(rawText)
+                .map { it.value.trim() }
+                .filter { num -> links.none { it.contains(num) } }
+                .distinct()
+                .take(10)
+                .toList()
+            val parts = mutableListOf<String>()
+            if (links.isNotEmpty()) parts.add("${links.size} link${if (links.size == 1) "" else "s"}")
+            if (numbers.isNotEmpty()) parts.add("${numbers.size} number${if (numbers.size == 1) "" else "s"}")
+            if (emails.isNotEmpty()) parts.add("${emails.size} email${if (emails.size == 1) "" else "s"}")
+            val summary = if (parts.isEmpty()) "Text clip" else parts.joinToString(" · ")
+            return StructuredClipExtraction(links, numbers, emails, summary)
+        }
     }
 }

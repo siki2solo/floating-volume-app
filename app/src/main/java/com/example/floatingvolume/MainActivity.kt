@@ -2110,13 +2110,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             LocalAiAgentController.KEY_AI_ORB_SKIN,
             LocalAiAgentController.DEFAULT_ORB_SKIN
         ) ?: LocalAiAgentController.DEFAULT_ORB_SKIN
-        val isPersonality = activeSkin == LocalAiAgentController.SKIN_SLIME
-        if (!isPersonality && activeSkin in listOf(
-                LocalAiAgentController.SKIN_CLASSIC,
-                LocalAiAgentController.SKIN_CYBER_RING,
-                LocalAiAgentController.SKIN_PLASMA
-            )
-        ) {
+        val isPersonality = AgentCompanionRegistry.isPersonality(activeSkin)
+        if (AgentCompanionRegistry.isOrb(activeSkin)) {
             lastOrbSubSkin = activeSkin
         }
         styleSegmentedPill(btnAgentCatOrbs, !isPersonality, "#7C3AED", "#8B5CF6", 9f)
@@ -5207,12 +5202,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
 
         btnAgentCatOrbs.setOnClickListener {
-            val targetOrb = if (lastOrbSubSkin in listOf(
-                    LocalAiAgentController.SKIN_CLASSIC,
-                    LocalAiAgentController.SKIN_CYBER_RING,
-                    LocalAiAgentController.SKIN_PLASMA
-                )
-            ) lastOrbSubSkin else LocalAiAgentController.SKIN_CLASSIC
+            val targetOrb = if (AgentCompanionRegistry.isOrb(lastOrbSubSkin)) {
+                lastOrbSubSkin
+            } else LocalAiAgentController.SKIN_CLASSIC
             prefs.edit().putString(LocalAiAgentController.KEY_AI_ORB_SKIN, targetOrb).apply()
             updateAgentCategoryAndSkinUi()
         }
@@ -5229,7 +5221,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             btnOrbSkinPlasma to LocalAiAgentController.SKIN_PLASMA
         ).forEach { (btn, skinId) ->
             btn.setOnClickListener {
-                if (skinId != LocalAiAgentController.SKIN_SLIME) {
+                if (AgentCompanionRegistry.isOrb(skinId)) {
                     lastOrbSubSkin = skinId
                 }
                 prefs.edit().putString(LocalAiAgentController.KEY_AI_ORB_SKIN, skinId).apply()
@@ -5796,12 +5788,20 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 put("slime_personality_form", prefs.getString(SlimeEvolutionManager.KEY_ACTIVE_FORM, SlimeEvolutionManager.SlimeForm.PLAYFUL_L1.id))
                 put("slime_unlock_all", prefs.getBoolean(SlimeEvolutionManager.KEY_UNLOCK_ALL, false))
                 put("slime_poke_quips_enabled", prefs.getBoolean(SlimeEvolutionManager.KEY_POKE_QUIPS_ENABLED, true))
+                put("ai_agent_long_press_mode", prefs.getString(AgentCompanionRegistry.KEY_PERSONALITY_LONG_PRESS, AgentCompanionRegistry.LONG_PRESS_SLIME_POKE))
+                put("v60_proactive_sensors_enabled", prefs.getBoolean(SlimeSalienceSensor.KEY_PROACTIVE_SENSORS_ENABLED, SlimeSalienceSensor.DEFAULT_PROACTIVE_SENSORS))
+                put("v60_clipboard_nudge_enabled", prefs.getBoolean(SlimeSalienceSensor.KEY_CLIPBOARD_NUDGE_ENABLED, SlimeSalienceSensor.DEFAULT_CLIPBOARD_NUDGE))
+                put("v60_skill_packs_json", SkillPackRepository.exportJson(prefs))
+                put("voice_loop_auto_continue", prefs.getBoolean(AgentVoiceLoopController.KEY_VOICE_AUTO_CONTINUE, AgentVoiceLoopController.DEFAULT_VOICE_AUTO_CONTINUE))
+                put("v60_mcp_enabled", prefs.getBoolean(LocalMcpBridgeClient.KEY_MCP_ENABLED, false))
+                put("v60_mcp_endpoint", prefs.getString(LocalMcpBridgeClient.KEY_MCP_ENDPOINT, LocalMcpBridgeClient.DEFAULT_MCP_ENDPOINT))
+                // Guard #3: mcp_bearer_token is strictly redacted and NEVER exported in JSON backups.
                 put("edge_handle_enabled", prefs.getBoolean(FloatingVolumeService.KEY_EDGE_HANDLE_ENABLED, true))
                 put("custom_panel_enabled", prefs.getBoolean(FloatingVolumeService.KEY_CUSTOM_PANEL_ENABLED, true))
                 put("oem_autostart_confirmed", prefs.getBoolean(FloatingVolumeService.KEY_OEM_AUTOSTART_CONFIRMED, false))
             }
             val root = JSONObject().apply {
-                put("schemaVersion", 14)
+                put("schemaVersion", 15)
                 put("packageName", packageName)
                 put("settings", settingsObj)
             }
@@ -5952,6 +5952,36 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                     SlimeEvolutionManager.KEY_POKE_QUIPS_ENABLED,
                     s.optBoolean("slime_poke_quips_enabled", true)
                 )
+            }
+            if (s.has("ai_agent_long_press_mode")) {
+                val lp = s.optString("ai_agent_long_press_mode", AgentCompanionRegistry.LONG_PRESS_SLIME_POKE)
+                if (lp == AgentCompanionRegistry.LONG_PRESS_CHAT_CARD || lp == AgentCompanionRegistry.LONG_PRESS_SLIME_POKE) {
+                    editor.putString(AgentCompanionRegistry.KEY_PERSONALITY_LONG_PRESS, lp)
+                }
+            }
+            if (s.has("v60_proactive_sensors_enabled")) {
+                editor.putBoolean(SlimeSalienceSensor.KEY_PROACTIVE_SENSORS_ENABLED, s.optBoolean("v60_proactive_sensors_enabled", true))
+            }
+            if (s.has("v60_clipboard_nudge_enabled")) {
+                editor.putBoolean(SlimeSalienceSensor.KEY_CLIPBOARD_NUDGE_ENABLED, s.optBoolean("v60_clipboard_nudge_enabled", true))
+            }
+            if (s.has("v60_skill_packs_json")) {
+                val spJson = s.optString("v60_skill_packs_json", "")
+                if (spJson.isNotBlank()) {
+                    SkillPackRepository.importJson(prefs, spJson)
+                }
+            }
+            if (s.has("voice_loop_auto_continue")) {
+                editor.putBoolean(AgentVoiceLoopController.KEY_VOICE_AUTO_CONTINUE, s.optBoolean("voice_loop_auto_continue", true))
+            }
+            if (s.has("v60_mcp_enabled")) {
+                editor.putBoolean(LocalMcpBridgeClient.KEY_MCP_ENABLED, s.optBoolean("v60_mcp_enabled", false))
+            }
+            if (s.has("v60_mcp_endpoint")) {
+                val ep = s.optString("v60_mcp_endpoint", LocalMcpBridgeClient.DEFAULT_MCP_ENDPOINT).trim()
+                if (ep.startsWith("http://") || ep.startsWith("https://")) {
+                    editor.putString(LocalMcpBridgeClient.KEY_MCP_ENDPOINT, ep)
+                }
             }
             if (s.has("hapticStrength")) {
                 val strength = s.optString("hapticStrength")

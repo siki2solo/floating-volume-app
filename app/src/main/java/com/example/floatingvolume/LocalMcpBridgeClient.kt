@@ -1,0 +1,232 @@
+package com.example.floatingvolume
+
+import android.content.SharedPreferences
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.UnknownServiceException
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * FloatingVolume v6.0 Wave 2 Opt-In Local MCP Streamable HTTP Client (Guard #3).
+ *
+ * - Disabled by default; pure HttpURLConnection off the main thread with strict connect/read timeouts.
+ * - Sends Accept: application/json, text/event-stream and persists/forwards Mcp-Session-Id.
+ * - Cleartext HTTP permitted ONLY for localhost / 127.0.0.1 via res/xml/network_security_config.xml;
+ *   surfaces a clear HTTPS/localhost hint if a LAN IP rejects cleartext.
+ * - Strictly redacts mcp_bearer_token from Diagnostics and JSON Backups.
+ */
+class LocalMcpBridgeClient {
+
+    data class McpResponse(
+        val ok: Boolean,
+        val summary: String,
+        val rawJson: JSONObject? = null
+    )
+
+    private val executor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "FerriteMcpBridge").apply { isDaemon = true }
+    }
+    private val rpcId = AtomicInteger(1)
+
+    @Volatile
+    private var sessionId: String? = null
+
+    fun testConnectionAsync(prefs: SharedPreferences, onDone: (McpResponse) -> Unit) {
+        executor.execute {
+            val res = initializeAndListSync(prefs)
+            onDone(res)
+        }
+    }
+
+    fun initializeAndListSync(prefs: SharedPreferences): McpResponse {
+        val initParams = JSONObject().apply {
+            put("protocolVersion", "2025-03-26")
+            put("capabilities", JSONObject())
+            put("clientInfo", JSONObject().apply {
+                put("name", "FloatingVolume")
+                put("version", "6.0")
+            })
+        }
+        val initRes = postJsonRpcSync(prefs, "initialize", initParams)
+        if (!initRes.ok) return initRes
+        val listRes = listToolsSync(prefs)
+        return if (listRes.ok) {
+            McpResponse(true, "Connected · ${listRes.summary}", listRes.rawJson)
+        } else {
+            McpResponse(true, "Initialized MCP session (tools/list: ${listRes.summary})", initRes.rawJson)
+        }
+    }
+
+    fun listToolsSync(prefs: SharedPreferences): McpResponse {
+        val res = postJsonRpcSync(prefs, "tools/list", JSONObject())
+        if (!res.ok) return res
+        val tools = res.rawJson?.optJSONObject("result")?.optJSONArray("tools") ?: JSONArray()
+        if (tools.length() == 0) {
+            return McpResponse(true, "0 remote MCP tools advertised.", res.rawJson)
+        }
+        val names = buildList {
+            for (i in 0 until minOf(tools.length(), 12)) {
+                val t = tools.optJSONObject(i) ?: continue
+                val n = t.optString("name", "").trim()
+                val d = t.optString("description", "").trim().take(48)
+                if (n.isNotBlank()) add(if (d.isNotBlank()) "$n ($d)" else n)
+            }
+        }
+        return McpResponse(true, "${tools.length()} MCP tool(s): ${names.joinToString(", ")}", res.rawJson)
+    }
+
+    fun callToolSync(prefs: SharedPreferences, toolName: String, argsJson: String): McpResponse {
+        if (toolName.isBlank()) return McpResponse(false, "MCP tool name is empty.")
+        val argsObj = runCatching { JSONObject(argsJson) }.getOrElse { JSONObject() }
+        val params = JSONObject().apply {
+            put("name", toolName)
+            put("arguments", argsObj)
+        }
+        val res = postJsonRpcSync(prefs, "tools/call", params)
+        if (!res.ok) return res
+        val contentArr = res.rawJson?.optJSONObject("result")?.optJSONArray("content")
+        val text = if (contentArr != null && contentArr.length() > 0) {
+            buildString {
+                for (i in 0 until contentArr.length()) {
+                    val item = contentArr.optJSONObject(i) ?: continue
+                    val t = item.optString("text", "")
+                    if (t.isNotBlank()) appendLine(t)
+                }
+            }.trim()
+        } else {
+            res.rawJson?.optJSONObject("result")?.toString().orEmpty()
+        }
+        return McpResponse(true, text.ifBlank { "MCP tool '$toolName' completed." }.take(1200), res.rawJson)
+    }
+
+    private fun postJsonRpcSync(
+        prefs: SharedPreferences,
+        method: String,
+        params: JSONObject
+    ): McpResponse {
+        val endpoint = prefs.getString(KEY_MCP_ENDPOINT, DEFAULT_MCP_ENDPOINT)?.trim().orEmpty()
+        if (endpoint.isBlank() || (!endpoint.startsWith("http://") && !endpoint.startsWith("https://"))) {
+            return McpResponse(false, "Invalid MCP endpoint URL. Expected http://127.0.0.1:8787/mcp or https://...")
+        }
+        val token = prefs.getString(KEY_MCP_BEARER_TOKEN, "").orEmpty().trim()
+        val payload = JSONObject().apply {
+            put("jsonrpc", "2.0")
+            put("id", rpcId.getAndIncrement())
+            put("method", method)
+            put("params", params)
+        }.toString()
+
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                // Guard #3: Modern Streamable HTTP MCP Accept + Mcp-Session-Id headers
+                setRequestProperty("Accept", "application/json, text/event-stream")
+                sessionId?.takeIf { it.isNotBlank() }?.let { sid ->
+                    setRequestProperty("Mcp-Session-Id", sid)
+                }
+                if (token.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer $token")
+                }
+            }
+            conn.outputStream.use { os ->
+                os.write(payload.toByteArray(Charsets.UTF_8))
+            }
+
+            conn.getHeaderField("Mcp-Session-Id")?.trim()?.takeIf { it.isNotBlank() }?.let { sid ->
+                sessionId = sid
+            }
+
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = if (stream != null) {
+                BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
+            } else ""
+
+            if (code !in 200..299) {
+                return McpResponse(false, "MCP HTTP $code: ${body.take(160)}")
+            }
+
+            val jsonObj = parseJsonOrSse(body)
+            if (jsonObj == null) {
+                return McpResponse(false, "MCP returned non-JSON body: ${body.take(120)}")
+            }
+            val errObj = jsonObj.optJSONObject("error")
+            if (errObj != null) {
+                val msg = errObj.optString("message", "Unknown MCP error")
+                return McpResponse(false, "MCP error: $msg", jsonObj)
+            }
+            McpResponse(true, "OK", jsonObj)
+        } catch (e: UnknownServiceException) {
+            // Guard #3: Clear HTTPS/localhost hint when a LAN IP rejects cleartext HTTP
+            McpResponse(
+                false,
+                "Cleartext HTTP is only allowed on localhost/127.0.0.1. Use https:// for LAN hosts or forward via 'adb reverse tcp:8787 tcp:8787' and use http://127.0.0.1:8787/mcp."
+            )
+        } catch (e: Exception) {
+            val msg = e.message.orEmpty()
+            if (msg.contains("CLEARTEXT", ignoreCase = true)) {
+                McpResponse(
+                    false,
+                    "Cleartext HTTP blocked for non-localhost host. Switch to https:// or use http://127.0.0.1:<port>/mcp."
+                )
+            } else {
+                McpResponse(false, "MCP request failed: ${e.javaClass.simpleName}: ${msg.take(120)}")
+            }
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun parseJsonOrSse(body: String): JSONObject? {
+        val trimmed = body.trim()
+        if (trimmed.startsWith("{")) {
+            return runCatching { JSONObject(trimmed) }.getOrNull()
+        }
+        // Parse text/event-stream data: {...} lines
+        var lastJson: JSONObject? = null
+        for (line in trimmed.lineSequence()) {
+            val l = line.trim()
+            if (l.startsWith("data:")) {
+                val payload = l.removePrefix("data:").trim()
+                if (payload.startsWith("{")) {
+                    runCatching { JSONObject(payload) }.getOrNull()?.let { lastJson = it }
+                }
+            }
+        }
+        return lastJson
+    }
+
+    companion object {
+        const val KEY_MCP_ENABLED = "v60_mcp_enabled"
+        const val KEY_MCP_ENDPOINT = "v60_mcp_endpoint"
+        const val KEY_MCP_BEARER_TOKEN = "mcp_bearer_token"
+        const val DEFAULT_MCP_ENDPOINT = "http://127.0.0.1:8787/mcp"
+        private const val CONNECT_TIMEOUT_MS = 5000
+        private const val READ_TIMEOUT_MS = 12000
+
+        fun isEnabled(prefs: SharedPreferences): Boolean {
+            return prefs.getBoolean(KEY_MCP_ENABLED, false)
+        }
+
+        /**
+         * Guard #3: Redacted Diagnostics summary — NEVER exposes mcp_bearer_token.
+         */
+        fun redactedDiagnosticsSummary(prefs: SharedPreferences): String {
+            val enabled = isEnabled(prefs)
+            val endpoint = prefs.getString(KEY_MCP_ENDPOINT, DEFAULT_MCP_ENDPOINT).orEmpty().ifBlank { DEFAULT_MCP_ENDPOINT }
+            val hasToken = !prefs.getString(KEY_MCP_BEARER_TOKEN, "").isNullOrBlank()
+            val tokenState = if (hasToken) "configured (redacted)" else "not set"
+            return "MCP Bridge: ${if (enabled) "ON" else "OFF"} · Endpoint: $endpoint · Token: $tokenState"
+        }
+    }
+}

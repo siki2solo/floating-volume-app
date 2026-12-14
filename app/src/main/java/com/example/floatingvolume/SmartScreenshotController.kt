@@ -502,13 +502,18 @@ class SmartScreenshotController(
     private fun applyOrbAutoFadeTuck() {
         val v = orbView ?: return
         if (toolbarView != null || !prefs.getBoolean(KEY_ORB_AUTO_FADE, DEFAULT_ORB_AUTO_FADE)) return
+        val shrinkPct = prefs.getInt(
+            LocalAiAgentController.KEY_AI_ORB_SHRINK_PCT,
+            LocalAiAgentController.DEFAULT_ORB_SHRINK_PCT
+        ).let { if (it in listOf(5, 10, 15)) it else 10 }
+        val targetScale = (100f - shrinkPct) / 100f
         v.animate().cancel()
         v.animate()
             .alpha(0.32f)
-            .scaleX(0.90f)
-            .scaleY(0.90f)
+            .scaleX(targetScale)
+            .scaleY(targetScale)
             .translationX(0f)
-            .setDuration(320L)
+            .setDuration(750L)
             .setInterpolator(DecelerateInterpolator())
             .start()
     }
@@ -3200,7 +3205,7 @@ class SmartScreenshotController(
         const val DEFAULT_ORB_COLOR = "#2563EB"
         const val DEFAULT_ORB_AUTO_FADE = true
         const val DEFAULT_MAGNIFIER_ENABLED = true
-        const val DEFAULT_CORNER_RADIUS_DP = 25
+        const val DEFAULT_CORNER_RADIUS_DP = 48
         const val DEFAULT_MODE = "rect"
         const val DEFAULT_BORDER_WIDTH_DP = 13
         const val DEFAULT_BORDER_COLOR = "#FFFFFF"
