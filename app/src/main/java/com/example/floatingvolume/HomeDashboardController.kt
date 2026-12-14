@@ -550,6 +550,7 @@ class HomeDashboardController(
         bindQuickTiles()
         bindAiPulse(snap)
         bindDrillDownScents()
+        styleHomeSubcards()
         refreshRagCountAsync()
     }
 
@@ -558,6 +559,39 @@ class HomeDashboardController(
         if (!isDetached) {
             refresh()
         }
+    }
+
+    private fun styleHomeSubcards() {
+        val subBg = Color.parseColor(if (isDarkTheme) "#16161D" else "#F1F5F9")
+        val subStroke = Color.parseColor(if (isDarkTheme) "#242430" else "#CBD5E1")
+        val primaryText = Color.parseColor(if (isDarkTheme) "#F2F2F5" else "#0F172A")
+        val secondaryText = Color.parseColor(if (isDarkTheme) "#8A8A98" else "#475569")
+        val accentText = Color.parseColor(if (isDarkTheme) "#00E5FF" else "#0E7490")
+
+        fun applySubcardBg(v: View?, radiusDp: Int = 14) {
+            if (v == null) return
+            v.background = GradientDrawable().apply {
+                setColor(subBg)
+                cornerRadius = dp(radiusDp).toFloat()
+                setStroke(dp(1), subStroke)
+            }
+        }
+
+        applySubcardBg(cardHomeAccessibilityTip, 14)
+        applySubcardBg(rowHomeSlimeCompanion, 14)
+        applySubcardBg(btnHomeChipOpenChat, 12)
+        applySubcardBg(btnHomeChipModels, 12)
+        applySubcardBg(btnHomeChipNightStudy, 12)
+        applySubcardBg(layoutHomeNightStudyUndo, 12)
+
+        tvHomeSlimeForm?.setTextColor(primaryText)
+        tvHomeSlimeXp?.setTextColor(secondaryText)
+        tvHomeAiRagCount?.setTextColor(accentText)
+        btnHomeChipOpenChat?.setTextColor(primaryText)
+        btnHomeChipModels?.setTextColor(primaryText)
+        btnHomeChipNightStudy?.setTextColor(accentText)
+        tvHomeNightStudyUndoLabel?.setTextColor(primaryText)
+        btnHomeNightStudyUndo?.setTextColor(accentText)
     }
 
     private fun bindServiceAndReadiness() {
@@ -711,17 +745,25 @@ class HomeDashboardController(
         }
         styleReadinessPill(btnHomeAiStatePill, pillLabel, pillOk)
 
+        val targetModel = installed.firstOrNull {
+            (!snap.activeModelName.isNullOrBlank() && (it.name == snap.activeModelName || it.id == snap.activeModelName)) ||
+                (pinnedId.isNotBlank() && it.id == pinnedId)
+        } ?: installed.firstOrNull()
+        val estModelRamMb = when {
+            snap.ramUsedMb > 128 -> snap.ramUsedMb
+            targetModel != null && targetModel.sizeBytes > 0L ->
+                (((targetModel.sizeBytes / (1024L * 1024L)) * 1.35).toInt() + 280).coerceAtLeast(512)
+            else -> 900
+        }
         val freeRam = snap.freeOsRamMb
-        val (ramLabel, ramOk) = when {
-            freeRam <= 0 -> "RAM Auto" to true
-            freeRam >= 1600 -> "Fits RAM · ${freeRam}MB free" to true
-            freeRam >= 900 -> "Tight · ${freeRam}MB free" to true
-            else -> "Low RAM · ${freeRam}MB" to false
+        val (ramLabel, ramHex) = when {
+            freeRam <= 0 -> "RAM Auto" to (if (isDarkTheme) "#94A3B8" else "#475569")
+            freeRam >= estModelRamMb + 400 -> "Fits RAM · ${freeRam}MB free" to (if (isDarkTheme) "#10B981" else "#059669")
+            freeRam >= estModelRamMb -> "Tight · ${freeRam}MB free" to "#F59E0B"
+            else -> "Exceeds RAM · ${freeRam}MB free" to "#EF4444"
         }
         tvHomeAiRamBadge?.text = ramLabel
-        tvHomeAiRamBadge?.setTextColor(
-            Color.parseColor(if (ramOk) (if (isDarkTheme) "#94A3B8" else "#475569") else "#F59E0B")
-        )
+        tvHomeAiRamBadge?.setTextColor(Color.parseColor(ramHex))
     }
 
     // Guard #5: Off-main RAG count with strict activity lifecycle check

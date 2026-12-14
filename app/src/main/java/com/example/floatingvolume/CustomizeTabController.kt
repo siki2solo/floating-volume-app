@@ -54,7 +54,7 @@ class CustomizeTabController(
     private var tvMasterHandleHint: TextView? = null
     private var layoutCustomizeHandleBody: View? = null
     private var previewHandleCanvas: FrameLayout? = null
-    private var viewPreviewHandlePill: View? = null
+    private var viewPreviewHandlePill: TextView? = null
     private var tvPreviewHandleMeta: TextView? = null
     private var btnResetCustomizeHandle: View? = null
 
@@ -62,6 +62,7 @@ class CustomizeTabController(
     private var switchMasterOrbs: Switch? = null
     private var tvMasterOrbsHint: TextView? = null
     private var layoutCustomizeOrbsBody: View? = null
+    private var previewOrbsStrip: View? = null
     private var previewOrbsHost: FrameLayout? = null
     private var previewSlimeView: SlimeOrbCanvasView? = null
     private var tvPreviewOrbsMeta: TextView? = null
@@ -71,6 +72,7 @@ class CustomizeTabController(
     private var switchMasterPanel: Switch? = null
     private var tvMasterPanelHint: TextView? = null
     private var layoutCustomizePanelBody: View? = null
+    private var previewPanelStrip: View? = null
     private var previewPanelCard: LinearLayout? = null
     private var previewPanelFill: View? = null
     private var previewPanelStreamsRow: View? = null
@@ -93,6 +95,7 @@ class CustomizeTabController(
         switchMasterOrbs = activity.findViewById(R.id.switchMasterOrbs)
         tvMasterOrbsHint = activity.findViewById(R.id.tvMasterOrbsHint)
         layoutCustomizeOrbsBody = activity.findViewById(R.id.layoutCustomizeOrbsBody)
+        previewOrbsStrip = activity.findViewById(R.id.previewOrbsStrip)
         previewOrbsHost = activity.findViewById(R.id.previewOrbsHost)
         tvPreviewOrbsMeta = activity.findViewById(R.id.tvPreviewOrbsMeta)
         btnResetCustomizeOrbs = activity.findViewById(R.id.btnResetCustomizeOrbs)
@@ -100,6 +103,7 @@ class CustomizeTabController(
         switchMasterPanel = activity.findViewById(R.id.switchMasterPanel)
         tvMasterPanelHint = activity.findViewById(R.id.tvMasterPanelHint)
         layoutCustomizePanelBody = activity.findViewById(R.id.layoutCustomizePanelBody)
+        previewPanelStrip = activity.findViewById(R.id.previewPanelStrip)
         previewPanelCard = activity.findViewById(R.id.previewPanelCard)
         previewPanelFill = activity.findViewById(R.id.previewPanelFill)
         previewPanelStreamsRow = activity.findViewById(R.id.previewPanelStreamsRow)
@@ -299,6 +303,7 @@ class CustomizeTabController(
             isUpdatingSwitches = false
         }
 
+        stylePreviewStrips()
         updateHandlePreview()
         updateOrbsPreview()
         updatePanelPreview()
@@ -308,6 +313,23 @@ class CustomizeTabController(
     fun applyTheme(dark: Boolean) {
         isDarkTheme = dark
         if (!isDetached) refresh()
+    }
+
+    private fun stylePreviewStrips() {
+        val stripBg = Color.parseColor(if (isDarkTheme) "#16161D" else "#F1F5F9")
+        val stripStroke = Color.parseColor(if (isDarkTheme) "#242430" else "#CBD5E1")
+        val metaColor = Color.parseColor(if (isDarkTheme) "#8A8A98" else "#475569")
+
+        listOf(previewHandleCanvas, previewOrbsStrip, previewPanelStrip).forEach { strip ->
+            strip?.background = GradientDrawable().apply {
+                setColor(stripBg)
+                cornerRadius = dp(14).toFloat()
+                setStroke(dp(1), stripStroke)
+            }
+        }
+        tvPreviewHandleMeta?.setTextColor(metaColor)
+        tvPreviewOrbsMeta?.setTextColor(metaColor)
+        tvPreviewPanelMeta?.setTextColor(metaColor)
     }
 
     private fun updateHandlePreview() {
@@ -320,9 +342,13 @@ class CustomizeTabController(
         }.getOrDefault(Color.parseColor("#00E5FF"))
         val isLeft = prefs.getInt(FloatingVolumeService.KEY_POS_X_PORTRAIT, 9999) < 300
         val mode = prefs.getString(FloatingVolumeService.KEY_DISPLAY_MODE, "floating") ?: "floating"
+        val iconStyle = prefs.getString(
+            FloatingVolumeService.KEY_HANDLE_ICON_STYLE,
+            FloatingVolumeService.DEFAULT_HANDLE_ICON_STYLE
+        ) ?: FloatingVolumeService.ICON_STYLE_ARROWS
 
-        val scaledW = dp((widthDp * 0.45f).toInt().coerceIn(6, 22))
-        val scaledH = dp((heightDp * 0.48f).toInt().coerceIn(28, 66))
+        val scaledW = dp((widthDp * 0.48f).toInt().coerceIn(10, 24))
+        val scaledH = dp((heightDp * 0.48f).toInt().coerceIn(30, 68))
         val lp = (pill.layoutParams as? FrameLayout.LayoutParams) ?: FrameLayout.LayoutParams(scaledW, scaledH)
         lp.width = scaledW
         lp.height = scaledH
@@ -332,12 +358,29 @@ class CustomizeTabController(
         pill.layoutParams = lp
         pill.alpha = opacityPct / 100f
 
+        val (glyph, iconLabel) = when (iconStyle) {
+            FloatingVolumeService.ICON_STYLE_SPEAKER -> "♪" to "Speaker"
+            FloatingVolumeService.ICON_STYLE_BARS -> "≡" to "Bars"
+            FloatingVolumeService.ICON_STYLE_DOT -> "•" to "Dot"
+            FloatingVolumeService.ICON_STYLE_NONE -> "" to "None"
+            else -> "▲\n▼" to "Arrows"
+        }
+        pill.text = glyph
+        pill.gravity = Gravity.CENTER
+        pill.setTextColor(Color.WHITE)
+        pill.setTextSize(
+            TypedValue.COMPLEX_UNIT_SP,
+            if (iconStyle == FloatingVolumeService.ICON_STYLE_ARROWS) 7.5f else 10f
+        )
+        pill.setLineSpacing(0f, 0.85f)
+        pill.includeFontPadding = false
+
         pill.background = GradientDrawable().apply {
             setColor(parsedColor)
             cornerRadius = dp(10).toFloat()
         }
 
-        tvPreviewHandleMeta?.text = "${if (isLeft) "Left" else "Right"} · ${widthDp}×${heightDp}dp · ${opacityPct}% · ${mode.replaceFirstChar { it.uppercase() }}"
+        tvPreviewHandleMeta?.text = "${if (isLeft) "Left" else "Right"} · ${widthDp}×${heightDp}dp · ${opacityPct}% · $iconLabel · ${mode.replaceFirstChar { it.uppercase() }}"
     }
 
     private fun updateOrbsPreview() {

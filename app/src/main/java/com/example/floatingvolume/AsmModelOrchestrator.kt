@@ -95,7 +95,7 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
         fun onRuntimeStateChanged(snapshot: AsmRuntimeSnapshot)
     }
 
-    private val prefs = appContext.getSharedPreferences("floating_volume_prefs", Context.MODE_PRIVATE)
+    private val prefs = FloatingVolumeService.openCanonicalPrefs(appContext)
     private val ggufEngine = LlmAsmEngineImpl()
     private val liteRtEngine = LiteRtEngineImpl(appContext)
     private val embeddingEngine = EmbeddingGemmaEngineImpl(appContext)

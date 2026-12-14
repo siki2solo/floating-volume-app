@@ -21,7 +21,7 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 class SlimeEvolutionManager(
     private val context: Context,
-    private val prefs: SharedPreferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val prefs: SharedPreferences = FloatingVolumeService.openCanonicalPrefs(context)
 ) {
 
     enum class SlimeForm(
@@ -243,7 +243,7 @@ class SlimeEvolutionManager(
     }
 
     companion object {
-        private const val PREFS_NAME = "floating_volume_prefs"
+        private const val PREFS_NAME = FloatingVolumeService.PREFS_NAME
         const val KEY_ACTIVE_SECONDS = "slime_active_seconds"
         const val KEY_XP_POINTS = "slime_xp_points"
         const val KEY_ACTIVE_FORM = "slime_personality_form"

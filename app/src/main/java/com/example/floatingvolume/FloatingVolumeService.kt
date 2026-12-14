@@ -428,7 +428,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         displayManager = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
-        prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs = openCanonicalPrefs(this)
         touchSlop = ViewConfiguration.get(this).scaledTouchSlop
 
         startAsForegroundService()
@@ -1871,10 +1871,13 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         return isFullscreenHidden || isProtectedAppHidden || isCustomRuleHidden || isTempPaused() || isSmartCaptureHidingOverlays
     }
 
+    private fun isEdgeHandleHidden(): Boolean {
+        return isOverlayCurrentlyHidden() || !prefs.getBoolean(KEY_EDGE_HANDLE_ENABLED, true)
+    }
+
     private fun updateOverlayVisibilityState() {
         val hide = isOverlayCurrentlyHidden()
-        val edgeHandleEnabled = prefs.getBoolean(KEY_EDGE_HANDLE_ENABLED, true)
-        val handleVis = if (hide || !edgeHandleEnabled) View.GONE else View.VISIBLE
+        val handleVis = if (isEdgeHandleHidden()) View.GONE else View.VISIBLE
         val targetVis = if (hide) View.GONE else View.VISIBLE
         if (floatingView?.visibility != handleVis) {
             floatingView?.visibility = handleVis
@@ -2517,7 +2520,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         root.setOnApplyWindowInsetsListener { _, insets ->
             handleWindowInsets(insets)
         }
-        root.visibility = if (isOverlayCurrentlyHidden()) View.GONE else View.VISIBLE
+        root.visibility = if (isEdgeHandleHidden()) View.GONE else View.VISIBLE
         safeAddView(root, layoutParams)
     }
 
@@ -4777,10 +4780,10 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
 
         if (root.isAttachedToWindow) {
             if (addIfMissing) {
-                root.visibility = if (isOverlayCurrentlyHidden()) View.GONE else View.VISIBLE
+                root.visibility = if (isEdgeHandleHidden()) View.GONE else View.VISIBLE
                 safeUpdateViewLayout(root, layoutParams)
             }
-            if (!isOverlayCurrentlyHidden()) {
+            if (!isEdgeHandleHidden()) {
                 if (smoothFade) {
                     root.animate()
                         .alpha(targetRootAlpha)
@@ -5542,6 +5545,56 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         @Volatile
         var isHostAppInForeground: Boolean = false
         const val PREFS_NAME = "FloatingVolumePrefs"
+        private const val LEGACY_PREFS_NAME = "floating_volume_prefs"
+        private const val KEY_LEGACY_PREFS_MIGRATED = "v57_legacy_prefs_migrated"
+
+        @Synchronized
+        fun openCanonicalPrefs(context: Context): SharedPreferences {
+            val appCtx = context.applicationContext ?: context
+            val canonical = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            if (canonical.getBoolean(KEY_LEGACY_PREFS_MIGRATED, false)) {
+                return canonical
+            }
+            val legacy = appCtx.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
+            val legacyAll = legacy.all
+            val editor = canonical.edit()
+            if (legacyAll.isNotEmpty()) {
+                for ((key, value) in legacyAll) {
+                    if (value == null) continue
+                    when (key) {
+                        SlimeEvolutionManager.KEY_XP_POINTS -> {
+                            val legacyXp = (value as? Number)?.toInt() ?: 0
+                            val currentXp = canonical.getInt(key, 0)
+                            editor.putInt(key, maxOf(currentXp, legacyXp))
+                        }
+                        SlimeEvolutionManager.KEY_ACTIVE_SECONDS -> {
+                            val legacySec = (value as? Number)?.toLong() ?: 0L
+                            val currentSec = canonical.getLong(key, 0L)
+                            editor.putLong(key, maxOf(currentSec, legacySec))
+                        }
+                        else -> {
+                            if (!canonical.contains(key)) {
+                                when (value) {
+                                    is Boolean -> editor.putBoolean(key, value)
+                                    is Int -> editor.putInt(key, value)
+                                    is Long -> editor.putLong(key, value)
+                                    is Float -> editor.putFloat(key, value)
+                                    is String -> editor.putString(key, value)
+                                    is Set<*> -> {
+                                        @Suppress("UNCHECKED_CAST")
+                                        editor.putStringSet(key, value.filterIsInstance<String>().toSet())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            editor.putBoolean(KEY_LEGACY_PREFS_MIGRATED, true)
+            editor.apply()
+            return canonical
+        }
+
         const val KEY_PRESETS_JSON = "profile_presets_json"
         const val KEY_WIDTH_DP = "width_dp"
         const val KEY_HEIGHT_DP = "height_dp"

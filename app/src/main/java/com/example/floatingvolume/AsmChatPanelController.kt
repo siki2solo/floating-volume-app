@@ -98,7 +98,7 @@ class AsmChatPanelController(
         val quantLabel: String
     )
 
-    private val prefs = context.applicationContext.getSharedPreferences("floating_volume_prefs", Context.MODE_PRIVATE)
+    private val prefs = FloatingVolumeService.openCanonicalPrefs(context)
     private val orchestrator = AsmModelOrchestrator.getInstance(context)
     private val modelManager = LocalModelManager(context)
     private val store = AsmChatRagStore(context)

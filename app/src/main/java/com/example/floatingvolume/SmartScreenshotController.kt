@@ -3202,7 +3202,7 @@ class SmartScreenshotController(
         const val DEFAULT_MAGNIFIER_ENABLED = true
         const val DEFAULT_CORNER_RADIUS_DP = 25
         const val DEFAULT_MODE = "rect"
-        const val DEFAULT_BORDER_WIDTH_DP = 0
+        const val DEFAULT_BORDER_WIDTH_DP = 13
         const val DEFAULT_BORDER_COLOR = "#FFFFFF"
         const val DEFAULT_SAVE_FORMAT = "png_transparent"
         const val DEFAULT_KEEP_PROJECTION_ALIVE = true

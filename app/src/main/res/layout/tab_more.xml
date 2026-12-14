@@ -1489,6 +1489,7 @@
                         android:layout_marginTop="12dp"
                         android:minHeight="48dp"
                         android:background="@drawable/bg_subcard_amoled"
+                        android:tag="amoled_subcard"
                         android:text="Copy Diagnostics Report"
                         android:textAllCaps="false"
                         android:textColor="@color/text_primary"
@@ -1498,6 +1499,7 @@
 
                 <!-- Settings Card 4: Isolated Safety Zone (Muted Destructive Reset) -->
                 <LinearLayout
+                    android:id="@+id/cardMoreMaintenance"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"

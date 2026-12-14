@@ -26,7 +26,7 @@ class LocalModelManager(
 ) {
     constructor(context: Context) : this(
         context.applicationContext,
-        context.applicationContext.getSharedPreferences("floating_volume_prefs", Context.MODE_PRIVATE)
+        FloatingVolumeService.openCanonicalPrefs(context.applicationContext)
     )
 
     data class InstalledModel(

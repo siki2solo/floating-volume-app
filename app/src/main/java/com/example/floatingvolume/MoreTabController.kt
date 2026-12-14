@@ -60,10 +60,16 @@ class MoreTabController(
     private val onRagChanged: () -> Unit
 ) {
 
+    private data class SearchableRow(
+        val rowView: View,
+        val keywords: String
+    )
+
     private data class SearchEntry(
         val cardView: View,
         val keywords: String,
-        val isPermissionsCard: Boolean = false
+        val isPermissionsCard: Boolean = false,
+        val rows: List<SearchableRow> = emptyList()
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -129,11 +135,14 @@ class MoreTabController(
     private var rowMorePowerSmartShot: View? = null
     private var tvMorePowerSmartShotStatus: TextView? = null
 
-    // Audio & Behavior + Data & Diagnostics cards
+    // Audio & Behavior + Data & Diagnostics + Maintenance cards
     private var cardMoreAudioBehavior: View? = null
     private var cardMoreGesturesQuiet: View? = null
     private var cardMoreDataSafety: View? = null
-    private var btnMoreCopyDiagnostics: View? = null
+    private var rowSheetPerAppRules: View? = null
+    private var rowSheetBackupRestore: View? = null
+    private var btnMoreCopyDiagnostics: TextView? = null
+    private var cardMoreMaintenance: View? = null
 
     fun attach() {
         isDetached = false
@@ -176,24 +185,43 @@ class MoreTabController(
         cardMoreAudioBehavior = activity.findViewById(R.id.cardMoreAudioBehavior)
         cardMoreGesturesQuiet = activity.findViewById(R.id.cardMoreGesturesQuiet)
         cardMoreDataSafety = activity.findViewById(R.id.cardMoreDataSafety)
+        rowSheetPerAppRules = activity.findViewById(R.id.rowSheetPerAppRules)
+        rowSheetBackupRestore = activity.findViewById(R.id.rowSheetBackupRestore)
         btnMoreCopyDiagnostics = activity.findViewById(R.id.btnMoreCopyDiagnostics)
+        cardMoreMaintenance = activity.findViewById(R.id.cardMoreMaintenance)
 
-        // Guard #7: Register ONLY explicit visible cards (never traverse hidden sheetContent* hosts)
+        // Guard #7: Register ONLY explicit visible cards and visible rows (NEVER traverse hidden sheetContent* hosts)
         searchableCards.clear()
         cardMorePermissionsHealth?.let {
+            val permRows = listOfNotNull(
+                rowPermOverlay?.let { r -> SearchableRow(r, "overlay draw display over apps floating") },
+                rowPermA11y?.let { r -> SearchableRow(r, "accessibility a11y capture instant screenshot circle") },
+                rowPermWrite?.let { r -> SearchableRow(r, "write settings brightness system modify") },
+                rowPermNotif?.let { r -> SearchableRow(r, "notifications post foreground alert") },
+                rowPermBattery?.let { r -> SearchableRow(r, "battery optimization unrestricted doze background") },
+                rowPermAutostart?.let { r -> SearchableRow(r, "oem autostart hyperos miui xiaomi samsung oppo vivo background") }
+            )
             searchableCards.add(
                 SearchEntry(
                     it,
-                    "permissions health overlay accessibility write settings notifications battery optimization oem autostart hyperos miui xiaomi samsung",
-                    isPermissionsCard = true
+                    "permissions health status system oem",
+                    isPermissionsCard = true,
+                    rows = permRows
                 )
             )
         }
         cardMorePowerTools?.let {
+            val powerRows = listOfNotNull(
+                rowMorePowerClipboard?.let { r -> SearchableRow(r, "clipboard vault history copy paste clips") },
+                rowMorePowerRag?.let { r -> SearchableRow(r, "rag memory manager documents ai knowledge embeddings") },
+                rowMorePowerAssistive?.let { r -> SearchableRow(r, "assistive menu tiles quick actions dock") },
+                rowMorePowerSmartShot?.let { r -> SearchableRow(r, "smart screenshot cutout lasso oval rect ocr") }
+            )
             searchableCards.add(
                 SearchEntry(
                     it,
-                    "power tools clipboard vault rag memory manager documents ai knowledge assistive menu smart screenshot cutout"
+                    "power tools utilities",
+                    rows = powerRows
                 )
             )
         }
@@ -214,10 +242,24 @@ class MoreTabController(
             )
         }
         cardMoreDataSafety?.let {
+            val dataRows = listOfNotNull(
+                rowSheetPerAppRules?.let { r -> SearchableRow(r, "per app rules exclusions hide foreground") },
+                rowSheetBackupRestore?.let { r -> SearchableRow(r, "backup restore json export import config") },
+                btnMoreCopyDiagnostics?.let { r -> SearchableRow(r, "copy diagnostics debug report ram thermal log") }
+            )
             searchableCards.add(
                 SearchEntry(
                     it,
-                    "data diagnostics safety per app rules exclusions backup restore json export import copy diagnostics debug reset defaults"
+                    "data diagnostics safety",
+                    rows = dataRows
+                )
+            )
+        }
+        cardMoreMaintenance?.let {
+            searchableCards.add(
+                SearchEntry(
+                    it,
+                    "maintenance reset factory defaults restore wipe"
                 )
             )
         }
@@ -248,15 +290,48 @@ class MoreTabController(
     private fun applySearchFilter() {
         var visibleCount = 0
         for (entry in searchableCards) {
-            val matches = activeQuery.isEmpty() || entry.keywords.contains(activeQuery)
-            entry.cardView.visibility = if (matches) View.VISIBLE else View.GONE
-            if (matches) visibleCount++
-            if (entry.isPermissionsCard) {
-                if (activeQuery.isNotEmpty() && matches) {
-                    layoutMorePermHealthBody?.visibility = View.VISIBLE
-                } else {
+            if (activeQuery.isEmpty()) {
+                entry.cardView.visibility = View.VISIBLE
+                entry.rows.forEach { it.rowView.visibility = View.VISIBLE }
+                visibleCount++
+                if (entry.isPermissionsCard) {
                     updatePermissionsCollapseState()
                 }
+                continue
+            }
+
+            if (entry.rows.isNotEmpty()) {
+                val cardLevelMatch = entry.keywords.contains(activeQuery)
+                var anyRowMatch = false
+                for (row in entry.rows) {
+                    if (row.keywords.contains(activeQuery)) {
+                        anyRowMatch = true
+                        break
+                    }
+                }
+                val showCard = anyRowMatch || cardLevelMatch
+                entry.cardView.visibility = if (showCard) View.VISIBLE else View.GONE
+                if (showCard) {
+                    visibleCount++
+                    for (row in entry.rows) {
+                        row.rowView.visibility = if (!anyRowMatch || row.keywords.contains(activeQuery)) {
+                            View.VISIBLE
+                        } else {
+                            View.GONE
+                        }
+                    }
+                }
+                if (entry.isPermissionsCard) {
+                    if (showCard) {
+                        layoutMorePermHealthBody?.visibility = View.VISIBLE
+                    } else {
+                        updatePermissionsCollapseState()
+                    }
+                }
+            } else {
+                val matches = entry.keywords.contains(activeQuery)
+                entry.cardView.visibility = if (matches) View.VISIBLE else View.GONE
+                if (matches) visibleCount++
             }
         }
         tvMoreSearchEmpty?.visibility = if (activeQuery.isNotEmpty() && visibleCount == 0) View.VISIBLE else View.GONE
@@ -292,6 +367,7 @@ class MoreTabController(
         if (isDetached || activity.isFinishing || activity.isDestroyed) return
         bindPermissionsHealth()
         bindPowerTools()
+        styleMoreControls()
         refreshRagCountAsync()
         applySearchFilter()
     }
@@ -299,6 +375,25 @@ class MoreTabController(
     fun applyTheme(dark: Boolean) {
         isDarkTheme = dark
         if (!isDetached) refresh()
+    }
+
+    private fun styleMoreControls() {
+        val primaryText = Color.parseColor(if (isDarkTheme) "#F2F2F5" else "#0F172A")
+        val hintText = Color.parseColor(if (isDarkTheme) "#8A8A98" else "#64748B")
+        val subBg = Color.parseColor(if (isDarkTheme) "#16161D" else "#F1F5F9")
+        val subStroke = Color.parseColor(if (isDarkTheme) "#242430" else "#CBD5E1")
+
+        etMoreSearch?.setTextColor(primaryText)
+        etMoreSearch?.setHintTextColor(hintText)
+        btnMoreSearchClear?.setTextColor(hintText)
+        btnMoreCopyDiagnostics?.apply {
+            setTextColor(primaryText)
+            background = GradientDrawable().apply {
+                setColor(subBg)
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), subStroke)
+            }
+        }
     }
 
     // Guard #6: Honest 6/6 permissions health with API < 33 Notifications & Stock/Persisted OEM Autostart
@@ -361,13 +456,29 @@ class MoreTabController(
         tvMorePowerClipboardCount?.text = if (clipEnabled) "$clipCount clips ›" else "Off ›"
 
         val assistiveOn = prefs.getBoolean(FloatingVolumeService.KEY_ASSISTIVE_MENU_ENABLED, false)
-        tvMorePowerAssistiveStatus?.text = if (assistiveOn) "Active ›" else "Off ›"
+        val actionsCsv = prefs.getString(
+            FloatingVolumeService.KEY_ASSISTIVE_ACTIONS,
+            FloatingVolumeService.DEFAULT_ASSISTIVE_ACTIONS
+        ).orEmpty()
+        val tileCount = actionsCsv.split(",").count { it.trim().isNotEmpty() }
+        tvMorePowerAssistiveStatus?.text = if (assistiveOn) "$tileCount tiles ›" else "Off ›"
 
         val smartShotOn = prefs.getBoolean(
             SmartScreenshotController.KEY_SMART_SHOT_ENABLED,
             SmartScreenshotController.DEFAULT_ENABLED
         )
-        tvMorePowerSmartShotStatus?.text = if (smartShotOn) "Orb Active ›" else "Off ›"
+        val rawMode = prefs.getString(
+            SmartScreenshotController.KEY_DEFAULT_MODE,
+            SmartScreenshotController.DEFAULT_MODE
+        ) ?: SmartScreenshotController.DEFAULT_MODE
+        val modeLabel = when (rawMode) {
+            SmartScreenshotController.MODE_OVAL -> "Oval"
+            SmartScreenshotController.MODE_LASSO -> "Lasso"
+            SmartScreenshotController.MODE_POLYGON -> "Pin"
+            SmartScreenshotController.MODE_MULTI -> "Multi"
+            else -> "Rect"
+        }
+        tvMorePowerSmartShotStatus?.text = "$modeLabel · ${if (smartShotOn) "On" else "Off"} ›"
     }
 
     fun refreshRagCountAsync() {

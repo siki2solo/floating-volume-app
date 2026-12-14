@@ -771,7 +771,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        prefs = getSharedPreferences(FloatingVolumeService.PREFS_NAME, Context.MODE_PRIVATE)
+        prefs = FloatingVolumeService.openCanonicalPrefs(this)
         val useDark = prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true)
         AppCompatDelegate.setDefaultNightMode(
             if (useDark) AppCompatDelegate.MODE_NIGHT_YES else AppCompatDelegate.MODE_NIGHT_NO
@@ -879,7 +879,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                     notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
             },
-            onFixBatteryOpt = { requestBackgroundAutostartPermission() },
+            onFixBatteryOpt = { requestDirectBatteryOptimization() },
             onFixOemAutostart = { requestBackgroundAutostartPermission() },
             onOpenClipboardSheet = {
                 openSectionBottomSheet(
@@ -5780,6 +5780,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 put("screenshotDefaultMode", prefs.getString(SmartScreenshotController.KEY_DEFAULT_MODE, SmartScreenshotController.DEFAULT_MODE))
                 put("screenshotDefaultBorderWidthDp", prefs.getInt(SmartScreenshotController.KEY_DEFAULT_BORDER_DP, SmartScreenshotController.DEFAULT_BORDER_WIDTH_DP))
                 put("screenshotSaveFormat", prefs.getString(SmartScreenshotController.KEY_SAVE_FORMAT, SmartScreenshotController.DEFAULT_SAVE_FORMAT))
+                put("aiAgentOrbEnabled", prefs.getBoolean(LocalAiAgentController.KEY_AI_ORB_ENABLED, LocalAiAgentController.DEFAULT_ORB_ENABLED))
                 put("aiAgentOrbSkin", prefs.getString(LocalAiAgentController.KEY_AI_ORB_SKIN, LocalAiAgentController.DEFAULT_ORB_SKIN))
                 put("aiAgentOrbColorMode", prefs.getString(LocalAiAgentController.KEY_AI_ORB_COLOR_MODE, LocalAiAgentController.DEFAULT_ORB_COLOR_MODE))
                 put("aiAgentOrbColorHex", prefs.getString(LocalAiAgentController.KEY_AI_ORB_COLOR, LocalAiAgentController.DEFAULT_ORB_COLOR))
@@ -5869,6 +5870,12 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 if (fmtVal == SmartScreenshotController.FORMAT_PNG_SOLID || fmtVal == SmartScreenshotController.FORMAT_PNG_TRANSPARENT) {
                     editor.putString(SmartScreenshotController.KEY_SAVE_FORMAT, fmtVal)
                 }
+            }
+            if (s.has("aiAgentOrbEnabled")) {
+                editor.putBoolean(
+                    LocalAiAgentController.KEY_AI_ORB_ENABLED,
+                    s.optBoolean("aiAgentOrbEnabled", LocalAiAgentController.DEFAULT_ORB_ENABLED)
+                )
             }
             if (s.has("aiAgentOrbSkin")) {
                 val skinVal = s.optString("aiAgentOrbSkin")
@@ -6152,6 +6159,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
             loadSavedSettingsIntoViews()
             refreshSlimeEvolutionUi()
+            homeDashboardController?.refresh()
+            customizeTabController?.refresh()
+            moreTabController?.refresh()
             Toast.makeText(this, "Backup restored", Toast.LENGTH_SHORT).show()
         } catch (e: Exception) {
             Toast.makeText(this, "Invalid backup file", Toast.LENGTH_SHORT).show()
@@ -6471,6 +6481,29 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private fun isBackgroundAutostartGranted(): Boolean {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         return pm.isIgnoringBatteryOptimizations(packageName)
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun requestDirectBatteryOptimization() {
+        try {
+            markTemporarySettingsPause()
+            val directIntent = Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:$packageName")
+            )
+            autostartPermissionLauncher.launch(directIntent)
+            return
+        } catch (_: Exception) {
+            // Fall through to system battery optimization list
+        }
+        try {
+            markTemporarySettingsPause()
+            autostartPermissionLauncher.launch(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            return
+        } catch (_: Exception) {
+            // Fall through to OEM / App Details fallback
+        }
+        requestBackgroundAutostartPermission()
     }
 
     @SuppressLint("BatteryLife")

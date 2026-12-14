@@ -78,10 +78,12 @@
 
             <!-- 88dp Tap-Only Live SlimeOrbCanvasView Strip (Zero ScrollView Drag Intercept, Zero XP) -->
             <LinearLayout
+                android:id="@+id/previewOrbsStrip"
                 android:layout_width="match_parent"
                 android:layout_height="88dp"
                 android:layout_marginTop="10dp"
                 android:background="@drawable/bg_subcard_amoled"
+                android:tag="amoled_subcard"
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
                 android:paddingStart="12dp"
@@ -1520,7 +1522,7 @@
                             android:layout_height="wrap_content"
                             android:fontFamily="monospace"
                             android:fontFeatureSettings="tnum"
-                            android:text="0dp"
+                            android:text="13dp"
                             android:textColor="@color/text_primary"
                             android:textSize="13sp"
                             android:textStyle="bold" />
@@ -1557,7 +1559,7 @@
                             android:layout_marginStart="8dp"
                             android:layout_marginEnd="8dp"
                             android:max="16"
-                            android:progress="0" />
+                            android:progress="13" />
 
                         <Button
                             android:id="@+id/btnPlusShotBorderWidth"

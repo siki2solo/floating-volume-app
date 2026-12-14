@@ -82,7 +82,8 @@
                 android:layout_width="match_parent"
                 android:layout_height="88dp"
                 android:layout_marginTop="10dp"
-                android:background="@drawable/bg_subcard_amoled">
+                android:background="@drawable/bg_subcard_amoled"
+                android:tag="amoled_subcard">
 
                 <TextView
                     android:id="@+id/tvPreviewHandleMeta"
@@ -94,12 +95,18 @@
                     android:textColor="@color/text_secondary"
                     android:textSize="11.5sp" />
 
-                <View
+                <TextView
                     android:id="@+id/viewPreviewHandlePill"
-                    android:layout_width="12dp"
+                    android:layout_width="14dp"
                     android:layout_height="48dp"
                     android:layout_gravity="end|center_vertical"
-                    android:layout_marginEnd="8dp" />
+                    android:layout_marginEnd="8dp"
+                    android:gravity="center"
+                    android:includeFontPadding="false"
+                    android:text="▲&#10;▼"
+                    android:textColor="#FFFFFF"
+                    android:textSize="7.5sp"
+                    android:textStyle="bold" />
             </FrameLayout>
         </LinearLayout>
 
