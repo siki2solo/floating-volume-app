@@ -199,20 +199,40 @@ object SkillPackRepository {
 
         val logs = mutableListOf<String>()
         pack.volumePct?.let { pct ->
-            val res = Tier0CommandRouter.executeToolWithSnapshot(context, prefs, "set_volume", pct.coerceIn(0, 100).toString())
-            logs.add(res.message)
+            val res = Tier0CommandRouter.executeToolWithSnapshot(
+                context,
+                prefs,
+                "set_volume",
+                mapOf("stream" to "music", "percent" to pct.coerceIn(0, 100).toString())
+            )
+            logs.add(res.summary)
         }
         pack.extraDimEnabled?.let { dimOn ->
-            val res = Tier0CommandRouter.executeToolWithSnapshot(context, prefs, "set_extra_dim", if (dimOn) "on" else "off")
-            logs.add(res.message)
+            val res = Tier0CommandRouter.executeToolWithSnapshot(
+                context,
+                prefs,
+                "set_extra_dim",
+                mapOf("enabled" to if (dimOn) "true" else "false")
+            )
+            logs.add(res.summary)
         }
         pack.sleepTimerMin?.let { mins ->
-            val res = Tier0CommandRouter.executeToolWithSnapshot(context, prefs, "set_sleep_timer", mins.coerceIn(1, 180).toString())
-            logs.add(res.message)
+            val res = Tier0CommandRouter.executeToolWithSnapshot(
+                context,
+                prefs,
+                "set_sleep_timer",
+                mapOf("minutes" to mins.coerceIn(1, 180).toString())
+            )
+            logs.add(res.summary)
         }
         pack.eqPreset?.takeIf { it.isNotBlank() }?.let { eq ->
-            val res = Tier0CommandRouter.executeToolWithSnapshot(context, prefs, "set_eq", eq)
-            logs.add(res.message)
+            val res = Tier0CommandRouter.executeToolWithSnapshot(
+                context,
+                prefs,
+                "apply_eq_preset",
+                mapOf("preset" to eq)
+            )
+            logs.add(res.summary)
         }
 
         val summary = buildString {

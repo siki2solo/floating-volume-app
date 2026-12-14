@@ -469,7 +469,7 @@
                             android:layout_height="wrap_content"
                             android:fontFamily="monospace"
                             android:fontFeatureSettings="tnum"
-                            android:text="80 dp"
+                            android:text="148 dp"
                             android:textColor="@color/text_primary"
                             android:textSize="13sp"
                             android:textStyle="bold" />
@@ -506,7 +506,7 @@
                             android:layout_marginStart="8dp"
                             android:layout_marginEnd="8dp"
                             android:max="132"
-                            android:progress="32" />
+                            android:progress="100" />
 
                         <Button
                             android:id="@+id/btnPlusHeight"
@@ -553,7 +553,7 @@
                             android:layout_height="wrap_content"
                             android:fontFamily="monospace"
                             android:fontFeatureSettings="tnum"
-                            android:text="45%"
+                            android:text="85%"
                             android:textColor="@color/text_primary"
                             android:textSize="13sp"
                             android:textStyle="bold" />
@@ -590,7 +590,7 @@
                             android:layout_marginStart="8dp"
                             android:layout_marginEnd="8dp"
                             android:max="100"
-                            android:progress="45" />
+                            android:progress="85" />
 
                         <Button
                             android:id="@+id/btnPlusTransparency"

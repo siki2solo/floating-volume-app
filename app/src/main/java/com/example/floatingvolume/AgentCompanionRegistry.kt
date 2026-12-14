@@ -27,6 +27,7 @@ object AgentCompanionRegistry {
     )
 
     const val KEY_AI_LONG_PRESS_MODE = "ai_agent_long_press_mode"
+    const val KEY_PERSONALITY_LONG_PRESS = KEY_AI_LONG_PRESS_MODE
     const val LONG_PRESS_CHAT_CARD = "chat_card"
     const val LONG_PRESS_SLIME_POKE = "slime_poke"
     const val DEFAULT_LONG_PRESS_MODE = LONG_PRESS_CHAT_CARD

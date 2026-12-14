@@ -77,11 +77,11 @@ object AgentToolParser {
         val family = ModelProfileRegistry.detectFamily(modelIdOrName)
         val syntaxHint = when (family) {
             ModelFamily.GEMMA_4, ModelFamily.FUNCTION_GEMMA ->
-                "To call a tool emit: <|tool_call>call:TOOL_NAME{arg:<|"|>value<|"|>}<tool_call|>"
+                """To call a tool emit: <|tool_call>call:TOOL_NAME{arg:<|"|>value<|"|>}<tool_call|>"""
             ModelFamily.QWEN_3_5 ->
-                "To call a tool emit: <tool_call>{"name":"TOOL_NAME","arguments":{"arg":"value"}}</tool_call>"
+                """To call a tool emit: <tool_call>{"name":"TOOL_NAME","arguments":{"arg":"value"}}</tool_call>"""
             else ->
-                "To call a tool emit: <tool>{"name":"TOOL_NAME","arguments":{"arg":"value"}}</tool>"
+                """To call a tool emit: <tool>{"name":"TOOL_NAME","arguments":{"arg":"value"}}</tool>"""
         }
         val sb = StringBuilder()
         sb.appendLine("You have offline device tools (max 4 steps). Call ONE tool at a time only when needed; otherwise answer directly.")
@@ -252,7 +252,7 @@ class AgentToolEngine(
 
     // Guard #1: Store ONLY lightweight metadata snapshots, NEVER raw AccessibilityNodeInfo instances!
     @Volatile
-    private var lastIndexedSnapshot: List<FloatingAccessibilityService.IndexedUiNode> = emptyList()
+    private var lastIndexedSnapshot: List<FloatingAccessibilityService.Companion.IndexedUiNode> = emptyList()
 
     fun resetCancellation() {
         cancelled.set(false)
@@ -299,7 +299,7 @@ class AgentToolEngine(
                         append("No matching local memories found.")
                     } else {
                         chunks.forEachIndexed { idx, c ->
-                            appendLine("[${idx + 1}] ${c.docTitle}: ${c.content.take(220)}")
+                            appendLine("[${idx + 1}] ${c.docTitle}: ${c.chunkText.take(220)}")
                         }
                     }
                 }.trim()
@@ -375,7 +375,7 @@ class AgentToolEngine(
                                 if (n.isEditable) add("edit")
                                 if (n.isScrollable) add("scroll")
                             }.joinToString("/")
-                            "[${n.index}] ${n.role} "${n.label}" ($tags)"
+                            "[${n.index}] ${n.role} '${n.label}' ($tags)"
                         }
                         AgentToolResult(true, call.name, "Indexed ${nodes.size} controls (passwords redacted):\n$mapText")
                     }
@@ -393,7 +393,7 @@ class AgentToolEngine(
                     val ok = hideOverlayBeforeGesture {
                         FloatingAccessibilityService.tapIndexedNodeFresh(target)
                     }
-                    AgentToolResult(ok, call.name, if (ok) "Tapped [${target.index}] "${target.label}"." else "Failed to tap [${target.index}].", isMutating = true)
+                    AgentToolResult(ok, call.name, if (ok) "Tapped [${target.index}] '${target.label}'." else "Failed to tap [${target.index}].", isMutating = true)
                 }
             }
 
@@ -409,7 +409,7 @@ class AgentToolEngine(
                     val ok = hideOverlayBeforeGesture {
                         FloatingAccessibilityService.typeIntoIndexedNodeFresh(target, text)
                     }
-                    AgentToolResult(ok, call.name, if (ok) "Entered text into [${target.index}] "${target.label}"." else "Could not type into [${target.index}].", isMutating = true)
+                    AgentToolResult(ok, call.name, if (ok) "Entered text into [${target.index}] '${target.label}'." else "Could not type into [${target.index}].", isMutating = true)
                 }
             }
 

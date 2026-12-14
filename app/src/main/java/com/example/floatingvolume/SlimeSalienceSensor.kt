@@ -33,8 +33,12 @@ class SlimeSalienceSensor {
         val audioGearConnected: Boolean,
         val isWarm: Boolean,
         val isLowBattery: Boolean,
-        val suggestionText: String?
-    )
+        val suggestionText: String?,
+        val batteryPct: Int = 100
+    ) {
+        val isThermalWarm: Boolean
+            get() = isWarm
+    }
 
     enum class ClipboardNudgeKind { MATH, URL, LONG_TEXT, STRUCTURED }
 
@@ -115,14 +119,18 @@ class SlimeSalienceSensor {
             false
         }
 
-        val isLowBattery = runCatching {
+        val batteryPct = runCatching {
             val sticky = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
             val level = sticky?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
             val scale = sticky?.getIntExtra(BatteryManager.EXTRA_SCALE, 100)?.coerceAtLeast(1) ?: 100
+            if (level >= 0) ((level * 100) / scale).coerceIn(0, 100) else 100
+        }.getOrDefault(100)
+
+        val isLowBattery = runCatching {
+            val sticky = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
             val status = sticky?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
             val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
-            val pct = if (level >= 0) (level * 100) / scale else 100
-            !charging && pct <= 15
+            !charging && batteryPct <= 15
         }.getOrDefault(false)
 
         val dimOn = prefs.getBoolean(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED, false)
@@ -131,7 +139,7 @@ class SlimeSalienceSensor {
             isLowBattery && !dimOn -> "Battery low · Enable Extra Dim?"
             else -> null
         }
-        return HardwareSalienceState(audioGear, isWarm, isLowBattery, suggestion)
+        return HardwareSalienceState(audioGear, isWarm, isLowBattery, suggestion, batteryPct)
     }
 
     /**
@@ -237,11 +245,77 @@ class SlimeSalienceSensor {
         return md.digest(input.toByteArray(Charsets.UTF_8)).take(8).joinToString("") { "%02x".format(it) }
     }
 
+    private class MathExprParser(private val tokens: String) {
+        private var pos = 0
+
+        fun parseAll(): Double {
+            val v = parseExpr()
+            return if (pos == tokens.length) v else Double.NaN
+        }
+
+        private fun parseExpr(): Double {
+            var value = parseTerm()
+            while (pos < tokens.length) {
+                when (tokens[pos]) {
+                    '+' -> { pos++; value += parseTerm() }
+                    '-' -> { pos++; value -= parseTerm() }
+                    else -> break
+                }
+            }
+            return value
+        }
+
+        private fun parseTerm(): Double {
+            var value = parseFactor()
+            while (pos < tokens.length) {
+                when (tokens[pos]) {
+                    '*' -> { pos++; value *= parseFactor() }
+                    '/' -> {
+                        pos++
+                        val d = parseFactor()
+                        if (abs(d) < 1e-12) return Double.NaN
+                        value /= d
+                    }
+                    '%' -> { pos++; value /= 100.0 }
+                    else -> break
+                }
+            }
+            return value
+        }
+
+        private fun parseFactor(): Double {
+            if (pos >= tokens.length) return Double.NaN
+            if (tokens[pos] == '+') { pos++; return parseFactor() }
+            if (tokens[pos] == '-') { pos++; return -parseFactor() }
+            if (tokens[pos] == '(') {
+                pos++
+                val inner = parseExpr()
+                if (pos >= tokens.length || tokens[pos] != ')') return Double.NaN
+                pos++
+                return inner
+            }
+            val start = pos
+            var dotSeen = false
+            while (pos < tokens.length && (tokens[pos].isDigit() || (tokens[pos] == '.' && !dotSeen))) {
+                if (tokens[pos] == '.') dotSeen = true
+                pos++
+            }
+            if (pos == start) return Double.NaN
+            return tokens.substring(start, pos).toDoubleOrNull() ?: Double.NaN
+        }
+    }
+
     companion object {
         const val KEY_PROACTIVE_SENSORS_ENABLED = "v60_proactive_sensors_enabled"
         const val KEY_CLIPBOARD_NUDGE_ENABLED = "v60_clipboard_nudge_enabled"
         const val DEFAULT_PROACTIVE_SENSORS = true
         const val DEFAULT_CLIPBOARD_NUDGE = true
+
+        fun isProactiveSensorsEnabled(prefs: SharedPreferences): Boolean =
+            prefs.getBoolean(KEY_PROACTIVE_SENSORS_ENABLED, DEFAULT_PROACTIVE_SENSORS)
+
+        fun isClipboardNudgeEnabled(prefs: SharedPreferences): Boolean =
+            prefs.getBoolean(KEY_CLIPBOARD_NUDGE_ENABLED, DEFAULT_CLIPBOARD_NUDGE)
 
         private val MATH_CHARS_RX = Regex("""^[0-9.+\-*/()%\s]{3,48}$""")
         private val HAS_OP_RX = Regex("""[+\-*/]""")
@@ -255,61 +329,8 @@ class SlimeSalienceSensor {
             // Avoid mistaking phone numbers/dates like 2026-12-14 for subtraction unless clean spaces/ops
             if (Regex("""^\d{4}-\d{2}-\d{2}$""").matches(s)) return null
             val tokens = s.replace(" ", "")
-            var pos = 0
-
-            fun parseExpr(): Double {
-                var value = parseTerm()
-                while (pos < tokens.length) {
-                    when (tokens[pos]) {
-                        '+' -> { pos++; value += parseTerm() }
-                        '-' -> { pos++; value -= parseTerm() }
-                        else -> break
-                    }
-                }
-                return value
-            }
-
-            fun parseTerm(): Double {
-                var value = parseFactor()
-                while (pos < tokens.length) {
-                    when (tokens[pos]) {
-                        '*' -> { pos++; value *= parseFactor() }
-                        '/' -> {
-                            pos++
-                            val d = parseFactor()
-                            if (abs(d) < 1e-12) return Double.NaN
-                            value /= d
-                        }
-                        '%' -> { pos++; value /= 100.0 }
-                        else -> break
-                    }
-                }
-                return value
-            }
-
-            fun parseFactor(): Double {
-                if (pos >= tokens.length) return Double.NaN
-                if (tokens[pos] == '+') { pos++; return parseFactor() }
-                if (tokens[pos] == '-') { pos++; return -parseFactor() }
-                if (tokens[pos] == '(') {
-                    pos++
-                    val inner = parseExpr()
-                    if (pos >= tokens.length || tokens[pos] != ')') return Double.NaN
-                    pos++
-                    return inner
-                }
-                val start = pos
-                var dotSeen = false
-                while (pos < tokens.length && (tokens[pos].isDigit() || (tokens[pos] == '.' && !dotSeen))) {
-                    if (tokens[pos] == '.') dotSeen = true
-                    pos++
-                }
-                if (pos == start) return Double.NaN
-                return tokens.substring(start, pos).toDoubleOrNull() ?: Double.NaN
-            }
-
-            val result = runCatching { parseExpr() }.getOrDefault(Double.NaN)
-            if (result.isNaN() || result.isInfinite() || pos != tokens.length) return null
+            val result = runCatching { MathExprParser(tokens).parseAll() }.getOrDefault(Double.NaN)
+            if (result.isNaN() || result.isInfinite()) return null
             val rounded = result.roundToLong()
             return if (abs(result - rounded.toDouble()) < 1e-6) {
                 rounded.toString()

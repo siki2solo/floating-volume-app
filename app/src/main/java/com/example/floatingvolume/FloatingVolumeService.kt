@@ -5771,8 +5771,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val DEFAULT_CLIPBOARD_VAULT_ENABLED = true
 
         const val DEFAULT_WIDTH_DP = 17
-        const val DEFAULT_HEIGHT_DP = 80
-        const val DEFAULT_TRANSPARENCY_PCT = 45
+        const val DEFAULT_HEIGHT_DP = 148
+        const val DEFAULT_TRANSPARENCY_PCT = 85
         const val DEFAULT_AUTO_DIM_SEC = 5
         const val DEFAULT_DIM_OPACITY_PCT = 15
         const val DEFAULT_VOLUME_STEP = 1

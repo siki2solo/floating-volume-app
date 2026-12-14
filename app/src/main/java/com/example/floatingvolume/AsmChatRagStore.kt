@@ -82,7 +82,24 @@ data class ClipboardVaultEntry(
     val numbers: List<String>,
     val emails: List<String>,
     val createdAtMs: Long
-)
+) {
+    val kind: String
+        get() = when {
+            links.isNotEmpty() -> "Link"
+            emails.isNotEmpty() -> "Email"
+            numbers.isNotEmpty() -> "Number"
+            else -> "Text"
+        }
+
+    val summary: String
+        get() {
+            val parts = mutableListOf<String>()
+            if (links.isNotEmpty()) parts.add("${links.size}L")
+            if (numbers.isNotEmpty()) parts.add("${numbers.size}N")
+            if (emails.isNotEmpty()) parts.add("${emails.size}E")
+            return if (parts.isEmpty()) sourceLabel else "$sourceLabel (${parts.joinToString("/")})"
+        }
+}
 
 /**
  * Native SQLite DB v4 store (zero Room/KSP/third-party overhead):
@@ -305,6 +322,8 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
             FtsEngineMode.NONE -> "BM25+RRF"
         }
     }
+
+    fun getFtsEngineLabel(): String = getFtsModeLabel()
 
     fun ensureDefaultSession(): AsmChatSession {
         val existing = listSessions()

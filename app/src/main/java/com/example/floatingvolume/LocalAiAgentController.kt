@@ -3748,7 +3748,7 @@ class LocalAiAgentController(
                 if (ragChunks.isNotEmpty()) {
                     ctxParts.add(
                         "Relevant Local Memories:\n" + ragChunks.joinToString("\n") { c ->
-                            "- [${c.docTitle}] ${c.content.take(260)}"
+                            "- [${c.docTitle}] ${c.chunkText.take(260)}"
                         }
                     )
                 }
