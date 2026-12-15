@@ -97,7 +97,7 @@ class ChatToolsSheetsController(
                 setHintTextColor(colorMuted)
                 setTextColor(colorText)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                singleLine = true
+                setSingleLine(true)
                 minHeight = dp(48)
                 setPadding(dp(12), dp(8), dp(12), dp(8))
                 background = makeRoundDrawable(colorSurface, colorBorder, 12)

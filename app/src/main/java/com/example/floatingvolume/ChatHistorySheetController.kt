@@ -136,7 +136,7 @@ class ChatHistorySheetController(
             setHintTextColor(colorMuted)
             setTextColor(colorText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            singleLine = true
+            setSingleLine(true)
             minHeight = dp(48)
             setPadding(dp(12), dp(10), dp(12), dp(10))
             background = makeRoundDrawable(colorSurface, colorBorder, 12)
@@ -310,7 +310,7 @@ class ChatHistorySheetController(
             setText(session.title)
             setSelection(text.length)
             hint = "Chat title"
-            singleLine = true
+            setSingleLine(true)
             setPadding(dp(16), dp(12), dp(16), dp(12))
         }
         AlertDialog.Builder(context, alertDialogTheme())

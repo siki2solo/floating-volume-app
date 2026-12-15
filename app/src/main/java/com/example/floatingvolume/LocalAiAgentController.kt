@@ -3269,7 +3269,9 @@ class LocalAiAgentController(
                                 }
                             } else {
                                 val offlinePrompt = optionalPrompt.ifBlank { "Explain what is in this cropped area clearly and concisely." }
+                                val visualRunSeq = orbPromptSeq.incrementAndGet()
                                 generateViaOrchestrator(
+                                    expectedSeq = visualRunSeq,
                                     userPrompt = offlinePrompt,
                                     screenOcrText = ocr,
                                     uiNodes = uiNodes,
@@ -3277,7 +3279,7 @@ class LocalAiAgentController(
                                     attachedBitmap = croppedBmp,
                                     onTokenChunk = {},
                                     onComplete = { finalText ->
-                                        if (reqSeq != visualSessionSeq) return@generateViaOrchestrator
+                                        if (isDestroyed || reqSeq != visualSessionSeq || orbPromptSeq.get() != visualRunSeq) return@generateViaOrchestrator
                                         isVisualLoading = false
                                         val shortText = finalText.lineSequence().take(3).joinToString(" ").take(220)
                                         latestVisualResult = GoogleLensSearchClient.VisualSearchResult(
