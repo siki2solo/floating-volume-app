@@ -42,6 +42,7 @@ import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -67,11 +68,12 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * FloatingVolume v5.4 AMOLED / Light Chat & Triple-Engine Models Controller.
+ * Ferrite v6.0.1 AMOLED / Light Chat & Triple-Engine Models Controller.
  * Connects Gemma 4 E2B/E4B (LiteRT-LM 0.19.1), Liquid LFM3-1.7B, FunctionGemma 270M,
  * EmbeddingGemma 2 (MediaPipe UniversalEmbedder), and Qwen3.5 (llama.cpp + mmproj-F16)
  * with FloatingVolume's Smart Screenshot, Clipboard Vault, App Actions, and Agent Orb.
@@ -103,6 +105,9 @@ class AsmChatPanelController(
     private val modelManager = LocalModelManager(context)
     private val store = AsmChatRagStore(context)
     private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile
+    private var isDetached = false
+    private val activeDialogs = java.util.concurrent.CopyOnWriteArrayList<Dialog>()
     private val netExecutor = Executors.newSingleThreadExecutor()
     private val audioExecutor = Executors.newSingleThreadExecutor()
     private val ragIoExecutor = Executors.newSingleThreadExecutor { r ->
@@ -110,8 +115,98 @@ class AsmChatPanelController(
     }
     private val ocrRecognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
 
+    private fun isUiAlive(): Boolean {
+        if (isDetached) return false
+        val act = context as? Activity ?: return true
+        return !act.isFinishing && !act.isDestroyed
+    }
+
+    private fun postUiSafe(block: () -> Unit) {
+        if (isDetached) return
+        mainHandler.post {
+            if (isUiAlive()) {
+                runCatching(block)
+            }
+        }
+    }
+
+    private fun showTrackedDialog(dialog: Dialog) {
+        if (!isUiAlive()) return
+        activeDialogs.add(dialog)
+        dialog.setOnDismissListener { activeDialogs.remove(dialog) }
+        runCatching { dialog.show() }.onFailure { activeDialogs.remove(dialog) }
+    }
+
+    private val agentToolEngine = AgentToolEngine(
+        context = context,
+        prefs = prefs,
+        ragStore = store,
+        salienceSensor = SlimeSalienceSensor(),
+        mcpClient = LocalMcpBridgeClient()
+    )
+    private val reactUiHelper = ChatReActUiHelper(context) { isDarkTheme }
+    private val historySheetController by lazy {
+        ChatHistorySheetController(
+            context = context,
+            store = store,
+            isDarkThemeProvider = { isDarkTheme },
+            getActiveSessionId = { activeSession.id },
+            onSelectSession = { session -> switchSession(session) },
+            onCreateNewSession = { startNewSession() },
+            onSessionRenamed = { sid, newTitle ->
+                if (activeSession.id == sid) {
+                    activeSession = activeSession.copy(title = newTitle)
+                    if (::tvSessionTitle.isInitialized) tvSessionTitle.text = "$newTitle ▾"
+                }
+            },
+            onDeleteSession = { sid -> handleDeleteSession(sid) }
+        )
+    }
+    private val toolsSheetsController by lazy {
+        ChatToolsSheetsController(
+            context = context,
+            prefs = prefs,
+            store = store,
+            orchestrator = orchestrator,
+            isDarkThemeProvider = { isDarkTheme },
+            isRagEnabledProvider = { ragEnabled },
+            onToggleRagEnabled = {
+                ragEnabled = !ragEnabled
+                updateToggleLabels()
+            },
+            onPickRagTxt = onPickRagTxt,
+            onInsertPromptText = { txt -> insertTextIntoComposer(txt) },
+            onExecuteSkillPack = { pack -> executeSkillPackInChat(pack) },
+            onRefreshChatHeader = { updateToggleLabels() }
+        )
+    }
+    private val voiceLoopController by lazy {
+        AgentVoiceLoopController(
+            context = context,
+            prefs = prefs,
+            onStateChanged = { state, _ ->
+                postUiSafe { updateVoiceChipUi(state) }
+            },
+            onFinalTranscript = { spoken ->
+                postUiSafe {
+                    if (spoken.isNotBlank()) {
+                        prefillPrompt(spoken)
+                        handleSendOrStop()
+                    }
+                }
+            },
+            onRmsPulse = { _ -> }
+        )
+    }
+
     private var activeSession: AsmChatSession = store.ensureDefaultSession()
     private var messages: MutableList<AsmChatMessageRecord> = store.getMessages(activeSession.id).toMutableList()
+    private val sessionDrafts = HashMap<String, String>()
+    private val messageToolTraces = HashMap<String, List<ChatToolTraceItem>>()
+    private val activeGenerationSeq = AtomicLong(0L)
+    private val isAutoLoading = AtomicBoolean(false)
+    private var isImeVisible: Boolean = false
+    private var isPinnedNearBottom: Boolean = true
     private var pendingOcrAttachment: Pair<String, String>? = null
     private var pendingOcrBitmap: Bitmap? = null
     private var inFlightImageBitmap: Bitmap? = null
@@ -126,7 +221,7 @@ class AsmChatPanelController(
     private var currentCtx: Int = 2048
     private var currentThreads: Int = 3
 
-    // v5.4 Sampling, Thinking & Vision Budget state
+    // v6.0 Sampling, Thinking & Vision Budget state
     private var autoApplyModelPreset: Boolean = prefs.getBoolean(ModelProfileRegistry.PREF_AUTO_APPLY_PRESET, true)
     private var thinkingMode: ThinkingBudgetMode = ThinkingBudgetMode.fromId(
         prefs.getString(ModelProfileRegistry.PREF_THINKING_BUDGET, ThinkingBudgetMode.SHORT_256.id)
@@ -216,18 +311,23 @@ class AsmChatPanelController(
     private var speechRecognizer: SpeechRecognizer? = null
 
     // Chat views
+    private lateinit var viewModelStatusDot: View
     private lateinit var tvRamStatus: TextView
     private lateinit var tvRamMetrics: TextView
     private lateinit var btnModelStatusPill: TextView
     private lateinit var tvSessionTitle: TextView
+    private lateinit var chatActionStripScroll: HorizontalScrollView
     private lateinit var chatScroll: ScrollView
     private lateinit var chatList: LinearLayout
+    private lateinit var btnJumpToBottom: TextView
     private lateinit var attachmentRow: LinearLayout
     private lateinit var ivAttachmentThumb: ImageView
     private lateinit var tvAttachmentLabel: TextView
     private lateinit var etPrompt: EditText
     private lateinit var btnSendStop: TextView
     private lateinit var btnAudioClip: TextView
+    private lateinit var btnVoiceLoopToggle: TextView
+    private lateinit var btnBrainChip: TextView
     private lateinit var btnThinkToggle: TextView
     private lateinit var btnTuneToggle: TextView
     private lateinit var btnRagToggle: TextView
@@ -252,12 +352,16 @@ class AsmChatPanelController(
     private val thinkModeChips = mutableMapOf<ThinkingBudgetMode, TextView>()
     private val visionBudgetChips = mutableMapOf<VisionTokenBudget, TextView>()
 
-    // Live streaming UI refs
+    // Live streaming UI refs + ~55ms throttle state
+    private var streamingCardRef: LinearLayout? = null
+    private var streamingStepBadge: TextView? = null
     private var streamingBubbleText: TextView? = null
     private var streamingThinkText: TextView? = null
     private var streamingThinkBox: LinearLayout? = null
     private var streamingThinkHeader: TextView? = null
     private var streamingThinkAutoCollapsed: Boolean = false
+    private val streamFlushScheduled = AtomicBoolean(false)
+    @Volatile private var latestStreamRawSnapshot: String = ""
 
     // Models & Engine Settings views
     private lateinit var tvModelsRamBar: TextView
@@ -302,27 +406,47 @@ class AsmChatPanelController(
         onRuntimeStateChanged(orchestrator.getSnapshot())
     }
 
+    fun setImeVisible(visible: Boolean) {
+        if (isImeVisible == visible) return
+        isImeVisible = visible
+        if (::chatActionStripScroll.isInitialized) {
+            chatActionStripScroll.visibility = if (visible) View.GONE else View.VISIBLE
+        }
+        if (visible && isPinnedNearBottom) {
+            scrollToBottom(force = true)
+        }
+    }
+
     fun detach() {
+        isDetached = true
+        stopAgentOrLoad("Detached")
         setKeepScreenOn(false)
         isRecordingAudioFlag.set(false)
         dismissActiveSheetDialog()
+        activeDialogs.forEach { d -> runCatching { if (d.isShowing) d.dismiss() } }
+        activeDialogs.clear()
+        historySheetController.dismiss()
+        toolsSheetsController.dismiss()
         orchestrator.removeListener(this)
         clearPendingAttachments()
+        mainHandler.removeCallbacksAndMessages(null)
+        runCatching { voiceLoopController.destroy() }
         runCatching { speechRecognizer?.destroy() }
         speechRecognizer = null
         runCatching { tts?.stop(); tts?.shutdown() }
         tts = null
+        runCatching { netExecutor.shutdownNow() }
+        runCatching { audioExecutor.shutdownNow() }
+        runCatching { ragIoExecutor.shutdownNow() }
     }
 
     private fun setKeepScreenOn(keepOn: Boolean) {
         val win = (context as? Activity)?.window ?: return
-        mainHandler.post {
-            runCatching {
-                if (keepOn) {
-                    win.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                } else {
-                    win.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                }
+        postUiSafe {
+            if (keepOn) {
+                win.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                win.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             }
         }
     }
@@ -365,11 +489,37 @@ class AsmChatPanelController(
     fun openSharedSession(sessionId: String) {
         val found = store.getSessionById(sessionId)
         if (found != null) {
-            activeSession = found
-            messages = store.getMessages(found.id).toMutableList()
-            orchestrator.setSharedSessionId(found.id)
-            if (::chatList.isInitialized) {
-                renderChatMessages()
+            switchSession(found)
+        }
+    }
+
+    private fun insertTextIntoComposer(snippet: String) {
+        val clean = snippet.trim()
+        if (clean.isEmpty() || !::etPrompt.isInitialized) return
+        val existing = etPrompt.text.toString().trim()
+        etPrompt.setText(if (existing.isEmpty()) clean else "$existing\n$clean")
+        etPrompt.setSelection(etPrompt.text.length)
+        etPrompt.requestFocus()
+    }
+
+    private fun updateVoiceChipUi(state: AgentVoiceLoopController.VoiceState) {
+        if (!::btnVoiceLoopToggle.isInitialized) return
+        when (state) {
+            AgentVoiceLoopController.VoiceState.LISTENING -> {
+                btnVoiceLoopToggle.text = "🎙 Listening"
+                btnVoiceLoopToggle.setTextColor(colorDanger)
+            }
+            AgentVoiceLoopController.VoiceState.THINKING -> {
+                btnVoiceLoopToggle.text = "🎙 Thinking"
+                btnVoiceLoopToggle.setTextColor(colorReasoning)
+            }
+            AgentVoiceLoopController.VoiceState.SPEAKING -> {
+                btnVoiceLoopToggle.text = "🔊 Speaking"
+                btnVoiceLoopToggle.setTextColor(colorSuccess)
+            }
+            AgentVoiceLoopController.VoiceState.IDLE -> {
+                btnVoiceLoopToggle.text = if (voiceLoopController.isVoiceLoopActive()) "🎙 Loop On" else "🎙 Voice"
+                btnVoiceLoopToggle.setTextColor(if (voiceLoopController.isVoiceLoopActive()) colorCyan else colorMutedBright)
             }
         }
     }
@@ -411,7 +561,7 @@ class AsmChatPanelController(
             updateAudioChipLabel(snapshot)
         }
         if (::tvModelsRamBar.isInitialized) {
-            val embTag = if (snapshot.embedderReady) "Vector RAG: ${snapshot.activeEmbedderName ?: "EmbeddingGemma 2"}" else "RAG: BM25 Fallback"
+            val embTag = if (snapshot.embedderReady) "Vector RAG: ${snapshot.activeEmbedderName ?: "EmbeddingGemma 2"}" else "RAG: ${store.getFtsModeLabel()}"
             tvModelsRamBar.text = "Active: $modelTag | Free OS: ${snapshot.freeOsRamMb} MB | $embTag"
             refreshEngineSettingsPills(snapshot)
             renderModelsList()
@@ -463,19 +613,39 @@ class AsmChatPanelController(
 
     private fun updateModelStatusPill(loaded: Boolean) {
         if (!::btnModelStatusPill.isInitialized) return
+        val dotColor = when {
+            isAutoLoading.get() -> colorCyan
+            loaded -> colorSuccess
+            modelManager.getAllModelsIncludingByom().any {
+                !it.isMicroSlot && it.engineRoute != EngineRoute.MEDIAPIPE_EMBEDDER && modelManager.isModelInstalled(it)
+            } -> colorWarning
+            else -> colorMuted
+        }
+        if (::viewModelStatusDot.isInitialized) {
+            viewModelStatusDot.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(dotColor)
+            }
+        }
+        if (isAutoLoading.get()) {
+            btnModelStatusPill.text = "Loading…"
+            btnModelStatusPill.setTextColor(colorCyan)
+            btnModelStatusPill.background = makeRoundDrawable(colorSurface, colorCyan, 10)
+            return
+        }
         if (loaded) {
             btnModelStatusPill.text = if (isGenerating) "Busy" else "Ready"
             btnModelStatusPill.setTextColor(colorSuccess)
             btnModelStatusPill.background = makeRoundDrawable(
                 if (isDarkTheme) 0xFF0A1F18.toInt() else 0xFFECFDF5.toInt(),
                 colorSuccess,
-                12
+                10
             )
         } else {
             val hasInstalled = modelManager.getAllModelsIncludingByom().any {
-                it.engineRoute != EngineRoute.MEDIAPIPE_EMBEDDER && modelManager.isModelInstalled(it)
+                !it.isMicroSlot && it.engineRoute != EngineRoute.MEDIAPIPE_EMBEDDER && modelManager.isModelInstalled(it)
             }
-            btnModelStatusPill.text = if (hasInstalled) "Evicted · Tap to Reload" else "No Model"
+            btnModelStatusPill.text = if (hasInstalled) "Load" else "No Model"
             val pillColor = if (hasInstalled) colorWarning else colorMuted
             btnModelStatusPill.setTextColor(pillColor)
             btnModelStatusPill.background = makeRoundDrawable(
@@ -485,46 +655,63 @@ class AsmChatPanelController(
                     colorSurface
                 },
                 if (hasInstalled) colorWarning else colorBorder,
-                12
+                10
             )
         }
     }
 
+    private fun selectEligibleAutoLoadModel(): Pair<LocalModelManager.ModelPreset?, String?> {
+        return orchestrator.selectEligibleAutoLoadModel()
+    }
+
     private fun reloadActiveOrLastModel() {
+        if (!isUiAlive()) return
         val snap = orchestrator.getSnapshot()
         if (snap.activeModelId != null) {
-            AlertDialog.Builder(context, alertDialogTheme())
-                .setTitle(snap.activeModelName ?: "Loaded Model")
-                .setMessage("Loaded via ${snap.backendLabel} (~${snap.ramUsedMb} MB RAM). Unload to release memory?")
-                .setPositiveButton("Unload RAM") { _, _ ->
-                    orchestrator.unloadModelAsync("Unloaded by user")
-                    Toast.makeText(context, "Model RAM released", Toast.LENGTH_SHORT).show()
-                }
-                .setNegativeButton("Keep Loaded", null)
-                .show()
+            showTrackedDialog(
+                AlertDialog.Builder(context, alertDialogTheme())
+                    .setTitle(snap.activeModelName ?: "Loaded Model")
+                    .setMessage("Loaded via ${snap.backendLabel} (~${snap.ramUsedMb} MB RAM). Unload to release memory?")
+                    .setPositiveButton("Unload RAM") { _, _ ->
+                        stopAgentOrLoad("Model unloaded")
+                        orchestrator.unloadModelAsync("Unloaded by user")
+                        Toast.makeText(context, "Model RAM released", Toast.LENGTH_SHORT).show()
+                    }
+                    .setNegativeButton("Keep Loaded", null)
+                    .create()
+            )
             return
         }
-        val installed = modelManager.getAllModelsIncludingByom().filter {
-            it.engineRoute != EngineRoute.MEDIAPIPE_EMBEDDER && modelManager.isModelInstalled(it)
-        }
-        if (installed.isEmpty()) {
-            Toast.makeText(context, "Download or import a model in the Models tab first.", Toast.LENGTH_LONG).show()
+        if (!isAutoLoading.compareAndSet(false, true)) {
+            Toast.makeText(context, "Model is already loading…", Toast.LENGTH_SHORT).show()
             return
         }
-        val pinnedId = modelManager.getPinnedModelId()
-        val lastFile = prefs.getString("asm_last_loaded_model_file", null)
-        val target = installed.firstOrNull { it.id == pinnedId }
-            ?: installed.firstOrNull { it.fileName == lastFile }
-            ?: installed.first()
+        val (target, reason) = selectEligibleAutoLoadModel()
+        if (target == null) {
+            isAutoLoading.set(false)
+            updateModelStatusPill(false)
+            Toast.makeText(context, reason ?: "No eligible model found.", Toast.LENGTH_LONG).show()
+            return
+        }
+        val loadSeq = activeGenerationSeq.incrementAndGet()
+        updateModelStatusPill(false)
         val modelFile = modelManager.getModelFile(target)
         val mmprojFile = modelManager.getMmprojFile(target)
-        Toast.makeText(context, "Reloading ${target.title}...", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, "Loading ${target.title}...", Toast.LENGTH_SHORT).show()
         orchestrator.loadModelAsync(target, modelFile, mmprojFile) { res ->
-            res.onSuccess {
-                prefs.edit().putString("asm_last_loaded_model_file", target.fileName).apply()
-                Toast.makeText(context, "Ready: ${target.title}", Toast.LENGTH_SHORT).show()
-            }.onFailure { err ->
-                Toast.makeText(context, err.message ?: "Reload failed", Toast.LENGTH_LONG).show()
+            postUiSafe {
+                isAutoLoading.set(false)
+                if (activeGenerationSeq.get() != loadSeq) {
+                    updateModelStatusPill(orchestrator.isModelLoaded())
+                    return@postUiSafe
+                }
+                res.onSuccess {
+                    prefs.edit().putString("asm_last_loaded_model_file", target.fileName).apply()
+                    Toast.makeText(context, "Ready: ${target.title}", Toast.LENGTH_SHORT).show()
+                }.onFailure { err ->
+                    Toast.makeText(context, err.message ?: "Load failed", Toast.LENGTH_LONG).show()
+                }
+                updateModelStatusPill(orchestrator.isModelLoaded())
             }
         }
     }
@@ -556,39 +743,62 @@ class AsmChatPanelController(
         chatHost.orientation = LinearLayout.VERTICAL
         chatHost.setBackgroundColor(colorBg)
 
-        // 1. Slim Live Telemetry Header (Model, tok/s, Ready/Reload pill, RAG, 48dp Gear)
-        val telemetryCard = makeCardContainer(padH = 12, padV = 10).apply {
+        // 1. Compact 48dp Header Card (Merged Title + Chats ▾ + Model Dot + Status + RAG + Gear)
+        val telemetryCard = makeCardContainer(padH = 10, padV = 6).apply {
             orientation = LinearLayout.VERTICAL
         }
-        val topRow = LinearLayout(context).apply {
+        val compactHeaderRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(48)
         }
-        val leftInfo = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
+
+        // Merged Thread Title + Chats ▾ + Live Model Status Dot
+        val titleSelectorBtn = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(48)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            background = makeRoundDrawable(colorSurface, colorBorder, 10)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(8)
+                marginEnd = dp(6)
+            }
+            setOnClickListener { openHistoryDrawer() }
+        }
+        viewModelStatusDot = View(context).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply {
+                marginEnd = dp(7)
+            }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(colorMuted)
             }
         }
-        tvRamStatus = TextView(context).apply {
-            text = "Standby (No Model Loaded)"
+        val titleStack = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        tvSessionTitle = TextView(context).apply {
+            text = "${activeSession.title} ▾"
             setTextColor(colorText)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.DEFAULT_BOLD
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
-        tvRamMetrics = TextView(context).apply {
-            text = "0/${currentCtx} tok · ~64MB"
+        tvRamStatus = TextView(context).apply {
+            text = "Standby (No Model Loaded)"
             setTextColor(colorMuted)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             typeface = Typeface.MONOSPACE
             fontFeatureSettings = "tnum"
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
-        leftInfo.addView(tvRamStatus)
-        leftInfo.addView(tvRamMetrics)
+        titleStack.addView(tvSessionTitle)
+        titleStack.addView(tvRamStatus)
+        titleSelectorBtn.addView(viewModelStatusDot)
+        titleSelectorBtn.addView(titleStack)
 
         btnModelStatusPill = TextView(context).apply {
             text = "No Model"
@@ -597,8 +807,8 @@ class AsmChatPanelController(
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             minHeight = dp(48)
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            background = makeRoundDrawable(colorSurface, colorBorder, 12)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = makeRoundDrawable(colorSurface, colorBorder, 10)
             setOnClickListener { reloadActiveOrLastModel() }
         }
 
@@ -614,37 +824,37 @@ class AsmChatPanelController(
             gravity = Gravity.CENTER
             minWidth = dp(48)
             minHeight = dp(48)
-            background = makeRoundDrawable(colorSurface, colorBorder, 12)
+            background = makeRoundDrawable(colorSurface, colorBorder, 10)
             setOnClickListener { openTuningBottomSheet() }
         }
 
-        topRow.addView(leftInfo)
-        topRow.addView(btnModelStatusPill, wrapMarginEnd(6))
-        topRow.addView(btnRagToggle, wrapMarginEnd(6))
-        topRow.addView(btnTuneToggle)
-        telemetryCard.addView(topRow)
+        compactHeaderRow.addView(titleSelectorBtn)
+        compactHeaderRow.addView(btnModelStatusPill, wrapMarginEnd(6))
+        compactHeaderRow.addView(btnRagToggle, wrapMarginEnd(6))
+        compactHeaderRow.addView(btnTuneToggle)
+        telemetryCard.addView(compactHeaderRow)
 
-        val sessionRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        // Secondary Horizontal Action Strip (auto-hidden when IME keyboard is raised)
+        chatActionStripScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            visibility = if (isImeVisible) View.GONE else View.VISIBLE
             setPadding(0, dp(6), 0, 0)
         }
-        tvSessionTitle = TextView(context).apply {
-            text = activeSession.title
-            setTextColor(colorMutedBright)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            typeface = Typeface.DEFAULT_BOLD
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            minHeight = dp(48)
+        val actionStripRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(6)
-            }
-            setOnClickListener { openHistoryDrawer() }
         }
-        val btnHistory = makeActionChip("Chats", colorMutedBright) { openHistoryDrawer() }
-        val btnNewChat = makeActionChip("+ New", colorAccentText) { startNewSession() }
+        val btnNewChat = makeActionChip("+ New", colorCyan) { startNewSession() }
+        val btnChats = makeActionChip("Chats", colorMutedBright) { openHistoryDrawer() }
+        val btnSkills = makeActionChip("⚡ Skills", colorCyan) { toolsSheetsController.openQuickSkillsSheet() }
+        btnBrainChip = makeActionChip("🧠 Brain", colorWarning) { toolsSheetsController.openBrainFactsSheet() }
+        btnVoiceLoopToggle = makeActionChip("🎙 Voice", colorMutedBright) {
+            if (voiceLoopController.isVoiceLoopActive()) {
+                voiceLoopController.stopAll()
+            } else {
+                voiceLoopController.startVoiceTurn()
+            }
+        }
         btnThinkToggle = makeActionChip("Think", colorReasoning) {
             thinkingMode = when (thinkingMode) {
                 ThinkingBudgetMode.OFF -> ThinkingBudgetMode.SHORT_256
@@ -658,29 +868,81 @@ class AsmChatPanelController(
             ttsAutoRead = !ttsAutoRead
             updateToggleLabels()
         }
-        sessionRow.addView(tvSessionTitle)
-        sessionRow.addView(btnHistory, wrapMarginEnd(6))
-        sessionRow.addView(btnNewChat, wrapMarginEnd(6))
-        sessionRow.addView(btnThinkToggle, wrapMarginEnd(6))
-        sessionRow.addView(btnTtsToggle)
-        telemetryCard.addView(sessionRow)
+        tvRamMetrics = TextView(context).apply {
+            text = "0/${currentCtx} tok · ~64MB"
+            setTextColor(colorMuted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+        }
+
+        actionStripRow.addView(btnNewChat, wrapMarginEnd(6))
+        actionStripRow.addView(btnChats, wrapMarginEnd(6))
+        actionStripRow.addView(btnSkills, wrapMarginEnd(6))
+        actionStripRow.addView(btnBrainChip, wrapMarginEnd(6))
+        actionStripRow.addView(btnVoiceLoopToggle, wrapMarginEnd(6))
+        actionStripRow.addView(btnThinkToggle, wrapMarginEnd(6))
+        actionStripRow.addView(btnTtsToggle, wrapMarginEnd(6))
+        actionStripRow.addView(tvRamMetrics)
+        chatActionStripScroll.addView(actionStripRow)
+        telemetryCard.addView(chatActionStripScroll)
 
         chatHost.addView(telemetryCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            bottomMargin = dp(8)
+            bottomMargin = dp(6)
         })
 
-        // 2. Messages Scroll Area
+        // 2. Messages Scroll Area + Pinned Auto-Scroll + 48dp Jump-to-Bottom Pill
+        val scrollFrame = FrameLayout(context).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
         chatScroll = ScrollView(context).apply {
             isFillViewport = true
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
         chatList = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(4), 0, dp(12))
+            setPadding(0, dp(4), 0, dp(16))
         }
         chatScroll.addView(chatList)
-        chatHost.addView(chatScroll)
+        btnJumpToBottom = TextView(context).apply {
+            text = "↓"
+            contentDescription = "Jump to latest message"
+            setTextColor(Color.BLACK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            minWidth = dp(48)
+            minHeight = dp(48)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(colorCyan)
+                setStroke(dp(1), Color.WHITE)
+            }
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(dp(48), dp(48), Gravity.BOTTOM or Gravity.END).apply {
+                marginEnd = dp(10)
+                bottomMargin = dp(10)
+            }
+            setOnClickListener {
+                isPinnedNearBottom = true
+                visibility = View.GONE
+                scrollToBottom(force = true)
+            }
+        }
+        chatScroll.viewTreeObserver.addOnScrollChangedListener {
+            if (!::chatScroll.isInitialized || !::chatList.isInitialized) return@addOnScrollChangedListener
+            val contentBottom = chatList.bottom
+            val viewportBottom = chatScroll.scrollY + chatScroll.height
+            val nearBottom = (contentBottom - viewportBottom) <= dp(48)
+            isPinnedNearBottom = nearBottom
+            val shouldShowJump = !nearBottom && chatList.height > chatScroll.height + dp(48)
+            btnJumpToBottom.visibility = if (shouldShowJump) View.VISIBLE else View.GONE
+        }
+        scrollFrame.addView(chatScroll)
+        scrollFrame.addView(btnJumpToBottom)
+        chatHost.addView(scrollFrame)
 
         // 3. Pending Multimodal Attachment Bar (Vision Bitmap / OCR / Audio WAV)
         attachmentRow = makeCardContainer(padH = 12, padV = 8).apply {
@@ -711,8 +973,8 @@ class AsmChatPanelController(
             topMargin = dp(6)
         })
 
-        // 4. Docked Bottom Composer with v5.4 + Context Strip
-        val composerCard = makeCardContainer(padH = 12, padV = 10).apply {
+        // 4. Docked Bottom Composer with v6.0 Context Strip
+        val composerCard = makeCardContainer(padH = 12, padV = 8).apply {
             orientation = LinearLayout.VERTICAL
         }
         val attachScroll = HorizontalScrollView(context).apply {
@@ -742,7 +1004,7 @@ class AsmChatPanelController(
             gravity = Gravity.CENTER_VERTICAL
         }
         etPrompt = EditText(context).apply {
-            hint = "Ask Gemma 4 / Qwen3.5 / LFM3 offline..."
+            hint = "Ask Gemma 4 / Qwen3.5 / LFM3 or /skill..."
             setHintTextColor(colorMuted)
             setTextColor(colorText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
@@ -750,8 +1012,9 @@ class AsmChatPanelController(
             minHeight = dp(48)
             maxLines = 4
             imeOptions = EditorInfo.IME_ACTION_SEND
-            setPadding(dp(6), dp(10), dp(8), dp(10))
+            setPadding(dp(6), dp(8), dp(8), dp(8))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setText(sessionDrafts[activeSession.id].orEmpty())
             setOnEditorActionListener { _, actionId, _ ->
                 if (actionId == EditorInfo.IME_ACTION_SEND) {
                     handleSendOrStop()
@@ -775,11 +1038,11 @@ class AsmChatPanelController(
         inputRow.addView(btnSendStop)
 
         composerCard.addView(attachScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            bottomMargin = dp(8)
+            bottomMargin = dp(6)
         })
         composerCard.addView(inputRow)
         chatHost.addView(composerCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            topMargin = dp(8)
+            topMargin = dp(6)
         })
     }
 
@@ -796,10 +1059,10 @@ class AsmChatPanelController(
         }
         netExecutor.execute {
             val bmp = runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull()
-            mainHandler.post {
+            postUiSafe {
                 if (bmp == null) {
                     Toast.makeText(context, "Could not decode last Smart Screenshot", Toast.LENGTH_SHORT).show()
-                    return@post
+                    return@postUiSafe
                 }
                 val scaled = scaleBitmapIfNeeded(bmp, maxEdge = 1024)
                 if (scaled != bmp && !bmp.isRecycled) runCatching { bmp.recycle() }
@@ -886,7 +1149,7 @@ class AsmChatPanelController(
             val pcmBytes = pcmOut.toByteArray()
             val durSec = (pcmBytes.size / (sampleRate * 2f)).coerceAtLeast(0.1f)
             val wav = if (pcmBytes.size > 640) wrapPcm16ToWav(pcmBytes, sampleRate) else null
-            mainHandler.post {
+            postUiSafe {
                 updateAudioChipLabel(orchestrator.getSnapshot())
                 if (wav != null) {
                     pendingAudioWav = wav
@@ -988,146 +1251,11 @@ class AsmChatPanelController(
     }
 
     private fun openClipboardVaultPickerSheet() {
-        val raw = prefs.getString(FloatingVolumeService.KEY_CLIPBOARD_VAULT_JSON, null)
-        val clips = mutableListOf<String>()
-        if (!raw.isNullOrBlank()) {
-            runCatching {
-                val arr = JSONArray(raw)
-                for (i in 0 until arr.length()) {
-                    val t = arr.optJSONObject(i)?.optString("text", "")?.trim().orEmpty()
-                    if (t.isNotEmpty()) clips.add(t)
-                }
-            }
-        }
-        // Also peek live Android system clipboard as top item if not already in vault
-        runCatching {
-            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            val live = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
-            if (live.isNotEmpty() && !clips.contains(live)) {
-                clips.add(0, live)
-            }
-        }
-
-        openStandardBottomSheet("Insert from Clipboard Vault") { bodyCol ->
-            if (clips.isEmpty()) {
-                bodyCol.addView(TextView(context).apply {
-                    text = "Clipboard Vault is empty. Copy text or enable Clipboard Vault in the Panel tab."
-                    setTextColor(colorMuted)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                    setPadding(0, dp(4), 0, dp(8))
-                })
-            } else {
-                clips.take(15).forEach { clip ->
-                    val itemCard = LinearLayout(context).apply {
-                        orientation = LinearLayout.VERTICAL
-                        minimumHeight = dp(48)
-                        setPadding(dp(12), dp(10), dp(12), dp(10))
-                        background = makeRoundDrawable(colorSurface, colorBorder, 12)
-                        setOnClickListener {
-                            val existing = etPrompt.text.toString().trim()
-                            etPrompt.setText(if (existing.isEmpty()) clip else "$existing\n$clip")
-                            etPrompt.setSelection(etPrompt.text.length)
-                            dismissActiveSheetDialog()
-                        }
-                    }
-                    itemCard.addView(TextView(context).apply {
-                        text = clip.take(240)
-                        setTextColor(colorText)
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                        maxLines = 3
-                        ellipsize = TextUtils.TruncateAt.END
-                    })
-                    bodyCol.addView(itemCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                        bottomMargin = dp(8)
-                    })
-                }
-            }
-        }
+        toolsSheetsController.openClipboardVaultSheet()
     }
 
     private fun openRagDocsBottomSheet() {
-        val docs = store.listRagDocuments()
-        val snap = orchestrator.getSnapshot()
-        openStandardBottomSheet("Local RAG Knowledge") { bodyCol ->
-            val badgeRow = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = dp(12)
-                }
-            }
-            val embLabel = if (snap.embedderReady) {
-                "Vector: ${snap.activeEmbedderName ?: "EmbeddingGemma 2"}"
-            } else {
-                "BM25 Fallback (Load Slot 2 for Vector)"
-            }
-            badgeRow.addView(makeBadgeView(embLabel, if (snap.embedderReady) colorSuccess else colorWarning))
-            bodyCol.addView(badgeRow)
-
-            val topBtns = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = dp(12)
-                }
-            }
-            topBtns.addView(makeActionChip("+ Import .txt", colorCyan) {
-                dismissActiveSheetDialog()
-                onPickRagTxt()
-            }, wrapMarginEnd(8))
-            topBtns.addView(makeActionChip(if (ragEnabled) "RAG Enabled ✓" else "Enable RAG", if (ragEnabled) colorSuccess else colorMutedBright) {
-                ragEnabled = !ragEnabled
-                updateToggleLabels()
-                dismissActiveSheetDialog()
-                openRagDocsBottomSheet()
-            })
-            bodyCol.addView(topBtns)
-
-            if (docs.isEmpty()) {
-                bodyCol.addView(TextView(context).apply {
-                    text = "No local documents indexed yet. Import .txt files or attach Smart Screenshots (when EmbeddingGemma 2 Vision is active)."
-                    setTextColor(colorMuted)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                })
-            } else {
-                docs.forEach { doc ->
-                    val row = LinearLayout(context).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                        minimumHeight = dp(48)
-                        setPadding(dp(10), dp(8), dp(10), dp(8))
-                        background = makeRoundDrawable(colorSurface, colorBorder, 12)
-                    }
-                    val cb = CheckBox(context).apply {
-                        isChecked = doc.enabled
-                        setOnCheckedChangeListener { _, checked ->
-                            store.setDocumentEnabled(doc.id, checked)
-                            updateToggleLabels()
-                        }
-                    }
-                    val info = TextView(context).apply {
-                        val icon = if (doc.docType == "image") "🖼 " else "📄 "
-                        text = "$icon${doc.title} (${doc.chunkCount} ch)"
-                        setTextColor(colorText)
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                            marginEnd = dp(8)
-                        }
-                    }
-                    val btnDel = makeMutedDestructiveChip("Remove") {
-                        store.deleteRagDocument(doc.id)
-                        updateToggleLabels()
-                        dismissActiveSheetDialog()
-                        openRagDocsBottomSheet()
-                    }
-                    row.addView(cb)
-                    row.addView(info)
-                    row.addView(btnDel)
-                    bodyCol.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                        bottomMargin = dp(8)
-                    })
-                }
-            }
-        }
+        toolsSheetsController.openRagDocsSheet()
     }
 
     // -------------------------------------------------------------------------
@@ -1404,21 +1532,27 @@ class AsmChatPanelController(
     }
 
     private fun confirmClearCurrentSession() {
-        AlertDialog.Builder(context, alertDialogTheme())
-            .setTitle("Clear Chat Session?")
-            .setMessage("Remove all messages in '${activeSession.title}' from local SQLite storage?")
-            .setPositiveButton("Clear Session") { _, _ ->
-                if (isGenerating) orchestrator.cancelGeneration()
-                store.deleteSession(activeSession.id)
-                activeSession = store.ensureDefaultSession()
-                messages = store.getMessages(activeSession.id).toMutableList()
-                orchestrator.onNewConversationStarted()
-                renderChatMessages()
-                dismissActiveSheetDialog()
-                Toast.makeText(context, "Chat session cleared", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+        if (!isUiAlive()) return
+        showTrackedDialog(
+            AlertDialog.Builder(context, alertDialogTheme())
+                .setTitle("Clear Chat Session?")
+                .setMessage("Remove all messages in '${activeSession.title}' from local SQLite storage?")
+                .setPositiveButton("Clear Session") { _, _ ->
+                    stopAgentOrLoad("Session cleared")
+                    sessionDrafts.remove(activeSession.id)
+                    store.deleteSession(activeSession.id)
+                    activeSession = store.ensureDefaultSession()
+                    messages = store.getMessages(activeSession.id).toMutableList()
+                    orchestrator.setSharedSessionId(activeSession.id)
+                    if (::etPrompt.isInitialized) etPrompt.setText(sessionDrafts[activeSession.id].orEmpty())
+                    ragIoExecutor.execute { runCatching { orchestrator.onNewConversationStarted() } }
+                    renderChatMessages()
+                    dismissActiveSheetDialog()
+                    Toast.makeText(context, "Chat session cleared", Toast.LENGTH_SHORT).show()
+                }
+                .setNegativeButton("Cancel", null)
+                .create()
+        )
     }
 
     private fun applyTuningPreset(presetId: String) {
@@ -1499,11 +1633,15 @@ class AsmChatPanelController(
             ThinkingBudgetMode.FULL -> "Think Full"
         }
         btnThinkToggle.setTextColor(if (thinkingMode != ThinkingBudgetMode.OFF) colorReasoning else colorMutedBright)
-        val ragKind = if (snap.embedderReady) "Vec" else "BM25"
+        val ragKind = if (snap.embedderReady) "Vec" else store.getFtsModeLabel()
         btnRagToggle.text = if (ragEnabled) "$ragKind ($enabledDocs)" else "RAG Off"
         btnRagToggle.setTextColor(if (ragEnabled) colorSuccess else colorMutedBright)
         btnTtsToggle.text = if (ttsAutoRead) "TTS On" else "TTS"
         btnTtsToggle.setTextColor(if (ttsAutoRead) colorSuccess else colorMutedBright)
+        if (::btnBrainChip.isInitialized) {
+            val factCount = runCatching { store.getCoreFactCount() }.getOrDefault(0)
+            btnBrainChip.text = if (factCount > 0) "🧠 Brain ($factCount)" else "🧠 Brain"
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1512,7 +1650,7 @@ class AsmChatPanelController(
 
     private fun renderChatMessages() {
         chatList.removeAllViews()
-        tvSessionTitle.text = activeSession.title
+        tvSessionTitle.text = "${activeSession.title} ▾"
         updateToggleLabels()
 
         if (messages.isEmpty()) {
@@ -1520,13 +1658,13 @@ class AsmChatPanelController(
                 orientation = LinearLayout.VERTICAL
             }
             emptyCard.addView(TextView(context).apply {
-                text = "FloatingVolume v5.4 · Offline Edge AI"
+                text = "Ferrite v6.0 · Offline Edge AI"
                 setTextColor(colorText)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
                 typeface = Typeface.DEFAULT_BOLD
             })
             emptyCard.addView(TextView(context).apply {
-                text = "Triple-engine private AI (LiteRT-LM 0.19.1, MediaPipe UniversalEmbedder, llama.cpp + mmproj-F16). Tap a starter chip or attach a Smart Screenshot, Audio Clip, or Clipboard snippet."
+                text = "Triple-engine private AI with 4-step ReAct tools, Mem0 Core Brain, FTS5/Vector RAG, and offline Skill Packs. Tap any starter chip — Tier-0 actions run in <5ms, or your pinned model auto-loads automatically."
                 setTextColor(colorMuted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                 setPadding(0, dp(6), 0, dp(12))
@@ -1545,9 +1683,7 @@ class AsmChatPanelController(
             starters.forEach { (promptText, chipLabel) ->
                 chipWrap.addView(makeActionChip("$chipLabel · $promptText", colorAccentText) {
                     prefillPrompt(promptText)
-                    if (orchestrator.isModelLoaded()) {
-                        handleSendOrStop()
-                    }
+                    handleSendOrStop()
                 }.apply {
                     gravity = Gravity.START or Gravity.CENTER_VERTICAL
                     layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -1563,7 +1699,7 @@ class AsmChatPanelController(
         messages.forEachIndexed { idx, msg ->
             chatList.addView(buildMessageView(msg, idx))
         }
-        scrollToBottom()
+        scrollToBottom(force = isPinnedNearBottom)
     }
 
     private fun buildMessageView(msg: AsmChatMessageRecord, msgIndex: Int): View {
@@ -1586,7 +1722,7 @@ class AsmChatPanelController(
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
 
-        // Header line with tabular tok/s + per-message actions (Edit & Fork / Retry / Speak / Copy)
+        // Header line with tabular tok/s + per-message actions (Pin / Edit & Fork / Retry / Speak / Copy)
         val metaRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1603,13 +1739,29 @@ class AsmChatPanelController(
         metaRow.addView(metaText)
 
         if (isUser) {
+            metaRow.addView(makeInlineMiniBtn("Pin", colorWarning) {
+                val snippet = msg.content.trim().take(200)
+                if (snippet.length >= 3) {
+                    store.upsertCoreFact(snippet, category = "user", pinned = true)
+                    updateToggleLabels()
+                    Toast.makeText(context, "Pinned to Core Brain", Toast.LENGTH_SHORT).show()
+                }
+            })
             metaRow.addView(makeInlineMiniBtn("Edit & Fork", colorAccentText) {
                 forkFromUserMessage(msg)
             })
         } else {
             val toolCalls = ModelProfileRegistry.extractAppToolCalls(msg.content)
-            val cleanText = ModelProfileRegistry.stripToolCallMarkup(msg.content).ifBlank { msg.content }
+            val cleanText = AgentToolParser.stripToolMarkup(ModelProfileRegistry.stripToolCallMarkup(msg.content)).ifBlank { msg.content }
             if (cleanText.isNotBlank()) {
+                metaRow.addView(makeInlineMiniBtn("Pin", colorWarning) {
+                    val snippet = cleanText.trim().take(200)
+                    if (snippet.length >= 3) {
+                        store.upsertCoreFact(snippet, category = "assistant", pinned = true)
+                        updateToggleLabels()
+                        Toast.makeText(context, "Pinned to Core Brain", Toast.LENGTH_SHORT).show()
+                    }
+                })
                 metaRow.addView(makeInlineMiniBtn("Speak", colorAccentText) { speakText(cleanText) })
                 metaRow.addView(makeInlineMiniBtn("Copy", colorMutedBright) {
                     copyToClipboard("AI Reply", cleanText)
@@ -1637,6 +1789,12 @@ class AsmChatPanelController(
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                     setPadding(0, dp(4), 0, 0)
                 })
+            }
+
+            // Collapsed Completed ReAct Tool Trace Summary ("Used N tools · X.Xs ▾")
+            val traces = messageToolTraces[msg.id]
+            if (!traces.isNullOrEmpty()) {
+                bubble.addView(reactUiHelper.buildCollapsedToolTraceView(traces))
             }
 
             // Collapsible Thinking Trace Accordion (#A78BFA)
@@ -1778,11 +1936,8 @@ class AsmChatPanelController(
             ellipsize = TextUtils.TruncateAt.END
             setPadding(0, dp(6), 0, 0)
         }
-        val btnExpand = makeInlineMiniBtn("Expand", colorAccentText) {
-            expanded = !expanded
-            codeTv.maxLines = if (expanded) Integer.MAX_VALUE else 12
-        }
-        btnExpand.setOnClickListener {
+        lateinit var btnExpand: TextView
+        btnExpand = makeInlineMiniBtn("Expand", colorAccentText) {
             expanded = !expanded
             codeTv.maxLines = if (expanded) Integer.MAX_VALUE else 12
             btnExpand.text = if (expanded) "Collapse" else "Expand"
@@ -1875,6 +2030,7 @@ class AsmChatPanelController(
                         if (res.snapshot != null) {
                             toolUndoSnapshots[stateKey] = res.snapshot
                             mainHandler.postDelayed({
+                                if (!isUiAlive()) return@postDelayed
                                 if (toolUndoSnapshots.remove(stateKey) != null) {
                                     renderChatMessages()
                                 }
@@ -1895,88 +2051,8 @@ class AsmChatPanelController(
         return card
     }
 
-    private fun executeConfirmedFloatingVolumeTool(call: FloatingAppToolCall) {
-        val arg1 = when (call.name) {
-            "set_volume" -> call.args["percent"] ?: call.args["level"] ?: "50"
-            "set_brightness" -> call.args["percent"] ?: call.args["level"] ?: "50"
-            "set_extra_dim" -> call.args["enabled"] ?: "true"
-            "set_sleep_timer" -> call.args["minutes"] ?: "15"
-            "apply_eq_preset" -> call.args["preset"] ?: "flat"
-            "apply_handle_preset" -> call.args["preset"] ?: "gaming"
-            else -> ""
-        }
-        val arg2 = when (call.name) {
-            "set_volume" -> call.args["stream"] ?: "music"
-            "set_extra_dim" -> call.args["intensity"] ?: call.args["opacity"] ?: ""
-            else -> ""
-        }
-
-        if (FloatingVolumeService.isInstanceRunning) {
-            runCatching {
-                ContextCompat.startForegroundService(
-                    context,
-                    Intent(context, FloatingVolumeService::class.java).apply {
-                        action = FloatingVolumeService.ACTION_APPLY_AI_TOOL
-                        putExtra(FloatingVolumeService.EXTRA_AI_TOOL_NAME, call.name)
-                        putExtra(FloatingVolumeService.EXTRA_AI_TOOL_ARG1, arg1)
-                        putExtra(FloatingVolumeService.EXTRA_AI_TOOL_ARG2, arg2)
-                    }
-                )
-            }
-        } else {
-            // Direct fallback when FloatingVolumeService is stopped
-            when (call.name) {
-                "set_volume" -> {
-                    val pct = arg1.toIntOrNull()?.coerceIn(0, 100) ?: 50
-                    val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-                    val stream = when (arg2.lowercase(Locale.US)) {
-                        "ring" -> AudioManager.STREAM_RING
-                        "alarm" -> AudioManager.STREAM_ALARM
-                        "voice" -> AudioManager.STREAM_VOICE_CALL
-                        else -> AudioManager.STREAM_MUSIC
-                    }
-                    am?.let {
-                        val maxV = it.getStreamMaxVolume(stream).coerceAtLeast(1)
-                        val target = ((pct / 100f) * maxV).roundToInt().coerceIn(0, maxV)
-                        runCatching { it.setStreamVolume(stream, target, AudioManager.FLAG_SHOW_UI) }
-                    }
-                }
-                "set_brightness" -> {
-                    val pct = arg1.toIntOrNull()?.coerceIn(5, 100) ?: 50
-                    if (Settings.System.canWrite(context)) {
-                        runCatching {
-                            Settings.System.putInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
-                            Settings.System.putInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS, ((pct / 100f) * 255f).roundToInt().coerceIn(1, 255))
-                        }
-                    }
-                }
-                "set_extra_dim" -> {
-                    val en = arg1.equals("true", true) || arg1 == "1"
-                    val op = arg2.toIntOrNull()?.coerceIn(5, 85)
-                    val ed = prefs.edit().putBoolean(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED, en)
-                    if (op != null) ed.putInt(FloatingVolumeService.KEY_EXTRA_DIM_OPACITY_PCT, op)
-                    ed.apply()
-                }
-                "set_sleep_timer" -> {
-                    val mins = arg1.toIntOrNull()?.coerceIn(0, 120) ?: 0
-                    prefs.edit().putInt(FloatingVolumeService.KEY_SLEEP_TIMER_MINUTES, mins).apply()
-                }
-                "apply_eq_preset" -> {
-                    prefs.edit()
-                        .putBoolean(FloatingVolumeService.KEY_EQ_ENABLED, true)
-                        .putString(FloatingVolumeService.KEY_EQ_PRESET_ID, arg1.lowercase(Locale.US))
-                        .apply()
-                }
-                "apply_handle_preset" -> {
-                    prefs.edit().putString("active_preset_id", arg1.lowercase(Locale.US)).apply()
-                }
-            }
-        }
-        Toast.makeText(context, "Applied: ${call.summary}", Toast.LENGTH_SHORT).show()
-    }
-
     private fun forkFromUserMessage(msg: AsmChatMessageRecord) {
-        if (isGenerating) orchestrator.cancelGeneration()
+        stopAgentOrLoad("Forked thread")
         store.deleteMessagesFrom(activeSession.id, msg.createdAtMs)
         messages = store.getMessages(activeSession.id).toMutableList()
         renderChatMessages()
@@ -1985,7 +2061,7 @@ class AsmChatPanelController(
     }
 
     private fun retryFromAssistantMessage(assistantIdx: Int) {
-        if (isGenerating) return
+        if (isGenerating || isAutoLoading.get()) return
         val prevUser = messages.take(assistantIdx).lastOrNull { it.role == "user" } ?: return
         val targetMsg = messages.getOrNull(assistantIdx) ?: return
         store.deleteMessagesFrom(activeSession.id, targetMsg.createdAtMs)
@@ -2030,18 +2106,175 @@ class AsmChatPanelController(
     }
 
     // -------------------------------------------------------------------------
-    // SEND / STREAMING / SKIP THINKING / KEEP_SCREEN_ON
+    // SEND / AUTO-LOAD / BOUNDED ReAct LOOP / 55ms THROTTLED STREAMING / SESSIONS
     // -------------------------------------------------------------------------
 
+    private fun stopAgentOrLoad(reason: String = "Stopped by user") {
+        activeGenerationSeq.incrementAndGet()
+        isAutoLoading.set(false)
+        isGenerating = false
+        streamFlushScheduled.set(false)
+        setKeepScreenOn(false)
+        agentToolEngine.cancel()
+        reactUiHelper.cancelPendingConfirmation(reason)
+        orchestrator.cancelGeneration()
+        runCatching { voiceLoopController.stopAll() }
+        if (::btnSendStop.isInitialized) {
+            btnSendStop.text = "Send"
+            btnSendStop.background = makeRoundDrawable(colorAccent, colorAccent, 12)
+        }
+        streamingCardRef = null
+        streamingStepBadge = null
+        streamingBubbleText = null
+        streamingThinkText = null
+        streamingThinkBox = null
+        streamingThinkHeader = null
+        updateModelStatusPill(orchestrator.isModelLoaded())
+    }
+
+    private fun handOffActiveChatToFloatingOrb() {
+        orchestrator.setSharedSessionId(activeSession.id)
+        val intent = Intent(context, FloatingVolumeService::class.java).apply {
+            action = FloatingVolumeService.ACTION_OPEN_AI_AGENT
+        }
+        runCatching {
+            if (FloatingVolumeService.isInstanceRunning) {
+                context.startService(intent)
+            } else {
+                ContextCompat.startForegroundService(context, intent)
+            }
+        }
+        Toast.makeText(context, "Handed off to Floating Orb — switch to your target app", Toast.LENGTH_SHORT).show()
+        (context as? Activity)?.moveTaskToBack(true)
+    }
+
+    private fun executeSkillPackInChat(pack: SkillPackRepository.SkillPack) {
+        if (isGenerating || isAutoLoading.get()) {
+            stopAgentOrLoad("Switched to Skill Pack")
+        }
+        val res = SkillPackRepository.executePack(context, prefs, pack)
+        val nowMs = System.currentTimeMillis()
+        val userMsg = AsmChatMessageRecord(
+            id = UUID.randomUUID().toString(),
+            sessionId = activeSession.id,
+            role = "user",
+            content = "/skill ${pack.name}",
+            createdAtMs = nowMs
+        )
+        val replyMsg = AsmChatMessageRecord(
+            id = UUID.randomUUID().toString(),
+            sessionId = activeSession.id,
+            role = "assistant",
+            content = "⚡ Skill Pack · ${res.summary}",
+            modelLabel = "Skill Pack",
+            createdAtMs = nowMs + 1L
+        )
+        store.saveMessage(userMsg)
+        store.saveMessage(replyMsg)
+        store.renameSessionIfDefault(activeSession.id, pack.name)
+        activeSession = store.listSessions().firstOrNull { it.id == activeSession.id } ?: activeSession
+        messages.add(userMsg)
+        messages.add(replyMsg)
+        SlimeEvolutionManager(context, prefs).recordInteractionXp(2)
+        renderChatMessages()
+        Toast.makeText(context, res.summary, Toast.LENGTH_SHORT).show()
+        val followUp = res.followUpPrompt
+        if (!followUp.isNullOrBlank()) {
+            prefillPrompt(followUp)
+            handleSendOrStop()
+        }
+    }
+
+    private fun autoLoadModelAndSend(prompt: String) {
+        if (!isAutoLoading.compareAndSet(false, true)) return
+        val (target, errorReason) = selectEligibleAutoLoadModel()
+        if (target == null) {
+            isAutoLoading.set(false)
+            updateModelStatusPill(false)
+            Toast.makeText(context, errorReason ?: "Download or import a model in the Models tab first.", Toast.LENGTH_LONG).show()
+            return
+        }
+        val loadSeq = activeGenerationSeq.incrementAndGet()
+        btnSendStop.text = "Stop"
+        btnSendStop.background = makeRoundDrawable(0xFFDC2626.toInt(), 0xFFDC2626.toInt(), 12)
+        updateModelStatusPill(false)
+        tvRamStatus.text = "Auto-loading ${target.title}…"
+        Toast.makeText(context, "Auto-loading ${target.title}…", Toast.LENGTH_SHORT).show()
+
+        val modelFile = modelManager.getModelFile(target)
+        val mmprojFile = modelManager.getMmprojFile(target)
+        orchestrator.loadModelAsync(target, modelFile, mmprojFile) { res ->
+            postUiSafe {
+                isAutoLoading.set(false)
+                if (activeGenerationSeq.get() != loadSeq) {
+                    btnSendStop.text = "Send"
+                    btnSendStop.background = makeRoundDrawable(colorAccent, colorAccent, 12)
+                    updateModelStatusPill(orchestrator.isModelLoaded())
+                    return@postUiSafe
+                }
+                res.onSuccess {
+                    prefs.edit().putString("asm_last_loaded_model_file", target.fileName).apply()
+                    btnSendStop.text = "Send"
+                    btnSendStop.background = makeRoundDrawable(colorAccent, colorAccent, 12)
+                    updateModelStatusPill(true)
+                    if (::etPrompt.isInitialized && etPrompt.text.toString().trim().isEmpty() && prompt.isNotBlank()) {
+                        etPrompt.setText(prompt)
+                    }
+                    handleSendOrStop()
+                }.onFailure { err ->
+                    btnSendStop.text = "Send"
+                    btnSendStop.background = makeRoundDrawable(colorAccent, colorAccent, 12)
+                    updateModelStatusPill(false)
+                    Toast.makeText(context, err.message ?: "Auto-load failed", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun scheduleStreamUiFlush(expectedGenSeq: Long) {
+        if (!streamFlushScheduled.compareAndSet(false, true)) return
+        mainHandler.postDelayed({
+            streamFlushScheduled.set(false)
+            if (!isUiAlive() || !isGenerating || activeGenerationSeq.get() != expectedGenSeq) return@postDelayed
+            val snapshotRaw = latestStreamRawSnapshot
+            val parsed = AsmModelOrchestrator.parseThinkingOutput(snapshotRaw)
+            if (thinkingMode != ThinkingBudgetMode.OFF && !parsed.thinking.isNullOrBlank()) {
+                streamingThinkBox?.visibility = View.VISIBLE
+                streamingThinkText?.text = parsed.thinking.takeLast(450)
+                if (parsed.answer.isNotBlank() && !streamingThinkAutoCollapsed) {
+                    streamingThinkAutoCollapsed = true
+                    streamingThinkText?.visibility = View.GONE
+                    streamingThinkHeader?.text = "▸ Reasoning trace (${parsed.thinking.length} chars)"
+                }
+            } else {
+                streamingThinkBox?.visibility = View.GONE
+            }
+            val displayAnswer = AgentToolParser.stripToolMarkup(parsed.answer)
+            streamingBubbleText?.text = displayAnswer.ifBlank {
+                if (thinkingMode != ThinkingBudgetMode.OFF) "Reasoning..." else "Generating..."
+            }
+            scrollToBottom(force = false)
+        }, STREAM_FLUSH_INTERVAL_MS)
+    }
+
     private fun handleSendOrStop() {
-        if (isGenerating) {
-            orchestrator.cancelGeneration()
+        if (isGenerating || isAutoLoading.get()) {
+            stopAgentOrLoad("Stopped by user")
             return
         }
         val prompt = etPrompt.text.toString().trim()
         if (prompt.isEmpty() && pendingOcrAttachment == null && pendingOcrBitmap == null && pendingAudioWav == null) return
 
-        // Tier-0 Deterministic Command Fast-Path (<5 ms, <40 chars, bypassed if any image/audio/OCR/RAG attachment active)
+        // 1. Offline Skill Pack command fast-path ("/skill <name>" or "run skill <name>")
+        val matchedSkill = SkillPackRepository.findByCommand(prefs, prompt)
+        if (matchedSkill != null) {
+            etPrompt.setText("")
+            sessionDrafts.remove(activeSession.id)
+            executeSkillPackInChat(matchedSkill)
+            return
+        }
+
+        // 2. Tier-0 Deterministic Command Fast-Path (<5 ms, <40 chars, bypassed if any attachment/RAG active)
         val hasActiveRagContext = ragEnabled && runCatching { store.hasEnabledRagDocuments() }.getOrDefault(false)
         val hasActiveAttachment = pendingOcrAttachment != null ||
             pendingOcrBitmap != null ||
@@ -2051,6 +2284,7 @@ class AsmChatPanelController(
             val tier0Parsed = Tier0CommandRouter.parse(prompt, hasAttachment = false)
             if (tier0Parsed != null) {
                 etPrompt.setText("")
+                sessionDrafts.remove(activeSession.id)
                 val tier0Res = Tier0CommandRouter.executeToolWithSnapshot(
                     context = context,
                     prefs = prefs,
@@ -2101,6 +2335,7 @@ class AsmChatPanelController(
                 if (tier0Res.snapshot != null) {
                     toolUndoSnapshots[stateKey] = tier0Res.snapshot
                     mainHandler.postDelayed({
+                        if (!isUiAlive()) return@postDelayed
                         if (toolUndoSnapshots.remove(stateKey) != null) {
                             renderChatMessages()
                         }
@@ -2113,8 +2348,9 @@ class AsmChatPanelController(
             }
         }
 
+        // 3. Cold-Start Auto-Load (pinned -> last loaded -> lightest non-micro-slot model that fits RAM)
         if (!orchestrator.isModelLoaded()) {
-            Toast.makeText(context, "Load a model in the Models tab or tap Reload above.", Toast.LENGTH_LONG).show()
+            autoLoadModelAndSend(prompt)
             return
         }
 
@@ -2131,9 +2367,11 @@ class AsmChatPanelController(
         ivAttachmentThumb.visibility = View.GONE
         attachmentRow.visibility = View.GONE
         etPrompt.setText("")
+        sessionDrafts.remove(activeSession.id)
 
         val snap = orchestrator.getSnapshot()
         val route = snap.activeEngineRoute ?: EngineRoute.LLAMACPP_GGUF
+        val modelKey = snap.activeFileName ?: snap.activeModelName ?: snap.activeModelId ?: "edge-model"
         val attachSummary = buildList {
             ocrData?.first?.let { add(it) }
             if (attachedWav != null) add(String.format(Locale.US, "Audio %.1fs", attachedAudioSec))
@@ -2159,32 +2397,40 @@ class AsmChatPanelController(
             })
         }
 
-        // Hold FLAG_KEEP_SCREEN_ON strictly during active token generation
+        // Hold FLAG_KEEP_SCREEN_ON strictly during active generation
+        val genSeq = activeGenerationSeq.incrementAndGet()
+        val targetSessionId = activeSession.id
         isGenerating = true
+        isPinnedNearBottom = true
         setKeepScreenOn(true)
         btnSendStop.text = "Stop"
         btnSendStop.background = makeRoundDrawable(0xFFDC2626.toInt(), 0xFFDC2626.toInt(), 12)
         updateModelStatusPill(true)
         streamingThinkAutoCollapsed = false
+        latestStreamRawSnapshot = ""
 
         val userRecordInitial = AsmChatMessageRecord(
             id = UUID.randomUUID().toString(),
-            sessionId = activeSession.id,
+            sessionId = targetSessionId,
             role = "user",
             content = prompt.ifEmpty { attachSummary ?: "Analyze attachment" },
             attachmentLabel = attachSummary,
             ragSources = emptyList()
         )
         store.saveMessage(userRecordInitial)
-        store.renameSessionIfDefault(activeSession.id, userRecordInitial.content)
-        activeSession = store.listSessions().firstOrNull { it.id == activeSession.id } ?: activeSession
-        orchestrator.setSharedSessionId(activeSession.id)
+        store.renameSessionIfDefault(targetSessionId, userRecordInitial.content)
+        activeSession = store.listSessions().firstOrNull { it.id == targetSessionId } ?: activeSession
+        orchestrator.setSharedSessionId(targetSessionId)
         messages.add(userRecordInitial)
         renderChatMessages()
 
         val streamCard = makeCardContainer(padH = 12, padV = 10).apply {
             orientation = LinearLayout.VERTICAL
         }
+        val stepBadge = reactUiHelper.buildStepBadge()
+        streamingCardRef = streamCard
+        streamingStepBadge = stepBadge
+
         streamingThinkBox = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(10), dp(8), dp(10), dp(8))
@@ -2228,23 +2474,36 @@ class AsmChatPanelController(
             text = when {
                 attachedWav != null -> "Encoding audio clip on CPU backend..."
                 attachedBmp != null && orchestrator.hasVisionSupport() -> "Encoding vision tokens (${visionBudget.tokens} tok)..."
-                ragEnabled -> "Searching local RAG knowledge..."
+                ragEnabled -> "Searching local Brain & RAG knowledge..."
                 else -> "Generating..."
             }
             setTextColor(colorText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setPadding(0, dp(6), 0, 0)
         }
+        streamCard.addView(stepBadge)
         streamCard.addView(streamingThinkBox)
         streamCard.addView(streamingBubbleText)
         chatList.addView(streamCard)
-        scrollToBottom()
+        scrollToBottom(force = true)
 
-        val recentTurns = messages.takeLast(8).dropLast(1).map { it.role to it.content } + ("user" to effectivePrompt)
-        val rawAccumulator = StringBuilder()
+        val priorTurns = messages.takeLast(8).dropLast(1).map { it.role to it.content }
+        val stepTraces = java.util.Collections.synchronizedList(mutableListOf<ChatToolTraceItem>())
 
-        // Off-main-thread Hybrid Vector (EmbeddingGemma 2) + BM25 RAG retrieval so UI/Slime never drops frames
+        // Off-main-thread Mem0 Auto-Extraction + Hybrid Vector/FTS RAG + Bounded 4-Step ReAct Loop
         ragIoExecutor.execute {
+            if (activeGenerationSeq.get() != genSeq) return@execute
+
+            // Mem0: auto-extract "remember that..." / "my name is..." facts silently
+            val extractedFact = runCatching { store.tryAutoExtractCoreFact(prompt) }.getOrNull()
+            if (extractedFact != null) {
+                postUiSafe {
+                    updateToggleLabels()
+                    Toast.makeText(context, "Saved to Core Brain: ${extractedFact.factText.take(40)}", Toast.LENGTH_SHORT).show()
+                }
+            }
+            val workingMemory = runCatching { store.buildWorkingMemoryBlock(effectivePrompt, 6) }.getOrDefault("")
+
             val queryVec = if (ragEnabled && orchestrator.isEmbedderReady()) {
                 orchestrator.embedTextForRag(effectivePrompt)
             } else null
@@ -2255,12 +2514,18 @@ class AsmChatPanelController(
             if (ragSources.isNotEmpty()) {
                 val updatedUser = userRecordInitial.copy(ragSources = ragSources)
                 store.saveMessage(updatedUser)
+                postUiSafe {
+                    val idx = messages.indexOfLast { it.id == userRecordInitial.id }
+                    if (idx >= 0) messages[idx] = updatedUser
+                }
             }
 
-            // Decorate system prompt cleanly:
-            // LiteRT-LM uses native ThinkingConfig (no manual <|think|> injection), GGUF uses manual tags
             val baseSystem = buildString {
                 append(resolveSystemBasePrompt())
+                if (workingMemory.isNotBlank()) {
+                    append("\n\n")
+                    append(workingMemory)
+                }
                 if (ragHits.isNotEmpty()) {
                     append("\n\nUse these retrieved local knowledge excerpts if relevant:\n")
                     ragHits.forEachIndexed { i, hit ->
@@ -2275,58 +2540,135 @@ class AsmChatPanelController(
                 includeAppTools = true
             )
 
-            mainHandler.post {
-                if (ragSources.isNotEmpty()) {
-                    val idx = messages.indexOfLast { it.id == userRecordInitial.id }
-                    if (idx >= 0) messages[idx] = userRecordInitial.copy(ragSources = ragSources)
-                }
-                orchestrator.generateChatAsync(
-            sessionKey = activeSession.id,
-            systemPrompt = decoratedSystem,
-            history = recentTurns,
-            maxTokens = maxTokens,
-            temperature = temperature,
-            topP = topP,
-            topK = topK,
-            presencePenalty = presencePenalty,
-            repeatPenalty = repeatPenalty,
-            thinkingMode = thinkingMode,
-            visionBudget = visionBudget,
-            imageBitmap = attachedBmp,
-            audioWavBytes = attachedWav,
-            onToken = { piece, _ ->
-                rawAccumulator.append(piece)
-                val parsed = AsmModelOrchestrator.parseThinkingOutput(rawAccumulator.toString())
-                if (thinkingMode != ThinkingBudgetMode.OFF && !parsed.thinking.isNullOrBlank()) {
-                    streamingThinkBox?.visibility = View.VISIBLE
-                    streamingThinkText?.text = parsed.thinking.takeLast(450)
-                    // Auto-collapse reasoning once answer tokens begin streaming
-                    if (parsed.answer.isNotBlank() && !streamingThinkAutoCollapsed) {
-                        streamingThinkAutoCollapsed = true
-                        streamingThinkText?.visibility = View.GONE
-                        streamingThinkHeader?.text = "▸ Reasoning trace (${parsed.thinking.length} chars)"
+            var finalTps = 0f
+            val stepRawBuf = StringBuilder()
+            var lastRawFull = ""
+
+            val loopAnswer = try {
+                agentToolEngine.runBoundedReActLoop(
+                    initialPrompt = effectivePrompt,
+                    modelIdOrName = modelKey,
+                    generateStep = { stepPrompt, stepIndex, onChunk ->
+                        stepRawBuf.setLength(0)
+                        val stepHistory = if (stepIndex == 1) {
+                            priorTurns + ("user" to stepPrompt)
+                        } else {
+                            priorTurns + ("user" to stepPrompt)
+                        }
+                        val res = orchestrator.generateChatBlocking(
+                            sessionKey = targetSessionId,
+                            systemPrompt = decoratedSystem,
+                            history = stepHistory,
+                            maxTokens = maxTokens,
+                            temperature = temperature,
+                            topP = topP,
+                            topK = topK,
+                            presencePenalty = presencePenalty,
+                            repeatPenalty = repeatPenalty,
+                            thinkingMode = thinkingMode,
+                            visionBudget = visionBudget,
+                            imageBitmap = if (stepIndex == 1) attachedBmp else null,
+                            audioWavBytes = if (stepIndex == 1) attachedWav else null,
+                            onToken = { piece, _ ->
+                                stepRawBuf.append(piece)
+                                onChunk(piece)
+                            }
+                        )
+                        res.fold(
+                            onSuccess = { (fullText, tps) ->
+                                finalTps = tps
+                                lastRawFull = fullText
+                                fullText
+                            },
+                            onFailure = { err ->
+                                val msg = "Error: ${err.message ?: "Inference failed"}"
+                                lastRawFull = msg
+                                msg
+                            }
+                        )
+                    },
+                    onStepStatus = { status ->
+                        if (activeGenerationSeq.get() != genSeq) return@runBoundedReActLoop
+                        streamingStepBadge?.apply {
+                            text = status
+                            visibility = View.VISIBLE
+                        }
+                        scrollToBottom(force = false)
+                    },
+                    onStreamChunk = { chunk ->
+                        if (activeGenerationSeq.get() != genSeq) return@runBoundedReActLoop
+                        latestStreamRawSnapshot = stepRawBuf.toString()
+                        if (voiceLoopController.isVoiceLoopActive()) {
+                            voiceLoopController.onStreamToken(chunk)
+                        }
+                        scheduleStreamUiFlush(genSeq)
+                    },
+                    onRequestConfirm = { call, respond ->
+                        if (activeGenerationSeq.get() != genSeq) {
+                            respond(false)
+                            return@runBoundedReActLoop
+                        }
+                        val host = streamingCardRef
+                        if (host == null) {
+                            respond(false)
+                        } else {
+                            reactUiHelper.attachInlineConfirmationCard(host, call, respond)
+                            scrollToBottom(force = true)
+                        }
+                    },
+                    hideOverlayBeforeGesture = { actionAfterHide ->
+                        actionAfterHide()
+                    },
+                    isFullScreenChatForeground = true,
+                    onToolTraceRecorded = { toolName, ok, durationMs, obs ->
+                        stepTraces.add(ChatToolTraceItem(toolName, ok, durationMs, obs))
+                    },
+                    onRequestOrbHandoff = { call ->
+                        if (activeGenerationSeq.get() != genSeq) return@runBoundedReActLoop
+                        streamingCardRef?.addView(
+                            reactUiHelper.buildOrbHandoffCard(call) {
+                                handOffActiveChatToFloatingOrb()
+                            }
+                        )
+                        scrollToBottom(force = true)
                     }
-                } else {
-                    streamingThinkBox?.visibility = View.GONE
-                }
-                streamingBubbleText?.text = parsed.answer.ifBlank {
-                    if (thinkingMode != ThinkingBudgetMode.OFF) "Reasoning..." else "Generating..."
-                }
-                scrollToBottom()
-            },
-            onComplete = { fullRaw, finalTps ->
-                finishGeneration(fullRaw, finalTps, ragSources)
-            },
-            onError = { errMsg ->
-                finishGeneration("Error: $errMsg", 0f, ragSources)
-            }
                 )
+            } catch (t: Throwable) {
+                "Error: ${t.message ?: "Agent loop failed"}"
+            }
+
+            val finalCombinedRaw = if (lastRawFull.contains("<think>") || lastRawFull.contains("<|channel>thought")) {
+                val p = AsmModelOrchestrator.parseThinkingOutput(lastRawFull)
+                if (!p.thinking.isNullOrBlank()) "<think>${p.thinking}</think>\n$loopAnswer" else loopAnswer
+            } else {
+                loopAnswer
+            }
+            val tracesSnapshot = synchronized(stepTraces) { stepTraces.toList() }
+
+            postUiSafe {
+                finishGeneration(genSeq, targetSessionId, finalCombinedRaw, finalTps, ragSources, tracesSnapshot)
             }
         }
     }
 
-    private fun finishGeneration(fullRaw: String, finalTps: Float, ragSources: List<String>) {
+    private fun finishGeneration(
+        genSeq: Long,
+        targetSessionId: String,
+        fullRaw: String,
+        finalTps: Float,
+        ragSources: List<String>,
+        traces: List<ChatToolTraceItem>
+    ) {
+        if (activeGenerationSeq.get() != genSeq || activeSession.id != targetSessionId) {
+            val doneBmp = inFlightImageBitmap
+            inFlightImageBitmap = null
+            if (doneBmp != null && doneBmp != pendingOcrBitmap && !doneBmp.isRecycled) {
+                runCatching { doneBmp.recycle() }
+            }
+            return
+        }
         isGenerating = false
+        streamFlushScheduled.set(false)
         setKeepScreenOn(false)
         val doneBmp = inFlightImageBitmap
         inFlightImageBitmap = null
@@ -2336,6 +2678,8 @@ class AsmChatPanelController(
         btnSendStop.text = "Send"
         btnSendStop.background = makeRoundDrawable(colorAccent, colorAccent, 12)
         updateModelStatusPill(orchestrator.isModelLoaded())
+        streamingCardRef = null
+        streamingStepBadge = null
         streamingBubbleText = null
         streamingThinkText = null
         streamingThinkBox = null
@@ -2345,7 +2689,7 @@ class AsmChatPanelController(
         val snap = orchestrator.getSnapshot()
         val assistantRecord = AsmChatMessageRecord(
             id = UUID.randomUUID().toString(),
-            sessionId = activeSession.id,
+            sessionId = targetSessionId,
             role = "assistant",
             content = parsed.answer.ifBlank { fullRaw.trim().ifEmpty { "(Empty response)" } },
             thinking = if (thinkingMode != ThinkingBudgetMode.OFF) parsed.thinking else null,
@@ -2353,41 +2697,62 @@ class AsmChatPanelController(
             modelLabel = snap.activeModelName ?: "Edge AI",
             tokensPerSec = finalTps
         )
+        if (traces.isNotEmpty()) {
+            messageToolTraces[assistantRecord.id] = traces
+        }
         store.saveMessage(assistantRecord)
         messages.add(assistantRecord)
+        SlimeEvolutionManager(context, prefs).recordInteractionXp(1)
         renderChatMessages()
-        if (ttsAutoRead) {
-            val cleanSpeak = ModelProfileRegistry.stripToolCallMarkup(assistantRecord.content)
-            if (cleanSpeak.isNotBlank()) speakText(cleanSpeak)
+
+        val cleanSpeak = AgentToolParser.stripToolMarkup(ModelProfileRegistry.stripToolCallMarkup(assistantRecord.content))
+        if (voiceLoopController.isVoiceLoopActive()) {
+            voiceLoopController.onStreamComplete(cleanSpeak)
+        } else if (ttsAutoRead && cleanSpeak.isNotBlank()) {
+            speakText(cleanSpeak)
         }
     }
 
-    private fun startNewSession() {
-        if (isGenerating) orchestrator.cancelGeneration()
-        activeSession = store.createSession("New Offline Chat")
-        messages = mutableListOf()
+    private fun switchSession(target: AsmChatSession) {
+        if (::etPrompt.isInitialized) {
+            val draft = etPrompt.text.toString()
+            if (draft.isNotEmpty()) sessionDrafts[activeSession.id] = draft else sessionDrafts.remove(activeSession.id)
+        }
+        stopAgentOrLoad("Switched chat session")
+        activeSession = target
+        messages = store.getMessages(activeSession.id).toMutableList()
         orchestrator.setSharedSessionId(activeSession.id)
-        // Mandatory LFM3 Guard #2: recreates LiteRT Engine cleanly on new conversation
-        orchestrator.onNewConversationStarted()
+        if (::etPrompt.isInitialized) {
+            val restored = sessionDrafts[activeSession.id].orEmpty()
+            etPrompt.setText(restored)
+            etPrompt.setSelection(restored.length)
+        }
+        isPinnedNearBottom = true
+        // Mandatory LFM3 Guard #2 + Upgrade #6: recreate LiteRT Engine cleanly off the main thread
+        ragIoExecutor.execute { runCatching { orchestrator.onNewConversationStarted() } }
         renderChatMessages()
     }
 
+    private fun startNewSession() {
+        val created = store.createSession("New Offline Chat")
+        switchSession(created)
+    }
+
+    private fun handleDeleteSession(sessionId: String) {
+        val deletingCurrent = activeSession.id == sessionId
+        if (deletingCurrent) {
+            stopAgentOrLoad("Deleted chat session")
+        }
+        sessionDrafts.remove(sessionId)
+        store.deleteSession(sessionId)
+        if (deletingCurrent) {
+            val next = store.ensureDefaultSession()
+            switchSession(next)
+        }
+    }
+
     private fun openHistoryDrawer() {
-        val sessions = store.listSessions()
-        val labels = sessions.map { "${it.title} (${it.messageCount} msgs)" }.toTypedArray()
-        AlertDialog.Builder(context, alertDialogTheme())
-            .setTitle("Offline Chat History")
-            .setItems(labels) { _, which ->
-                activeSession = sessions[which]
-                messages = store.getMessages(activeSession.id).toMutableList()
-                orchestrator.setSharedSessionId(activeSession.id)
-                orchestrator.onNewConversationStarted()
-                renderChatMessages()
-            }
-            .setPositiveButton("New Chat") { _, _ -> startNewSession() }
-            .setNeutralButton("Delete Current") { _, _ -> confirmClearCurrentSession() }
-            .setNegativeButton("Close", null)
-            .show()
+        historySheetController.show()
     }
 
     fun handleRagTxtUri(uri: Uri) {
@@ -2396,7 +2761,7 @@ class AsmChatPanelController(
                 val name = uri.lastPathSegment?.substringAfterLast('/') ?: "document.txt"
                 val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
                 if (text.isBlank()) {
-                    mainHandler.post { Toast.makeText(context, "Selected .txt file is empty", Toast.LENGTH_SHORT).show() }
+                    postUiSafe { Toast.makeText(context, "Selected .txt file is empty", Toast.LENGTH_SHORT).show() }
                     return@execute
                 }
                 val embedFn: ((String) -> FloatArray?)? = if (orchestrator.isEmbedderReady()) {
@@ -2404,13 +2769,13 @@ class AsmChatPanelController(
                 } else null
                 val doc = store.ingestTextDocument(name, text, embedFn)
                 ragEnabled = true
-                mainHandler.post {
+                postUiSafe {
                     updateToggleLabels()
                     val mode = if (embedFn != null) "Vector + BM25" else "BM25"
                     Toast.makeText(context, "Indexed ${doc.title} (${doc.chunkCount} chunks · $mode)", Toast.LENGTH_LONG).show()
                 }
             } catch (t: Throwable) {
-                mainHandler.post { Toast.makeText(context, "RAG import failed: ${t.message}", Toast.LENGTH_LONG).show() }
+                postUiSafe { Toast.makeText(context, "RAG import failed: ${t.message}", Toast.LENGTH_LONG).show() }
             }
         }
     }
@@ -2420,7 +2785,7 @@ class AsmChatPanelController(
         Toast.makeText(context, "Loading image & running offline OCR...", Toast.LENGTH_SHORT).show()
         netExecutor.execute {
             val decoded = decodeScaledBitmapFromUri(uri, maxEdge = 1024)
-            mainHandler.post {
+            postUiSafe {
                 if (decoded != null) {
                     val prev = pendingOcrBitmap
                     pendingOcrBitmap = decoded
@@ -2516,7 +2881,7 @@ class AsmChatPanelController(
                             runCatching { bmpCopy.recycle() }
                             if (vec != null) {
                                 store.ingestImageDocument("SmartShot ${System.currentTimeMillis() % 10000}", text, vec)
-                                mainHandler.post { updateToggleLabels() }
+                                postUiSafe { updateToggleLabels() }
                             }
                         }
                     }
@@ -2544,13 +2909,13 @@ class AsmChatPanelController(
             orientation = LinearLayout.VERTICAL
         }
         headerCard.addView(TextView(context).apply {
-            text = "v5.4 Triple-Engine Model Hub"
+            text = "v6.0 Triple-Engine Model Hub"
             setTextColor(colorText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             typeface = Typeface.DEFAULT_BOLD
         })
         tvModelsRamBar = TextView(context).apply {
-            text = "Active: Standby | Free OS: ${orchestrator.readAvailableRamMb()} MB | RAG: BM25 Fallback"
+            text = "Active: Standby | Free OS: ${orchestrator.readAvailableRamMb()} MB | RAG: ${store.getFtsModeLabel()}"
             setTextColor(colorMuted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.MONOSPACE
@@ -3121,14 +3486,14 @@ class AsmChatPanelController(
                             modelManager.downloadMmprojOnlyAsync(
                                 preset = preset,
                                 onProgress = { pct, det ->
-                                    mainHandler.post {
+                                    postUiSafe {
                                         downloadProgressMap[preset.id] = pct
                                         downloadDetailMap[preset.id] = det
                                         renderModelsList()
                                     }
                                 },
                                 onComplete = { _, msg ->
-                                    mainHandler.post {
+                                    postUiSafe {
                                         downloadProgressMap.remove(preset.id)
                                         downloadDetailMap.remove(preset.id)
                                         Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
@@ -3141,22 +3506,24 @@ class AsmChatPanelController(
                 }
 
                 btnRow.addView(makeMutedDestructiveChip("Delete") {
-                    AlertDialog.Builder(context, alertDialogTheme())
-                        .setTitle("Delete ${preset.title}?")
-                        .setMessage("Remove ${preset.fileName} (${preset.sizeLabel}) from device storage?")
-                        .setPositiveButton("Delete") { _, _ ->
-                            if (isEmbedder && isActive) {
-                                orchestrator.unloadEmbedderAsync()
-                            } else if (isActive) {
-                                orchestrator.unloadModelBlocking()
+                    showTrackedDialog(
+                        AlertDialog.Builder(context, alertDialogTheme())
+                            .setTitle("Delete ${preset.title}?")
+                            .setMessage("Remove ${preset.fileName} (${preset.sizeLabel}) from device storage?")
+                            .setPositiveButton("Delete") { _, _ ->
+                                if (isEmbedder && isActive) {
+                                    orchestrator.unloadEmbedderAsync()
+                                } else if (isActive) {
+                                    orchestrator.unloadModelBlocking()
+                                }
+                                modelManager.deleteModel(preset)
+                                renderModelsList()
+                                onRuntimeStateChanged(orchestrator.getSnapshot())
+                                Toast.makeText(context, "Deleted ${preset.title}", Toast.LENGTH_SHORT).show()
                             }
-                            modelManager.deleteModel(preset)
-                            renderModelsList()
-                            onRuntimeStateChanged(orchestrator.getSnapshot())
-                            Toast.makeText(context, "Deleted ${preset.title}", Toast.LENGTH_SHORT).show()
-                        }
-                        .setNegativeButton("Cancel", null)
-                        .show()
+                            .setNegativeButton("Cancel", null)
+                            .create()
+                    )
                 })
             } else {
                 val dlLabel = when {
@@ -3241,14 +3608,14 @@ class AsmChatPanelController(
         modelManager.downloadModelAsync(
             preset = preset,
             onProgress = { pct, detail ->
-                mainHandler.post {
+                postUiSafe {
                     downloadProgressMap[preset.id] = pct
                     downloadDetailMap[preset.id] = detail
                     renderModelsList()
                 }
             },
             onComplete = { ok, msg ->
-                mainHandler.post {
+                postUiSafe {
                     downloadProgressMap.remove(preset.id)
                     downloadDetailMap.remove(preset.id)
                     if (!ok && msg == "HF_TOKEN_REQUIRED") {
@@ -3266,7 +3633,7 @@ class AsmChatPanelController(
     fun handleByomGgufUri(uri: Uri) {
         Toast.makeText(context, "Verifying model header & importing...", Toast.LENGTH_SHORT).show()
         modelManager.importByomGgufAsync(uri) { _, msg ->
-            mainHandler.post {
+            postUiSafe {
                 Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                 renderModelsList()
             }
@@ -3300,7 +3667,7 @@ class AsmChatPanelController(
                 conn = (url.openConnection() as HttpURLConnection).apply {
                     connectTimeout = 12_000
                     readTimeout = 15_000
-                    setRequestProperty("User-Agent", "FloatingVolume-v5.4-Android")
+                    setRequestProperty("User-Agent", "Ferrite-v6.0.1-Android")
                     val tok = modelManager.getHfToken()
                     if (tok.isNotBlank()) setRequestProperty("Authorization", "Bearer $tok")
                 }
@@ -3316,7 +3683,7 @@ class AsmChatPanelController(
                         parsed.add(HfRepoSummary(id, obj.optLong("downloads", 0L), obj.optInt("likes", 0)))
                     }
                 }
-                mainHandler.post {
+                postUiSafe {
                     hfSearching = false
                     hfRepos = parsed
                     if (parsed.isEmpty()) {
@@ -3328,7 +3695,7 @@ class AsmChatPanelController(
                     renderHfResults()
                 }
             } catch (t: Throwable) {
-                mainHandler.post {
+                postUiSafe {
                     hfSearching = false
                     tvHfStatus.setTextColor(colorWarning)
                     tvHfStatus.text = "HF search error: ${t.message ?: "network error"}"
@@ -3359,7 +3726,7 @@ class AsmChatPanelController(
                 conn = (url.openConnection() as HttpURLConnection).apply {
                     connectTimeout = 12_000
                     readTimeout = 15_000
-                    setRequestProperty("User-Agent", "FloatingVolume-v5.4-Android")
+                    setRequestProperty("User-Agent", "Ferrite-v6.0.1-Android")
                     val tok = modelManager.getHfToken()
                     if (tok.isNotBlank()) setRequestProperty("Authorization", "Bearer $tok")
                 }
@@ -3379,12 +3746,12 @@ class AsmChatPanelController(
                     }
                 }
                 blobs.sortBy { it.sizeBytes }
-                mainHandler.post {
+                postUiSafe {
                     repoFilesMap[repoId] = blobs
                     renderHfResults()
                 }
             } catch (t: Throwable) {
-                mainHandler.post {
+                postUiSafe {
                     tvHfStatus.visibility = View.VISIBLE
                     tvHfStatus.setTextColor(colorWarning)
                     tvHfStatus.text = "Failed to inspect $repoId: ${t.message ?: "error"}"
@@ -3519,14 +3886,14 @@ class AsmChatPanelController(
             fileName = fileName,
             urlString = url,
             onProgress = { pct, detail ->
-                mainHandler.post {
+                postUiSafe {
                     downloadProgressMap[dlKey] = pct
                     downloadDetailMap[dlKey] = detail
                     renderModelsList()
                 }
             },
             onComplete = { ok, msg ->
-                mainHandler.post {
+                postUiSafe {
                     downloadProgressMap.remove(dlKey)
                     downloadDetailMap.remove(dlKey)
                     if (!ok && msg == "HF_TOKEN_REQUIRED") {
@@ -3545,6 +3912,7 @@ class AsmChatPanelController(
     // -------------------------------------------------------------------------
 
     private fun openStandardBottomSheet(title: String, populateBody: (LinearLayout) -> Unit) {
+        if (!isUiAlive()) return
         dismissActiveSheetDialog()
         val dialog = Dialog(context)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
@@ -3784,8 +4152,20 @@ class AsmChatPanelController(
         return Triple(block, tvVal, seekBar)
     }
 
-    private fun scrollToBottom() {
-        chatScroll.post { chatScroll.fullScroll(View.FOCUS_DOWN) }
+    private fun scrollToBottom(force: Boolean = false) {
+        if (!::chatScroll.isInitialized) return
+        if (!force && !isPinnedNearBottom) return
+        chatScroll.post {
+            chatScroll.fullScroll(View.FOCUS_DOWN)
+            if (force && ::btnJumpToBottom.isInitialized) {
+                isPinnedNearBottom = true
+                btnJumpToBottom.visibility = View.GONE
+            }
+        }
+    }
+
+    companion object {
+        private const val STREAM_FLUSH_INTERVAL_MS = 55L
     }
 
     private fun copyToClipboard(label: String, text: String) {

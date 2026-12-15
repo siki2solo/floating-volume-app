@@ -27,7 +27,7 @@ import java.util.concurrent.Executors
 import kotlin.math.abs
 
 /**
- * Dedicated controller for FloatingVolume v5.8 Customize tab (Handle | Orbs | Panel):
+ * Dedicated controller for Ferrite v6.0.1 Customize tab (Handle | Orbs | Panel):
  * - 88dp live mini-preview strips (including slop-gated pet/rub, zero-XP SlimeOrbCanvasView)
  * - Master switches that collapse dependent cards when OFF
  * - Confirmation-gated scoped "Reset This Tab" buttons with full post-reset resync
@@ -36,7 +36,8 @@ class CustomizeTabController(
     private val activity: Activity,
     private val prefs: SharedPreferences,
     private val slimeEvolutionManager: SlimeEvolutionManager,
-    private val onFullResync: () -> Unit
+    private val onFullResync: () -> Unit,
+    private val onReloadSavedSettings: () -> Unit = onFullResync
 ) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -50,6 +51,14 @@ class CustomizeTabController(
     private var isUpdatingSwitches = false
     private var isOrbsPreviewCurrentlyVisible = false
     private var previewEnabledMemoryCount = 0
+    private val activeDialogs = java.util.concurrent.CopyOnWriteArrayList<android.app.Dialog>()
+
+    private fun showTrackedDialog(dialog: android.app.Dialog) {
+        if (isDetached || activity.isFinishing || activity.isDestroyed) return
+        activeDialogs.add(dialog)
+        dialog.setOnDismissListener { activeDialogs.remove(dialog) }
+        runCatching { dialog.show() }.onFailure { activeDialogs.remove(dialog) }
+    }
 
     // Guard #1: strong field reference so Android's WeakHashMap cannot GC listener
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
@@ -231,34 +240,40 @@ class CustomizeTabController(
             mainHandler.post {
                 if (isDetached || activity.isFinishing || activity.isDestroyed) return@post
                 if (clips.isEmpty()) {
-                    AlertDialog.Builder(activity)
-                        .setTitle("Clipboard Vault (0)")
-                        .setMessage("No clips saved yet. Use Extract & Clip from the Floating Tool Dock or tap Save Vault on a Clipboard Nudge.")
-                        .setPositiveButton("Close", null)
-                        .show()
+                    showTrackedDialog(
+                        AlertDialog.Builder(activity)
+                            .setTitle("Clipboard Vault (0)")
+                            .setMessage("No clips saved yet. Use Extract & Clip from the Floating Tool Dock or tap Save Vault on a Clipboard Nudge.")
+                            .setPositiveButton("Close", null)
+                            .create()
+                    )
                     return@post
                 }
                 val labels = clips.map { c ->
                     "[${c.summary}] ${c.rawText.replace("\n", " ").take(68)}"
                 }.toTypedArray()
-                AlertDialog.Builder(activity)
-                    .setTitle("Clipboard Vault (${clips.size})")
-                    .setItems(labels) { _, which ->
-                        val picked = clips.getOrNull(which) ?: return@setItems
-                        val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("Vault Clip", picked.rawText))
-                        Toast.makeText(activity, "Copied to clipboard", Toast.LENGTH_SHORT).show()
-                    }
-                    .setNeutralButton("Clear Vault") { _, _ ->
-                        bgExecutor.execute {
-                            runCatching { AsmChatRagStore(activity.applicationContext).clearClipboardVault() }
-                            mainHandler.post {
-                                Toast.makeText(activity, "Clipboard Vault cleared", Toast.LENGTH_SHORT).show()
+                showTrackedDialog(
+                    AlertDialog.Builder(activity)
+                        .setTitle("Clipboard Vault (${clips.size})")
+                        .setItems(labels) { _, which ->
+                            val picked = clips.getOrNull(which) ?: return@setItems
+                            val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                            cm?.setPrimaryClip(android.content.ClipData.newPlainText("Vault Clip", picked.rawText))
+                            Toast.makeText(activity, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+                        }
+                        .setNeutralButton("Clear Vault") { _, _ ->
+                            bgExecutor.execute {
+                                runCatching { AsmChatRagStore(activity.applicationContext).clearClipboardVault() }
+                                mainHandler.post {
+                                    if (!isDetached && !activity.isFinishing && !activity.isDestroyed) {
+                                        Toast.makeText(activity, "Clipboard Vault cleared", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
                             }
                         }
-                    }
-                    .setPositiveButton("Close", null)
-                    .show()
+                        .setPositiveButton("Close", null)
+                        .create()
+                )
             }
         }
     }
@@ -297,40 +312,44 @@ class CustomizeTabController(
         form.addView(etEndpoint)
         form.addView(etToken)
 
-        AlertDialog.Builder(activity)
-            .setTitle("Local MCP Bridge")
-            .setView(form)
-            .setPositiveButton("Save") { _, _ ->
-                val ep = etEndpoint.text.toString().trim().ifBlank { LocalMcpBridgeClient.DEFAULT_MCP_ENDPOINT }
-                val tok = etToken.text.toString().trim()
-                prefs.edit()
-                    .putString(LocalMcpBridgeClient.KEY_MCP_ENDPOINT, ep)
-                    .putString(LocalMcpBridgeClient.KEY_MCP_BEARER_TOKEN, tok)
-                    .apply()
-                Toast.makeText(activity, "MCP settings saved", Toast.LENGTH_SHORT).show()
-            }
-            .setNeutralButton("Test MCP") { _, _ ->
-                val ep = etEndpoint.text.toString().trim().ifBlank { LocalMcpBridgeClient.DEFAULT_MCP_ENDPOINT }
-                val tok = etToken.text.toString().trim()
-                prefs.edit()
-                    .putString(LocalMcpBridgeClient.KEY_MCP_ENDPOINT, ep)
-                    .putString(LocalMcpBridgeClient.KEY_MCP_BEARER_TOKEN, tok)
-                    .apply()
-                Toast.makeText(activity, "Testing MCP server…", Toast.LENGTH_SHORT).show()
-                LocalMcpBridgeClient().testConnectionAsync(prefs) { res ->
-                    mainHandler.post {
-                        if (!isDetached && !activity.isFinishing && !activity.isDestroyed) {
-                            AlertDialog.Builder(activity)
-                                .setTitle(if (res.ok) "MCP Connected" else "MCP Connection Failed")
-                                .setMessage(res.summary)
-                                .setPositiveButton("OK", null)
-                                .show()
+        showTrackedDialog(
+            AlertDialog.Builder(activity)
+                .setTitle("Local MCP Bridge")
+                .setView(form)
+                .setPositiveButton("Save") { _, _ ->
+                    val ep = etEndpoint.text.toString().trim().ifBlank { LocalMcpBridgeClient.DEFAULT_MCP_ENDPOINT }
+                    val tok = etToken.text.toString().trim()
+                    prefs.edit()
+                        .putString(LocalMcpBridgeClient.KEY_MCP_ENDPOINT, ep)
+                        .putString(LocalMcpBridgeClient.KEY_MCP_BEARER_TOKEN, tok)
+                        .apply()
+                    Toast.makeText(activity, "MCP settings saved", Toast.LENGTH_SHORT).show()
+                }
+                .setNeutralButton("Test MCP") { _, _ ->
+                    val ep = etEndpoint.text.toString().trim().ifBlank { LocalMcpBridgeClient.DEFAULT_MCP_ENDPOINT }
+                    val tok = etToken.text.toString().trim()
+                    prefs.edit()
+                        .putString(LocalMcpBridgeClient.KEY_MCP_ENDPOINT, ep)
+                        .putString(LocalMcpBridgeClient.KEY_MCP_BEARER_TOKEN, tok)
+                        .apply()
+                    Toast.makeText(activity, "Testing MCP server…", Toast.LENGTH_SHORT).show()
+                    LocalMcpBridgeClient().testConnectionAsync(prefs) { res ->
+                        mainHandler.post {
+                            if (!isDetached && !activity.isFinishing && !activity.isDestroyed) {
+                                showTrackedDialog(
+                                    AlertDialog.Builder(activity)
+                                        .setTitle(if (res.ok) "MCP Connected" else "MCP Connection Failed")
+                                        .setMessage(res.summary)
+                                        .setPositiveButton("OK", null)
+                                        .create()
+                                )
+                            }
                         }
                     }
                 }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+                .setNegativeButton("Cancel", null)
+                .create()
+        )
     }
 
     // Guard #3 & #10: preview-only SlimeOrbCanvasView — slop-gated horizontal rub (vertical ScrollView safe), zero XP awarded
@@ -532,8 +551,8 @@ class CustomizeTabController(
                     .remove(FloatingVolumeService.KEY_SHOW_BRIGHTNESS_IN_SLIDER)
                     .apply()
                 Toast.makeText(activity, "Handle settings reset to defaults", Toast.LENGTH_SHORT).show()
-                // Guard #11: full post-reset UI & service resync
-                onFullResync()
+                // Wave 3 (#16): full loop-free post-reset UI & service resync
+                onReloadSavedSettings()
                 refresh()
             }
         }
@@ -566,7 +585,7 @@ class CustomizeTabController(
                     .putBoolean(SmartScreenshotController.KEY_MAGNIFIER_ENABLED, SmartScreenshotController.DEFAULT_MAGNIFIER_ENABLED)
                     .apply()
                 Toast.makeText(activity, "Agent settings reset to defaults", Toast.LENGTH_SHORT).show()
-                onFullResync()
+                onReloadSavedSettings()
                 refresh()
             }
         }
@@ -585,7 +604,7 @@ class CustomizeTabController(
                     .remove(FloatingVolumeService.KEY_SLEEP_TIMER_FADE_AUDIO)
                     .apply()
                 Toast.makeText(activity, "Panel settings reset to defaults", Toast.LENGTH_SHORT).show()
-                onFullResync()
+                onReloadSavedSettings()
                 refresh()
             }
         }
@@ -593,12 +612,14 @@ class CustomizeTabController(
 
     private fun confirmReset(title: String, message: String, onConfirmed: () -> Unit) {
         if (isDetached || activity.isFinishing || activity.isDestroyed) return
-        AlertDialog.Builder(activity)
-            .setTitle(title)
-            .setMessage(message)
-            .setPositiveButton("Reset") { _, _ -> onConfirmed() }
-            .setNegativeButton("Cancel", null)
-            .show()
+        showTrackedDialog(
+            AlertDialog.Builder(activity)
+                .setTitle(title)
+                .setMessage(message)
+                .setPositiveButton("Reset") { _, _ -> onConfirmed() }
+                .setNegativeButton("Cancel", null)
+                .create()
+        )
     }
 
     fun refresh() {
@@ -795,6 +816,9 @@ class CustomizeTabController(
     fun detach() {
         isDetached = true
         runCatching { prefs.unregisterOnSharedPreferenceChangeListener(prefListener) }
+        activeDialogs.forEach { d -> runCatching { if (d.isShowing) d.dismiss() } }
+        activeDialogs.clear()
+        mainHandler.removeCallbacksAndMessages(null)
         previewSlimeView?.apply {
             onPetTouch(0f, 0f, false)
             isSleepingTucked = true

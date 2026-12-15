@@ -59,7 +59,7 @@ data class AsmRuntimeSnapshot(
     val embedderReady: Boolean = false,
     val activeEmbedderName: String? = null,
     val embedderHasVision: Boolean = false,
-    val backendLabel: String = "Standby · Triple-Engine v5.4",
+    val backendLabel: String = "Standby · Triple-Engine v6.0.1",
     val ramUsedMb: Int = 64,
     val ramCeilingMb: Int = 1200,
     val freeOsRamMb: Int = 0,
@@ -81,7 +81,7 @@ data class ParsedThinkingReply(
 )
 
 /**
- * Process-wide v5.4 Triple-Engine singleton orchestrating:
+ * Process-wide v6.0.1 Triple-Engine singleton orchestrating:
  * 1. LiteRT-LM 0.19.1 (Gemma 4 E2B/E4B, Liquid LFM3-1.7B, FunctionGemma 270M)
  * 2. MediaPipe Tasks Retrieval UniversalEmbedder (Slot 2 EmbeddingGemma 2 isolated RAG slot)
  * 3. llama.cpp + libmtmd ARM64 NEON (Qwen3.5-0.8B + mmproj-F16, Qwen3.5-4B, BYOM GGUF)
@@ -351,21 +351,68 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
         }
     }
 
+    /**
+     * Shared safe auto-load selector used by Chat, Floating Orb, and dizzy-orb reload.
+     * Excludes micro-slots (FunctionGemma, EmbeddingGemma) and models exceeding safe OS RAM headroom (<500 MB).
+     * Priority: preferredId -> pinned model -> last valid chat model -> lightest installed eligible model.
+     */
+    fun selectEligibleAutoLoadModel(preferredId: String? = null): Pair<LocalModelManager.ModelPreset?, String?> {
+        val mgr = LocalModelManager(appContext)
+        val allChatInstalled = mgr.getAllModelsIncludingByom().filter { preset ->
+            val route = ModelProfileRegistry.detectEngineRoute(preset.fileName, preset.engineRoute)
+            val isMicroName = preset.id.contains("functiongemma", ignoreCase = true) ||
+                preset.id.contains("embeddinggemma", ignoreCase = true) ||
+                preset.fileName.contains("functiongemma", ignoreCase = true) ||
+                preset.fileName.contains("embeddinggemma", ignoreCase = true)
+            !preset.isMicroSlot &&
+                !isMicroName &&
+                route != EngineRoute.MEDIAPIPE_EMBEDDER &&
+                mgr.isModelInstalled(preset)
+        }
+        if (allChatInstalled.isEmpty()) {
+            return null to "Download or import a chat model in the Models tab first."
+        }
+        val availMb = readAvailableRamMb()
+        val safeFit = if (availMb > 0) {
+            allChatInstalled.filter { (availMb - it.estimatedRamMb) >= 500 }
+        } else {
+            allChatInstalled
+        }
+        if (safeFit.isEmpty()) {
+            return null to "Installed models exceed safe free RAM (<500 MB headroom). Free memory or load manually in Models tab."
+        }
+        val prefs = FloatingVolumeService.openCanonicalPrefs(appContext)
+        val pinnedId = mgr.getPinnedModelId()
+        val lastFile = prefs.getString("asm_last_loaded_model_file", null)
+            ?.takeIf { it.isNotBlank() }
+            ?: lastLoadedFile?.name
+            ?: mgr.getActiveModelPath().takeIf { it.isNotBlank() }?.let { File(it).name }
+
+        val picked = preferredId?.takeIf { it.isNotBlank() }?.let { id -> safeFit.firstOrNull { it.id == id } }
+            ?: safeFit.firstOrNull { it.id == pinnedId }
+            ?: safeFit.firstOrNull { it.fileName == lastFile }
+            ?: safeFit.minByOrNull { it.estimatedRamMb }
+        return picked to null
+    }
+
     fun reloadLastModelAsync(onDone: ((Result<Unit>) -> Unit)? = null) {
         val mgr = LocalModelManager(appContext)
-        val file = lastLoadedFile?.takeIf { it.exists() } ?: run {
-            val activePath = mgr.getActiveModelPath()
-            if (activePath.isNotBlank()) File(activePath).takeIf { it.exists() } else null
-        } ?: mgr.listInstalledModels()
-            .map { File(it.path) }
-            .firstOrNull { it.exists() && !it.name.contains("embeddinggemma", ignoreCase = true) }
-
-        if (file == null) {
-            mainHandler.post { onDone?.invoke(Result.failure(IllegalStateException("No installed local model found to reload."))) }
+        val (target, errorReason) = selectEligibleAutoLoadModel(lastLoadedSpec?.id)
+        if (target == null) {
+            mainHandler.post {
+                onDone?.invoke(Result.failure(IllegalStateException(errorReason ?: "No eligible local chat model found to reload.")))
+            }
             return
         }
-        val spec = lastLoadedSpec ?: mgr.findPresetForPath(file.absolutePath)
-        loadModelAsync(spec, file, lastLoadedMmproj, onDone)
+        val file = mgr.getModelFile(target)
+        if (!file.exists()) {
+            mainHandler.post {
+                onDone?.invoke(Result.failure(IllegalStateException("Selected model file is missing on disk.")))
+            }
+            return
+        }
+        val mmproj = mgr.getMmprojFile(target)
+        loadModelAsync(target, file, mmproj, onDone)
     }
 
     fun loadModelAsync(
@@ -530,7 +577,7 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
                             hasNativeAudio = false,
                             isDeltaNetLocked = false,
                             isLfm3Active = false,
-                            backendLabel = "Standby · Triple-Engine v5.4",
+                            backendLabel = "Standby · Triple-Engine v6.0.1",
                             ramUsedMb = 64,
                             freeOsRamMb = readAvailableRamMb(),
                             tokensPerSec = 0f,
@@ -1012,7 +1059,7 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
                     embedderReady = embeddingEngine.isReady(),
                     activeEmbedderName = embeddingEngine.activeModelName,
                     embedderHasVision = embeddingEngine.supportsImageEmbedding,
-                    backendLabel = "Standby · Triple-Engine v5.4",
+                    backendLabel = "Standby · Triple-Engine v6.0.1",
                     ramUsedMb = 64,
                     ramCeilingMb = 1200,
                     freeOsRamMb = readAvailableRamMb(),
@@ -1042,7 +1089,7 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
         val snap = getSnapshot()
         val abi = Build.SUPPORTED_ABIS.joinToString(",")
         return buildString {
-            appendLine("=== FloatingVolume v5.5 · Triple-Engine AI Diagnostics ===")
+            appendLine("=== Ferrite v6.0.1 · Triple-Engine AI Diagnostics ===")
             appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, SDK ${Build.VERSION.SDK_INT})")
             appendLine("ABIs: $abi | libllm_asm_jni loaded=${LlmAsmEngineImpl.nativeLibLoaded}")
             appendLine("Workspace: ${snap.workspaceProfile} | Delegate: ${snap.delegateMode} | Thermal: ${snap.thermalMode} | KV: ${snap.kvPrecision}")

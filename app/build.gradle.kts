@@ -22,8 +22,8 @@ android {
         applicationId = "com.example.floatingvolume"
         minSdk = 26
         targetSdk = 35
-        versionCode = 27
-        versionName = "6.0"
+        versionCode = 28
+        versionName = "6.0.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -129,7 +129,7 @@ dependencies {
     // LiteRT-LM 0.19.1 (fixes Android OpenCL GPU SIGSEGV #3986 on external-weights .litertlm bundles)
     implementation("com.google.ai.edge.litertlm:litertlm-android:0.19.1")
     // MediaPipe Tasks Retrieval (isolated Slot 2 EmbeddingGemma 2 UniversalEmbedder)
-    implementation("com.google.mediapipe:tasks-retrieval:latest.release")
+    implementation("com.google.mediapipe:tasks-retrieval:1.1.0")
     // Bundled 100% Offline OCR (paired with ARM64 NEON llama.cpp libllm_asm_jni.so)
     implementation("com.google.mlkit:text-recognition:16.0.1")
 }

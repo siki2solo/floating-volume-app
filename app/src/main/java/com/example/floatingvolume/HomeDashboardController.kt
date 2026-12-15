@@ -29,7 +29,7 @@ import java.util.Locale
 import java.util.concurrent.Executors
 
 /**
- * Dedicated controller for FloatingVolume v5.7 Home Command Center (4-card layout).
+ * Dedicated controller for Ferrite v6.0.1 Home Command Center (4-card layout).
  * Zero background polling timers; all refreshes are event-driven via strong pref/orchestrator listeners.
  */
 class HomeDashboardController(
@@ -67,8 +67,16 @@ class HomeDashboardController(
     private var activeNightStudySnapshot: Tier0CommandRouter.ActionUndoSnapshot? = null
     private var undoDismissRunnable: Runnable? = null
 
-    // Guard #4: track thumb-zone bottom sheet dialog and dismiss cleanly in detach()
+    // Guard #4: track thumb-zone bottom sheet & all dialogs and dismiss cleanly in detach()
     private var sleepTimerSheetDialog: Dialog? = null
+    private val activeDialogs = java.util.concurrent.CopyOnWriteArrayList<Dialog>()
+
+    private fun showTrackedDialog(dialog: Dialog) {
+        if (isDetached || activity.isFinishing || activity.isDestroyed) return
+        activeDialogs.add(dialog)
+        dialog.setOnDismissListener { activeDialogs.remove(dialog) }
+        runCatching { dialog.show() }.onFailure { activeDialogs.remove(dialog) }
+    }
 
     // Guard #1: strong field reference so Android's WeakHashMap cannot GC listener
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
@@ -860,8 +868,11 @@ class HomeDashboardController(
         undoDismissRunnable?.let { mainHandler.removeCallbacks(it) }
         undoDismissRunnable = null
         activeNightStudySnapshot = null
-        sleepTimerSheetDialog?.dismiss()
+        runCatching { sleepTimerSheetDialog?.dismiss() }
         sleepTimerSheetDialog = null
+        activeDialogs.forEach { d -> runCatching { if (d.isShowing) d.dismiss() } }
+        activeDialogs.clear()
+        mainHandler.removeCallbacksAndMessages(null)
         runCatching { bgExecutor.shutdownNow() }
     }
 

@@ -14,6 +14,7 @@ import android.bluetooth.BluetoothA2dp
 import android.bluetooth.BluetoothDevice
 import android.content.BroadcastReceiver
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
@@ -74,6 +75,7 @@ import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Calendar
+import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -116,6 +118,10 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
     private val brightnessDrawable = GradientDrawable()
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val clipboardIoExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "VolumeClipboardVaultIo").apply { isDaemon = true }
+    }
+    private val ragStore by lazy { AsmChatRagStore(applicationContext) }
     private var isDragging = false
     private var isScrubbing = false
     private var repeatActive = false
@@ -358,7 +364,23 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                     syncMiniSliderCallback?.invoke()
                     refreshForegroundNotification()
                 }
-                Intent.ACTION_HEADSET_PLUG,
+                Intent.ACTION_HEADSET_PLUG -> {
+                    scheduleAudioDeviceCheck(forceApplyOnEnable = false)
+                }
+                Intent.ACTION_SCREEN_OFF -> {
+                    aiAgentController?.onScreenInteractiveChanged(false)
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    aiAgentController?.onScreenInteractiveChanged(true)
+                }
+            }
+        }
+    }
+
+    // Android 14+: com.android.bluetooth runs in its own privileged UID so BLUETOOTH_* requires RECEIVER_EXPORTED
+    private val bluetoothEventReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
                 BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED -> {
                     scheduleAudioDeviceCheck(forceApplyOnEnable = false)
                 }
@@ -379,12 +401,6 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                     lastConnectedBtAddress = ""
                     lastConnectedBtName = ""
                     scheduleAudioDeviceCheck(forceApplyOnEnable = false)
-                }
-                Intent.ACTION_SCREEN_OFF -> {
-                    aiAgentController?.onScreenInteractiveChanged(false)
-                }
-                Intent.ACTION_SCREEN_ON -> {
-                    aiAgentController?.onScreenInteractiveChanged(true)
                 }
             }
         }
@@ -475,6 +491,22 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 updateOverlayVisibilityState()
             }
         )
+        // Wave 3 (#17): Ping-pong-free shared sleep-tuck & wake sync between both orbs
+        smartScreenshotController?.onOrbUserInteraction = {
+            aiAgentController?.notifyUserInteraction(fromSync = true)
+        }
+        smartScreenshotController?.onOrbSleepStateChanged = { sleeping ->
+            aiAgentController?.setSharedSleepState(sleeping, fromSync = true)
+        }
+        aiAgentController?.onOrbUserInteraction = {
+            smartScreenshotController?.notifyUserInteraction(fromSync = true)
+        }
+        aiAgentController?.onOrbSleepStateChanged = { sleeping ->
+            smartScreenshotController?.setSharedSleepState(sleeping, fromSync = true)
+        }
+        val initialDark = prefs.getBoolean(KEY_DARK_THEME, true)
+        smartScreenshotController?.applyThemePalette(initialDark)
+        aiAgentController?.applyThemePalette(initialDark)
         aiAgentController?.syncVisibility(isOverlayCurrentlyHidden())
         syncSleepTimerLoop()
         syncOledShiftState()
@@ -484,16 +516,20 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         audioManager.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
         prefs.registerOnSharedPreferenceChangeListener(this)
 
-        val filter = IntentFilter().apply {
+        val sysFilter = IntentFilter().apply {
             addAction(VOLUME_CHANGED_ACTION)
             addAction(Intent.ACTION_HEADSET_PLUG)
-            addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
-            addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
-            addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
         }
-        ContextCompat.registerReceiver(this, systemEventReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
+        ContextCompat.registerReceiver(this, systemEventReceiver, sysFilter, ContextCompat.RECEIVER_NOT_EXPORTED)
+
+        val btFilter = IntentFilter().apply {
+            addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
+            addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+            addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+        }
+        ContextCompat.registerReceiver(this, bluetoothEventReceiver, btFilter, ContextCompat.RECEIVER_EXPORTED)
         receiversRegistered = true
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -612,12 +648,35 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 applyBrightnessAppearance()
                 aiAgentController?.setHostAppForeground(inApp)
             }
+            ACTION_REFRESH_APPEARANCE -> {
+                val isDark = prefs.getBoolean(KEY_DARK_THEME, true)
+                enforceActiveStreamMaxCap()
+                applyAppearanceFromPrefs()
+                applyBrightnessAppearance()
+                syncBrightnessOverlay()
+                syncExtraDimOverlay()
+                smartScreenshotController?.applyThemePalette(isDark)
+                smartScreenshotController?.syncOrbVisibility(isOverlayCurrentlyHidden())
+                aiAgentController?.applyThemePalette(isDark)
+                aiAgentController?.syncVisibility(isOverlayCurrentlyHidden())
+                aiAgentController?.refreshLivePreferences()
+                if (miniSliderView != null) {
+                    showMiniSlider(drawerTab)
+                }
+                syncSleepTimerLoop()
+                syncOledShiftState()
+                scheduleAutoDim()
+                refreshForegroundNotification()
+            }
             else -> {
+                val isDark = prefs.getBoolean(KEY_DARK_THEME, true)
                 enforceActiveStreamMaxCap()
                 applyAppearanceFromPrefs()
                 syncBrightnessOverlay()
                 syncExtraDimOverlay()
+                smartScreenshotController?.applyThemePalette(isDark)
                 smartScreenshotController?.syncOrbVisibility(isOverlayCurrentlyHidden())
+                aiAgentController?.applyThemePalette(isDark)
                 aiAgentController?.syncVisibility(isOverlayCurrentlyHidden())
                 syncSleepTimerLoop()
                 syncOledShiftState()
@@ -657,7 +716,9 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             try { audioManager.unregisterAudioDeviceCallback(audioDeviceCallback) } catch (_: Exception) {}
             try { prefs.unregisterOnSharedPreferenceChangeListener(this) } catch (_: Exception) {}
             try { unregisterReceiver(systemEventReceiver) } catch (_: Exception) {}
+            try { unregisterReceiver(bluetoothEventReceiver) } catch (_: Exception) {}
         }
+        runCatching { clipboardIoExecutor.shutdownNow() }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             (thermalStatusListener as? PowerManager.OnThermalStatusChangedListener)?.let { listener ->
                 runCatching { powerManager.removeThermalStatusListener(listener) }
@@ -698,6 +759,14 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
 
     override fun onSharedPreferenceChanged(sharedPreferences: SharedPreferences?, key: String?) {
         when (key) {
+            KEY_DARK_THEME -> {
+                val isDark = prefs.getBoolean(KEY_DARK_THEME, true)
+                smartScreenshotController?.applyThemePalette(isDark)
+                aiAgentController?.applyThemePalette(isDark)
+                if (miniSliderView != null) {
+                    showMiniSlider(drawerTab)
+                }
+            }
             KEY_WIDTH_DP, KEY_HEIGHT_DP, KEY_TRANSPARENCY_PCT, KEY_OVERLAY_COLOR, KEY_DISPLAY_MODE, KEY_HANDLE_ICON_STYLE, KEY_AUDIO_STREAM -> {
                 if (key == KEY_AUDIO_STREAM) {
                     enforceActiveStreamMaxCap()
@@ -4160,131 +4229,132 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             }
             clipsContainer.addView(clipsListLayout)
 
-            fun readVaultArray(): JSONArray {
-                val raw = prefs.getString(KEY_CLIPBOARD_VAULT_JSON, null)
-                return try {
-                    if (raw.isNullOrBlank()) buildDefaultClipboardVaultFallback() else JSONArray(raw)
-                } catch (_: Exception) {
-                    buildDefaultClipboardVaultFallback()
-                }
+            fun readPinnedClipIds(): MutableSet<String> {
+                return prefs.getStringSet(KEY_CLIPBOARD_PINNED_IDS, emptySet())?.toMutableSet() ?: mutableSetOf()
             }
 
-            fun saveVaultArray(arr: JSONArray) {
-                prefs.edit().putString(KEY_CLIPBOARD_VAULT_JSON, arr.toString()).apply()
+            fun savePinnedClipIds(ids: Set<String>) {
+                prefs.edit().putStringSet(KEY_CLIPBOARD_PINNED_IDS, ids.toSet()).apply()
             }
 
             fun renderClipsList() {
-                clipsListLayout.removeAllViews()
-                val arr = readVaultArray()
-                tvClipCount.text = "${arr.length()} saved (tap + Cap)"
-                if (arr.length() == 0) {
-                    clipsListLayout.addView(TextView(this@FloatingVolumeService).apply {
-                        text = "Vault empty. Tap + Cap while Clips tab is open to snapshot clipboard."
-                        textSize = 10f
-                        setTextColor(Color.parseColor(textSecondaryHex))
-                        setPadding(0, dpToPx(6), 0, dpToPx(6))
-                    })
-                    return
-                }
-                val count = min(arr.length(), 10)
-                for (idx in 0 until count) {
-                    val obj = arr.optJSONObject(idx) ?: continue
-                    val cId = obj.optString("id", "clip_$idx")
-                    val cText = obj.optString("text", "")
-                    val cPinned = obj.optBoolean("pinned", false)
+                clipboardIoExecutor.execute {
+                    val rawEntries = runCatching { ragStore.listClipboardVaultEntries(20) }.getOrDefault(emptyList())
+                    val pinnedIds = readPinnedClipIds()
+                    val sorted = rawEntries.sortedWith(
+                        compareByDescending<ClipboardVaultEntry> { it.id in pinnedIds }
+                            .thenByDescending { it.createdAtMs }
+                    )
+                    mainHandler.post {
+                        if (!clipsListLayout.isAttachedToWindow || miniSliderView == null) return@post
+                        clipsListLayout.removeAllViews()
+                        tvClipCount.text = "${sorted.size} saved · SQLite v4 (tap + Cap)"
+                        if (sorted.isEmpty()) {
+                            clipsListLayout.addView(TextView(this@FloatingVolumeService).apply {
+                                text = "Vault empty. Tap + Cap while Clips tab is open to snapshot clipboard."
+                                textSize = 10f
+                                setTextColor(Color.parseColor(textSecondaryHex))
+                                setPadding(0, dpToPx(6), 0, dpToPx(6))
+                            })
+                            return@post
+                        }
+                        val shown = sorted.take(10)
+                        for (entry in shown) {
+                            val cId = entry.id
+                            val cText = entry.rawText
+                            val cPinned = cId in pinnedIds
 
-                    val rowCard = LinearLayout(this@FloatingVolumeService).apply {
-                        orientation = LinearLayout.VERTICAL
-                        setPadding(dpToPx(8), dpToPx(6), dpToPx(8), dpToPx(6))
-                        background = makeServicePill(
-                            pillFillHex,
-                            if (cPinned) "#F59E0B" else pillStrokeHex,
-                            8f
-                        )
-                    }
-                    rowCard.addView(TextView(this@FloatingVolumeService).apply {
-                        text = cText
-                        textSize = 11f
-                        maxLines = 2
-                        setTextColor(Color.parseColor(textPrimaryHex))
-                    })
-                    val rowBtns = LinearLayout(this@FloatingVolumeService).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        setPadding(0, dpToPx(4), 0, 0)
-                    }
-                    fun mkSmallBtn(label: String, bgHex: String, strokeHex: String, fgHex: String, onClick: () -> Unit): Button {
-                        return Button(this@FloatingVolumeService).apply {
-                            text = label
-                            textSize = 9f
-                            isAllCaps = false
-                            setSingleLine(true)
-                            minWidth = 0
-                            minimumWidth = 0
-                            minHeight = 0
-                            minimumHeight = 0
-                            setTextColor(Color.parseColor(fgHex))
-                            setPadding(dpToPx(6), dpToPx(3), dpToPx(6), dpToPx(3))
-                            background = makeServicePill(bgHex, strokeHex, 6f)
-                            setOnClickListener {
-                                onClick()
-                                resetMiniSliderTimeout()
+                            val rowCard = LinearLayout(this@FloatingVolumeService).apply {
+                                orientation = LinearLayout.VERTICAL
+                                setPadding(dpToPx(8), dpToPx(6), dpToPx(8), dpToPx(6))
+                                background = makeServicePill(
+                                    pillFillHex,
+                                    if (cPinned) "#F59E0B" else pillStrokeHex,
+                                    8f
+                                )
                             }
-                        }
-                    }
-                    val bCopy = mkSmallBtn("Copy", accentFillHex, accentStrokeHex, accentTextHex) {
-                        try {
-                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("Ferrite Clip", cText))
-                            Toast.makeText(this@FloatingVolumeService, "Copied to clipboard", Toast.LENGTH_SHORT).show()
-                        } catch (_: Exception) {}
-                    }
-                    val bPin = mkSmallBtn(
-                        if (cPinned) "Unpin" else "Pin",
-                        if (cPinned) "#451A03" else pillFillHex,
-                        if (cPinned) "#F59E0B" else pillStrokeHex,
-                        if (cPinned) "#FCD34D" else textSecondaryHex
-                    ) {
-                        val nextArr = readVaultArray()
-                        for (j in 0 until nextArr.length()) {
-                            val item = nextArr.optJSONObject(j) ?: continue
-                            if (item.optString("id") == cId) {
-                                item.put("pinned", !cPinned)
+                            rowCard.addView(TextView(this@FloatingVolumeService).apply {
+                                text = cText
+                                textSize = 11f
+                                maxLines = 2
+                                setTextColor(Color.parseColor(textPrimaryHex))
+                            })
+                            val rowBtns = LinearLayout(this@FloatingVolumeService).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                setPadding(0, dpToPx(4), 0, 0)
                             }
-                        }
-                        saveVaultArray(nextArr)
-                        renderClipsList()
-                    }
-                    val bAskAi = mkSmallBtn("AI", "#2E1065", "#8B5CF6", "#DDD6FE") {
-                        val chatIntent = Intent(this@FloatingVolumeService, MainActivity::class.java).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                            putExtra(EXTRA_OPEN_CHAT_PROMPT, cText)
-                        }
-                        try {
-                            startActivity(chatIntent)
-                            dismissMiniSlider()
-                        } catch (_: Exception) {}
-                    }
-                    val bDel = mkSmallBtn("✕", "#450A0A", "#EF4444", "#FCA5A5") {
-                        val curArr = readVaultArray()
-                        val filtered = JSONArray()
-                        for (j in 0 until curArr.length()) {
-                            val item = curArr.optJSONObject(j) ?: continue
-                            if (item.optString("id") != cId) filtered.put(item)
-                        }
-                        saveVaultArray(filtered)
-                        renderClipsList()
-                        repositionMiniSliderCallback?.invoke()
-                    }
+                            fun mkSmallBtn(label: String, bgHex: String, strokeHex: String, fgHex: String, onClick: () -> Unit): Button {
+                                return Button(this@FloatingVolumeService).apply {
+                                    text = label
+                                    textSize = 9f
+                                    isAllCaps = false
+                                    setSingleLine(true)
+                                    minWidth = 0
+                                    minimumWidth = 0
+                                    minHeight = 0
+                                    minimumHeight = 0
+                                    setTextColor(Color.parseColor(fgHex))
+                                    setPadding(dpToPx(6), dpToPx(3), dpToPx(6), dpToPx(3))
+                                    background = makeServicePill(bgHex, strokeHex, 6f)
+                                    setOnClickListener {
+                                        onClick()
+                                        resetMiniSliderTimeout()
+                                    }
+                                }
+                            }
+                            val bCopy = mkSmallBtn("Copy", accentFillHex, accentStrokeHex, accentTextHex) {
+                                try {
+                                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("Ferrite Clip", cText))
+                                    Toast.makeText(this@FloatingVolumeService, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+                                } catch (_: Exception) {}
+                            }
+                            val bPin = mkSmallBtn(
+                                if (cPinned) "Unpin" else "Pin",
+                                if (cPinned) "#451A03" else pillFillHex,
+                                if (cPinned) "#F59E0B" else pillStrokeHex,
+                                if (cPinned) "#FCD34D" else textSecondaryHex
+                            ) {
+                                val nextPinned = readPinnedClipIds()
+                                if (cPinned) nextPinned.remove(cId) else nextPinned.add(cId)
+                                savePinnedClipIds(nextPinned)
+                                renderClipsList()
+                            }
+                            val bAskAi = mkSmallBtn("AI", "#2E1065", "#8B5CF6", "#DDD6FE") {
+                                val chatIntent = Intent(this@FloatingVolumeService, MainActivity::class.java).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                                    putExtra(EXTRA_OPEN_CHAT_PROMPT, cText)
+                                }
+                                try {
+                                    startActivity(chatIntent)
+                                    dismissMiniSlider()
+                                } catch (_: Exception) {}
+                            }
+                            val bDel = mkSmallBtn("✕", "#450A0A", "#EF4444", "#FCA5A5") {
+                                clipboardIoExecutor.execute {
+                                    runCatching { ragStore.deleteClipboardVaultEntry(cId) }
+                                    val nextPinned = readPinnedClipIds()
+                                    if (nextPinned.remove(cId)) savePinnedClipIds(nextPinned)
+                                    mainHandler.post {
+                                        if (clipsListLayout.isAttachedToWindow && miniSliderView != null) {
+                                            renderClipsList()
+                                            repositionMiniSliderCallback?.invoke()
+                                        }
+                                    }
+                                }
+                            }
 
-                    rowBtns.addView(bCopy, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dpToPx(3) })
-                    rowBtns.addView(bPin, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dpToPx(3) })
-                    rowBtns.addView(bAskAi, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.8f).apply { marginEnd = dpToPx(3) })
-                    rowBtns.addView(bDel, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-                    rowCard.addView(rowBtns)
+                            rowBtns.addView(bCopy, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dpToPx(3) })
+                            rowBtns.addView(bPin, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dpToPx(3) })
+                            rowBtns.addView(bAskAi, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.8f).apply { marginEnd = dpToPx(3) })
+                            rowBtns.addView(bDel, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+                            rowCard.addView(rowBtns)
 
-                    clipsListLayout.addView(rowCard, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                        bottomMargin = dpToPx(5)
-                    })
+                            clipsListLayout.addView(rowCard, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                                bottomMargin = dpToPx(5)
+                            })
+                        }
+                    }
                 }
             }
 
@@ -4293,7 +4363,15 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             btnCaptureClip.setOnClickListener {
                 try {
                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    val clipText = cm.primaryClip
+                    val primaryClip = cm.primaryClip
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        primaryClip?.description?.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false) == true
+                    ) {
+                        Toast.makeText(this@FloatingVolumeService, "Sensitive clip skipped (password/OTP)", Toast.LENGTH_SHORT).show()
+                        resetMiniSliderTimeout()
+                        return@setOnClickListener
+                    }
+                    val clipText = primaryClip
                         ?.takeIf { it.itemCount > 0 }
                         ?.getItemAt(0)
                         ?.coerceToText(this@FloatingVolumeService)
@@ -4302,26 +4380,18 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                     if (clipText.isNullOrBlank()) {
                         Toast.makeText(this@FloatingVolumeService, "Clipboard empty or OS restricted", Toast.LENGTH_SHORT).show()
                     } else {
-                        val curArr = readVaultArray()
-                        val nextArr = JSONArray()
-                        nextArr.put(JSONObject().apply {
-                            put("id", "clip_${System.currentTimeMillis()}")
-                            put("text", clipText.take(600))
-                            put("pinned", false)
-                            put("createdAt", System.currentTimeMillis())
-                        })
-                        for (j in 0 until curArr.length()) {
-                            if (nextArr.length() >= 20) break
-                            val item = curArr.optJSONObject(j) ?: continue
-                            if (item.optString("text") != clipText.take(600)) {
-                                nextArr.put(item)
+                        val safeClip = clipText.take(600)
+                        clipboardIoExecutor.execute {
+                            runCatching { ragStore.saveClipboardVaultEntry("Volume Panel", safeClip) }
+                            mainHandler.post {
+                                if (clipsListLayout.isAttachedToWindow && miniSliderView != null) {
+                                    renderClipsList()
+                                    repositionMiniSliderCallback?.invoke()
+                                }
+                                Toast.makeText(this@FloatingVolumeService, "Captured to Vault (SQLite v4)", Toast.LENGTH_SHORT).show()
+                                FeedMemoryCatcher.offerTextFeed(this@FloatingVolumeService, "Clipboard Vault", safeClip)
                             }
                         }
-                        saveVaultArray(nextArr)
-                        renderClipsList()
-                        repositionMiniSliderCallback?.invoke()
-                        Toast.makeText(this@FloatingVolumeService, "Captured to Vault", Toast.LENGTH_SHORT).show()
-                        FeedMemoryCatcher.offerTextFeed(this@FloatingVolumeService, "Clipboard Vault", clipText.take(600))
                     }
                 } catch (_: Exception) {
                     Toast.makeText(this@FloatingVolumeService, "Unable to read clipboard", Toast.LENGTH_SHORT).show()
@@ -4330,15 +4400,16 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             }
 
             btnClearClips.setOnClickListener {
-                val curArr = readVaultArray()
-                val kept = JSONArray()
-                for (j in 0 until curArr.length()) {
-                    val item = curArr.optJSONObject(j) ?: continue
-                    if (item.optBoolean("pinned", false)) kept.put(item)
+                val pinnedIds = readPinnedClipIds()
+                clipboardIoExecutor.execute {
+                    runCatching { ragStore.clearUnpinnedClipboardVault(pinnedIds) }
+                    mainHandler.post {
+                        if (clipsListLayout.isAttachedToWindow && miniSliderView != null) {
+                            renderClipsList()
+                            repositionMiniSliderCallback?.invoke()
+                        }
+                    }
                 }
-                saveVaultArray(kept)
-                renderClipsList()
-                repositionMiniSliderCallback?.invoke()
                 resetMiniSliderTimeout()
             }
 
@@ -5670,6 +5741,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
 
         const val KEY_CLIPBOARD_VAULT_ENABLED = "clipboard_vault_enabled"
         const val KEY_CLIPBOARD_VAULT_JSON = "clipboard_vault_json"
+        const val KEY_CLIPBOARD_PINNED_IDS = "clipboard_pinned_ids"
 
         const val KEY_QUIET_HOURS_ENABLED = "quiet_hours_enabled"
         const val KEY_QUIET_START = "quiet_start_time"
@@ -5813,6 +5885,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val ACTION_APPLY_AI_TOOL = "com.example.floatingvolume.ACTION_APPLY_AI_TOOL"
         const val ACTION_REVERT_AI_TOOL = "com.example.floatingvolume.ACTION_REVERT_AI_TOOL"
         const val ACTION_HOST_APP_FOREGROUND = "com.example.floatingvolume.ACTION_HOST_APP_FOREGROUND"
+        const val ACTION_REFRESH_APPEARANCE = "com.example.floatingvolume.ACTION_REFRESH_APPEARANCE"
         const val EXTRA_IN_APP_FOREGROUND = "extra_in_app_foreground"
         const val EXTRA_SMART_SHOT_MODE = "extra_smart_shot_mode"
         const val EXTRA_OPEN_CHAT_PROMPT = "extra_open_chat_prompt"

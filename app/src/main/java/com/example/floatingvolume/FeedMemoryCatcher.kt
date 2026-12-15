@@ -19,7 +19,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
-import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 
 /**
@@ -30,15 +30,12 @@ import java.util.concurrent.Executors
  * isAttachedToWindow guards, onConfigurationChanged re-clamping, and onDestroy() cleanup).
  *
  * Tapping "Feed to RAG" indexes the clip/image via EmbeddingGemmaEngineImpl / AsmChatRagStore,
- * awards Slime Evolution XP, and notifies the Slime Orb via an in-process listener bus
- * (+ Android 14+ package-scoped broadcast) to trigger EATING_MEMORY -> HAPPY.
+ * awards Slime Evolution XP, and notifies the Slime Orb via a thread-safe in-process
+ * CopyOnWriteArrayList listener bus to trigger EATING_MEMORY -> HAPPY.
  */
 object FeedMemoryCatcher {
 
-    const val ACTION_SLIME_FEED_MEMORY = "com.example.floatingvolume.ACTION_SLIME_FEED_MEMORY"
-    const val EXTRA_FEED_LABEL = "extra_feed_label"
-
-    private val listeners = CopyOnWriteArraySet<(String) -> Unit>()
+    private val listeners = CopyOnWriteArrayList<(String) -> Unit>()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "FeedMemoryRagIo").apply { isDaemon = true }
@@ -50,7 +47,9 @@ object FeedMemoryCatcher {
     private var autoDismissRunnable: Runnable? = null
 
     fun registerSlimeFeedListener(listener: (String) -> Unit) {
-        listeners.add(listener)
+        if (!listeners.contains(listener)) {
+            listeners.add(listener)
+        }
     }
 
     fun unregisterSlimeFeedListener(listener: (String) -> Unit) {
@@ -103,7 +102,7 @@ object FeedMemoryCatcher {
                 if (ingestRes.isDuplicate) {
                     Toast.makeText(appCtx, "Already saved in Slime RAG (deduplicated)", Toast.LENGTH_SHORT).show()
                 } else {
-                    notifySlimeFed(appCtx, title)
+                    notifySlimeFed(title)
                     val msg = if (unlocked != null) {
                         "Fed to Slime RAG! Evolved: ${unlocked.shortLabel}"
                     } else {
@@ -144,7 +143,7 @@ object FeedMemoryCatcher {
                 if (ingestRes.isDuplicate) {
                     Toast.makeText(appCtx, "Screenshot already in Slime RAG (deduplicated)", Toast.LENGTH_SHORT).show()
                 } else {
-                    notifySlimeFed(appCtx, "Smart Shot")
+                    notifySlimeFed("Smart Shot")
                     val msg = if (unlocked != null) {
                         "Shot fed to Slime RAG! Evolved: ${unlocked.shortLabel}"
                     } else {
@@ -156,16 +155,8 @@ object FeedMemoryCatcher {
         }
     }
 
-    private fun notifySlimeFed(context: Context, label: String) {
+    private fun notifySlimeFed(label: String) {
         listeners.forEach { l -> runCatching { l(label) } }
-        // Android 14+ safe package-scoped internal broadcast fallback
-        runCatching {
-            val intent = Intent(ACTION_SLIME_FEED_MEMORY).apply {
-                setPackage(context.packageName)
-                putExtra(EXTRA_FEED_LABEL, label)
-            }
-            context.sendBroadcast(intent)
-        }
     }
 
     private fun showFeedPill(context: Context, pillLabel: String, onFeedTapped: () -> Unit) {

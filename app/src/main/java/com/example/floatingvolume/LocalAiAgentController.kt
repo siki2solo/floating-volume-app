@@ -67,6 +67,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -136,6 +137,9 @@ class LocalAiAgentController(
     private var reactConfirmAllowBtn: TextView? = null
     private var reactConfirmDenyBtn: TextView? = null
     private var pendingReactConfirmCallback: ((Boolean) -> Unit)? = null
+    private var reactConfirmTimeoutRunnable: Runnable? = null
+    private val orbPromptSeq = AtomicLong(0L)
+    private val isAutoLoadingOrbModel = AtomicBoolean(false)
     private var isRecallDrawerExpanded: Boolean = false
     private var cachedEnabledMemoryCount: Int = 0
     private var cachedCoreFactCount: Int = 0
@@ -176,6 +180,27 @@ class LocalAiAgentController(
     private var btnOpenLensAppView: TextView? = null
     private var relatedImagesSectionView: LinearLayout? = null
     private var relatedImagesRowView: LinearLayout? = null
+    private var isDarkTheme: Boolean = prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true)
+    private var isOrbSleeping: Boolean = false
+    private var cardTitleView: TextView? = null
+    private var btnContinueChatView: TextView? = null
+    private var btnCircleAgainView: TextView? = null
+    private var btnClearView: TextView? = null
+    private var btnMinimizeView: TextView? = null
+    private var cardChipRowView: LinearLayout? = null
+    private var cardInputRowView: LinearLayout? = null
+    private var btnSafetyCancelView: TextView? = null
+    private var contextDetachBtnView: TextView? = null
+    private var relatedImagesHeadingView: TextView? = null
+    private var toolDockTitleView: TextView? = null
+    private var toolDockCloseView: TextView? = null
+    private val toolDockPills = mutableListOf<Triple<LinearLayout, TextView, String>>()
+    private val toolDockPackChips = mutableListOf<TextView>()
+
+    // Wave 3 (#17): Ping-pong-free orb sleep-tuck sync callbacks bridged via FloatingVolumeService
+    var onOrbUserInteraction: (() -> Unit)? = null
+    var onOrbSleepStateChanged: ((sleeping: Boolean) -> Unit)? = null
+
     private var webViewHostContainer: FrameLayout? = null
 
     private val messages = mutableListOf<ChatEntry>()
@@ -384,9 +409,269 @@ class LocalAiAgentController(
     }
 
     fun refreshLivePreferences() {
+        applyThemePalette(prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true))
         updateOrbAppearance()
         refreshHeaderStatus()
         renderVisualHeroUi()
+    }
+
+    fun applyThemePalette(isDark: Boolean) {
+        isDarkTheme = isDark
+        val cardBg = Color.parseColor(if (isDark) "#F5090D16" else "#FAF8F9FB")
+        val cardStroke = Color.parseColor(if (isDark) "#668B5CF6" else "#CBD5E1")
+        val surfaceBg = Color.parseColor(if (isDark) "#16161D" else "#FFFFFF")
+        val drawerBg = Color.parseColor(if (isDark) "#0D0D14" else "#F8F9FB")
+        val pillBg = Color.parseColor(if (isDark) "#1E293B" else "#F1F5F9")
+        val inputBg = Color.parseColor(if (isDark) "#111827" else "#F1F5F9")
+        val borderColor = Color.parseColor(if (isDark) "#2A2A38" else "#CBD5E1")
+        val textPrimary = Color.parseColor(if (isDark) "#F2F2F5" else "#121318")
+        val textSecondary = Color.parseColor(if (isDark) "#94A3B8" else "#475569")
+        val accentCyan = Color.parseColor(if (isDark) "#00E5FF" else "#0284C7")
+        val accentViolet = Color.parseColor(if (isDark) "#A78BFA" else "#7C3AED")
+        val accentAmber = Color.parseColor(if (isDark) "#FBBF24" else "#B45309")
+
+        cardRoot?.background = GradientDrawable().apply {
+            cornerRadius = dpF(20f)
+            setColor(cardBg)
+            setStroke(dp(1.2f), cardStroke)
+        }
+        cardTitleView?.setTextColor(textPrimary)
+        statusBadgeView?.setTextColor(accentCyan)
+        btnContinueChatView?.apply {
+            setTextColor(accentCyan)
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(Color.parseColor(if (isDark) "#2200E5FF" else "#E0F2FE"))
+                setStroke(dp(1f), Color.parseColor(if (isDark) "#4D00E5FF" else "#7DD3FC"))
+            }
+        }
+        btnCircleAgainView?.apply {
+            setTextColor(if (isDark) Color.parseColor("#DDD6FE") else accentViolet)
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(Color.parseColor(if (isDark) "#337C3AED" else "#EDE9FE"))
+                if (!isDark) setStroke(dp(1f), Color.parseColor("#C4B5FD"))
+            }
+        }
+        unloadBtnView?.apply {
+            setTextColor(accentAmber)
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(Color.parseColor(if (isDark) "#26F59E0B" else "#FEF3C7"))
+                if (!isDark) setStroke(dp(1f), Color.parseColor("#FCD34D"))
+            }
+        }
+        btnClearView?.apply {
+            setTextColor(textSecondary)
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(pillBg)
+                if (!isDark) setStroke(dp(1f), borderColor)
+            }
+        }
+        btnMinimizeView?.apply {
+            setTextColor(if (isDark) Color.WHITE else accentViolet)
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(Color.parseColor(if (isDark) "#338B5CF6" else "#EDE9FE"))
+            }
+        }
+
+        insideSlimeStripView?.background = GradientDrawable().apply {
+            cornerRadius = dpF(11f)
+            setColor(surfaceBg)
+            setStroke(dp(1f), borderColor)
+        }
+        insideSlimeTextView?.setTextColor(if (isDark) Color.parseColor("#CBD5E1") else textPrimary)
+        btnInsideSlimeRecall?.apply {
+            setTextColor(accentCyan)
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(Color.parseColor(if (isDark) "#1E00E5FF" else "#E0F2FE"))
+                setStroke(dp(1f), Color.parseColor(if (isDark) "#4400E5FF" else "#7DD3FC"))
+            }
+        }
+        recallDrawerView?.background = GradientDrawable().apply {
+            cornerRadius = dpF(11f)
+            setColor(drawerBg)
+            setStroke(dp(1f), borderColor)
+        }
+        if (isRecallDrawerExpanded) {
+            renderRecallDrawerRows()
+        }
+
+        clipboardNudgeStripView?.background = GradientDrawable().apply {
+            cornerRadius = dpF(11f)
+            setColor(surfaceBg)
+            setStroke(dp(1f), if (isDark) Color.parseColor("#5500E5FF") else Color.parseColor("#0284C7"))
+        }
+
+        reactConfirmBannerView?.background = GradientDrawable().apply {
+            cornerRadius = dpF(11f)
+            setColor(Color.parseColor(if (isDark) "#1A1326" else "#F5F3FF"))
+            setStroke(dp(1.2f), accentViolet)
+        }
+        reactConfirmTextView?.setTextColor(textPrimary)
+        reactConfirmAllowBtn?.apply {
+            setTextColor(if (isDark) Color.parseColor("#041218") else Color.WHITE)
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(accentCyan)
+            }
+        }
+        reactConfirmDenyBtn?.apply {
+            setTextColor(textPrimary)
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(pillBg)
+                if (!isDark) setStroke(dp(1f), borderColor)
+            }
+        }
+
+        visualHeroCard?.background = GradientDrawable().apply {
+            cornerRadius = dpF(14f)
+            setColor(surfaceBg)
+            setStroke(dp(1f), if (isDark) Color.parseColor("#4D8B5CF6") else borderColor)
+        }
+        visualCropThumbView?.background = GradientDrawable().apply {
+            cornerRadius = dpF(8f)
+            setColor(pillBg)
+        }
+        visualModeBadgeView?.setTextColor(accentCyan)
+        visualPromptLabelView?.setTextColor(accentViolet)
+        visualSummaryView?.setTextColor(textPrimary)
+        btnExpandInfoView?.apply {
+            setTextColor(if (isDark) Color.parseColor("#C4B5FD") else accentViolet)
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(9f)
+                setColor(Color.parseColor(if (isDark) "#1E1B4B" else "#EDE9FE"))
+            }
+        }
+        visualFullInfoView?.setTextColor(textPrimary)
+        btnToggleOcrView?.apply {
+            setTextColor(textSecondary)
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(pillBg)
+            }
+        }
+        visualOcrBoxView?.apply {
+            setTextColor(textSecondary)
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(9f)
+                setColor(drawerBg)
+                setStroke(dp(1f), borderColor)
+            }
+        }
+        relatedImagesHeadingView?.setTextColor(textSecondary)
+
+        contextBarView?.background = GradientDrawable().apply {
+            cornerRadius = dpF(10f)
+            setColor(Color.parseColor(if (isDark) "#1A38BDF8" else "#E0F2FE"))
+            setStroke(dp(1f), Color.parseColor(if (isDark) "#4D38BDF8" else "#7DD3FC"))
+        }
+        contextLabelView?.setTextColor(accentCyan)
+        contextDetachBtnView?.setTextColor(textSecondary)
+
+        undoBannerView?.background = GradientDrawable().apply {
+            cornerRadius = dpF(10f)
+            setColor(Color.parseColor(if (isDark) "#1A00E5FF" else "#E0F2FE"))
+            setStroke(dp(1f), Color.parseColor(if (isDark) "#6600E5FF" else "#0284C7"))
+        }
+        undoBannerTextView?.setTextColor(if (isDark) Color.parseColor("#E0F2FE") else textPrimary)
+        undoBannerBtnView?.apply {
+            setTextColor(if (isDark) Color.BLACK else Color.WHITE)
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(accentCyan)
+            }
+        }
+
+        safetyBannerView?.background = GradientDrawable().apply {
+            cornerRadius = dpF(10f)
+            setColor(Color.parseColor(if (isDark) "#29F59E0B" else "#FEF3C7"))
+            setStroke(dp(1f), Color.parseColor(if (isDark) "#80F59E0B" else "#D97706"))
+        }
+        safetyTextView?.setTextColor(if (isDark) Color.parseColor("#FDE68A") else Color.parseColor("#78350F"))
+        btnSafetyCancelView?.apply {
+            setTextColor(textPrimary)
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(if (isDark) Color.parseColor("#33FFFFFF") else Color.parseColor("#FFFFFF"))
+                if (!isDark) setStroke(dp(1f), borderColor)
+            }
+        }
+
+        cardChipRowView?.let { row ->
+            for (i in 0 until row.childCount) {
+                val chip = row.getChildAt(i) as? TextView ?: continue
+                chip.setTextColor(textPrimary)
+                chip.background = GradientDrawable().apply {
+                    cornerRadius = dpF(10f)
+                    setColor(if (isDark) Color.parseColor("#131520") else Color.parseColor("#F1F5F9"))
+                    setStroke(dp(1f), Color.parseColor(if (isDark) "#4D00E5FF" else "#CBD5E1"))
+                }
+            }
+        }
+        cardInputRowView?.background = GradientDrawable().apply {
+            cornerRadius = dpF(12f)
+            setColor(inputBg)
+            setStroke(dp(1f), borderColor)
+        }
+        micButton?.background = GradientDrawable().apply {
+            cornerRadius = dpF(9f)
+            setColor(pillBg)
+            if (!isDark) setStroke(dp(1f), borderColor)
+        }
+        inputField?.apply {
+            setTextColor(textPrimary)
+            setHintTextColor(textSecondary)
+        }
+        sendButton?.background = GradientDrawable().apply {
+            cornerRadius = dpF(9f)
+            setColor(Color.parseColor("#7C3AED"))
+        }
+
+        toolDockView?.background = GradientDrawable().apply {
+            cornerRadius = dpF(16f)
+            setColor(Color.parseColor(if (isDark) "#F508080D" else "#FAF8F9FB"))
+            setStroke(dp(1.2f), if (isDark) Color.parseColor("#558B5CF6") else borderColor)
+        }
+        toolDockTitleView?.setTextColor(if (isDark) Color.parseColor("#DDD6FE") else accentViolet)
+        toolDockCloseView?.setTextColor(textSecondary)
+        toolDockPills.forEach { (pill, tvLabel, strokeHex) ->
+            tvLabel.setTextColor(textPrimary)
+            pill.background = GradientDrawable().apply {
+                cornerRadius = dpF(10f)
+                setColor(if (isDark) Color.parseColor("#131520") else Color.parseColor("#FFFFFF"))
+                setStroke(dp(1f), Color.parseColor(if (isDark) strokeHex else "#CBD5E1"))
+            }
+        }
+        toolDockPackChips.forEach { chip ->
+            chip.setTextColor(accentCyan)
+            chip.background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(Color.parseColor(if (isDark) "#111A24" else "#E0F2FE"))
+                setStroke(dp(1f), Color.parseColor(if (isDark) "#4400E5FF" else "#7DD3FC"))
+            }
+        }
+
+        if (chatContainer != null) {
+            renderChatMessages(scrollToBottom = false)
+        }
+    }
+
+    fun notifyUserInteraction(fromSync: Boolean = false) {
+        wakeOrbAndScheduleFade(scheduleFade = toolDockView == null, fromSync = fromSync)
+    }
+
+    fun setSharedSleepState(sleeping: Boolean, fromSync: Boolean = false) {
+        if (isOrbSleeping == sleeping) return
+        if (sleeping) {
+            applyOrbSleepState(fromSync = fromSync)
+        } else {
+            wakeOrbAndScheduleFade(scheduleFade = toolDockView == null, fromSync = fromSync)
+        }
     }
 
     fun unloadModelRam() {
@@ -441,9 +726,7 @@ class LocalAiAgentController(
         isDestroyed = true
         // Wave 1 Guard #3: Unregister AudioDeviceCallback cleanly in destroy()
         salienceSensor.unregisterAudioSensor(context)
-        agentToolEngine.cancel()
-        pendingReactConfirmCallback?.invoke(false)
-        pendingReactConfirmCallback = null
+        cancelActiveOrbInference()
         voiceLoopController.destroy()
         FeedMemoryCatcher.unregisterSlimeFeedListener(slimeFeedListener)
         sharedOrchestrator.removeListener(orchestratorStateListener)
@@ -463,6 +746,7 @@ class LocalAiAgentController(
         removeOrbOnly()
         clearAttachedContext()
         runCatching { ragTelemetryExecutor.shutdownNow() }
+        runCatching { orbInferenceExecutor.shutdownNow() }
     }
 
     private fun isDeviceThermallyWarm(): Boolean {
@@ -560,7 +844,7 @@ class LocalAiAgentController(
             val emptyTv = TextView(context).apply {
                 text = "Belly is empty — share text/screenshots, use Extract & Clip, or say 'remember ...' to store memories."
                 textSize = 10.5f
-                setTextColor(Color.parseColor("#8A8A98"))
+                setTextColor(Color.parseColor(if (isDarkTheme) "#8A8A98" else "#475569"))
                 setPadding(dp(8f), dp(6f), dp(8f), dp(6f))
             }
             drawer.addView(emptyTv)
@@ -574,8 +858,8 @@ class LocalAiAgentController(
                 setPadding(dp(8f), dp(5f), dp(8f), dp(5f))
                 background = GradientDrawable().apply {
                     cornerRadius = dpF(8f)
-                    setColor(Color.parseColor("#161B26"))
-                    setStroke(dp(1f), Color.parseColor("#33F59E0B"))
+                    setColor(Color.parseColor(if (isDarkTheme) "#161B26" else "#FFFBEB"))
+                    setStroke(dp(1f), Color.parseColor(if (isDarkTheme) "#33F59E0B" else "#FCD34D"))
                 }
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -592,13 +876,13 @@ class LocalAiAgentController(
                 textSize = 10f
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-                setTextColor(Color.parseColor("#FDE68A"))
+                setTextColor(Color.parseColor(if (isDarkTheme) "#FDE68A" else "#78350F"))
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
             val tvCopy = TextView(context).apply {
                 text = "Copy"
                 textSize = 9.5f
-                setTextColor(Color.parseColor("#F59E0B"))
+                setTextColor(Color.parseColor(if (isDarkTheme) "#F59E0B" else "#B45309"))
                 setPadding(dp(6f), dp(2f), dp(4f), dp(2f))
             }
             vRow.addView(tvV)
@@ -622,8 +906,8 @@ class LocalAiAgentController(
                 setPadding(dp(8f), dp(6f), dp(8f), dp(6f))
                 background = GradientDrawable().apply {
                     cornerRadius = dpF(9f)
-                    setColor(Color.parseColor("#121219"))
-                    setStroke(dp(1f), Color.parseColor("#242432"))
+                    setColor(Color.parseColor(if (isDarkTheme) "#121219" else "#FFFFFF"))
+                    setStroke(dp(1f), Color.parseColor(if (isDarkTheme) "#242432" else "#CBD5E1"))
                 }
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -653,7 +937,7 @@ class LocalAiAgentController(
             val titleTv = TextView(context).apply {
                 text = "$icon $cleanTitle"
                 textSize = 10.8f
-                setTextColor(Color.parseColor("#E2E8F0"))
+                setTextColor(Color.parseColor(if (isDarkTheme) "#E2E8F0" else "#121318"))
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -662,7 +946,7 @@ class LocalAiAgentController(
                 text = meta
                 textSize = 9.5f
                 typeface = Typeface.MONOSPACE
-                setTextColor(Color.parseColor("#00E5FF"))
+                setTextColor(Color.parseColor(if (isDarkTheme) "#00E5FF" else "#0284C7"))
                 setPadding(dp(6f), 0, 0, 0)
             }
             row.addView(titleTv)
@@ -890,32 +1174,44 @@ class LocalAiAgentController(
         }
     }
 
-    private fun wakeOrbAndScheduleFade(scheduleFade: Boolean = true) {
+    private fun wakeOrbAndScheduleFade(scheduleFade: Boolean = true, fromSync: Boolean = false) {
         handler.removeCallbacks(orbAutoFadeRunnable)
-        val v = orbView ?: return
-        evolutionManager.onSessionActiveStart()
-        v.evolutionForm = evolutionManager.getActiveForm()
-        v.isSleepingTucked = false
-        applyContextualIdleMood(v)
-        val fullAlpha = prefs.getInt(KEY_AI_ORB_OPACITY, DEFAULT_ORB_OPACITY).coerceIn(25, 100) / 100f
-        v.animate().cancel()
-        v.animate()
-            .alpha(fullAlpha)
-            .translationX(0f)
-            .scaleX(1f)
-            .scaleY(1f)
-            .setDuration(180L)
-            .start()
-        if (scheduleFade && toolDockView == null && prefs.getBoolean(KEY_AI_ORB_AUTO_FADE, DEFAULT_ORB_AUTO_FADE)) {
-            val delayMin = prefs.getInt(KEY_AI_ORB_FADE_DELAY_MIN, DEFAULT_ORB_FADE_DELAY_MIN)
-                .let { if (it in listOf(2, 5, 10)) it else DEFAULT_ORB_FADE_DELAY_MIN }
-            handler.postDelayed(orbAutoFadeRunnable, delayMin * 60_000L)
+        val wasSleeping = isOrbSleeping
+        isOrbSleeping = false
+        val v = orbView
+        if (v != null) {
+            evolutionManager.onSessionActiveStart()
+            v.evolutionForm = evolutionManager.getActiveForm()
+            v.isSleepingTucked = false
+            applyContextualIdleMood(v)
+            val fullAlpha = prefs.getInt(KEY_AI_ORB_OPACITY, DEFAULT_ORB_OPACITY).coerceIn(25, 100) / 100f
+            v.animate().cancel()
+            v.animate()
+                .alpha(fullAlpha)
+                .translationX(0f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(180L)
+                .start()
+            if (scheduleFade && toolDockView == null && prefs.getBoolean(KEY_AI_ORB_AUTO_FADE, DEFAULT_ORB_AUTO_FADE)) {
+                val delayMin = prefs.getInt(KEY_AI_ORB_FADE_DELAY_MIN, DEFAULT_ORB_FADE_DELAY_MIN)
+                    .let { if (it in listOf(2, 5, 10)) it else DEFAULT_ORB_FADE_DELAY_MIN }
+                handler.postDelayed(orbAutoFadeRunnable, delayMin * 60_000L)
+            }
+        }
+        if (!fromSync) {
+            onOrbUserInteraction?.invoke()
+            if (wasSleeping) {
+                onOrbSleepStateChanged?.invoke(false)
+            }
         }
     }
 
-    private fun applyOrbSleepState() {
+    private fun applyOrbSleepState(fromSync: Boolean = false) {
         val v = orbView ?: return
         if (toolDockView != null || !prefs.getBoolean(KEY_AI_ORB_AUTO_FADE, DEFAULT_ORB_AUTO_FADE)) return
+        val changed = !isOrbSleeping
+        isOrbSleeping = true
         // Zero-drain: pause all orb canvas animations immediately and commit elapsedRealtime() active diff
         evolutionManager.onSessionActiveEnd()
         v.isSleepingTucked = true
@@ -932,6 +1228,9 @@ class LocalAiAgentController(
             .setDuration(750L)
             .setInterpolator(DecelerateInterpolator())
             .start()
+        if (!fromSync && changed) {
+            onOrbSleepStateChanged?.invoke(true)
+        }
     }
 
     private fun toggleToolDock() {
@@ -947,6 +1246,7 @@ class LocalAiAgentController(
         val op = orbParams ?: return
         removeToolDock()
         wakeOrbAndScheduleFade(scheduleFade = false)
+        isDarkTheme = prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true)
 
         val (sw, sh) = screenSize()
         val dockW = min(dp(224f), sw - dp(28f))
@@ -957,8 +1257,8 @@ class LocalAiAgentController(
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
                 cornerRadius = dpF(16f)
-                setColor(Color.parseColor("#F508080D"))
-                setStroke(dp(1.2f), Color.parseColor("#558B5CF6"))
+                setColor(Color.parseColor(if (isDarkTheme) "#F508080D" else "#FAF8F9FB"))
+                setStroke(dp(1.2f), Color.parseColor(if (isDarkTheme) "#558B5CF6" else "#CBD5E1"))
             }
             elevation = dpF(14f)
             setPadding(dp(9f), dp(8f), dp(9f), dp(9f))
@@ -975,20 +1275,22 @@ class LocalAiAgentController(
         val tvDockTitle = TextView(context).apply {
             text = companionSpec.dockTitle
             textSize = 11.5f
-            setTextColor(Color.parseColor("#DDD6FE"))
+            setTextColor(Color.parseColor(if (isDarkTheme) "#DDD6FE" else "#7C3AED"))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
+        toolDockTitleView = tvDockTitle
         val btnDockClose = TextView(context).apply {
             text = "✕"
             textSize = 11f
             gravity = Gravity.CENTER
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(Color.parseColor(if (isDarkTheme) "#94A3B8" else "#475569"))
             setPadding(dp(6f), dp(2f), dp(4f), dp(2f))
             setOnClickListener {
                 removeToolDock()
                 wakeOrbAndScheduleFade(scheduleFade = true)
             }
         }
+        toolDockCloseView = btnDockClose
         dockHeader.addView(tvDockTitle)
         dockHeader.addView(btnDockClose)
         dockRoot.addView(dockHeader)
@@ -1032,6 +1334,7 @@ class LocalAiAgentController(
             }
         )
 
+        toolDockPills.clear()
         for (rowIdx in tools.indices step 2) {
             val row = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -1050,8 +1353,8 @@ class LocalAiAgentController(
                     setPadding(dp(7f), dp(7f), dp(6f), dp(7f))
                     background = GradientDrawable().apply {
                         cornerRadius = dpF(10f)
-                        setColor(Color.parseColor("#131520"))
-                        setStroke(dp(1f), Color.parseColor(item.strokeHex))
+                        setColor(Color.parseColor(if (isDarkTheme) "#131520" else "#FFFFFF"))
+                        setStroke(dp(1f), Color.parseColor(if (isDarkTheme) item.strokeHex else "#CBD5E1"))
                     }
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                         if (colIdx == 0) marginEnd = dp(5f)
@@ -1071,9 +1374,10 @@ class LocalAiAgentController(
                     textSize = 10.5f
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
-                    setTextColor(Color.parseColor("#F1F5F9"))
+                    setTextColor(Color.parseColor(if (isDarkTheme) "#F1F5F9" else "#121318"))
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 }
+                toolDockPills.add(Triple(pill, tvLabel, item.strokeHex))
                 pill.addView(tvIcon)
                 pill.addView(tvLabel)
                 row.addView(pill)
@@ -1082,6 +1386,7 @@ class LocalAiAgentController(
         }
 
         // v6.0 Wave 1: Quick-launch editable offline Skill Packs row in Tool Dock
+        toolDockPackChips.clear()
         val quickPacks = SkillPackRepository.loadEnabled(prefs).take(3)
         if (quickPacks.isNotEmpty()) {
             val packRow = LinearLayout(context).apply {
@@ -1098,12 +1403,12 @@ class LocalAiAgentController(
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                     gravity = Gravity.CENTER
-                    setTextColor(Color.parseColor("#00E5FF"))
+                    setTextColor(Color.parseColor(if (isDarkTheme) "#00E5FF" else "#0284C7"))
                     setPadding(dp(5f), dp(5f), dp(5f), dp(5f))
                     background = GradientDrawable().apply {
                         cornerRadius = dpF(8f)
-                        setColor(Color.parseColor("#111A24"))
-                        setStroke(dp(1f), Color.parseColor("#4400E5FF"))
+                        setColor(Color.parseColor(if (isDarkTheme) "#111A24" else "#E0F2FE"))
+                        setStroke(dp(1f), Color.parseColor(if (isDarkTheme) "#4400E5FF" else "#7DD3FC"))
                     }
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                         if (pIdx < quickPacks.size - 1) marginEnd = dp(4f)
@@ -1113,6 +1418,7 @@ class LocalAiAgentController(
                         runSkillPackFromOverlay(pack)
                     }
                 }
+                toolDockPackChips.add(chip)
                 packRow.addView(chip)
             }
             dockRoot.addView(packRow)
@@ -1179,6 +1485,10 @@ class LocalAiAgentController(
         }
         toolDockView = null
         toolDockParams = null
+        toolDockTitleView = null
+        toolDockCloseView = null
+        toolDockPills.clear()
+        toolDockPackChips.clear()
     }
 
     private fun runSkillPackFromOverlay(pack: SkillPackRepository.SkillPack) {
@@ -1312,10 +1622,12 @@ class LocalAiAgentController(
 
     private fun openFloatingCard() {
         removeToolDock()
+        isDarkTheme = prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true)
         if (cardRoot != null) {
             orbView?.setScreenInteractive(false)
             cardRoot?.visibility = View.VISIBLE
             cardAvatarView?.setScreenInteractive(isScreenInteractive)
+            applyThemePalette(isDarkTheme)
             refreshHeaderStatus()
             refreshInsideSlimeTelemetryAsync()
             return
@@ -1438,6 +1750,7 @@ class LocalAiAgentController(
             textSize = 13f
             setTextColor(Color.WHITE)
         }
+        cardTitleView = tvTitle
         val tvStatus = TextView(context).apply {
             textSize = 10f
             setTextColor(Color.parseColor("#38BDF8"))
@@ -1546,6 +1859,10 @@ class LocalAiAgentController(
             setOnClickListener { closeFloatingCard(restoreOrb = true) }
         }
 
+        btnCircleAgainView = btnCircleAgain
+        btnClearView = btnClear
+        btnContinueChatView = btnContinueChat
+        btnMinimizeView = btnMinimize
         header.addView(titleCol)
         header.addView(btnContinueChat)
         header.addView(btnCircleAgain)
@@ -2043,6 +2360,7 @@ class LocalAiAgentController(
         val relRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
         }
+        relatedImagesHeadingView = relHeading
         relScroll.addView(relRow)
         relSection.addView(relHeading)
         relSection.addView(relScroll)
@@ -2116,6 +2434,7 @@ class LocalAiAgentController(
             setPadding(dp(6f), dp(2f), dp(4f), dp(2f))
             setOnClickListener { clearAttachedContext() }
         }
+        contextDetachBtnView = btnDetach
         ctxBar.addView(ctxThumb)
         ctxBar.addView(ctxLabel)
         ctxBar.addView(btnDetach)
@@ -2229,6 +2548,7 @@ class LocalAiAgentController(
                 executePlannedActions(actions, bypassSafety = true)
             }
         }
+        btnSafetyCancelView = btnSafetyCancel
         safetyBtnRow.addView(btnSafetyCancel)
         safetyBtnRow.addView(btnSafetyConfirm)
         safetyBanner.addView(safetyText)
@@ -2294,6 +2614,7 @@ class LocalAiAgentController(
             }
             chipRow.addView(chip)
         }
+        cardChipRowView = chipRow
         chipScroll.addView(chipRow)
         root.addView(chipScroll)
 
@@ -2308,6 +2629,7 @@ class LocalAiAgentController(
                 setStroke(dp(1f), Color.parseColor("#334155"))
             }
         }
+        cardInputRowView = inputRow
 
         val btnMic = TextView(context).apply {
             text = "🎤"
@@ -2369,6 +2691,7 @@ class LocalAiAgentController(
             windowManager.addView(root, params)
             cardRoot = root
             cardParams = params
+            applyThemePalette(isDarkTheme)
             root.animate()
                 .alpha(1f)
                 .scaleX(1f)
@@ -2446,6 +2769,16 @@ class LocalAiAgentController(
         cardRoot = null
         cardParams = null
         cardAvatarView = null
+        cardTitleView = null
+        btnContinueChatView = null
+        btnCircleAgainView = null
+        btnClearView = null
+        btnMinimizeView = null
+        cardChipRowView = null
+        cardInputRowView = null
+        btnSafetyCancelView = null
+        contextDetachBtnView = null
+        relatedImagesHeadingView = null
         insideSlimeStripView = null
         insideSlimeTextView = null
         btnInsideSlimeRecall = null
@@ -2455,8 +2788,7 @@ class LocalAiAgentController(
         reactConfirmTextView = null
         reactConfirmAllowBtn = null
         reactConfirmDenyBtn = null
-        pendingReactConfirmCallback?.invoke(false)
-        pendingReactConfirmCallback = null
+        cancelActiveOrbInference()
         isRecallDrawerExpanded = false
         bodyScrollView = null
         chatContainer = null
@@ -2605,11 +2937,11 @@ class LocalAiAgentController(
                 background = GradientDrawable().apply {
                     cornerRadius = dpF(12f)
                     if (msg.isUser) {
-                        setColor(Color.parseColor("#3B2473"))
-                        setStroke(dp(1f), Color.parseColor("#668B5CF6"))
+                        setColor(Color.parseColor(if (isDarkTheme) "#3B2473" else "#EDE9FE"))
+                        setStroke(dp(1f), Color.parseColor(if (isDarkTheme) "#668B5CF6" else "#C4B5FD"))
                     } else {
-                        setColor(Color.parseColor("#131B2E"))
-                        setStroke(dp(1f), Color.parseColor("#2638BDF8"))
+                        setColor(Color.parseColor(if (isDarkTheme) "#131B2E" else "#FFFFFF"))
+                        setStroke(dp(1f), Color.parseColor(if (isDarkTheme) "#2638BDF8" else "#CBD5E1"))
                     }
                 }
                 setOnClickListener {
@@ -2622,14 +2954,14 @@ class LocalAiAgentController(
                 val tvBadge = TextView(context).apply {
                     text = msg.badge
                     textSize = 9f
-                    setTextColor(Color.parseColor("#38BDF8"))
+                    setTextColor(Color.parseColor(if (isDarkTheme) "#38BDF8" else "#0284C7"))
                 }
                 bubble.addView(tvBadge)
             }
             val tvBody = TextView(context).apply {
                 text = msg.text
                 textSize = 11.5f
-                setTextColor(Color.parseColor("#F1F5F9"))
+                setTextColor(Color.parseColor(if (isDarkTheme) "#F1F5F9" else "#121318"))
             }
             bubble.addView(tvBody)
             wrapper.addView(bubble)
@@ -2657,14 +2989,14 @@ class LocalAiAgentController(
             val tvBadge = TextView(context).apply {
                 text = nudge.badge
                 textSize = 9.5f
-                setTextColor(Color.parseColor("#00E5FF"))
+                setTextColor(Color.parseColor(if (isDarkTheme) "#00E5FF" else "#0284C7"))
             }
             val tvPrev = TextView(context).apply {
                 text = nudge.preview
                 textSize = 10.5f
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-                setTextColor(Color.parseColor("#F1F5F9"))
+                setTextColor(Color.parseColor(if (isDarkTheme) "#F1F5F9" else "#121318"))
             }
             textCol.addView(tvBadge)
             textCol.addView(tvPrev)
@@ -2672,11 +3004,11 @@ class LocalAiAgentController(
             val btnAct = TextView(context).apply {
                 text = nudge.primaryActionLabel
                 textSize = 9.8f
-                setTextColor(Color.parseColor("#041218"))
+                setTextColor(Color.parseColor(if (isDarkTheme) "#041218" else "#FFFFFF"))
                 setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
                 background = GradientDrawable().apply {
                     cornerRadius = dpF(8f)
-                    setColor(Color.parseColor("#00E5FF"))
+                    setColor(Color.parseColor(if (isDarkTheme) "#00E5FF" else "#0284C7"))
                 }
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -2706,7 +3038,7 @@ class LocalAiAgentController(
             val btnDismiss = TextView(context).apply {
                 text = "✕"
                 textSize = 10.5f
-                setTextColor(Color.parseColor("#94A3B8"))
+                setTextColor(Color.parseColor(if (isDarkTheme) "#94A3B8" else "#475569"))
                 setPadding(dp(5f), dp(3f), dp(4f), dp(3f))
                 setOnClickListener { strip.visibility = View.GONE }
             }
@@ -2763,66 +3095,90 @@ class LocalAiAgentController(
         }
     }
 
+    private fun clearReactConfirmBanner(invokeDeny: Boolean = false) {
+        reactConfirmTimeoutRunnable?.let { handler.removeCallbacks(it) }
+        reactConfirmTimeoutRunnable = null
+        reactConfirmBannerView?.visibility = View.GONE
+        val cb = pendingReactConfirmCallback
+        pendingReactConfirmCallback = null
+        if (invokeDeny) {
+            runCatching { cb?.invoke(false) }
+        }
+    }
+
+    private fun cancelActiveOrbInference() {
+        orbPromptSeq.incrementAndGet()
+        isAutoLoadingOrbModel.set(false)
+        agentToolEngine.cancel()
+        clearReactConfirmBanner(invokeDeny = true)
+        voiceLoopController.stopAll()
+        sharedOrchestrator.cancelGeneration()
+        isRunningInference = false
+    }
+
     private fun showReactConfirmCard(call: AgentToolCall, onRespond: (Boolean) -> Unit) {
         val banner = reactConfirmBannerView ?: run {
             onRespond(false)
             return
         }
+        clearReactConfirmBanner(invokeDeny = true)
         pendingReactConfirmCallback = onRespond
         reactConfirmTextView?.text = "⚡ Confirm Agent Action:\n${call.summary}"
         reactConfirmAllowBtn?.setOnClickListener {
-            banner.visibility = View.GONE
             val cb = pendingReactConfirmCallback
-            pendingReactConfirmCallback = null
+            clearReactConfirmBanner(invokeDeny = false)
             cb?.invoke(true)
         }
         reactConfirmDenyBtn?.setOnClickListener {
-            banner.visibility = View.GONE
-            val cb = pendingReactConfirmCallback
-            pendingReactConfirmCallback = null
-            cb?.invoke(false)
+            clearReactConfirmBanner(invokeDeny = true)
         }
         banner.visibility = View.VISIBLE
+        val timeoutTask = Runnable {
+            if (pendingReactConfirmCallback != null) {
+                clearReactConfirmBanner(invokeDeny = true)
+            }
+        }
+        reactConfirmTimeoutRunnable = timeoutTask
+        handler.postDelayed(timeoutTask, AgentToolEngine.CONFIRM_TIMEOUT_MS)
     }
 
     /**
      * Wave 2 Guard #1: Temporarily hides the floating card (~150ms) before dispatching taps/text
      * so our own floating window never intercepts its own Accessibility gesture, then restores it cleanly.
+     * Executes actionAfterHide() strictly OFF the main UI thread so Accessibility traversal never triggers ANR.
      */
     private fun hideOverlayBrieflyForGesture(actionAfterHide: () -> Boolean): Boolean {
-        val resultRef = AtomicBoolean(false)
-        val latch = CountDownLatch(1)
+        val wasVisibleRef = AtomicBoolean(false)
+        val hideLatch = CountDownLatch(1)
         handler.post {
             val root = cardRoot
-            val wasVisible = root != null && root.visibility == View.VISIBLE
-            if (wasVisible) {
+            val vis = root != null && root.visibility == View.VISIBLE
+            wasVisibleRef.set(vis)
+            if (vis) {
                 root?.visibility = View.INVISIBLE
             }
-            handler.postDelayed({
-                val ok = runCatching { actionAfterHide() }.getOrDefault(false)
-                resultRef.set(ok)
-                handler.postDelayed({
-                    if (wasVisible && !isDestroyed) {
-                        root?.visibility = View.VISIBLE
-                    }
-                    latch.countDown()
-                }, 140L)
-            }, 150L)
+            hideLatch.countDown()
         }
-        runCatching { latch.await(4L, TimeUnit.SECONDS) }
-        return resultRef.get()
+        runCatching { hideLatch.await(1L, TimeUnit.SECONDS) }
+        runCatching { Thread.sleep(150L) }
+
+        val ok = runCatching { actionAfterHide() }.getOrDefault(false)
+
+        val restoreLatch = CountDownLatch(1)
+        handler.postDelayed({
+            if (wasVisibleRef.get() && !isDestroyed) {
+                cardRoot?.visibility = View.VISIBLE
+            }
+            restoreLatch.countDown()
+        }, 140L)
+        runCatching { restoreLatch.await(1L, TimeUnit.SECONDS) }
+        return ok
     }
 
     private fun handleSendOrStopClick() {
-        if (isRunningInference) {
-            // Wave 2 Guard #2: Immediate [Stop Agent] cancellation
-            agentToolEngine.cancel()
-            pendingReactConfirmCallback?.invoke(false)
-            pendingReactConfirmCallback = null
-            reactConfirmBannerView?.visibility = View.GONE
-            voiceLoopController.stopAll()
-            sharedOrchestrator.cancelGeneration()
-            isRunningInference = false
+        if (isRunningInference || isAutoLoadingOrbModel.get()) {
+            // Wave 2 Guard #2: Immediate [Stop Agent] cancellation (including in-flight cold-start model load)
+            cancelActiveOrbInference()
             applyContextualIdleMood(orbView)
             applyContextualIdleMood(cardAvatarView)
             updateSendButtonState()
@@ -3308,7 +3664,7 @@ class LocalAiAgentController(
 
     private fun submitUserPrompt(prompt: String) {
         val cleanPrompt = prompt.trim()
-        if (cleanPrompt.isBlank() || isRunningInference) return
+        if (cleanPrompt.isBlank() || isRunningInference || isAutoLoadingOrbModel.get()) return
         if (isVisualLoading && cleanPrompt.equals(lastVisualPrompt, ignoreCase = true)) return
 
         messages.removeAll { it.badge == "AI Search Orb" }
@@ -3404,8 +3760,10 @@ class LocalAiAgentController(
             return
         }
 
-        // 4. Unified 100% AsmModelOrchestrator inference path
-        val replyEntry = appendMessage(isUser = false, text = "Thinking locally…", badge = getOrchestratorStatusBadge())
+        // 4. Unified 100% AsmModelOrchestrator inference path with sequence/busy cancellation guard
+        val runSeq = orbPromptSeq.incrementAndGet()
+        val initialBubbleText = if (sharedOrchestrator.isModelLoaded()) "Thinking locally…" else "Checking eligible local model…"
+        val replyEntry = appendMessage(isUser = false, text = initialBubbleText, badge = getOrchestratorStatusBadge())
         isRunningInference = true
         orbView?.setMood(SlimeOrbCanvasView.SlimeMood.THINKING)
         cardAvatarView?.setMood(SlimeOrbCanvasView.SlimeMood.THINKING)
@@ -3421,17 +3779,21 @@ class LocalAiAgentController(
         runCatching { ragStore.appendMessage(sessionId, "user", cleanPrompt) }
 
         generateViaOrchestrator(
+            expectedSeq = runSeq,
             userPrompt = cleanPrompt,
             screenOcrText = attachedOcrText,
             uiNodes = nodes,
             foregroundPkg = fgPkg,
             attachedBitmap = attachedCropBitmap,
             onTokenChunk = { partial ->
+                if (isDestroyed || orbPromptSeq.get() != runSeq) return@generateViaOrchestrator
                 replyEntry.text = partial
                 renderChatMessages()
             },
             onComplete = { finalText ->
+                if (isDestroyed || orbPromptSeq.get() != runSeq) return@generateViaOrchestrator
                 isRunningInference = false
+                isAutoLoadingOrbModel.set(false)
                 updateSendButtonState()
                 replyEntry.text = finalText
                 runCatching { ragStore.appendMessage(sessionId, "assistant", finalText) }
@@ -3698,6 +4060,7 @@ class LocalAiAgentController(
     }
 
     private fun generateViaOrchestrator(
+        expectedSeq: Long,
         userPrompt: String,
         screenOcrText: String,
         uiNodes: List<String>,
@@ -3708,37 +4071,54 @@ class LocalAiAgentController(
     ) {
         orbInferenceExecutor.execute {
             try {
+                if (isDestroyed || orbPromptSeq.get() != expectedSeq) return@execute
                 if (!sharedOrchestrator.isModelLoaded()) {
-                    val activePath = modelManager.getActiveModelPath()
-                    val candidateFile = if (activePath.isNotBlank()) {
-                        File(activePath).takeIf { it.exists() }
-                    } else {
-                        modelManager.listInstalledModels()
-                            .map { File(it.path) }
-                            .firstOrNull { it.exists() && !it.name.contains("embeddinggemma", ignoreCase = true) }
+                    if (!isAutoLoadingOrbModel.compareAndSet(false, true)) {
+                        return@execute
                     }
-                    if (candidateFile == null) {
-                        val fallback = if (screenOcrText.isNotBlank()) {
-                            "No local LLM downloaded yet. Extracted screen OCR:\n${screenOcrText.take(600)}"
-                        } else {
-                            "No local LLM downloaded yet. Open the Models tab to download Qwen3.5-0.8B or Gemma 4 E2B, or use instant Tier-0 commands like 'volume 40'."
+                    try {
+                        val (preset, errorReason) = sharedOrchestrator.selectEligibleAutoLoadModel()
+                        if (preset == null) {
+                            val fallback = if (screenOcrText.isNotBlank()) {
+                                "${errorReason ?: "No eligible local LLM found."}\n\nExtracted screen OCR:\n${screenOcrText.take(600)}"
+                            } else {
+                                errorReason ?: "No local LLM downloaded yet. Open the Models tab to download Qwen3.5-0.8B or Gemma 4 E2B, or use instant Tier-0 commands like 'volume 40'."
+                            }
+                            voiceLoopController.onStreamComplete(fallback)
+                            handler.post { onComplete(fallback) }
+                            return@execute
                         }
-                        voiceLoopController.onStreamComplete(fallback)
-                        handler.post { onComplete(fallback) }
-                        return@execute
-                    }
-                    val preset = modelManager.findPresetForPath(candidateFile.absolutePath)
-                    val mmprojFile = modelManager.getMmprojFile(preset)
-                    handler.post { onTokenChunk("Loading ${preset.title}…") }
-                    val loadRes = sharedOrchestrator.loadModelBlocking(preset, candidateFile, mmprojFile)
-                    if (loadRes.isFailure) {
-                        val err = loadRes.exceptionOrNull()?.message ?: "Failed to load model"
-                        val errMsg = "Unable to load local model: $err"
-                        voiceLoopController.onStreamComplete(errMsg)
-                        handler.post { onComplete(errMsg) }
-                        return@execute
+                        val candidateFile = modelManager.getModelFile(preset)
+                        if (!candidateFile.exists()) {
+                            val errMsg = "Model file missing on disk: ${preset.fileName}"
+                            voiceLoopController.onStreamComplete(errMsg)
+                            handler.post { onComplete(errMsg) }
+                            return@execute
+                        }
+                        val mmprojFile = modelManager.getMmprojFile(preset)
+                        handler.post {
+                            if (!isDestroyed && orbPromptSeq.get() == expectedSeq) {
+                                statusBadgeView?.text = "Loading ${preset.title}…"
+                                onTokenChunk("Loading ${preset.title}…")
+                            }
+                        }
+                        val loadRes = sharedOrchestrator.loadModelBlocking(preset, candidateFile, mmprojFile)
+                        if (isDestroyed || orbPromptSeq.get() != expectedSeq) {
+                            return@execute
+                        }
+                        if (loadRes.isFailure) {
+                            val err = loadRes.exceptionOrNull()?.message ?: "Failed to load model"
+                            val errMsg = "Unable to load local model: $err"
+                            voiceLoopController.onStreamComplete(errMsg)
+                            handler.post { onComplete(errMsg) }
+                            return@execute
+                        }
+                        prefs.edit().putString("asm_last_loaded_model_file", preset.fileName).apply()
+                    } finally {
+                        isAutoLoadingOrbModel.set(false)
                     }
                 }
+                if (isDestroyed || orbPromptSeq.get() != expectedSeq) return@execute
 
                 // Wave 1: Inject Mem0 Core Facts + Hybrid FTS+RRF RAG memories
                 val workingMem = runCatching { ragStore.buildWorkingMemoryBlock(userPrompt) }.getOrDefault("")

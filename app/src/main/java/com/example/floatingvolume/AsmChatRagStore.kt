@@ -20,7 +20,8 @@ data class AsmChatSession(
     val title: String,
     val createdAtMs: Long,
     val updatedAtMs: Long,
-    val messageCount: Int
+    val messageCount: Int,
+    val lastMessagePreview: String = ""
 )
 
 data class AsmChatMessageRecord(
@@ -356,24 +357,47 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
         val out = mutableListOf<AsmChatSession>()
         val sql = """
             SELECT s.id, s.title, s.created_at, s.updated_at,
-                   (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id) AS msg_cnt
+                   (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.id) AS msg_cnt,
+                   COALESCE((SELECT m2.content FROM chat_messages m2 WHERE m2.session_id = s.id ORDER BY m2.created_at DESC LIMIT 1), '') AS last_preview
             FROM chat_sessions s
             ORDER BY s.updated_at DESC
         """.trimIndent()
         readableDatabase.rawQuery(sql, null).use { c ->
             while (c.moveToNext()) {
+                val rawPrev = c.getString(5).orEmpty().replace("\\s+".toRegex(), " ").trim()
+                val cleanPrev = rawPrev
+                    .replace(Regex("<(?:tool|tool_call)>[\\s\\S]*?</(?:tool|tool_call)>"), "")
+                    .replace(Regex("<\\|tool_call>[\\s\\S]*?<\\|tool_call>"), "")
+                    .trim()
+                    .take(88)
                 out.add(
                     AsmChatSession(
                         id = c.getString(0),
                         title = c.getString(1),
                         createdAtMs = c.getLong(2),
                         updatedAtMs = c.getLong(3),
-                        messageCount = c.getInt(4)
+                        messageCount = c.getInt(4),
+                        lastMessagePreview = cleanPrev
                     )
                 )
             }
         }
         return out
+    }
+
+    fun renameSession(sessionId: String, newTitle: String): Boolean {
+        val clean = newTitle.trim().replace("\\s+".toRegex(), " ").take(64)
+        if (clean.isEmpty()) return false
+        val rows = writableDatabase.update(
+            "chat_sessions",
+            ContentValues().apply {
+                put("title", clean)
+                put("updated_at", System.currentTimeMillis())
+            },
+            "id = ?",
+            arrayOf(sessionId)
+        )
+        return rows > 0
     }
 
     fun deleteSession(sessionId: String) {
@@ -1040,8 +1064,34 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
         return out
     }
 
+    fun listClipboardVaultEntries(limit: Int = 20): List<ClipboardVaultEntry> = listClipboardVault(limit)
+
     fun deleteClipboardVaultEntry(entryId: String) {
         writableDatabase.delete("clipboard_vault", "id = ?", arrayOf(entryId))
+    }
+
+    fun clearUnpinnedClipboardVault(pinnedIds: Set<String>) {
+        if (pinnedIds.isEmpty()) {
+            clearClipboardVault()
+            return
+        }
+        val db = writableDatabase
+        val toDelete = mutableListOf<String>()
+        db.rawQuery("SELECT id FROM clipboard_vault", null).use { c ->
+            while (c.moveToNext()) {
+                val id = c.getString(0)
+                if (id !in pinnedIds) toDelete.add(id)
+            }
+        }
+        db.beginTransaction()
+        try {
+            for (id in toDelete) {
+                db.delete("clipboard_vault", "id = ?", arrayOf(id))
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     fun clearClipboardVault() {

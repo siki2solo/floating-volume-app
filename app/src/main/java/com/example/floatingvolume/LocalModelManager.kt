@@ -15,7 +15,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Unified v5.4 Triple-Engine model catalog & resumable downloader shared by the Models tab,
+ * Unified v6.0.1 Triple-Engine model catalog & resumable downloader shared by the Models tab,
  * Offline Chat, and the Floating AI Search Orb. Supports the curated 6-slot role-based lineup
  * (.litertlm + .gguf + paired mmproj-F16.gguf) plus BYOM .gguf / .litertlm imports and optional
  * Hugging Face Bearer token authentication for gated models (FunctionGemma 270M).
@@ -586,7 +586,7 @@ class LocalModelManager(
                     connectTimeout = 20_000
                     readTimeout = 45_000
                     instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", "FloatingVolume-v5.4-Android")
+                    setRequestProperty("User-Agent", "Ferrite-v6.0.1-Android")
                     if (hfToken.isNotBlank() && (mirrorUrl.contains("huggingface.co") || mirrorUrl.contains("hf-mirror.com"))) {
                         setRequestProperty("Authorization", "Bearer $hfToken")
                     }

@@ -100,12 +100,34 @@ class SmartScreenshotController(
 
     private var isCapturing: Boolean = false
     private var lastForceHidden: Boolean = false
+    private var isDarkTheme: Boolean = prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true)
+    private var isOrbSleeping: Boolean = false
+    private var toolbarCloseBtn: TextView? = null
+    private val toolbarIconButtons = mutableListOf<ToolIconButton>()
+    private var selectionTopStrip: LinearLayout? = null
+    private var selectionHintView: TextView? = null
+    private var selectionCancelBtn: TextView? = null
+    private var selectionPolyBar: LinearLayout? = null
+    private var selectionPromptCard: LinearLayout? = null
+    private var selectionPromptTitle: TextView? = null
+    private var selectionRecropBtn: TextView? = null
+    private var selectionPromptInputRow: LinearLayout? = null
+    private var selectionPromptEdit: EditText? = null
+    private val selectionQuickChips = mutableListOf<TextView>()
+    private var previewHeaderView: TextView? = null
+    private var previewImageView: ImageView? = null
+    private var previewControlCard: LinearLayout? = null
+    private val previewSliderValueViews = mutableListOf<TextView>()
     private var consentWatchdogRunnable: Runnable? = null
     private var frameTimeoutRunnable: Runnable? = null
     private var frameNudgeRunnable: Runnable? = null
     private var frameNudgeView: View? = null
     private var projectionIdleStopRunnable: Runnable? = null
-    private val orbAutoFadeRunnable = Runnable { applyOrbAutoFadeTuck() }
+    private val orbAutoFadeRunnable = Runnable { applyOrbAutoFadeTuck(fromSync = false) }
+
+    // Wave 3 (#17): Ping-pong-free orb sleep-tuck sync callbacks bridged via FloatingVolumeService
+    var onOrbUserInteraction: (() -> Unit)? = null
+    var onOrbSleepStateChanged: ((sleeping: Boolean) -> Unit)? = null
 
     // v3.0 / v3.1 AI Agent Bridge Callbacks (reuses Accessibility + 10m Keep-Alive pipeline)
     private var pendingAgentFullScreenCallback: ((Bitmap?) -> Unit)? = null
@@ -181,6 +203,113 @@ class SmartScreenshotController(
             removeToolbarOnly()
         }
         removeOrbOnly()
+    }
+
+    fun applyThemePalette(isDark: Boolean) {
+        isDarkTheme = isDark
+        val cardBg = Color.parseColor(if (isDark) "#F20F172A" else "#FAF8F9FB")
+        val cardSolidBg = Color.parseColor(if (isDark) "#EE0F172A" else "#FFFFFFFF")
+        val pillBg = Color.parseColor(if (isDark) "#1E293B" else "#F1F5F9")
+        val inputBg = Color.parseColor(if (isDark) "#111827" else "#F1F5F9")
+        val borderColor = Color.parseColor(if (isDark) "#4038BDF8" else "#CBD5E1")
+        val subtleBorder = Color.parseColor(if (isDark) "#33FFFFFF" else "#CBD5E1")
+        val textPrimary = Color.parseColor(if (isDark) "#F2F2F5" else "#121318")
+        val textSecondary = Color.parseColor(if (isDark) "#94A3B8" else "#475569")
+        val accentViolet = Color.parseColor(if (isDark) "#668B5CF6" else "#7C3AED")
+
+        toolbarView?.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpF(16f)
+            setColor(cardBg)
+            setStroke(dp(1f), borderColor)
+        }
+        toolbarIconButtons.forEach { it.invalidate() }
+        toolbarCloseBtn?.apply {
+            setTextColor(textSecondary)
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(10f)
+                setColor(pillBg)
+                if (!isDark) setStroke(dp(1f), subtleBorder)
+            }
+        }
+
+        selectionTopStrip?.background = GradientDrawable().apply {
+            cornerRadius = dpF(12f)
+            setColor(if (isDark) Color.parseColor("#E60F172A") else Color.parseColor("#F5FFFFFF"))
+            setStroke(dp(1f), subtleBorder)
+        }
+        selectionHintView?.setTextColor(textPrimary)
+        selectionCancelBtn?.apply {
+            setTextColor(textPrimary)
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(if (isDark) Color.parseColor("#33FFFFFF") else Color.parseColor("#F1F5F9"))
+                if (!isDark) setStroke(dp(1f), subtleBorder)
+            }
+        }
+        selectionPolyBar?.background = GradientDrawable().apply {
+            cornerRadius = dpF(16f)
+            setColor(cardSolidBg)
+            setStroke(dp(1f), subtleBorder)
+        }
+        selectionPromptCard?.background = GradientDrawable().apply {
+            cornerRadius = dpF(16f)
+            setColor(cardSolidBg)
+            setStroke(dp(1.2f), accentViolet)
+        }
+        selectionPromptTitle?.setTextColor(textPrimary)
+        selectionRecropBtn?.apply {
+            setTextColor(textSecondary)
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(8f)
+                setColor(pillBg)
+                if (!isDark) setStroke(dp(1f), subtleBorder)
+            }
+        }
+        selectionPromptInputRow?.background = GradientDrawable().apply {
+            cornerRadius = dpF(11f)
+            setColor(inputBg)
+            setStroke(dp(1f), subtleBorder)
+        }
+        selectionPromptEdit?.apply {
+            setTextColor(textPrimary)
+            setHintTextColor(textSecondary)
+        }
+        selectionQuickChips.forEach { chip ->
+            chip.setTextColor(textPrimary)
+            chip.background = GradientDrawable().apply {
+                cornerRadius = dpF(9f)
+                setColor(pillBg)
+                setStroke(dp(1f), if (isDark) Color.parseColor("#338B5CF6") else Color.parseColor("#CBD5E1"))
+            }
+        }
+
+        previewRoot?.setBackgroundColor(Color.parseColor(if (isDark) "#EB020617" else "#F2F8F9FB"))
+        previewHeaderView?.setTextColor(textPrimary)
+        previewImageView?.background = GradientDrawable().apply {
+            cornerRadius = dpF(16f)
+            setColor(if (isDark) Color.parseColor("#1E293B") else Color.parseColor("#FFFFFF"))
+            setStroke(dp(1f), subtleBorder)
+        }
+        previewControlCard?.background = GradientDrawable().apply {
+            cornerRadius = dpF(16f)
+            setColor(cardBg)
+            setStroke(dp(1f), subtleBorder)
+        }
+        previewSliderValueViews.forEach { tv -> tv.setTextColor(textPrimary) }
+    }
+
+    fun notifyUserInteraction(fromSync: Boolean = false) {
+        wakeOrbAndScheduleFade(scheduleFade = toolbarView == null, fromSync = fromSync)
+    }
+
+    fun setSharedSleepState(sleeping: Boolean, fromSync: Boolean = false) {
+        if (isOrbSleeping == sleeping) return
+        if (sleeping) {
+            applyOrbAutoFadeTuck(fromSync = fromSync)
+        } else {
+            wakeOrbAndScheduleFade(scheduleFade = toolbarView == null, fromSync = fromSync)
+        }
     }
 
     fun repositionForOrientation() {
@@ -482,26 +611,42 @@ class SmartScreenshotController(
         } catch (_: Exception) {}
     }
 
-    private fun wakeOrbAndScheduleFade(scheduleFade: Boolean = true) {
+    private fun wakeOrbAndScheduleFade(scheduleFade: Boolean = true, fromSync: Boolean = false) {
         handler.removeCallbacks(orbAutoFadeRunnable)
-        val v = orbView ?: return
-        val fullAlpha = prefs.getInt(KEY_ORB_OPACITY, DEFAULT_ORB_OPACITY).coerceIn(25, 100) / 100f
-        v.animate().cancel()
-        v.animate()
-            .alpha(fullAlpha)
-            .translationX(0f)
-            .scaleX(1f)
-            .scaleY(1f)
-            .setDuration(140L)
-            .start()
-        if (scheduleFade && toolbarView == null && prefs.getBoolean(KEY_ORB_AUTO_FADE, DEFAULT_ORB_AUTO_FADE)) {
-            handler.postDelayed(orbAutoFadeRunnable, 3000L)
+        val wasSleeping = isOrbSleeping
+        isOrbSleeping = false
+        val v = orbView
+        if (v != null) {
+            val fullAlpha = prefs.getInt(KEY_ORB_OPACITY, DEFAULT_ORB_OPACITY).coerceIn(25, 100) / 100f
+            v.animate().cancel()
+            v.animate()
+                .alpha(fullAlpha)
+                .translationX(0f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(140L)
+                .start()
+            if (scheduleFade && toolbarView == null && prefs.getBoolean(KEY_ORB_AUTO_FADE, DEFAULT_ORB_AUTO_FADE)) {
+                val delayMin = prefs.getInt(
+                    LocalAiAgentController.KEY_AI_ORB_FADE_DELAY_MIN,
+                    LocalAiAgentController.DEFAULT_ORB_FADE_DELAY_MIN
+                ).let { if (it in listOf(2, 5, 10)) it else LocalAiAgentController.DEFAULT_ORB_FADE_DELAY_MIN }
+                handler.postDelayed(orbAutoFadeRunnable, delayMin * 60_000L)
+            }
+        }
+        if (!fromSync) {
+            onOrbUserInteraction?.invoke()
+            if (wasSleeping) {
+                onOrbSleepStateChanged?.invoke(false)
+            }
         }
     }
 
-    private fun applyOrbAutoFadeTuck() {
+    private fun applyOrbAutoFadeTuck(fromSync: Boolean = false) {
         val v = orbView ?: return
         if (toolbarView != null || !prefs.getBoolean(KEY_ORB_AUTO_FADE, DEFAULT_ORB_AUTO_FADE)) return
+        val changed = !isOrbSleeping
+        isOrbSleeping = true
         val shrinkPct = prefs.getInt(
             LocalAiAgentController.KEY_AI_ORB_SHRINK_PCT,
             LocalAiAgentController.DEFAULT_ORB_SHRINK_PCT
@@ -516,6 +661,9 @@ class SmartScreenshotController(
             .setDuration(750L)
             .setInterpolator(DecelerateInterpolator())
             .start()
+        if (!fromSync && changed) {
+            onOrbSleepStateChanged?.invoke(true)
+        }
     }
 
     private fun updateOrbAppearance() {
@@ -553,6 +701,8 @@ class SmartScreenshotController(
         }
         toolbarView = null
         toolbarParams = null
+        toolbarCloseBtn = null
+        toolbarIconButtons.clear()
         if (orbView != null) {
             wakeOrbAndScheduleFade(scheduleFade = true)
         }
@@ -560,6 +710,7 @@ class SmartScreenshotController(
 
     private fun showFiveToolPill() {
         removeToolbarOnly()
+        isDarkTheme = prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true)
         val (sw, sh) = screenSize()
         val oParams = orbParams
         val pillW = dp(286f)
@@ -572,8 +723,8 @@ class SmartScreenshotController(
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dpF(16f)
-                setColor(Color.parseColor("#F20F172A"))
-                setStroke(dp(1f), Color.parseColor("#4038BDF8"))
+                setColor(Color.parseColor(if (isDarkTheme) "#F20F172A" else "#FAF8F9FB"))
+                setStroke(dp(1f), Color.parseColor(if (isDarkTheme) "#4038BDF8" else "#CBD5E1"))
             }
             elevation = dpF(12f)
         }
@@ -587,6 +738,7 @@ class SmartScreenshotController(
         )
         val defaultMode = prefs.getString(KEY_DEFAULT_MODE, DEFAULT_MODE) ?: DEFAULT_MODE
 
+        toolbarIconButtons.clear()
         tools.forEach { (modeId, desc) ->
             val btn = ToolIconButton(context, modeId, modeId == defaultMode).apply {
                 contentDescription = desc
@@ -599,6 +751,7 @@ class SmartScreenshotController(
                     startCaptureFlow(modeId)
                 }
             }
+            toolbarIconButtons.add(btn)
             container.addView(btn)
         }
 
@@ -606,18 +759,20 @@ class SmartScreenshotController(
             text = "✕"
             textSize = 13f
             gravity = Gravity.CENTER
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(Color.parseColor(if (isDarkTheme) "#94A3B8" else "#475569"))
             layoutParams = LinearLayout.LayoutParams(dp(34f), dp(36f)).apply {
                 marginStart = dp(4f)
             }
             background = GradientDrawable().apply {
                 cornerRadius = dpF(10f)
-                setColor(Color.parseColor("#1E293B"))
+                setColor(Color.parseColor(if (isDarkTheme) "#1E293B" else "#F1F5F9"))
+                if (!isDarkTheme) setStroke(dp(1f), Color.parseColor("#CBD5E1"))
             }
             setOnClickListener {
                 removeToolbarOnly()
             }
         }
+        toolbarCloseBtn = btnClosePill
         container.addView(btnClosePill)
 
         val pillX = if (oParams != null) {
@@ -960,19 +1115,17 @@ class SmartScreenshotController(
         }, handler)
     }
 
-    private fun resizeLiveProjectionIfNeeded() {
+    private fun resizeLiveProjectionTo(targetWidth: Int, targetHeight: Int, targetDensityDpi: Int) {
         val vd = virtualDisplay ?: return
         if (mediaProjection == null) return
-        val dm = DisplayMetrics()
-        @Suppress("DEPRECATION")
-        windowManager.defaultDisplay.getRealMetrics(dm)
-        val width = max(1, dm.widthPixels)
-        val height = max(1, dm.heightPixels)
-        val densityDpi = dm.densityDpi
+        val width = max(1, targetWidth)
+        val height = max(1, targetHeight)
+        val densityDpi = if (targetDensityDpi > 0) targetDensityDpi else max(160, projectionDensityDpi)
         if (width == projectionWidth && height == projectionHeight && densityDpi == projectionDensityDpi) {
             return
         }
         try {
+            // Android 14/15 safe resize: keep existing VirtualDisplay alive (never call createVirtualDisplay twice)
             val newReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
             attachImageReaderListener(newReader, width, height)
             vd.resize(width, height, densityDpi)
@@ -986,6 +1139,14 @@ class SmartScreenshotController(
         } catch (_: Exception) {
             stopKeepAliveProjectionSession(showToast = false)
         }
+    }
+
+    private fun resizeLiveProjectionIfNeeded() {
+        if (virtualDisplay == null || mediaProjection == null) return
+        val dm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getRealMetrics(dm)
+        resizeLiveProjectionTo(max(1, dm.widthPixels), max(1, dm.heightPixels), dm.densityDpi)
     }
 
     private fun captureFromLiveProjectionSession(mode: String) {
@@ -1049,6 +1210,17 @@ class SmartScreenshotController(
         attachImageReaderListener(reader, width, height)
 
         projection.registerCallback(object : MediaProjection.Callback() {
+            override fun onCapturedContentResize(width: Int, height: Int) {
+                handler.post {
+                    if (mediaProjection === projection && virtualDisplay != null) {
+                        val dm = DisplayMetrics()
+                        @Suppress("DEPRECATION")
+                        windowManager.defaultDisplay.getRealMetrics(dm)
+                        resizeLiveProjectionTo(max(1, width), max(1, height), dm.densityDpi)
+                    }
+                }
+            }
+
             override fun onStop() {
                 handler.post {
                     if (mediaProjection === projection) {
@@ -1180,6 +1352,7 @@ class SmartScreenshotController(
             )
         )
 
+        isDarkTheme = prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true)
         // Top hint & cancel strip
         val topStrip = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1187,17 +1360,19 @@ class SmartScreenshotController(
             setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
             background = GradientDrawable().apply {
                 cornerRadius = dpF(12f)
-                setColor(Color.parseColor("#E60F172A"))
-                setStroke(dp(1f), Color.parseColor("#33FFFFFF"))
+                setColor(Color.parseColor(if (isDarkTheme) "#E60F172A" else "#F5FFFFFF"))
+                setStroke(dp(1f), Color.parseColor(if (isDarkTheme) "#33FFFFFF" else "#CBD5E1"))
             }
         }
+        selectionTopStrip = topStrip
         val tvHint = TextView(context).apply {
-            setTextColor(Color.WHITE)
+            setTextColor(Color.parseColor(if (isDarkTheme) "#F2F2F5" else "#121318"))
             textSize = 12f
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
+        selectionHintView = tvHint
         val isVisualSearchSession = pendingAgentVisualSearchCallback != null
         if (isVisualSearchSession) {
             var activeVisualMode = if (mode == MODE_RECT) MODE_RECT else MODE_LASSO
@@ -1220,15 +1395,17 @@ class SmartScreenshotController(
                 ).apply { marginEnd = dp(6f) }
             }
             fun refreshVisualModeBtns() {
-                btnCircleMode.setTextColor(if (activeVisualMode == MODE_LASSO) Color.WHITE else Color.parseColor("#CBD5E1"))
+                val inactiveText = Color.parseColor(if (isDarkTheme) "#CBD5E1" else "#475569")
+                val inactiveBg = Color.parseColor(if (isDarkTheme) "#1E293B" else "#F1F5F9")
+                btnCircleMode.setTextColor(if (activeVisualMode == MODE_LASSO) Color.WHITE else inactiveText)
                 btnCircleMode.background = GradientDrawable().apply {
                     cornerRadius = dpF(8f)
-                    setColor(if (activeVisualMode == MODE_LASSO) Color.parseColor("#7C3AED") else Color.parseColor("#1E293B"))
+                    setColor(if (activeVisualMode == MODE_LASSO) Color.parseColor("#7C3AED") else inactiveBg)
                 }
-                btnBoxMode.setTextColor(if (activeVisualMode == MODE_RECT) Color.WHITE else Color.parseColor("#CBD5E1"))
+                btnBoxMode.setTextColor(if (activeVisualMode == MODE_RECT) Color.WHITE else inactiveText)
                 btnBoxMode.background = GradientDrawable().apply {
                     cornerRadius = dpF(8f)
-                    setColor(if (activeVisualMode == MODE_RECT) Color.parseColor("#7C3AED") else Color.parseColor("#1E293B"))
+                    setColor(if (activeVisualMode == MODE_RECT) Color.parseColor("#7C3AED") else inactiveBg)
                 }
             }
             var onResetVisualPromptPill: (() -> Unit)? = null
@@ -1256,17 +1433,19 @@ class SmartScreenshotController(
         }
         val btnCancelTop = TextView(context).apply {
             text = "Cancel"
-            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextColor(Color.parseColor(if (isDarkTheme) "#E2E8F0" else "#121318"))
             textSize = 12f
             setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
             background = GradientDrawable().apply {
                 cornerRadius = dpF(8f)
-                setColor(Color.parseColor("#33FFFFFF"))
+                setColor(Color.parseColor(if (isDarkTheme) "#33FFFFFF" else "#F1F5F9"))
+                if (!isDarkTheme) setStroke(dp(1f), Color.parseColor("#CBD5E1"))
             }
             setOnClickListener {
                 exitAllCaptureOverlays()
             }
         }
+        selectionCancelBtn = btnCancelTop
         topStrip.addView(btnCancelTop)
         root.addView(
             topStrip,
@@ -1286,17 +1465,18 @@ class SmartScreenshotController(
             setPadding(dp(14f), dp(8f), dp(14f), dp(8f))
             background = GradientDrawable().apply {
                 cornerRadius = dpF(16f)
-                setColor(Color.parseColor("#EE0F172A"))
-                setStroke(dp(1f), Color.parseColor("#33FFFFFF"))
+                setColor(Color.parseColor(if (isDarkTheme) "#EE0F172A" else "#FFFFFFFF"))
+                setStroke(dp(1f), Color.parseColor(if (isDarkTheme) "#33FFFFFF" else "#CBD5E1"))
             }
         }
+        selectionPolyBar = polyBar
         val btnPolyClear = makeMiniSymbolButton("🗑", Color.parseColor("#EF4444")) {
             canvasView.clearPolygonPins()
         }
-        val btnPolyUndo = makeMiniSymbolButton("—", Color.WHITE) {
+        val btnPolyUndo = makeMiniSymbolButton("—", Color.parseColor(if (isDarkTheme) "#FFFFFF" else "#121318")) {
             canvasView.undoLastPolygonPin()
         }
-        val btnPolyOk = makeMiniSymbolButton("✓", Color.parseColor("#22C55E")) {
+        val btnPolyOk = makeMiniSymbolButton("✓", Color.parseColor(if (isDarkTheme) "#22C55E" else "#059669")) {
             canvasView.confirmPolygonSelection()
         }
         polyBar.addView(btnPolyClear)
@@ -1565,6 +1745,12 @@ class SmartScreenshotController(
             exitAllCaptureOverlays()
             visualCb.invoke(croppedForAgent, rawPrompt.trim())
         }
+        selectionPromptCard = promptPillCard
+        selectionPromptTitle = tvPromptTitle
+        selectionRecropBtn = btnRecrop
+        selectionPromptInputRow = promptInputRow
+        selectionPromptEdit = etVisualPrompt
+        selectionQuickChips.clear()
         listOf(
             "Identify" to "Identify what is in this image",
             "Explain" to "Explain this concisely",
@@ -1575,12 +1761,12 @@ class SmartScreenshotController(
             val chip = TextView(context).apply {
                 text = label
                 textSize = 10.5f
-                setTextColor(Color.parseColor("#E2E8F0"))
+                setTextColor(Color.parseColor(if (isDarkTheme) "#E2E8F0" else "#121318"))
                 setPadding(dp(9f), dp(5f), dp(9f), dp(5f))
                 background = GradientDrawable().apply {
                     cornerRadius = dpF(9f)
-                    setColor(Color.parseColor("#1E293B"))
-                    setStroke(dp(1f), Color.parseColor("#338B5CF6"))
+                    setColor(Color.parseColor(if (isDarkTheme) "#1E293B" else "#F1F5F9"))
+                    setStroke(dp(1f), Color.parseColor(if (isDarkTheme) "#338B5CF6" else "#CBD5E1"))
                 }
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1588,10 +1774,12 @@ class SmartScreenshotController(
                 ).apply { marginEnd = dp(5f) }
                 setOnClickListener { submitVisualCropWithPrompt(fullPrompt) }
             }
+            selectionQuickChips.add(chip)
             quickChipRow.addView(chip)
         }
         quickChipScroll.addView(quickChipRow)
         promptPillCard.addView(quickChipScroll)
+        applyThemePalette(isDarkTheme)
 
         fun hidePromptKeyboard() {
             try {
@@ -1760,11 +1948,13 @@ class SmartScreenshotController(
         var selectedIndex = 0
         var renderedBitmaps: List<Bitmap> = emptyList()
 
+        isDarkTheme = prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true)
+        previewSliderValueViews.clear()
         var stepBackAction: () -> Unit = { exitAllCaptureOverlays() }
         val root = BackInterceptFrameLayout(context) {
             stepBackAction()
         }.apply {
-            setBackgroundColor(Color.parseColor("#EB020617"))
+            setBackgroundColor(Color.parseColor(if (isDarkTheme) "#EB020617" else "#F2F8F9FB"))
         }
 
         val contentCol = LinearLayout(context).apply {
@@ -1773,10 +1963,11 @@ class SmartScreenshotController(
         }
 
         val tvHeader = TextView(context).apply {
-            setTextColor(Color.WHITE)
+            setTextColor(Color.parseColor(if (isDarkTheme) "#FFFFFF" else "#121318"))
             textSize = 13f
             text = if (shapes.size > 1) "Batch Cutouts (1/${shapes.size})" else "Cutout Preview · PNG"
         }
+        previewHeaderView = tvHeader
         contentCol.addView(tvHeader)
 
         val previewImage = ImageView(context).apply {
@@ -1784,8 +1975,8 @@ class SmartScreenshotController(
             setPadding(dp(12f), dp(12f), dp(12f), dp(12f))
             background = GradientDrawable().apply {
                 cornerRadius = dpF(16f)
-                setColor(Color.parseColor("#1E293B"))
-                setStroke(dp(1f), Color.parseColor("#26FFFFFF"))
+                setColor(Color.parseColor(if (isDarkTheme) "#1E293B" else "#FFFFFF"))
+                setStroke(dp(1f), Color.parseColor(if (isDarkTheme) "#26FFFFFF" else "#CBD5E1"))
             }
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1796,6 +1987,7 @@ class SmartScreenshotController(
                 bottomMargin = dp(10f)
             }
         }
+        previewImageView = previewImage
         contentCol.addView(previewImage)
 
         // Optional thumbnail row for Multi-Cutout batch
@@ -1887,10 +2079,11 @@ class SmartScreenshotController(
             setPadding(dp(12f), dp(10f), dp(12f), dp(12f))
             background = GradientDrawable().apply {
                 cornerRadius = dpF(16f)
-                setColor(Color.parseColor("#F20F172A"))
-                setStroke(dp(1f), Color.parseColor("#33FFFFFF"))
+                setColor(Color.parseColor(if (isDarkTheme) "#F20F172A" else "#FAF8F9FB"))
+                setStroke(dp(1f), Color.parseColor(if (isDarkTheme) "#33FFFFFF" else "#CBD5E1"))
             }
         }
+        previewControlCard = controlCard
 
         val iconRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1905,19 +2098,19 @@ class SmartScreenshotController(
             releasePreviewBitmaps()
             exitAllCaptureOverlays()
         }
-        val btnCopy = makeActionIconButton("📋", Color.parseColor("#38BDF8"), "Copy") {
+        val btnCopy = makeActionIconButton("📋", Color.parseColor(if (isDarkTheme) "#38BDF8" else "#0284C7"), "Copy") {
             val active = renderedBitmaps.getOrNull(selectedIndex) ?: renderedBitmaps.firstOrNull()
             if (active != null) {
                 copyCutoutBitmapToClipboard(active)
             }
         }
-        val btnShare = makeActionIconButton("•••", Color.WHITE, "Share") {
+        val btnShare = makeActionIconButton("•••", Color.parseColor(if (isDarkTheme) "#FFFFFF" else "#121318"), "Share") {
             shareCutoutBitmaps(renderedBitmaps)
         }
-        val btnRedraw = makeActionIconButton("✕", Color.parseColor("#E2E8F0"), "Back") {
+        val btnRedraw = makeActionIconButton("✕", Color.parseColor(if (isDarkTheme) "#E2E8F0" else "#475569"), "Back") {
             stepBackAction()
         }
-        val btnPin = makeActionIconButton("❐", Color.parseColor("#60A5FA"), "Pin") {
+        val btnPin = makeActionIconButton("❐", Color.parseColor(if (isDarkTheme) "#60A5FA" else "#7C3AED"), "Pin") {
             val toPin = if (renderedBitmaps.size > 1) {
                 renderedBitmaps.map { it.copy(Bitmap.Config.ARGB_8888, false) }
             } else {
@@ -1930,7 +2123,7 @@ class SmartScreenshotController(
                 spawnPinnedStickyCutout(copyBmp, idx)
             }
         }
-        val btnSave = makeActionIconButton("✓", Color.parseColor("#22C55E"), "Save") {
+        val btnSave = makeActionIconButton("✓", Color.parseColor(if (isDarkTheme) "#22C55E" else "#059669"), "Save") {
             val savedCount = saveCutoutBitmapsToGallery(renderedBitmaps)
             Toast.makeText(
                 context,
@@ -2461,6 +2654,16 @@ class SmartScreenshotController(
             try { windowManager.removeView(it) } catch (_: Exception) {}
         }
         selectionRoot = null
+        selectionTopStrip = null
+        selectionHintView = null
+        selectionCancelBtn = null
+        selectionPolyBar = null
+        selectionPromptCard = null
+        selectionPromptTitle = null
+        selectionRecropBtn = null
+        selectionPromptInputRow = null
+        selectionPromptEdit = null
+        selectionQuickChips.clear()
     }
 
     private fun removePreviewOverlay() {
@@ -2468,6 +2671,10 @@ class SmartScreenshotController(
             try { windowManager.removeView(it) } catch (_: Exception) {}
         }
         previewRoot = null
+        previewHeaderView = null
+        previewImageView = null
+        previewControlCard = null
+        previewSliderValueViews.clear()
     }
 
     private fun exitAllCaptureOverlays() {
@@ -2537,11 +2744,12 @@ class SmartScreenshotController(
         }
         val tvValue = TextView(context).apply {
             text = initialLabel
-            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextColor(Color.parseColor(if (isDarkTheme) "#E2E8F0" else "#121318"))
             textSize = 11f
             gravity = Gravity.END
             layoutParams = LinearLayout.LayoutParams(dp(42f), ViewGroup.LayoutParams.WRAP_CONTENT)
         }
+        previewSliderValueViews.add(tvValue)
         val seek = SeekBar(context).apply {
             max = maxVal
             progress = initial.coerceIn(0, maxVal)
@@ -2619,8 +2827,11 @@ class SmartScreenshotController(
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
+            val iconInk = if (isDarkTheme) Color.WHITE else if (highlighted) Color.parseColor("#0284C7") else Color.parseColor("#121318")
+            strokePaint.color = iconInk
+            fillPaint.color = iconInk
             if (highlighted) {
-                bgPaint.color = Color.parseColor("#3D2563EB")
+                bgPaint.color = Color.parseColor(if (isDarkTheme) "#3D2563EB" else "#E0F2FE")
                 canvas.drawRoundRect(dpF(2f), dpF(2f), width - dpF(2f), height - dpF(2f), dpF(8f), dpF(8f), bgPaint)
             }
             val cx = width / 2f

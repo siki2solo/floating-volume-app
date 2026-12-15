@@ -250,16 +250,20 @@ class AgentToolEngine(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val cancelled = AtomicBoolean(false)
 
+    private val activeConfirmLatch = AtomicReference<CountDownLatch?>(null)
+
     // Guard #1: Store ONLY lightweight metadata snapshots, NEVER raw AccessibilityNodeInfo instances!
     @Volatile
     private var lastIndexedSnapshot: List<FloatingAccessibilityService.Companion.IndexedUiNode> = emptyList()
 
     fun resetCancellation() {
         cancelled.set(false)
+        activeConfirmLatch.getAndSet(null)?.countDown()
     }
 
     fun cancel() {
         cancelled.set(true)
+        activeConfirmLatch.getAndSet(null)?.countDown()
     }
 
     fun isCancelled(): Boolean = cancelled.get()
@@ -365,11 +369,16 @@ class AgentToolEngine(
                     AgentToolResult(false, call.name, "Accessibility Service is not enabled. Enable FloatingVolume Accessibility first.")
                 } else {
                     val nodes = FloatingAccessibilityService.inspectInteractiveNodes(context.packageName, 48)
-                    lastIndexedSnapshot = nodes
-                    if (nodes.isEmpty()) {
-                        AgentToolResult(true, call.name, "No interactive UI controls detected on the current screen.")
+                    val resolved = if (nodes.isNotEmpty()) {
+                        nodes
                     } else {
-                        val mapText = nodes.joinToString("\n") { n ->
+                        FloatingAccessibilityService.getLastNonFerriteSnapshot().first
+                    }
+                    lastIndexedSnapshot = resolved
+                    if (resolved.isEmpty()) {
+                        AgentToolResult(true, call.name, "No external app UI controls cached or visible (Ferrite itself is foregrounded).")
+                    } else {
+                        val mapText = resolved.joinToString("\n") { n ->
                             val tags = buildList {
                                 if (n.isClickable) add("tap")
                                 if (n.isEditable) add("edit")
@@ -377,7 +386,13 @@ class AgentToolEngine(
                             }.joinToString("/")
                             "[${n.index}] ${n.role} '${n.label}' ($tags)"
                         }
-                        AgentToolResult(true, call.name, "Indexed ${nodes.size} controls (passwords redacted):\n$mapText")
+                        val headerNote = if (nodes.isEmpty()) {
+                            val cachedPkg = FloatingAccessibilityService.getLastNonFerriteSnapshot().second.ifBlank { "previous app" }
+                            "Cached snapshot from $cachedPkg (${resolved.size} controls, passwords redacted):"
+                        } else {
+                            "Indexed ${resolved.size} controls (passwords redacted):"
+                        }
+                        AgentToolResult(true, call.name, "$headerNote\n$mapText")
                     }
                 }
             }
@@ -489,7 +504,10 @@ class AgentToolEngine(
         onStepStatus: (String) -> Unit,
         onStreamChunk: (String) -> Unit,
         onRequestConfirm: (call: AgentToolCall, respond: (Boolean) -> Unit) -> Unit,
-        hideOverlayBeforeGesture: (actionAfterHide: () -> Boolean) -> Boolean
+        hideOverlayBeforeGesture: (actionAfterHide: () -> Boolean) -> Boolean,
+        isFullScreenChatForeground: Boolean = false,
+        onToolTraceRecorded: ((toolName: String, ok: Boolean, durationMs: Long, observation: String) -> Unit)? = null,
+        onRequestOrbHandoff: ((call: AgentToolCall) -> Unit)? = null
     ): String {
         resetCancellation()
         val mcpEnabled = LocalMcpBridgeClient.isEnabled(prefs)
@@ -498,6 +516,9 @@ class AgentToolEngine(
 
         val transcript = StringBuilder()
         transcript.appendLine(toolHeader)
+        if (isFullScreenChatForeground) {
+            transcript.appendLine("Note: You are currently inside Ferrite's full-screen Chat UI. Do NOT tap or type into Ferrite's own UI; interactive UI actions require handing off to the Floating Orb.")
+        }
         transcript.appendLine()
         transcript.appendLine("User request: $initialPrompt")
 
@@ -529,12 +550,61 @@ class AgentToolEngine(
                 break
             }
 
-            // Safety gate: Auto-run safe tools; confirm mutating UI/Intent/MCP actions
+            // Full-Chat UI Automation Guard (Upgrade #2):
+            // Never tap/type/scroll Ferrite's own Chat UI; offer 1-tap Hand Off to Floating Orb instead.
+            if (isFullScreenChatForeground && parsedCall.name in setOf("ui_tap", "ui_type", "ui_scroll")) {
+                val t0 = System.currentTimeMillis()
+                mainHandler.post {
+                    onStepStatus("Step $step/$MAX_REACT_STEPS · Floating Orb handoff required")
+                    onRequestOrbHandoff?.invoke(parsedCall)
+                }
+                val obs = "Blocked self-targeting UI gesture (${parsedCall.name}) while Ferrite full-screen Chat is foregrounded. Shown 1-tap 'Hand Off to Floating Orb' button to run this on the target app."
+                onToolTraceRecorded?.invoke(parsedCall.name, false, System.currentTimeMillis() - t0, obs)
+                transcript.appendLine("Assistant called: ${parsedCall.name}(${parsedCall.args})")
+                transcript.appendLine("Tool observation (${parsedCall.name}): $obs")
+                transcript.appendLine("Tell the user concisely to tap 'Hand Off to Floating Orb' to execute this action over their target app.")
+                finalAnswer = obs
+                continue
+            }
+
+            // Full-Chat Read-Only UI Inspect Guard: use cached non-Ferrite snapshot instead of scanning Ferrite itself
+            if (isFullScreenChatForeground && parsedCall.name == "ui_inspect") {
+                val t0 = System.currentTimeMillis()
+                mainHandler.post { onStepStatus("Step $step/$MAX_REACT_STEPS · Reading cached app snapshot…") }
+                val (cachedNodes, cachedPkg, cachedMs) = FloatingAccessibilityService.getLastNonFerriteSnapshot()
+                lastIndexedSnapshot = cachedNodes
+                val ageSec = if (cachedMs > 0L) ((System.currentTimeMillis() - cachedMs) / 1000L).coerceAtLeast(0L) else -1L
+                val obs = if (cachedNodes.isEmpty()) {
+                    "No prior non-Ferrite foreground app snapshot is cached yet. Switch to your target app and use the Floating Orb to inspect live UI controls."
+                } else {
+                    val mapText = cachedNodes.joinToString("\n") { n ->
+                        val tags = buildList {
+                            if (n.isClickable) add("tap")
+                            if (n.isEditable) add("edit")
+                            if (n.isScrollable) add("scroll")
+                        }.joinToString("/")
+                        "[${n.index}] ${n.role} '${n.label}' ($tags)"
+                    }
+                    "Cached snapshot from ${cachedPkg.ifBlank { "previous app" }} (${ageSec}s ago, ${cachedNodes.size} controls, passwords redacted):\n$mapText"
+                }
+                val ok = cachedNodes.isNotEmpty()
+                onToolTraceRecorded?.invoke(parsedCall.name, ok, System.currentTimeMillis() - t0, obs)
+                transcript.appendLine("Assistant called: ui_inspect()")
+                transcript.appendLine("Tool observation (ui_inspect): ${obs.take(1200)}")
+                transcript.appendLine("Continue with the next tool if needed, or give the concise final answer.")
+                finalAnswer = obs
+                continue
+            }
+
+            // Safety gate: Auto-run safe tools; confirm mutating UI/Intent/MCP actions with 90s auto-decline timeout (Upgrade #3)
             var approved = !parsedCall.requiresConfirmation
+            var timedOut = false
             if (parsedCall.requiresConfirmation) {
                 mainHandler.post { onStepStatus("Step $step/$MAX_REACT_STEPS · Awaiting confirm: ${parsedCall.summary}") }
                 val latch = CountDownLatch(1)
+                activeConfirmLatch.set(latch)
                 val decision = AtomicBoolean(false)
+                val deadlineMs = System.currentTimeMillis() + CONFIRM_TIMEOUT_MS
                 mainHandler.post {
                     onRequestConfirm(parsedCall) { ok ->
                         decision.set(ok)
@@ -543,22 +613,33 @@ class AgentToolEngine(
                 }
                 while (!cancelled.get()) {
                     if (latch.await(250L, TimeUnit.MILLISECONDS)) break
+                    if (System.currentTimeMillis() >= deadlineMs) {
+                        timedOut = true
+                        latch.countDown()
+                        break
+                    }
                 }
+                activeConfirmLatch.compareAndSet(latch, null)
                 if (cancelled.get()) {
                     return "Agent stopped while waiting for confirmation."
                 }
-                approved = decision.get()
+                approved = !timedOut && decision.get()
             }
 
             if (!approved) {
+                val reason = if (timedOut) "Confirmation timed out after 90s (auto-declined)." else "User declined action."
+                onToolTraceRecorded?.invoke(parsedCall.name, false, 0L, reason)
                 transcript.appendLine("Assistant called: ${parsedCall.name}")
-                transcript.appendLine("Tool observation (${parsedCall.name}): User declined action.")
+                transcript.appendLine("Tool observation (${parsedCall.name}): $reason")
                 transcript.appendLine("Briefly acknowledge and finish without retrying the declined action.")
                 continue
             }
 
             mainHandler.post { onStepStatus("Step $step/$MAX_REACT_STEPS · Running ${parsedCall.name}…") }
+            val stepStartMs = System.currentTimeMillis()
             val result = executeTool(parsedCall, hideOverlayBeforeGesture)
+            val elapsedMs = (System.currentTimeMillis() - stepStartMs).coerceAtLeast(1L)
+            onToolTraceRecorded?.invoke(parsedCall.name, result.ok, elapsedMs, result.observation)
             transcript.appendLine("Assistant called: ${parsedCall.name}(${parsedCall.args})")
             transcript.appendLine("Tool observation (${parsedCall.name}): ${result.observation.take(1200)}")
             transcript.appendLine("Continue with the next tool if needed, or give the concise final answer.")
@@ -569,5 +650,6 @@ class AgentToolEngine(
 
     companion object {
         const val MAX_REACT_STEPS = 4
+        const val CONFIRM_TIMEOUT_MS = 90_000L
     }
 }

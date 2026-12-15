@@ -779,6 +779,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+        window.decorView.setBackgroundColor(Color.parseColor(if (useDark) "#000000" else "#F8FAFC"))
+        applySystemBarTheme(useDark)
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         touchSlopPx = ViewConfiguration.get(this).scaledTouchSlop
 
@@ -857,14 +859,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             activity = this,
             prefs = prefs,
             slimeEvolutionManager = slimeEvolutionManager,
-            onFullResync = {
-                loadSavedSettingsIntoViews()
-                applyThemeAwareButtonSkins()
-                refreshAllSegmentedPills()
-                refreshSlimeEvolutionUi()
-                refreshDrillDownScents()
-                homeDashboardController?.refresh()
-            }
+            onFullResync = { performFullSettingsResync() },
+            onReloadSavedSettings = { performFullSettingsResync() }
         ).also { it.attach() }
 
         moreTabController = MoreTabController(
@@ -901,8 +897,29 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             },
             onRagChanged = {
                 homeDashboardController?.refreshRagCountAsync()
-            }
+            },
+            onReloadSavedSettings = { performFullSettingsResync() }
         ).also { it.attach() }
+    }
+
+    private fun notifyServiceRefreshAppearance() {
+        if (!FloatingVolumeService.isInstanceRunning) return
+        val intent = Intent(this, FloatingVolumeService::class.java).apply {
+            action = FloatingVolumeService.ACTION_REFRESH_APPEARANCE
+        }
+        runCatching { startService(intent) }
+    }
+
+    private fun performFullSettingsResync() {
+        loadSavedSettingsIntoViews()
+        applyThemeAwareButtonSkins()
+        refreshAllSegmentedPills()
+        refreshSlimeEvolutionUi()
+        refreshDrillDownScents()
+        homeDashboardController?.refresh()
+        customizeTabController?.refresh()
+        moreTabController?.refresh()
+        notifyServiceRefreshAppearance()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -928,19 +945,25 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout()
             )
             val navBars = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
+            val imeInsets = insets.getInsets(WindowInsetsCompat.Type.ime())
+            val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
+            val bottomInset = maxOf(imeInsets.bottom, navBars.bottom)
             val sideBars = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
             )
             safeInsetLeft = sideBars.left
             safeInsetTop = topBars.top
             safeInsetRight = sideBars.right
-            safeInsetBottom = navBars.bottom
+            safeInsetBottom = bottomInset
 
+            // Android 15+ Edge-to-Edge IME guard (Upgrade #4):
+            // Hide Bottom Navigation Bar while soft keyboard is visible so it never floats over the IME.
+            bottomNavBar.visibility = if (imeVisible) View.GONE else View.VISIBLE
             mainRootLayout.setPadding(
                 initRootL + sideBars.left,
                 0,
                 initRootR + sideBars.right,
-                0
+                if (imeVisible) bottomInset else 0
             )
             val isLand = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
             val headerTopBase = if (isLand) dpI(8) else initHeaderT
@@ -957,6 +980,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 initNavR,
                 initNavB + navBars.bottom
             )
+            asmPanelController?.setImeVisible(imeVisible)
             if (!updatingPositionSliders) {
                 syncPositionSlidersForSelectedTarget()
             }
@@ -1174,7 +1198,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 swipeStartY = ev.rawY
                 swipeLockedAxis = 0
                 swipeEligible = isPointInsideView(slideViewport, ev.rawX.toInt(), ev.rawY.toInt()) &&
-                    !isTouchInsideInteractiveHorizontalView(ev.rawX.toInt(), ev.rawY.toInt())
+                    !isTouchInsideInteractiveHorizontalView(ev.rawX.toInt(), ev.rawY.toInt(), scrollDir = 0)
             }
 
             MotionEvent.ACTION_MOVE -> {
@@ -1182,13 +1206,22 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                     val dx = ev.rawX - swipeStartX
                     val dy = ev.rawY - swipeStartY
                     if (swipeLockedAxis == 0 && (abs(dx) > touchSlopPx || abs(dy) > touchSlopPx)) {
-                        swipeLockedAxis = if (abs(dx) > abs(dy) * 1.15f) 1 else 2
-                        if (swipeLockedAxis == 1) {
+                        val wantsHorizontal = abs(dx) > abs(dy) * 1.15f
+                        if (wantsHorizontal) {
+                            val scrollDir = if (dx > 0f) -1 else 1
+                            if (isTouchInsideInteractiveHorizontalView(swipeStartX.toInt(), swipeStartY.toInt(), scrollDir)) {
+                                swipeEligible = false
+                                swipeLockedAxis = 2
+                                return super.dispatchTouchEvent(ev)
+                            }
+                            swipeLockedAxis = 1
                             val cancelEvent = MotionEvent.obtain(ev).apply {
                                 action = MotionEvent.ACTION_CANCEL
                             }
                             super.dispatchTouchEvent(cancelEvent)
                             cancelEvent.recycle()
+                        } else {
+                            swipeLockedAxis = 2
                         }
                     }
                     if (swipeLockedAxis == 1) {
@@ -1231,22 +1264,28 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         return rect.contains(rawX, rawY)
     }
 
-    private fun isTouchInsideInteractiveHorizontalView(rawX: Int, rawY: Int): Boolean {
+    private fun isTouchInsideInteractiveHorizontalView(rawX: Int, rawY: Int, scrollDir: Int): Boolean {
         fun checkView(v: View?): Boolean {
             if (v == null || v.visibility != View.VISIBLE) return false
-            if (v is SeekBar || v is HorizontalScrollView || v is Spinner || v is android.widget.CompoundButton) {
-                val rect = Rect()
-                v.getGlobalVisibleRect(rect)
-                if (rect.contains(rawX, rawY)) return true
+            val rect = Rect()
+            if (!v.getGlobalVisibleRect(rect) || !rect.contains(rawX, rawY)) return false
+            if (v is EditText || v is SeekBar || v is Spinner || v is android.widget.CompoundButton) {
+                return true
+            }
+            if (v is HorizontalScrollView) {
+                return true
+            }
+            if (scrollDir != 0 && v.canScrollHorizontally(scrollDir)) {
+                return true
             }
             if (v is ViewGroup) {
-                for (i in 0 until v.childCount) {
+                for (i in v.childCount - 1 downTo 0) {
                     if (checkView(v.getChildAt(i))) return true
                 }
             }
             return false
         }
-        return checkView(slideViewport)
+        return checkView(slideViewForIndex(currentSlideIndex))
     }
 
     private fun slideViewForIndex(idx: Int): View {
@@ -4468,6 +4507,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         btnThemeToggle.setOnClickListener {
             val nextDark = !isDarkModeActive()
             prefs.edit().putBoolean(FloatingVolumeService.KEY_DARK_THEME, nextDark).apply()
+            notifyServiceRefreshAppearance()
             AppCompatDelegate.setDefaultNightMode(
                 if (nextDark) AppCompatDelegate.MODE_NIGHT_YES
                 else AppCompatDelegate.MODE_NIGHT_NO
@@ -5668,143 +5708,17 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
     private fun writeBackupToUri(uri: Uri) {
         try {
-            val colorInt = prefs.getInt(FloatingVolumeService.KEY_OVERLAY_COLOR, FloatingVolumeService.DEFAULT_COLOR)
-            val colorHex = String.format("#%06X", 0xFFFFFF and colorInt)
-            val brightInt = prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_COLOR, FloatingVolumeService.DEFAULT_BRIGHTNESS_COLOR)
-            val brightHex = String.format("#%06X", 0xFFFFFF and brightInt)
-            val (maxPX, maxPY) = getMaxBoundsForOrientation(false)
-            val (maxLX, maxLY) = getMaxBoundsForOrientation(true)
-            val (screenW, screenH) = resources.displayMetrics.let { min(it.widthPixels, it.heightPixels) to max(it.widthPixels, it.heightPixels) }
-            val gesturesObj = JSONObject().apply {
-                put("doubleTap", prefs.getString(FloatingVolumeService.KEY_GESTURE_DOUBLE_TAP, FloatingVolumeService.DEFAULT_GESTURE_DOUBLE_TAP))
-                put("tripleTap", prefs.getString(FloatingVolumeService.KEY_GESTURE_TRIPLE_TAP, FloatingVolumeService.DEFAULT_GESTURE_TRIPLE_TAP))
-                put("inwardFlick", prefs.getString(FloatingVolumeService.KEY_GESTURE_INWARD_FLICK, FloatingVolumeService.DEFAULT_GESTURE_INWARD_FLICK))
-                put("lockedLongPress", prefs.getString(FloatingVolumeService.KEY_GESTURE_LOCKED_LONG_PRESS, FloatingVolumeService.DEFAULT_GESTURE_LOCKED_LONG_PRESS))
-                put("swipeUpDiagonal", prefs.getString(FloatingVolumeService.KEY_GESTURE_SWIPE_UP_DIAGONAL, FloatingVolumeService.DEFAULT_GESTURE_SWIPE_UP_DIAGONAL))
-                put("swipeDownDiagonal", prefs.getString(FloatingVolumeService.KEY_GESTURE_SWIPE_DOWN_DIAGONAL, FloatingVolumeService.DEFAULT_GESTURE_SWIPE_DOWN_DIAGONAL))
-            }
-            val quietObj = JSONObject().apply {
-                put("enabled", prefs.getBoolean(FloatingVolumeService.KEY_QUIET_HOURS_ENABLED, false))
-                put("startTime", prefs.getString(FloatingVolumeService.KEY_QUIET_START, "22:30"))
-                put("endTime", prefs.getString(FloatingVolumeService.KEY_QUIET_END, "07:00"))
-                put("presetId", prefs.getString(FloatingVolumeService.KEY_QUIET_PRESET_ID, "bedtime"))
-            }
-            val settingsObj = JSONObject().apply {
-                put("appName", "Floating Volume")
-                put("widthDp", prefs.getInt(FloatingVolumeService.KEY_WIDTH_DP, FloatingVolumeService.DEFAULT_WIDTH_DP).coerceIn(MIN_WIDTH_DP, MAX_WIDTH_DP))
-                put("heightDp", prefs.getInt(FloatingVolumeService.KEY_HEIGHT_DP, FloatingVolumeService.DEFAULT_HEIGHT_DP).coerceIn(MIN_HEIGHT_DP, MAX_HEIGHT_DP))
-                put("transparencyPct", prefs.getInt(FloatingVolumeService.KEY_TRANSPARENCY_PCT, FloatingVolumeService.DEFAULT_TRANSPARENCY_PCT))
-                put("colorHex", colorHex)
-                put("audioStream", prefs.getString(FloatingVolumeService.KEY_AUDIO_STREAM, FloatingVolumeService.DEFAULT_STREAM))
-                put("darkTheme", prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true))
-                put("hapticStrength", prefs.getString(FloatingVolumeService.KEY_HAPTIC_STRENGTH, FloatingVolumeService.DEFAULT_HAPTIC_STRENGTH))
-                put("holdToRepeat", prefs.getBoolean(FloatingVolumeService.KEY_HOLD_TO_REPEAT, true))
-                put("autoStartBoot", prefs.getBoolean(FloatingVolumeService.KEY_AUTO_BOOT, false))
-                put("positionLocked", prefs.getBoolean(FloatingVolumeService.KEY_POSITION_LOCKED, false))
-                put("rotateToast", prefs.getBoolean(FloatingVolumeService.KEY_ROTATE_TOAST, true))
-                put("autoDimSeconds", prefs.getInt(FloatingVolumeService.KEY_AUTO_DIM_SEC, 0))
-                put("dimOpacityPct", prefs.getInt(FloatingVolumeService.KEY_DIM_OPACITY_PCT, 15))
-                put("volumeStep", prefs.getInt(FloatingVolumeService.KEY_VOLUME_STEP, 1))
-                put("maxVolumeLimitPct", prefs.getInt(FloatingVolumeService.KEY_MAX_VOLUME_LIMIT_PCT, 100))
-                put("swipeScrub", prefs.getBoolean(FloatingVolumeService.KEY_SWIPE_SCRUB, true))
-                put("singleTapBehavior", prefs.getString(FloatingVolumeService.KEY_SINGLE_TAP_BEHAVIOR, FloatingVolumeService.DEFAULT_SINGLE_TAP_BEHAVIOR))
-                put("overlayDisplayMode", prefs.getString(FloatingVolumeService.KEY_DISPLAY_MODE, FloatingVolumeService.DISPLAY_MINIMAL))
-                put("handleIconStyle", prefs.getString(FloatingVolumeService.KEY_HANDLE_ICON_STYLE, FloatingVolumeService.DEFAULT_HANDLE_ICON_STYLE))
-                put("smoothFadeAnimation", prefs.getBoolean(FloatingVolumeService.KEY_SMOOTH_FADE, true))
-                put("hideInFullscreen", prefs.getBoolean(FloatingVolumeService.KEY_HIDE_FULLSCREEN, false))
-                put("pauseInProtectedApps", prefs.getBoolean(FloatingVolumeService.KEY_PAUSE_IN_PROTECTED_APPS, FloatingVolumeService.DEFAULT_PAUSE_IN_PROTECTED_APPS))
-                put("oledPixelShift", prefs.getBoolean(FloatingVolumeService.KEY_OLED_PIXEL_SHIFT, false))
-                put("avoidSafeZones", prefs.getBoolean(FloatingVolumeService.KEY_AVOID_SAFE_ZONES, FloatingVolumeService.DEFAULT_AVOID_SAFE_ZONES))
-                put("brightnessHandleEnabled", prefs.getBoolean(FloatingVolumeService.KEY_BRIGHTNESS_HANDLE_ENABLED, false))
-                put("brightnessColorHex", brightHex)
-                put("brightnessWidthDp", prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_WIDTH_DP, FloatingVolumeService.DEFAULT_BRIGHTNESS_WIDTH_DP).coerceIn(12, 40))
-                put("brightnessHeightDp", prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_HEIGHT_DP, FloatingVolumeService.DEFAULT_BRIGHTNESS_HEIGHT_DP).coerceIn(48, 160))
-                put("showBrightnessInSlider", prefs.getBoolean(FloatingVolumeService.KEY_SHOW_BRIGHTNESS_IN_SLIDER, true))
-                put("activePreset", prefs.getString(KEY_ACTIVE_PRESET_ID, "custom"))
-                put("portraitPos", JSONObject().apply {
-                    put("x", prefs.getInt(FloatingVolumeService.KEY_POS_X_PORTRAIT, maxPX))
-                    put("y", prefs.getInt(FloatingVolumeService.KEY_POS_Y_PORTRAIT, (maxPY * 0.38f).toInt()))
-                })
-                put("landscapePos", JSONObject().apply {
-                    put("x", prefs.getInt(FloatingVolumeService.KEY_POS_X_LANDSCAPE, 0))
-                    put("y", prefs.getInt(FloatingVolumeService.KEY_POS_Y_LANDSCAPE, (maxLY * 0.25f).toInt()))
-                })
-                put("brightnessPortraitPos", JSONObject().apply {
-                    put("x", prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_X_PORTRAIT, 0))
-                    put("y", prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_Y_PORTRAIT, (screenH * 0.56f).toInt()))
-                })
-                put("brightnessLandscapePos", JSONObject().apply {
-                    put("x", prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_X_LANDSCAPE, screenH))
-                    put("y", prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_Y_LANDSCAPE, (screenW * 0.30f).toInt()))
-                })
-                put("gestureActions", gesturesObj)
-                put("quietHours", quietObj)
-                put("perAppRulesEnabled", prefs.getBoolean(FloatingVolumeService.KEY_PER_APP_RULES_ENABLED, false))
-                put("perAppRules", getSavedPerAppRulesArray())
-                put("audioDeviceMode", prefs.getString(FloatingVolumeService.KEY_AUDIO_DEVICE_MODE, FloatingVolumeService.DEFAULT_AUDIO_DEVICE_MODE))
-                put("headphonePresetId", prefs.getString(FloatingVolumeService.KEY_HEADPHONE_PRESET_ID, "bedtime"))
-                put("speakerPresetId", prefs.getString(FloatingVolumeService.KEY_SPEAKER_PRESET_ID, "gaming"))
-                put("btDeviceRulesEnabled", prefs.getBoolean(FloatingVolumeService.KEY_BT_DEVICE_RULES_ENABLED, true))
-                put("btDeviceRules", getSavedBtDeviceRulesArray())
-                put("presets", getSavedPresetsArray())
-                put("volumePanelSkin", prefs.getString(FloatingVolumeService.KEY_VOLUME_PANEL_SKIN, FloatingVolumeService.DEFAULT_VOLUME_PANEL_SKIN))
-                put("showAllStreamsInPanel", prefs.getBoolean(FloatingVolumeService.KEY_SHOW_ALL_STREAMS, true))
-                put("extraDimEnabled", prefs.getBoolean(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED, false))
-                put("extraDimOpacityPct", prefs.getInt(FloatingVolumeService.KEY_EXTRA_DIM_OPACITY_PCT, FloatingVolumeService.DEFAULT_EXTRA_DIM_OPACITY_PCT))
-                put("extraDimWarmthPct", prefs.getInt(FloatingVolumeService.KEY_EXTRA_DIM_WARMTH_PCT, FloatingVolumeService.DEFAULT_EXTRA_DIM_WARMTH_PCT))
-                put("eqEnabled", prefs.getBoolean(FloatingVolumeService.KEY_EQ_ENABLED, true))
-                put("eqPresetId", prefs.getString(FloatingVolumeService.KEY_EQ_PRESET_ID, "flat"))
-                put("eqBandsCsv", prefs.getString(FloatingVolumeService.KEY_EQ_BANDS_CSV, "0,0,0,0,0"))
-                put("bassBoostPct", prefs.getInt(FloatingVolumeService.KEY_EQ_BASS_BOOST_PCT, 20))
-                put("clipboardVaultEnabled", prefs.getBoolean(FloatingVolumeService.KEY_CLIPBOARD_VAULT_ENABLED, true))
-                put("edgeGesturesEnabled", prefs.getBoolean(FloatingVolumeService.KEY_EDGE_GESTURES_ENABLED, true))
-                put("assistiveMenuEnabled", prefs.getBoolean(FloatingVolumeService.KEY_ASSISTIVE_MENU_ENABLED, true))
-                put("assistiveActions", JSONArray(getAssistiveActionsList()))
-                put("sleepTimerMinutes", prefs.getInt(FloatingVolumeService.KEY_SLEEP_TIMER_MINUTES, FloatingVolumeService.DEFAULT_SLEEP_TIMER_MINUTES))
-                put("sleepTimerFadeAudio", prefs.getBoolean(FloatingVolumeService.KEY_SLEEP_TIMER_FADE_AUDIO, true))
-                put("smartScreenshotEnabled", prefs.getBoolean(SmartScreenshotController.KEY_SMART_SHOT_ENABLED, SmartScreenshotController.DEFAULT_ENABLED))
-                put("screenshotOrbAutoFade", prefs.getBoolean(SmartScreenshotController.KEY_ORB_AUTO_FADE, SmartScreenshotController.DEFAULT_ORB_AUTO_FADE))
-                put("screenshotMagnifierEnabled", prefs.getBoolean(SmartScreenshotController.KEY_MAGNIFIER_ENABLED, SmartScreenshotController.DEFAULT_MAGNIFIER_ENABLED))
-                put("screenshotDefaultCornerRadiusDp", prefs.getInt(SmartScreenshotController.KEY_DEFAULT_CORNER_RADIUS_DP, SmartScreenshotController.DEFAULT_CORNER_RADIUS_DP))
-                put("screenshotOrbSizeDp", prefs.getInt(SmartScreenshotController.KEY_ORB_SIZE_DP, SmartScreenshotController.DEFAULT_ORB_SIZE_DP))
-                put("screenshotOrbOpacityPct", prefs.getInt(SmartScreenshotController.KEY_ORB_OPACITY, SmartScreenshotController.DEFAULT_ORB_OPACITY))
-                put("screenshotOrbColorHex", prefs.getString(SmartScreenshotController.KEY_ORB_COLOR, SmartScreenshotController.DEFAULT_ORB_COLOR))
-                put("screenshotDefaultMode", prefs.getString(SmartScreenshotController.KEY_DEFAULT_MODE, SmartScreenshotController.DEFAULT_MODE))
-                put("screenshotDefaultBorderWidthDp", prefs.getInt(SmartScreenshotController.KEY_DEFAULT_BORDER_DP, SmartScreenshotController.DEFAULT_BORDER_WIDTH_DP))
-                put("screenshotSaveFormat", prefs.getString(SmartScreenshotController.KEY_SAVE_FORMAT, SmartScreenshotController.DEFAULT_SAVE_FORMAT))
-                put("aiAgentOrbEnabled", prefs.getBoolean(LocalAiAgentController.KEY_AI_ORB_ENABLED, LocalAiAgentController.DEFAULT_ORB_ENABLED))
-                put("aiAgentOrbSkin", prefs.getString(LocalAiAgentController.KEY_AI_ORB_SKIN, LocalAiAgentController.DEFAULT_ORB_SKIN))
-                put("aiAgentOrbColorMode", prefs.getString(LocalAiAgentController.KEY_AI_ORB_COLOR_MODE, LocalAiAgentController.DEFAULT_ORB_COLOR_MODE))
-                put("aiAgentOrbColorHex", prefs.getString(LocalAiAgentController.KEY_AI_ORB_COLOR, LocalAiAgentController.DEFAULT_ORB_COLOR))
-                put("aiAgentOrbAnimWhileAwake", prefs.getBoolean(LocalAiAgentController.KEY_AI_ORB_ANIM_AWAKE, LocalAiAgentController.DEFAULT_ORB_ANIM_AWAKE))
-                put("aiAgentOrbReactivity", prefs.getString(LocalAiAgentController.KEY_AI_ORB_REACTIVITY, LocalAiAgentController.DEFAULT_ORB_REACTIVITY))
-                put("aiAgentOrbAutoFade", prefs.getBoolean(LocalAiAgentController.KEY_AI_ORB_AUTO_FADE, LocalAiAgentController.DEFAULT_ORB_AUTO_FADE))
-                put("aiAgentOrbFadeDelayMin", prefs.getInt(LocalAiAgentController.KEY_AI_ORB_FADE_DELAY_MIN, LocalAiAgentController.DEFAULT_ORB_FADE_DELAY_MIN))
-                put("aiAgentOrbShrinkPct", prefs.getInt(LocalAiAgentController.KEY_AI_ORB_SHRINK_PCT, LocalAiAgentController.DEFAULT_ORB_SHRINK_PCT))
-                put("aiAgentTapMode", prefs.getString(LocalAiAgentController.KEY_AI_TAP_MODE, LocalAiAgentController.DEFAULT_TAP_MODE))
-                put("ai_agent_auto_read_screen", prefs.getBoolean(LocalAiAgentController.KEY_AUTO_READ_SCREEN, LocalAiAgentController.DEFAULT_AUTO_READ_SCREEN))
-                put("slime_active_seconds", prefs.getLong(SlimeEvolutionManager.KEY_ACTIVE_SECONDS, 0L))
-                put("slime_xp_points", prefs.getInt(SlimeEvolutionManager.KEY_XP_POINTS, 0))
-                put("slime_personality_form", prefs.getString(SlimeEvolutionManager.KEY_ACTIVE_FORM, SlimeEvolutionManager.SlimeForm.PLAYFUL_L1.id))
-                put("slime_unlock_all", prefs.getBoolean(SlimeEvolutionManager.KEY_UNLOCK_ALL, false))
-                put("slime_poke_quips_enabled", prefs.getBoolean(SlimeEvolutionManager.KEY_POKE_QUIPS_ENABLED, true))
-                put("ai_agent_long_press_mode", prefs.getString(AgentCompanionRegistry.KEY_PERSONALITY_LONG_PRESS, AgentCompanionRegistry.LONG_PRESS_SLIME_POKE))
-                put("v60_proactive_sensors_enabled", prefs.getBoolean(SlimeSalienceSensor.KEY_PROACTIVE_SENSORS_ENABLED, SlimeSalienceSensor.DEFAULT_PROACTIVE_SENSORS))
-                put("v60_clipboard_nudge_enabled", prefs.getBoolean(SlimeSalienceSensor.KEY_CLIPBOARD_NUDGE_ENABLED, SlimeSalienceSensor.DEFAULT_CLIPBOARD_NUDGE))
-                put("v60_skill_packs_json", SkillPackRepository.exportJson(prefs))
-                put("voice_loop_auto_continue", prefs.getBoolean(AgentVoiceLoopController.KEY_VOICE_AUTO_CONTINUE, AgentVoiceLoopController.DEFAULT_VOICE_AUTO_CONTINUE))
-                put("v60_mcp_enabled", prefs.getBoolean(LocalMcpBridgeClient.KEY_MCP_ENABLED, false))
-                put("v60_mcp_endpoint", prefs.getString(LocalMcpBridgeClient.KEY_MCP_ENDPOINT, LocalMcpBridgeClient.DEFAULT_MCP_ENDPOINT))
-                // Guard #3: mcp_bearer_token is strictly redacted and NEVER exported in JSON backups.
-                put("edge_handle_enabled", prefs.getBoolean(FloatingVolumeService.KEY_EDGE_HANDLE_ENABLED, true))
-                put("custom_panel_enabled", prefs.getBoolean(FloatingVolumeService.KEY_CUSTOM_PANEL_ENABLED, true))
-                put("oem_autostart_confirmed", prefs.getBoolean(FloatingVolumeService.KEY_OEM_AUTOSTART_CONFIRMED, false))
-            }
-            val root = JSONObject().apply {
-                put("schemaVersion", 15)
-                put("packageName", packageName)
-                put("settings", settingsObj)
-            }
+            val root = SettingsBackupManager.buildBackupJson(
+                context = this,
+                prefs = prefs,
+                maxPortraitBounds = getMaxBoundsForOrientation(false),
+                maxLandscapeBounds = getMaxBoundsForOrientation(true),
+                perAppRules = getSavedPerAppRulesArray(),
+                btDeviceRules = getSavedBtDeviceRulesArray(),
+                presets = getSavedPresetsArray(),
+                assistiveActions = getAssistiveActionsList(),
+                activePresetKey = KEY_ACTIVE_PRESET_ID
+            )
             contentResolver.openOutputStream(uri)?.use { stream ->
                 stream.write(root.toString(2).toByteArray(Charsets.UTF_8))
             }
@@ -5817,373 +5731,25 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private fun readBackupFromUri(uri: Uri) {
         try {
             val jsonText = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: return
-            val root = JSONObject(jsonText)
-            val s = root.optJSONObject("settings") ?: root
-            val editor = prefs.edit()
-            val prevDark = prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true)
-
-            val validStreams = setOf(FloatingVolumeService.STREAM_MUSIC, FloatingVolumeService.STREAM_RING, FloatingVolumeService.STREAM_ALARM, FloatingVolumeService.STREAM_VOICE)
-            val validDisplayModes = setOf(FloatingVolumeService.DISPLAY_MINIMAL, FloatingVolumeService.DISPLAY_PERCENT_BADGE)
-            val validIconStyles = setOf(FloatingVolumeService.ICON_STYLE_ARROWS, FloatingVolumeService.ICON_STYLE_SPEAKER, FloatingVolumeService.ICON_STYLE_BARS, FloatingVolumeService.ICON_STYLE_DOT, FloatingVolumeService.ICON_STYLE_NONE)
-            val validHaptics = setOf(FloatingVolumeService.HAPTIC_OFF, FloatingVolumeService.HAPTIC_LIGHT, FloatingVolumeService.HAPTIC_MEDIUM, FloatingVolumeService.HAPTIC_STRONG)
-            val validSingleTaps = setOf(FloatingVolumeService.SINGLE_TAP_STEP, FloatingVolumeService.SINGLE_TAP_OPEN_PANEL)
-            val validDeviceModes = setOf(FloatingVolumeService.DEVICE_MODE_OFF, FloatingVolumeService.DEVICE_MODE_AUTO, FloatingVolumeService.DEVICE_MODE_TOAST)
-            val validActions = gestureActionIds.toSet()
-
-            if (s.has("widthDp")) editor.putInt(FloatingVolumeService.KEY_WIDTH_DP, s.optInt("widthDp", FloatingVolumeService.DEFAULT_WIDTH_DP).coerceIn(MIN_WIDTH_DP, MAX_WIDTH_DP))
-            if (s.has("heightDp")) editor.putInt(FloatingVolumeService.KEY_HEIGHT_DP, s.optInt("heightDp", FloatingVolumeService.DEFAULT_HEIGHT_DP).coerceIn(MIN_HEIGHT_DP, MAX_HEIGHT_DP))
-            if (s.has("transparencyPct")) editor.putInt(FloatingVolumeService.KEY_TRANSPARENCY_PCT, s.optInt("transparencyPct", FloatingVolumeService.DEFAULT_TRANSPARENCY_PCT).coerceIn(MIN_ALPHA_PCT, MAX_ALPHA_PCT))
-            if (s.has("colorHex")) {
-                try {
-                    editor.putInt(FloatingVolumeService.KEY_OVERLAY_COLOR, Color.parseColor(s.getString("colorHex")))
-                } catch (_: Exception) {}
-            }
-            if (s.has("brightnessColorHex")) {
-                try {
-                    editor.putInt(FloatingVolumeService.KEY_BRIGHTNESS_COLOR, Color.parseColor(s.getString("brightnessColorHex")))
-                } catch (_: Exception) {}
-            }
-            if (s.has("audioStream")) {
-                val streamVal = s.optString("audioStream")
-                if (streamVal in validStreams) editor.putString(FloatingVolumeService.KEY_AUDIO_STREAM, streamVal)
-            }
-            if (s.has("darkTheme")) editor.putBoolean(FloatingVolumeService.KEY_DARK_THEME, s.optBoolean("darkTheme"))
-            editor.putBoolean(FloatingVolumeService.KEY_EDGE_HANDLE_ENABLED, s.optBoolean("edge_handle_enabled", true))
-            editor.putBoolean(FloatingVolumeService.KEY_CUSTOM_PANEL_ENABLED, s.optBoolean("custom_panel_enabled", true))
-            if (s.has("oem_autostart_confirmed")) {
-                editor.putBoolean(FloatingVolumeService.KEY_OEM_AUTOSTART_CONFIRMED, s.optBoolean("oem_autostart_confirmed", false))
-            }
-            if (s.has("smartScreenshotEnabled")) editor.putBoolean(SmartScreenshotController.KEY_SMART_SHOT_ENABLED, s.optBoolean("smartScreenshotEnabled"))
-            if (s.has("screenshotOrbAutoFade")) editor.putBoolean(SmartScreenshotController.KEY_ORB_AUTO_FADE, s.optBoolean("screenshotOrbAutoFade"))
-            if (s.has("screenshotMagnifierEnabled")) editor.putBoolean(SmartScreenshotController.KEY_MAGNIFIER_ENABLED, s.optBoolean("screenshotMagnifierEnabled"))
-            if (s.has("screenshotDefaultCornerRadiusDp")) editor.putInt(SmartScreenshotController.KEY_DEFAULT_CORNER_RADIUS_DP, s.optInt("screenshotDefaultCornerRadiusDp", SmartScreenshotController.DEFAULT_CORNER_RADIUS_DP).coerceIn(0, 48))
-            if (s.has("screenshotOrbSizeDp")) editor.putInt(SmartScreenshotController.KEY_ORB_SIZE_DP, s.optInt("screenshotOrbSizeDp", SmartScreenshotController.DEFAULT_ORB_SIZE_DP).coerceIn(40, 60))
-            if (s.has("screenshotOrbOpacityPct")) editor.putInt(SmartScreenshotController.KEY_ORB_OPACITY, s.optInt("screenshotOrbOpacityPct", SmartScreenshotController.DEFAULT_ORB_OPACITY).coerceIn(25, 100))
-            if (s.has("screenshotOrbColorHex")) editor.putString(SmartScreenshotController.KEY_ORB_COLOR, s.optString("screenshotOrbColorHex", SmartScreenshotController.DEFAULT_ORB_COLOR))
-            if (s.has("screenshotDefaultMode")) {
-                val modeVal = s.optString("screenshotDefaultMode")
-                if (modeVal in smartShotModeIds) editor.putString(SmartScreenshotController.KEY_DEFAULT_MODE, modeVal)
-            }
-            if (s.has("screenshotDefaultBorderWidthDp")) editor.putInt(SmartScreenshotController.KEY_DEFAULT_BORDER_DP, s.optInt("screenshotDefaultBorderWidthDp", SmartScreenshotController.DEFAULT_BORDER_WIDTH_DP).coerceIn(0, 16))
-            if (s.has("screenshotSaveFormat")) {
-                val fmtVal = s.optString("screenshotSaveFormat")
-                if (fmtVal == SmartScreenshotController.FORMAT_PNG_SOLID || fmtVal == SmartScreenshotController.FORMAT_PNG_TRANSPARENT) {
-                    editor.putString(SmartScreenshotController.KEY_SAVE_FORMAT, fmtVal)
-                }
-            }
-            if (s.has("aiAgentOrbEnabled")) {
-                editor.putBoolean(
-                    LocalAiAgentController.KEY_AI_ORB_ENABLED,
-                    s.optBoolean("aiAgentOrbEnabled", LocalAiAgentController.DEFAULT_ORB_ENABLED)
-                )
-            }
-            if (s.has("aiAgentOrbSkin")) {
-                val skinVal = s.optString("aiAgentOrbSkin")
-                if (skinVal in aiOrbSkinIds) editor.putString(LocalAiAgentController.KEY_AI_ORB_SKIN, skinVal)
-            }
-            if (s.has("aiAgentOrbColorMode")) {
-                val cmVal = s.optString("aiAgentOrbColorMode")
-                if (cmVal in aiOrbColorModeIds) editor.putString(LocalAiAgentController.KEY_AI_ORB_COLOR_MODE, cmVal)
-            }
-            if (s.has("aiAgentOrbColorHex")) editor.putString(LocalAiAgentController.KEY_AI_ORB_COLOR, s.optString("aiAgentOrbColorHex", LocalAiAgentController.DEFAULT_ORB_COLOR))
-            if (s.has("aiAgentOrbAnimWhileAwake")) editor.putBoolean(LocalAiAgentController.KEY_AI_ORB_ANIM_AWAKE, s.optBoolean("aiAgentOrbAnimWhileAwake", LocalAiAgentController.DEFAULT_ORB_ANIM_AWAKE))
-            if (s.has("aiAgentOrbReactivity")) {
-                val reactVal = s.optString("aiAgentOrbReactivity")
-                if (reactVal in aiOrbReactivityIds) editor.putString(LocalAiAgentController.KEY_AI_ORB_REACTIVITY, reactVal)
-            }
-            if (s.has("aiAgentOrbAutoFade")) editor.putBoolean(LocalAiAgentController.KEY_AI_ORB_AUTO_FADE, s.optBoolean("aiAgentOrbAutoFade", LocalAiAgentController.DEFAULT_ORB_AUTO_FADE))
-            if (s.has("aiAgentOrbFadeDelayMin")) {
-                val delayVal = s.optInt("aiAgentOrbFadeDelayMin", LocalAiAgentController.DEFAULT_ORB_FADE_DELAY_MIN).let { if (it in listOf(2, 5, 10)) it else 2 }
-                editor.putInt(LocalAiAgentController.KEY_AI_ORB_FADE_DELAY_MIN, delayVal)
-            }
-            if (s.has("aiAgentOrbShrinkPct")) {
-                val shrinkVal = s.optInt("aiAgentOrbShrinkPct", LocalAiAgentController.DEFAULT_ORB_SHRINK_PCT).let { if (it in listOf(5, 10, 15)) it else 10 }
-                editor.putInt(LocalAiAgentController.KEY_AI_ORB_SHRINK_PCT, shrinkVal)
-            }
-            if (s.has("aiAgentTapMode")) {
-                val tapVal = s.optString("aiAgentTapMode")
-                if (tapVal in aiOrbTapModeIds) {
-                    editor.putString(LocalAiAgentController.KEY_AI_TAP_MODE, tapVal)
-                    editor.putBoolean(
-                        LocalAiAgentController.KEY_CIRCLE_TO_SEARCH_DEFAULT,
-                        tapVal == LocalAiAgentController.TAP_MODE_CIRCLE_SEARCH
-                    )
-                }
-            } else if (s.has("aiAgentCircleToSearchDefault")) {
-                val cts = s.optBoolean("aiAgentCircleToSearchDefault")
-                editor.putBoolean(LocalAiAgentController.KEY_CIRCLE_TO_SEARCH_DEFAULT, cts)
-                editor.putString(
-                    LocalAiAgentController.KEY_AI_TAP_MODE,
-                    if (cts) LocalAiAgentController.TAP_MODE_CIRCLE_SEARCH else LocalAiAgentController.TAP_MODE_TOOL_DOCK
-                )
-            }
-            // v5.5 Slime Evolution & Auto-Read Screen prefs (safe opt* fallbacks for older v11/v12 backups)
-            if (s.has("ai_agent_auto_read_screen")) {
-                editor.putBoolean(
-                    LocalAiAgentController.KEY_AUTO_READ_SCREEN,
-                    s.optBoolean("ai_agent_auto_read_screen", LocalAiAgentController.DEFAULT_AUTO_READ_SCREEN)
-                )
-            }
-            if (s.has("slime_active_seconds")) {
-                editor.putLong(
-                    SlimeEvolutionManager.KEY_ACTIVE_SECONDS,
-                    s.optLong("slime_active_seconds", 0L).coerceAtLeast(0L)
-                )
-            }
-            if (s.has("slime_xp_points")) {
-                editor.putInt(
-                    SlimeEvolutionManager.KEY_XP_POINTS,
-                    s.optInt("slime_xp_points", 0).coerceAtLeast(0)
-                )
-            }
-            if (s.has("slime_personality_form")) {
-                val formRaw = s.optString("slime_personality_form", SlimeEvolutionManager.SlimeForm.PLAYFUL_L1.id)
-                val validForm = SlimeEvolutionManager.SlimeForm.fromId(formRaw)
-                editor.putString(SlimeEvolutionManager.KEY_ACTIVE_FORM, validForm.id)
-            }
-            if (s.has("slime_unlock_all")) {
-                editor.putBoolean(
-                    SlimeEvolutionManager.KEY_UNLOCK_ALL,
-                    s.optBoolean("slime_unlock_all", false)
-                )
-            }
-            if (s.has("slime_poke_quips_enabled")) {
-                editor.putBoolean(
-                    SlimeEvolutionManager.KEY_POKE_QUIPS_ENABLED,
-                    s.optBoolean("slime_poke_quips_enabled", true)
-                )
-            }
-            if (s.has("ai_agent_long_press_mode")) {
-                val lp = s.optString("ai_agent_long_press_mode", AgentCompanionRegistry.LONG_PRESS_SLIME_POKE)
-                if (lp == AgentCompanionRegistry.LONG_PRESS_CHAT_CARD || lp == AgentCompanionRegistry.LONG_PRESS_SLIME_POKE) {
-                    editor.putString(AgentCompanionRegistry.KEY_PERSONALITY_LONG_PRESS, lp)
-                }
-            }
-            if (s.has("v60_proactive_sensors_enabled")) {
-                editor.putBoolean(SlimeSalienceSensor.KEY_PROACTIVE_SENSORS_ENABLED, s.optBoolean("v60_proactive_sensors_enabled", true))
-            }
-            if (s.has("v60_clipboard_nudge_enabled")) {
-                editor.putBoolean(SlimeSalienceSensor.KEY_CLIPBOARD_NUDGE_ENABLED, s.optBoolean("v60_clipboard_nudge_enabled", true))
-            }
-            if (s.has("v60_skill_packs_json")) {
-                val spJson = s.optString("v60_skill_packs_json", "")
-                if (spJson.isNotBlank()) {
-                    SkillPackRepository.importJson(prefs, spJson)
-                }
-            }
-            if (s.has("voice_loop_auto_continue")) {
-                editor.putBoolean(AgentVoiceLoopController.KEY_VOICE_AUTO_CONTINUE, s.optBoolean("voice_loop_auto_continue", true))
-            }
-            if (s.has("v60_mcp_enabled")) {
-                editor.putBoolean(LocalMcpBridgeClient.KEY_MCP_ENABLED, s.optBoolean("v60_mcp_enabled", false))
-            }
-            if (s.has("v60_mcp_endpoint")) {
-                val ep = s.optString("v60_mcp_endpoint", LocalMcpBridgeClient.DEFAULT_MCP_ENDPOINT).trim()
-                if (ep.startsWith("http://") || ep.startsWith("https://")) {
-                    editor.putString(LocalMcpBridgeClient.KEY_MCP_ENDPOINT, ep)
-                }
-            }
-            if (s.has("hapticStrength")) {
-                val strength = s.optString("hapticStrength")
-                if (strength in validHaptics) {
-                    editor.putString(FloatingVolumeService.KEY_HAPTIC_STRENGTH, strength)
-                }
-            } else if (s.has("hapticTap")) {
-                val tap = s.optBoolean("hapticTap")
-                editor.putString(FloatingVolumeService.KEY_HAPTIC_STRENGTH, if (tap) FloatingVolumeService.HAPTIC_MEDIUM else FloatingVolumeService.HAPTIC_OFF)
-            }
-            if (s.has("doubleTapMute")) {
-                val legacyDouble = s.optBoolean("doubleTapMute")
-                editor.putString(
-                    FloatingVolumeService.KEY_GESTURE_DOUBLE_TAP,
-                    if (legacyDouble) FloatingVolumeService.ACTION_ID_MUTE else FloatingVolumeService.ACTION_ID_NONE
-                )
-            }
-            if (s.has("tripleTapPlayPause")) {
-                val legacyTriple = s.optBoolean("tripleTapPlayPause")
-                editor.putString(
-                    FloatingVolumeService.KEY_GESTURE_TRIPLE_TAP,
-                    if (legacyTriple) FloatingVolumeService.ACTION_ID_PLAY_PAUSE else FloatingVolumeService.ACTION_ID_NONE
-                )
-            }
-            if (s.has("holdToRepeat")) editor.putBoolean(FloatingVolumeService.KEY_HOLD_TO_REPEAT, s.optBoolean("holdToRepeat"))
-            if (s.has("autoStartBoot")) editor.putBoolean(FloatingVolumeService.KEY_AUTO_BOOT, s.optBoolean("autoStartBoot"))
-            if (s.has("positionLocked")) editor.putBoolean(FloatingVolumeService.KEY_POSITION_LOCKED, s.optBoolean("positionLocked"))
-            if (s.has("rotateToast")) editor.putBoolean(FloatingVolumeService.KEY_ROTATE_TOAST, s.optBoolean("rotateToast"))
-            if (s.has("autoDimSeconds")) {
-                val dimSec = s.optInt("autoDimSeconds", 0).let { if (it in listOf(0, 3, 5, 10)) it else 0 }
-                editor.putInt(FloatingVolumeService.KEY_AUTO_DIM_SEC, dimSec)
-            }
-            if (s.has("dimOpacityPct")) editor.putInt(FloatingVolumeService.KEY_DIM_OPACITY_PCT, s.optInt("dimOpacityPct", 15).coerceIn(0, 50))
-            if (s.has("volumeStep")) {
-                val step = s.optInt("volumeStep", 1).let { if (it in listOf(1, 2, 3, 5)) it else 1 }
-                editor.putInt(FloatingVolumeService.KEY_VOLUME_STEP, step)
-            }
-            if (s.has("maxVolumeLimitPct")) editor.putInt(FloatingVolumeService.KEY_MAX_VOLUME_LIMIT_PCT, s.optInt("maxVolumeLimitPct", 100).coerceIn(30, 100))
-            if (s.has("swipeScrub")) editor.putBoolean(FloatingVolumeService.KEY_SWIPE_SCRUB, s.optBoolean("swipeScrub"))
-            val legacySliderFocus = s.optString("overlayDisplayMode", "") == "slider_focus"
-            if (s.has("singleTapBehavior")) {
-                val tapVal = s.optString("singleTapBehavior")
-                if (tapVal in validSingleTaps) editor.putString(FloatingVolumeService.KEY_SINGLE_TAP_BEHAVIOR, tapVal)
-            } else if (s.has("popoutSliderMode") || legacySliderFocus) {
-                val openPanel = s.optString("popoutSliderMode", "") == "single_tap" || legacySliderFocus
-                editor.putString(
-                    FloatingVolumeService.KEY_SINGLE_TAP_BEHAVIOR,
-                    if (openPanel) FloatingVolumeService.SINGLE_TAP_OPEN_PANEL else FloatingVolumeService.SINGLE_TAP_STEP
-                )
-            }
-            if (s.has("overlayDisplayMode")) {
-                val dmVal = s.optString("overlayDisplayMode")
-                if (dmVal in validDisplayModes) {
-                    editor.putString(FloatingVolumeService.KEY_DISPLAY_MODE, dmVal)
-                } else if (dmVal == "slider_focus") {
-                    editor.putString(FloatingVolumeService.KEY_DISPLAY_MODE, FloatingVolumeService.DISPLAY_MINIMAL)
-                }
-            }
-            if (s.has("handleIconStyle")) {
-                val iconVal = s.optString("handleIconStyle")
-                if (iconVal in validIconStyles) editor.putString(FloatingVolumeService.KEY_HANDLE_ICON_STYLE, iconVal)
-            }
-            if (s.has("smoothFadeAnimation")) editor.putBoolean(FloatingVolumeService.KEY_SMOOTH_FADE, s.optBoolean("smoothFadeAnimation"))
-            if (s.has("hideInFullscreen")) editor.putBoolean(FloatingVolumeService.KEY_HIDE_FULLSCREEN, s.optBoolean("hideInFullscreen"))
-            if (s.has("pauseInProtectedApps")) editor.putBoolean(FloatingVolumeService.KEY_PAUSE_IN_PROTECTED_APPS, s.optBoolean("pauseInProtectedApps"))
-            if (s.has("oledPixelShift")) editor.putBoolean(FloatingVolumeService.KEY_OLED_PIXEL_SHIFT, s.optBoolean("oledPixelShift"))
-            if (s.has("avoidSafeZones")) editor.putBoolean(FloatingVolumeService.KEY_AVOID_SAFE_ZONES, s.optBoolean("avoidSafeZones"))
-            if (s.has("brightnessHandleEnabled")) editor.putBoolean(FloatingVolumeService.KEY_BRIGHTNESS_HANDLE_ENABLED, s.optBoolean("brightnessHandleEnabled"))
-            if (s.has("brightnessWidthDp")) editor.putInt(FloatingVolumeService.KEY_BRIGHTNESS_WIDTH_DP, s.optInt("brightnessWidthDp", FloatingVolumeService.DEFAULT_BRIGHTNESS_WIDTH_DP).coerceIn(12, 40))
-            if (s.has("brightnessHeightDp")) editor.putInt(FloatingVolumeService.KEY_BRIGHTNESS_HEIGHT_DP, s.optInt("brightnessHeightDp", FloatingVolumeService.DEFAULT_BRIGHTNESS_HEIGHT_DP).coerceIn(48, 160))
-            if (s.has("showBrightnessInSlider")) editor.putBoolean(FloatingVolumeService.KEY_SHOW_BRIGHTNESS_IN_SLIDER, s.optBoolean("showBrightnessInSlider"))
-            if (s.has("activePreset")) {
-                val ap = s.optString("activePreset", "custom").ifEmpty { "custom" }
-                editor.putString(KEY_ACTIVE_PRESET_ID, ap)
-            }
-            s.optJSONObject("portraitPos")?.let { pos ->
-                if (pos.has("x")) editor.putInt(FloatingVolumeService.KEY_POS_X_PORTRAIT, pos.optInt("x", 0).coerceAtLeast(0))
-                if (pos.has("y")) editor.putInt(FloatingVolumeService.KEY_POS_Y_PORTRAIT, pos.optInt("y", 0).coerceAtLeast(0))
-            }
-            s.optJSONObject("landscapePos")?.let { pos ->
-                if (pos.has("x")) editor.putInt(FloatingVolumeService.KEY_POS_X_LANDSCAPE, pos.optInt("x", 0).coerceAtLeast(0))
-                if (pos.has("y")) editor.putInt(FloatingVolumeService.KEY_POS_Y_LANDSCAPE, pos.optInt("y", 0).coerceAtLeast(0))
-            }
-            s.optJSONObject("brightnessPortraitPos")?.let { pos ->
-                if (pos.has("x")) editor.putInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_X_PORTRAIT, pos.optInt("x", 0).coerceAtLeast(0))
-                if (pos.has("y")) editor.putInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_Y_PORTRAIT, pos.optInt("y", 0).coerceAtLeast(0))
-            }
-            s.optJSONObject("brightnessLandscapePos")?.let { pos ->
-                if (pos.has("x")) editor.putInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_X_LANDSCAPE, pos.optInt("x", 0).coerceAtLeast(0))
-                if (pos.has("y")) editor.putInt(FloatingVolumeService.KEY_BRIGHTNESS_POS_Y_LANDSCAPE, pos.optInt("y", 0).coerceAtLeast(0))
-            }
-            s.optJSONObject("gestureActions")?.let { g ->
-                if (g.has("doubleTap")) {
-                    val act = g.optString("doubleTap")
-                    if (act in validActions) editor.putString(FloatingVolumeService.KEY_GESTURE_DOUBLE_TAP, act)
-                }
-                if (g.has("tripleTap")) {
-                    val act = g.optString("tripleTap")
-                    if (act in validActions) editor.putString(FloatingVolumeService.KEY_GESTURE_TRIPLE_TAP, act)
-                }
-                if (g.has("inwardFlick")) {
-                    val act = g.optString("inwardFlick")
-                    if (act in validActions) editor.putString(FloatingVolumeService.KEY_GESTURE_INWARD_FLICK, act)
-                }
-                if (g.has("lockedLongPress")) {
-                    val act = g.optString("lockedLongPress")
-                    if (act in validActions) editor.putString(FloatingVolumeService.KEY_GESTURE_LOCKED_LONG_PRESS, act)
-                }
-                if (g.has("swipeUpDiagonal")) {
-                    val act = g.optString("swipeUpDiagonal")
-                    if (act in validActions) editor.putString(FloatingVolumeService.KEY_GESTURE_SWIPE_UP_DIAGONAL, act)
-                }
-                if (g.has("swipeDownDiagonal")) {
-                    val act = g.optString("swipeDownDiagonal")
-                    if (act in validActions) editor.putString(FloatingVolumeService.KEY_GESTURE_SWIPE_DOWN_DIAGONAL, act)
-                }
-            }
-            s.optJSONObject("quietHours")?.let { q ->
-                if (q.has("enabled")) editor.putBoolean(FloatingVolumeService.KEY_QUIET_HOURS_ENABLED, q.optBoolean("enabled"))
-                if (q.has("startTime")) editor.putString(FloatingVolumeService.KEY_QUIET_START, q.optString("startTime"))
-                if (q.has("endTime")) editor.putString(FloatingVolumeService.KEY_QUIET_END, q.optString("endTime"))
-                if (q.has("presetId")) editor.putString(FloatingVolumeService.KEY_QUIET_PRESET_ID, q.optString("presetId"))
-            }
-            if (s.has("perAppRulesEnabled")) editor.putBoolean(FloatingVolumeService.KEY_PER_APP_RULES_ENABLED, s.optBoolean("perAppRulesEnabled"))
-            s.optJSONArray("perAppRules")?.let { rArr ->
-                editor.putString(FloatingVolumeService.KEY_PER_APP_RULES_JSON, rArr.toString())
-            }
-            if (s.has("audioDeviceMode")) {
-                val devMode = s.optString("audioDeviceMode")
-                if (devMode in validDeviceModes) editor.putString(FloatingVolumeService.KEY_AUDIO_DEVICE_MODE, devMode)
-            }
-            if (s.has("headphonePresetId")) editor.putString(FloatingVolumeService.KEY_HEADPHONE_PRESET_ID, s.optString("headphonePresetId"))
-            if (s.has("speakerPresetId")) editor.putString(FloatingVolumeService.KEY_SPEAKER_PRESET_ID, s.optString("speakerPresetId"))
-            if (s.has("btDeviceRulesEnabled")) editor.putBoolean(FloatingVolumeService.KEY_BT_DEVICE_RULES_ENABLED, s.optBoolean("btDeviceRulesEnabled"))
-            s.optJSONArray("btDeviceRules")?.let { btArr ->
-                editor.putString(FloatingVolumeService.KEY_BT_DEVICE_RULES_JSON, btArr.toString())
-            }
-            val validSkins = setOf(
-                FloatingVolumeService.SKIN_ANDROID14,
-                FloatingVolumeService.SKIN_IOS,
-                FloatingVolumeService.SKIN_MIUI,
-                FloatingVolumeService.SKIN_ONEUI,
-                FloatingVolumeService.SKIN_WAVE,
-                FloatingVolumeService.SKIN_LIQUID_GLASS,
-                FloatingVolumeService.SKIN_NOTHING_DOT
+            val result = SettingsBackupManager.restoreBackupJson(
+                prefs = prefs,
+                jsonText = jsonText,
+                gestureActionIds = gestureActionIds,
+                smartShotModeIds = smartShotModeIds,
+                aiOrbSkinIds = aiOrbSkinIds,
+                aiOrbColorModeIds = aiOrbColorModeIds,
+                aiOrbReactivityIds = aiOrbReactivityIds,
+                aiOrbTapModeIds = aiOrbTapModeIds,
+                assistiveCatalogIds = assistiveCatalogIds,
+                activePresetKey = KEY_ACTIVE_PRESET_ID
             )
-            if (s.has("volumePanelSkin")) {
-                val skinVal = s.optString("volumePanelSkin")
-                if (skinVal in validSkins) editor.putString(FloatingVolumeService.KEY_VOLUME_PANEL_SKIN, skinVal)
-            }
-            if (s.has("showAllStreamsInPanel")) editor.putBoolean(FloatingVolumeService.KEY_SHOW_ALL_STREAMS, s.optBoolean("showAllStreamsInPanel"))
-            if (s.has("extraDimEnabled")) editor.putBoolean(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED, s.optBoolean("extraDimEnabled"))
-            if (s.has("extraDimOpacityPct")) editor.putInt(FloatingVolumeService.KEY_EXTRA_DIM_OPACITY_PCT, s.optInt("extraDimOpacityPct", FloatingVolumeService.DEFAULT_EXTRA_DIM_OPACITY_PCT).coerceIn(5, 85))
-            if (s.has("extraDimWarmthPct")) editor.putInt(FloatingVolumeService.KEY_EXTRA_DIM_WARMTH_PCT, s.optInt("extraDimWarmthPct", FloatingVolumeService.DEFAULT_EXTRA_DIM_WARMTH_PCT).coerceIn(0, 100))
-            if (s.has("eqEnabled")) editor.putBoolean(FloatingVolumeService.KEY_EQ_ENABLED, s.optBoolean("eqEnabled"))
-            if (s.has("eqPresetId")) editor.putString(FloatingVolumeService.KEY_EQ_PRESET_ID, s.optString("eqPresetId", "flat"))
-            if (s.has("eqBandsCsv")) editor.putString(FloatingVolumeService.KEY_EQ_BANDS_CSV, s.optString("eqBandsCsv", "0,0,0,0,0"))
-            if (s.has("bassBoostPct")) editor.putInt(FloatingVolumeService.KEY_EQ_BASS_BOOST_PCT, s.optInt("bassBoostPct", 0).coerceIn(0, 100))
-            if (s.has("clipboardVaultEnabled")) editor.putBoolean(FloatingVolumeService.KEY_CLIPBOARD_VAULT_ENABLED, s.optBoolean("clipboardVaultEnabled"))
-            if (s.has("edgeGesturesEnabled")) editor.putBoolean(FloatingVolumeService.KEY_EDGE_GESTURES_ENABLED, s.optBoolean("edgeGesturesEnabled"))
-            if (s.has("assistiveMenuEnabled")) editor.putBoolean(FloatingVolumeService.KEY_ASSISTIVE_MENU_ENABLED, s.optBoolean("assistiveMenuEnabled"))
-            s.optJSONArray("assistiveActions")?.let { actArr ->
-                val list = mutableListOf<String>()
-                for (i in 0 until actArr.length()) {
-                    val item = actArr.optString(i).trim()
-                    if (item in assistiveCatalogIds && item !in list) list.add(item)
-                }
-                if (list.isNotEmpty()) {
-                    editor.putString(FloatingVolumeService.KEY_ASSISTIVE_ACTIONS, list.joinToString(","))
-                }
-            } ?: run {
-                if (s.has("assistiveActions")) {
-                    val csv = s.optString("assistiveActions")
-                        .split(",")
-                        .map { it.trim() }
-                        .filter { it in assistiveCatalogIds }
-                        .distinct()
-                    if (csv.isNotEmpty()) {
-                        editor.putString(FloatingVolumeService.KEY_ASSISTIVE_ACTIONS, csv.joinToString(","))
-                    }
-                }
-            }
-            if (s.has("sleepTimerMinutes")) {
-                val mins = s.optInt("sleepTimerMinutes", 30).let { if (it in listOf(15, 30, 45, 60)) it else 30 }
-                editor.putInt(FloatingVolumeService.KEY_SLEEP_TIMER_MINUTES, mins)
-            }
-            if (s.has("sleepTimerFadeAudio")) editor.putBoolean(FloatingVolumeService.KEY_SLEEP_TIMER_FADE_AUDIO, s.optBoolean("sleepTimerFadeAudio"))
-            val presetsArr = s.optJSONArray("presets")
-            if (presetsArr != null && presetsArr.length() > 0) {
-                editor.putString(FloatingVolumeService.KEY_PRESETS_JSON, presetsArr.toString())
-            }
-            val nextSeq = prefs.getInt(FloatingVolumeService.KEY_PRESET_APPLY_SEQ, 0) + 1
-            editor.putInt(FloatingVolumeService.KEY_PRESET_APPLY_SEQ, nextSeq)
-            editor.apply()
 
             ensurePresetsExist()
             snapAllOrientationsToEdgeIfNeeded()
 
-            val newDark = prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true)
-            if (newDark != prevDark) {
+            if (result.newDarkTheme != result.prevDarkTheme) {
                 AppCompatDelegate.setDefaultNightMode(
-                    if (newDark) AppCompatDelegate.MODE_NIGHT_YES else AppCompatDelegate.MODE_NIGHT_NO
+                    if (result.newDarkTheme) AppCompatDelegate.MODE_NIGHT_YES else AppCompatDelegate.MODE_NIGHT_NO
                 )
             }
 
@@ -7124,7 +6690,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     ) {
         seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
-                applyValue(progress, fromUser)
+                if (syncingViews && !fromUser) return
+                applyValue(progress, fromUser && !syncingViews)
             }
             override fun onStartTrackingTouch(sb: SeekBar?) = Unit
             override fun onStopTrackingTouch(sb: SeekBar?) = Unit
@@ -7410,9 +6977,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 prefs.edit().clear().putBoolean(FloatingVolumeService.KEY_DARK_THEME, keepDark).apply()
                 ensureDefaultPositionsExist()
                 ensurePresetsExist()
-                loadSavedSettingsIntoViews()
-                applyThemeAwareButtonSkins()
-                refreshDrillDownScents()
+                performFullSettingsResync()
                 Toast.makeText(this, "Factory defaults restored", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("Cancel", null)

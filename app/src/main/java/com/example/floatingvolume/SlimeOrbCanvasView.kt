@@ -28,7 +28,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * FloatingVolume v5.8 Living Slime Orb Canvas Renderer (6-Layer Translucent Jelly Anatomy):
+ * Ferrite v6.0.1 Living Slime Orb Canvas Renderer (6-Layer Translucent Jelly Anatomy):
  * - Layer 1: Volume-preserving organic contour Path + clipPath(bodyPath)
  * - Layer 2: Cached Fresnel Jelly Body (~35% center -> ~85% edge) + unclipped 1.5dp rim stroke (Guard #1)
  * - Layer 3: Spring-lagged internal "Brain Core" (~28% r) with deterministic telemetry priority (Guard #4)

@@ -38,7 +38,7 @@ import java.util.Locale
 import java.util.concurrent.Executors
 
 /**
- * Dedicated controller for FloatingVolume v5.7 More tab:
+ * Dedicated controller for Ferrite v6.0.1 More tab:
  * - Explicit searchable registry filter (NEVER touches hidden sheetContent* hosts — Guard #7)
  * - Honest 6/6 auto-collapsing Permissions & OEM Health card (Guard #6)
  * - Power Tools card + Unified RAG Memory Manager bottom sheet (Guard #8)
@@ -57,7 +57,8 @@ class MoreTabController(
     private val onOpenClipboardSheet: () -> Unit,
     private val onOpenAssistiveSheet: () -> Unit,
     private val onOpenSmartShotTab: () -> Unit,
-    private val onRagChanged: () -> Unit
+    private val onRagChanged: () -> Unit,
+    private val onReloadSavedSettings: () -> Unit = {}
 ) {
 
     private data class SearchableRow(
@@ -83,8 +84,16 @@ class MoreTabController(
     private var userExpandedPermissions = false
     private var activeQuery = ""
 
-    // Guard #8: track RAG bottom sheet and dismiss cleanly in detach()
+    // Guard #8: track RAG bottom sheet & all AlertDialogs and dismiss cleanly in detach()
     private var ragManagerDialog: Dialog? = null
+    private val activeDialogs = java.util.concurrent.CopyOnWriteArrayList<Dialog>()
+
+    private fun showTrackedDialog(dialog: Dialog) {
+        if (isDetached || activity.isFinishing || activity.isDestroyed) return
+        activeDialogs.add(dialog)
+        dialog.setOnDismissListener { activeDialogs.remove(dialog) }
+        runCatching { dialog.show() }.onFailure { activeDialogs.remove(dialog) }
+    }
 
     // Guard #1: strong field reference so Android's WeakHashMap cannot GC listener
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
@@ -693,24 +702,27 @@ class MoreTabController(
         }
 
         btnClearAll.setOnClickListener {
-            AlertDialog.Builder(activity)
-                .setTitle("Clear All RAG Memories?")
-                .setMessage("Permanently deletes all locally indexed documents and memory chunks.")
-                .setPositiveButton("Clear All") { _, _ ->
-                    bgExecutor.execute {
-                        runCatching { AsmChatRagStore(activity.applicationContext).clearAllRagDocuments() }
-                        mainHandler.post {
-                            if (!isDetached && !activity.isFinishing && !activity.isDestroyed) {
-                                Toast.makeText(activity, "All RAG memories cleared", Toast.LENGTH_SHORT).show()
-                                onRagChanged()
-                                refreshRagCountAsync()
-                                reloadList()
+            showTrackedDialog(
+                AlertDialog.Builder(activity)
+                    .setTitle("Clear All RAG Memories?")
+                    .setMessage("Permanently deletes all locally indexed documents and memory chunks.")
+                    .setPositiveButton("Clear All") { _, _ ->
+                        bgExecutor.execute {
+                            runCatching { AsmChatRagStore(activity.applicationContext).clearAllRagDocuments() }
+                            mainHandler.post {
+                                if (!isDetached && !activity.isFinishing && !activity.isDestroyed) {
+                                    Toast.makeText(activity, "All RAG memories cleared", Toast.LENGTH_SHORT).show()
+                                    onRagChanged()
+                                    onReloadSavedSettings()
+                                    refreshRagCountAsync()
+                                    reloadList()
+                                }
                             }
                         }
                     }
-                }
-                .setNegativeButton("Cancel", null)
-                .show()
+                    .setNegativeButton("Cancel", null)
+                    .create()
+            )
         }
 
         dialog.setContentView(root)
@@ -739,15 +751,15 @@ class MoreTabController(
                 val perms = readPermissionsState()
                 val permSummary = perms.joinToString(", ") { "${it.first}=${if (it.second) "OK" else "MISSING"}" }
                 val versionName = runCatching {
-                    activity.packageManager.getPackageInfo(activity.packageName, 0).versionName ?: "6.0"
-                }.getOrDefault("6.0")
+                    activity.packageManager.getPackageInfo(activity.packageName, 0).versionName ?: "6.0.1"
+                }.getOrDefault("6.0.1")
                 val thermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
                     pm?.currentThermalStatus?.toString() ?: "0"
                 } else "n/a"
 
                 val report = buildString {
-                    appendLine("FloatingVolume Diagnostics v$versionName")
+                    appendLine("Ferrite Diagnostics v$versionName")
                     appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (API ${Build.VERSION.SDK_INT})")
                     appendLine("Service Running: ${FloatingVolumeService.isInstanceRunning}")
                     appendLine("Edge Handle: ${prefs.getBoolean(FloatingVolumeService.KEY_EDGE_HANDLE_ENABLED, true)} | Custom Panel: ${prefs.getBoolean(FloatingVolumeService.KEY_CUSTOM_PANEL_ENABLED, true)}")
@@ -788,8 +800,11 @@ class MoreTabController(
     fun detach() {
         isDetached = true
         runCatching { prefs.unregisterOnSharedPreferenceChangeListener(prefListener) }
-        ragManagerDialog?.dismiss()
+        runCatching { ragManagerDialog?.dismiss() }
         ragManagerDialog = null
+        activeDialogs.forEach { d -> runCatching { if (d.isShowing) d.dismiss() } }
+        activeDialogs.clear()
+        mainHandler.removeCallbacksAndMessages(null)
         runCatching { bgExecutor.shutdownNow() }
     }
 

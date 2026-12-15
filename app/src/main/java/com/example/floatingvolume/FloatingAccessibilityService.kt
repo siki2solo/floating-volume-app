@@ -31,6 +31,20 @@ class FloatingAccessibilityService : AccessibilityService() {
         val pkgName = event?.packageName?.toString()?.trim().orEmpty()
         if (pkgName.isNotBlank() && !ForegroundContextResolver.isIgnoredPackage(pkgName, packageName)) {
             lastForegroundPackage = pkgName
+            if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                val now = System.currentTimeMillis()
+                if (now - lastNonFerriteCacheAttemptMs >= 2_500L) {
+                    lastNonFerriteCacheAttemptMs = now
+                    runCatching {
+                        val snap = inspectInteractiveNodes(packageName, 36)
+                        if (snap.isNotEmpty()) {
+                            lastNonFerriteSnapshot = snap
+                            lastNonFerriteSnapshotPkg = pkgName
+                            lastNonFerriteSnapshotMs = now
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -62,6 +76,22 @@ class FloatingAccessibilityService : AccessibilityService() {
 
         @Volatile
         var lastForegroundPackage: String = ""
+
+        @Volatile
+        private var lastNonFerriteCacheAttemptMs: Long = 0L
+
+        @Volatile
+        private var lastNonFerriteSnapshot: List<IndexedUiNode> = emptyList()
+
+        @Volatile
+        private var lastNonFerriteSnapshotPkg: String = ""
+
+        @Volatile
+        private var lastNonFerriteSnapshotMs: Long = 0L
+
+        fun getLastNonFerriteSnapshot(): Triple<List<IndexedUiNode>, String, Long> {
+            return Triple(lastNonFerriteSnapshot, lastNonFerriteSnapshotPkg, lastNonFerriteSnapshotMs)
+        }
 
         fun isConnected(): Boolean = instance != null
 
@@ -285,6 +315,14 @@ class FloatingAccessibilityService : AccessibilityService() {
                         }
                     }
                 } catch (_: Exception) {}
+            }
+            if (results.isNotEmpty()) {
+                val firstPkg = results.firstOrNull()?.packageName.orEmpty()
+                if (firstPkg.isNotBlank() && firstPkg != ignorePackage) {
+                    lastNonFerriteSnapshot = results.toList()
+                    lastNonFerriteSnapshotPkg = firstPkg
+                    lastNonFerriteSnapshotMs = System.currentTimeMillis()
+                }
             }
             return results
         }
