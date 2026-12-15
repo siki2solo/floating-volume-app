@@ -1,6 +1,7 @@
 package com.example.floatingvolume
 
 import android.Manifest
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.AppOpsManager
 import android.app.Notification
@@ -63,6 +64,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.animation.DecelerateInterpolator
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -575,6 +577,10 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 val nextLocked = !isPositionLocked()
                 prefs.edit().putBoolean(KEY_POSITION_LOCKED, nextLocked).apply()
                 refreshForegroundNotification()
+            }
+            ACTION_UNDO_VOLUME -> {
+                wakeFromIdleAndScheduleDim()
+                performQuickUndoVolume()
             }
             ACTION_OPEN_PANEL -> {
                 wakeFromIdleAndScheduleDim()
@@ -1140,9 +1146,13 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         } else {
             preBtRestoreOnDisconnect = preBtRestoreOnDisconnect || restoreOnDisconnect
         }
+        val curVolBeforeBt = audioManager.getStreamVolume(s)
         val maxV = audioManager.getStreamMaxVolume(s).coerceAtLeast(1)
         val maxAllowed = getMaxAllowedVolume(s)
         val targetLevel = ((targetVolPct / 100f) * maxV).roundToInt().coerceIn(0, maxAllowed)
+        if (targetLevel != curVolBeforeBt) {
+            recordVolumeUndoSnapshot(s, curVolBeforeBt, "Bluetooth rule")
+        }
         safeSetStreamVolume(s, targetLevel, 0)
         refreshPercentBadge()
         handleGlyphView?.invalidate()
@@ -1644,27 +1654,57 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
 
     private fun snapCurrentOverlayToNearestEdge() {
         val view = floatingView ?: return
-        val snappedX = getDockedEdgeX(layoutParams.x, currentRootWidthPx())
-
-        layoutParams.x = snappedX
-        applyAppearanceFromPrefs(addIfMissing = false)
-        safeUpdateViewLayout(view, layoutParams)
-        savePositionForCurrentOrientation(layoutParams.x, layoutParams.y)
-        brightnessFloatingView?.let { bView ->
-            if (bView.isAttachedToWindow && !isBrightnessDragging) {
-                val resolved = resolveBrightnessNonOverlap(
-                    layoutParams.x,
-                    layoutParams.y,
-                    brightnessLayoutParams.x,
-                    brightnessLayoutParams.y
-                )
-                brightnessLayoutParams.x = resolved.first
-                brightnessLayoutParams.y = resolved.second
-                updateBrightnessTabCorners(brightnessLayoutParams.x)
-                safeUpdateViewLayout(bView, brightnessLayoutParams)
-            }
+        val edgeSnapEnabled = prefs.getBoolean(KEY_EDGE_SNAP_ENABLED, true)
+        val targetX = if (edgeSnapEnabled) {
+            getDockedEdgeX(layoutParams.x, currentRootWidthPx())
+        } else {
+            clampCoordinates(layoutParams.x, layoutParams.y).first
         }
-        repositionMiniSliderCallback?.invoke()
+
+        fun finalizeSnapPosition() {
+            applyAppearanceFromPrefs(addIfMissing = false)
+            safeUpdateViewLayout(view, layoutParams)
+            savePositionForCurrentOrientation(layoutParams.x, layoutParams.y)
+            brightnessFloatingView?.let { bView ->
+                if (bView.isAttachedToWindow && !isBrightnessDragging) {
+                    val resolved = resolveBrightnessNonOverlap(
+                        layoutParams.x,
+                        layoutParams.y,
+                        brightnessLayoutParams.x,
+                        brightnessLayoutParams.y
+                    )
+                    brightnessLayoutParams.x = resolved.first
+                    brightnessLayoutParams.y = resolved.second
+                    updateBrightnessTabCorners(brightnessLayoutParams.x)
+                    safeUpdateViewLayout(bView, brightnessLayoutParams)
+                }
+            }
+            repositionMiniSliderCallback?.invoke()
+        }
+
+        val startX = layoutParams.x
+        if (edgeSnapEnabled && abs(targetX - startX) > dpToPx(6) && view.isAttachedToWindow) {
+            ValueAnimator.ofInt(startX, targetX).apply {
+                duration = 175L
+                interpolator = DecelerateInterpolator()
+                addUpdateListener { anim ->
+                    val v = floatingView ?: return@addUpdateListener
+                    if (!v.isAttachedToWindow) return@addUpdateListener
+                    layoutParams.x = anim.animatedValue as Int
+                    safeUpdateViewLayout(v, layoutParams)
+                }
+                addListener(object : android.animation.AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: android.animation.Animator) {
+                        layoutParams.x = targetX
+                        finalizeSnapPosition()
+                    }
+                })
+                start()
+            }
+        } else {
+            layoutParams.x = targetX
+            finalizeSnapPosition()
+        }
     }
 
     private fun isPositionLocked(): Boolean {
@@ -2482,17 +2522,20 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                             mainHandler.removeCallbacks(startRepeatRunnable)
                             mainHandler.removeCallbacks(repeatVolumeRunnable)
 
-                            if (prefs.getBoolean(KEY_SWIPE_SCRUB, true) && abs(dy) > abs(dx) * 1.65f) {
+                            val volumeGuardOn = prefs.getBoolean(KEY_ACCIDENTAL_VOLUME_GUARD, false)
+                            if (!volumeGuardOn && prefs.getBoolean(KEY_SWIPE_SCRUB, true) && abs(dy) > abs(dx) * 1.65f) {
                                 if (!isScrubbing) {
                                     isScrubbing = true
                                     scrubAccumY = 0f
+                                    val s = getSelectedAudioStream()
+                                    recordVolumeUndoSnapshot(s, audioManager.getStreamVolume(s), "Edge scrub")
                                 }
                                 val deltaY = dy - scrubAccumY
                                 if (abs(deltaY) >= scrubStepPx) {
                                     val steps = (deltaY / scrubStepPx).toInt()
                                     scrubAccumY += steps * scrubStepPx
                                     triggerHapticIfEnabled(v)
-                                    adjustVolumeByDelta(-steps)
+                                    adjustVolumeByDelta(-steps, recordUndo = false)
                                 }
                             }
                         }
@@ -2626,10 +2669,11 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
     }
 
     private fun handleOverlayTap(view: View, isUpperHalf: Boolean) {
+        val volumeGuardOn = prefs.getBoolean(KEY_ACCIDENTAL_VOLUME_GUARD, false)
         val doubleAction = prefs.getString(KEY_GESTURE_DOUBLE_TAP, DEFAULT_GESTURE_DOUBLE_TAP) ?: ACTION_ID_NONE
         val tripleAction = prefs.getString(KEY_GESTURE_TRIPLE_TAP, DEFAULT_GESTURE_TRIPLE_TAP) ?: ACTION_ID_NONE
         val singleTapBehavior = prefs.getString(KEY_SINGLE_TAP_BEHAVIOR, DEFAULT_SINGLE_TAP_BEHAVIOR)
-        val openSliderOnSingleTap = singleTapBehavior == SINGLE_TAP_OPEN_PANEL
+        val openSliderOnSingleTap = volumeGuardOn || singleTapBehavior == SINGLE_TAP_OPEN_PANEL
 
         if (doubleAction == ACTION_ID_NONE && tripleAction == ACTION_ID_NONE) {
             triggerHapticIfEnabled(view)
@@ -2793,6 +2837,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         val stream = getSelectedAudioStream()
         val wasMuted = audioManager.isStreamMute(stream)
         val curVol = audioManager.getStreamVolume(stream)
+        recordVolumeUndoSnapshot(stream, curVol, if (wasMuted || curVol == 0) "Unmute" else "Mute")
         if (wasMuted || curVol == 0) {
             safeAdjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_SHOW_UI)
             if (audioManager.getStreamVolume(stream) == 0) {
@@ -3031,11 +3076,65 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         }
         headerRow.addView(titleTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
+        var compactMode = prefs.getBoolean(KEY_PANEL_COMPACT_MODE, false)
         var mixerExpanded = prefs.getBoolean(KEY_SHOW_ALL_STREAMS, DEFAULT_SHOW_ALL_STREAMS)
         val mixerContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            visibility = if (mixerExpanded) View.VISIBLE else View.GONE
+            visibility = if (!compactMode && mixerExpanded) View.VISIBLE else View.GONE
         }
+
+        val btnLockQuick = Button(this).apply {
+            textSize = 10f
+            isAllCaps = false
+            setSingleLine(true)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(dpToPx(6), dpToPx(4), dpToPx(6), dpToPx(4))
+            setOnClickListener {
+                val nextLocked = !isPositionLocked()
+                prefs.edit().putBoolean(KEY_POSITION_LOCKED, nextLocked).apply()
+                refreshForegroundNotification()
+                Toast.makeText(
+                    this@FloatingVolumeService,
+                    if (nextLocked) "Handle Locked (no accidental drags)" else "Handle Unlocked",
+                    Toast.LENGTH_SHORT
+                ).show()
+                syncMiniSliderCallback?.invoke()
+                resetMiniSliderTimeout()
+            }
+        }
+        headerRow.addView(btnLockQuick, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = dpToPx(4)
+        })
+
+        var applyPanelLayoutMode: (() -> Unit)? = null
+        val btnCompactToggle = Button(this).apply {
+            text = if (compactMode) "Expand" else "Compact"
+            textSize = 10f
+            isAllCaps = false
+            setSingleLine(true)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setTextColor(Color.parseColor(textSecondaryHex))
+            setPadding(dpToPx(7), dpToPx(4), dpToPx(7), dpToPx(4))
+            background = makeServicePill(pillFillHex, pillStrokeHex, 8f)
+            setOnClickListener {
+                compactMode = !compactMode
+                prefs.edit().putBoolean(KEY_PANEL_COMPACT_MODE, compactMode).apply()
+                text = if (compactMode) "Expand" else "Compact"
+                applyPanelLayoutMode?.invoke()
+                repositionMiniSliderCallback?.invoke()
+                resetMiniSliderTimeout()
+            }
+        }
+        headerRow.addView(btnCompactToggle, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = dpToPx(4)
+        })
+
         val btnMixerToggle = Button(this).apply {
             text = if (mixerExpanded) "Mixer ▴" else "Mixer ▾"
             textSize = 10f
@@ -3046,9 +3145,9 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             minHeight = 0
             minimumHeight = 0
             setTextColor(Color.parseColor(accentTextHex))
-            setPadding(dpToPx(8), dpToPx(4), dpToPx(8), dpToPx(4))
+            setPadding(dpToPx(7), dpToPx(4), dpToPx(7), dpToPx(4))
             background = makeServicePill(accentFillHex, accentStrokeHex, 8f)
-            visibility = if (drawerTab == "vol") View.VISIBLE else View.GONE
+            visibility = if (!compactMode && drawerTab == "vol") View.VISIBLE else View.GONE
             setOnClickListener {
                 mixerExpanded = !mixerExpanded
                 mixerContainer.visibility = if (mixerExpanded) View.VISIBLE else View.GONE
@@ -3058,7 +3157,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             }
         }
         headerRow.addView(btnMixerToggle, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-            marginEnd = dpToPx(6)
+            marginEnd = dpToPx(4)
         })
 
         val closeBtn = Button(this).apply {
@@ -3071,12 +3170,33 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             minHeight = 0
             minimumHeight = 0
             setTextColor(Color.parseColor(textSecondaryHex))
-            setPadding(dpToPx(8), dpToPx(4), dpToPx(8), dpToPx(4))
+            setPadding(dpToPx(7), dpToPx(4), dpToPx(7), dpToPx(4))
             background = makeServicePill(pillFillHex, pillStrokeHex, 8f)
             setOnClickListener { dismissMiniSlider() }
         }
         headerRow.addView(closeBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         panel.addView(headerRow)
+
+        // Live Automation Context & Rule Winner Pill Strip
+        val tvActiveRuleBanner = TextView(this).apply {
+            textSize = 10f
+            setSingleLine(true)
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setTextColor(Color.parseColor(accentTextHex))
+            setPadding(dpToPx(8), dpToPx(4), dpToPx(8), dpToPx(4))
+            background = makeServicePill(pillFillHex, pillStrokeHex, 8f)
+            setOnClickListener {
+                Toast.makeText(
+                    this@FloatingVolumeService,
+                    "Priority: Quiet Hours > App Rule > BT Profile > Headphones/Speaker",
+                    Toast.LENGTH_LONG
+                ).show()
+                resetMiniSliderTimeout()
+            }
+        }
+        panel.addView(tvActiveRuleBanner, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dpToPx(6)
+        })
 
         val volContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -3205,6 +3325,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         }
 
         val btnMute = Button(this)
+        val btnQuickUndoVol = Button(this)
         val btnQuickDim = Button(this)
         val btnQuickSleep = Button(this)
         val showBrightness = prefs.getBoolean(KEY_SHOW_BRIGHTNESS_IN_SLIDER, true)
@@ -3213,6 +3334,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         val btnBrightHandleToggle = Button(this)
         val btnSmartOrbToggle = Button(this)
         val btnQuickSmartSnap = Button(this)
+        val expandedExtrasGroup = mutableListOf<View>()
         var isPrimaryBarScrubbing = false
         var isBrightBarScrubbing = false
 
@@ -3247,6 +3369,28 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 "assist" -> if (skin == SKIN_NOTHING_DOT) "ASSISTIVE // HUB" else "Assistive Touch Hub"
                 else -> "${getStreamLabel()} $pct% ($curVol/$maxVol)"
             }
+            val posLocked = isPositionLocked()
+            btnLockQuick.text = if (posLocked) "🔒" else "🔓"
+            btnLockQuick.background = makeServicePill(
+                if (posLocked) "#451A03" else pillFillHex,
+                if (posLocked) "#F59E0B" else pillStrokeHex,
+                8f
+            )
+            btnLockQuick.setTextColor(Color.parseColor(if (posLocked) "#FCD34D" else textSecondaryHex))
+
+            tvActiveRuleBanner.text = buildActiveRuleSummaryText()
+
+            val undoTs = prefs.getLong(KEY_LAST_UNDO_TS_MS, 0L)
+            val undoVol = prefs.getInt(KEY_LAST_UNDO_VOL, -1)
+            val undoPct = prefs.getInt(KEY_LAST_UNDO_PCT, -1)
+            val undoAvailable = undoVol >= 0 && (System.currentTimeMillis() - undoTs) in 0L..300_000L
+            btnQuickUndoVol.visibility = if (undoAvailable) View.VISIBLE else View.GONE
+            if (undoAvailable) {
+                val reason = prefs.getString(KEY_LAST_UNDO_REASON, "") ?: ""
+                val tag = if (reason.isNotBlank()) " ($reason)" else ""
+                btnQuickUndoVol.text = "↩ Undo to ${undoPct.coerceIn(0, 100)}%$tag"
+            }
+
             syncEqTabCallback?.invoke()
             syncClipsTabCallback?.invoke()
             btnMute.text = if (muted) "Unmute" else "Mute"
@@ -3407,6 +3551,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             }
             override fun onStartTrackingTouch(sb: SeekBar?) {
                 isPrimaryBarScrubbing = true
+                val s = getSelectedAudioStream()
+                recordVolumeUndoSnapshot(s, audioManager.getStreamVolume(s), "Slider")
                 resetMiniSliderTimeout()
             }
             override fun onStopTrackingTouch(sb: SeekBar?) {
@@ -3480,6 +3626,29 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         actionRow.addView(btnMute, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.4f).apply { marginEnd = gap })
         actionRow.addView(btnUp, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         volContainer.addView(actionRow)
+
+        btnQuickUndoVol.apply {
+            text = "↩ Undo Volume"
+            textSize = 10.5f
+            isAllCaps = false
+            setSingleLine(true)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setTextColor(Color.parseColor("#FCD34D"))
+            setPadding(dpToPx(8), dpToPx(6), dpToPx(8), dpToPx(6))
+            background = makeServicePill("#241908", "#F59E0B", 8f)
+            visibility = View.GONE
+            setOnClickListener {
+                performQuickUndoVolume()
+                syncSliderUi()
+                resetMiniSliderTimeout()
+            }
+        }
+        volContainer.addView(btnQuickUndoVol, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dpToPx(6)
+        })
 
         val mediaRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -3814,6 +3983,48 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         })
         smartShotRow.addView(btnQuickSmartSnap, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         volContainer.addView(smartShotRow)
+
+        expandedExtrasGroup.add(streamRow)
+        expandedExtrasGroup.add(mediaRow)
+        expandedExtrasGroup.add(toolQuickRow)
+        expandedExtrasGroup.add(smartShotDivider)
+        expandedExtrasGroup.add(smartShotRow)
+        if (showBrightness) {
+            expandedExtrasGroup.add(brightSeekBar)
+        }
+
+        applyPanelLayoutMode = {
+            if (compactMode) {
+                drawerTab = "vol"
+                volContainer.visibility = View.VISIBLE
+                eqContainer.visibility = View.GONE
+                clipsContainer.visibility = View.GONE
+                assistContainer.visibility = View.GONE
+                tabStrip.visibility = View.GONE
+                btnMixerToggle.visibility = View.GONE
+                mixerContainer.visibility = View.GONE
+                expandedExtrasGroup.forEach { it.visibility = View.GONE }
+                // Hide brightness header & divider cleanly in compact mode
+                for (i in 0 until volContainer.childCount) {
+                    val child = volContainer.getChildAt(i)
+                    if (child != seekBar && child != actionRow && child != btnQuickUndoVol) {
+                        child.visibility = View.GONE
+                    }
+                }
+            } else {
+                tabStrip.visibility = View.VISIBLE
+                btnMixerToggle.visibility = if (drawerTab == "vol") View.VISIBLE else View.GONE
+                for (i in 0 until volContainer.childCount) {
+                    val child = volContainer.getChildAt(i)
+                    if (child != btnQuickUndoVol && child != mixerContainer) {
+                        child.visibility = View.VISIBLE
+                    }
+                }
+                mixerContainer.visibility = if (mixerExpanded) View.VISIBLE else View.GONE
+            }
+            syncSliderUi()
+        }
+        applyPanelLayoutMode?.invoke()
 
         panel.addView(volContainer)
 
@@ -4640,15 +4851,77 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         return ((maxVol * limitPct) / 100f).roundToInt().coerceIn(1, maxVol)
     }
 
-    private fun adjustVolumeByStep(stepSign: Int) {
-        val stepSize = prefs.getInt(KEY_VOLUME_STEP, DEFAULT_VOLUME_STEP).coerceAtLeast(1)
-        adjustVolumeByDelta(stepSign * stepSize)
+    private fun recordVolumeUndoSnapshot(stream: Int, previousVol: Int, reason: String) {
+        val now = System.currentTimeMillis()
+        val lastTs = prefs.getLong(KEY_LAST_UNDO_TS_MS, 0L)
+        val lastStream = prefs.getInt(KEY_LAST_UNDO_STREAM, -1)
+        val lastReason = prefs.getString(KEY_LAST_UNDO_REASON, "") ?: ""
+        // Coalesce rapid repeated +/- taps within 1.5s so undo jumps back to the volume before the burst
+        if (reason == "Step" && lastReason == "Step" && lastStream == stream && (now - lastTs) < 1500L) {
+            return
+        }
+        val maxV = audioManager.getStreamMaxVolume(stream).coerceAtLeast(1)
+        val pct = ((previousVol.toFloat() / maxV) * 100f).roundToInt().coerceIn(0, 100)
+        prefs.edit()
+            .putInt(KEY_LAST_UNDO_STREAM, stream)
+            .putInt(KEY_LAST_UNDO_VOL, previousVol)
+            .putInt(KEY_LAST_UNDO_PCT, pct)
+            .putString(KEY_LAST_UNDO_REASON, reason)
+            .putLong(KEY_LAST_UNDO_TS_MS, now)
+            .apply()
     }
 
-    private fun adjustVolumeByDelta(delta: Int) {
+    private fun performQuickUndoVolume() {
+        val undoStream = prefs.getInt(KEY_LAST_UNDO_STREAM, -1)
+        val undoVol = prefs.getInt(KEY_LAST_UNDO_VOL, -1)
+        val undoPct = prefs.getInt(KEY_LAST_UNDO_PCT, -1)
+        if (undoStream < 0 || undoVol < 0) return
+        val maxAllowed = getMaxAllowedVolume(undoStream)
+        safeSetStreamVolume(undoStream, undoVol.coerceIn(0, maxAllowed), AudioManager.FLAG_SHOW_UI)
+        prefs.edit()
+            .remove(KEY_LAST_UNDO_VOL)
+            .remove(KEY_LAST_UNDO_TS_MS)
+            .remove(KEY_LAST_UNDO_REASON)
+            .apply()
+        refreshPercentBadge()
+        handleGlyphView?.invalidate()
+        syncMiniSliderCallback?.invoke()
+        refreshForegroundNotification()
+        Toast.makeText(this, "Volume restored to ${undoPct.coerceIn(0, 100)}%", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun buildActiveRuleSummaryText(): String {
+        val quietActive = isQuietHoursCurrentlyActive()
+        val appLabel = if (prefs.getBoolean(KEY_PER_APP_RULES_ENABLED, false)) {
+            prefs.getString(KEY_ACTIVE_APP_RULE_LABEL, "") ?: ""
+        } else ""
+        val btLabel = if (prefs.getBoolean(KEY_BT_DEVICE_RULES_ENABLED, DEFAULT_BT_DEVICE_RULES_ENABLED)) {
+            prefs.getString(KEY_ACTIVE_BT_RULE_NAME, "") ?: ""
+        } else ""
+        val manualOverride = prefs.getBoolean(KEY_MANUAL_OVERRIDE, false)
+        val extAudio = isExternalAudioConnected()
+        return when {
+            manualOverride -> "● Manual Override · Tap to see rule priority"
+            quietActive -> "● Quiet Hours (Top priority · overrides App & BT)"
+            appLabel.isNotBlank() -> "● App Rule: $appLabel (Wins over Bluetooth)"
+            btLabel.isNotBlank() -> "● BT Profile: $btLabel (Wins over Speaker)"
+            extAudio -> "● Headphones Connected · Tap for rule order"
+            else -> "● Speaker · Manual (Tap for rule priority)"
+        }
+    }
+
+    private fun adjustVolumeByStep(stepSign: Int) {
+        val stepSize = prefs.getInt(KEY_VOLUME_STEP, DEFAULT_VOLUME_STEP).coerceAtLeast(1)
+        adjustVolumeByDelta(stepSign * stepSize, recordUndo = true)
+    }
+
+    private fun adjustVolumeByDelta(delta: Int, recordUndo: Boolean = true) {
         if (delta == 0) return
         val stream = getSelectedAudioStream()
         val current = audioManager.getStreamVolume(stream)
+        if (recordUndo) {
+            recordVolumeUndoSnapshot(stream, current, "Step")
+        }
         setVolumeClamped(current + delta)
     }
 
@@ -5361,9 +5634,14 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             } else {
                 preAppRestoreOnExit = preAppRestoreOnExit || rExit
             }
+            val curVolBeforeRule = audioManager.getStreamVolume(s)
             val maxV = audioManager.getStreamMaxVolume(s).coerceAtLeast(1)
             val maxAllowed = getMaxAllowedVolume(s)
             val targetLevel = ((tVol / 100f) * maxV).roundToInt().coerceIn(0, maxAllowed)
+            if (targetLevel != curVolBeforeRule) {
+                val appName = ruleObj.optString("appLabel", "App rule").ifBlank { "App rule" }
+                recordVolumeUndoSnapshot(s, curVolBeforeRule, appName)
+            }
             safeSetStreamVolume(s, targetLevel, 0)
             refreshPercentBadge()
             handleGlyphView?.invalidate()
@@ -5694,9 +5972,18 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val KEY_AUTO_DIM_SEC = "auto_dim_seconds"
         const val KEY_DIM_OPACITY_PCT = "dim_opacity_pct"
         const val KEY_IS_SERVICE_RUNNING = "is_service_running"
+        const val KEY_USER_WANTED_SERVICE_RUNNING = "user_wanted_service_running"
         const val KEY_EDGE_HANDLE_ENABLED = "edge_handle_enabled"
+        const val KEY_EDGE_SNAP_ENABLED = "edge_snap_enabled"
+        const val KEY_ACCIDENTAL_VOLUME_GUARD = "accidental_volume_guard"
+        const val KEY_PANEL_COMPACT_MODE = "panel_compact_mode"
         const val KEY_CUSTOM_PANEL_ENABLED = "custom_panel_enabled"
         const val KEY_OEM_AUTOSTART_CONFIRMED = "oem_autostart_confirmed"
+        const val KEY_LAST_UNDO_STREAM = "last_undo_vol_stream"
+        const val KEY_LAST_UNDO_VOL = "last_undo_vol_level"
+        const val KEY_LAST_UNDO_PCT = "last_undo_vol_pct"
+        const val KEY_LAST_UNDO_REASON = "last_undo_vol_reason"
+        const val KEY_LAST_UNDO_TS_MS = "last_undo_vol_ts_ms"
 
         const val KEY_OLED_PIXEL_SHIFT = "oled_pixel_shift"
         const val KEY_AVOID_SAFE_ZONES = "avoid_safe_zones"
@@ -5871,6 +6158,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val ACTION_CYCLE_PRESET = "com.example.floatingvolume.ACTION_CYCLE_PRESET"
         const val ACTION_TOGGLE_MUTE = "com.example.floatingvolume.ACTION_TOGGLE_MUTE"
         const val ACTION_TOGGLE_LOCK = "com.example.floatingvolume.ACTION_TOGGLE_LOCK"
+        const val ACTION_UNDO_VOLUME = "com.example.floatingvolume.ACTION_UNDO_VOLUME"
         const val ACTION_OPEN_PANEL = "com.example.floatingvolume.ACTION_OPEN_PANEL"
         const val ACTION_OPEN_ASSISTIVE = "com.example.floatingvolume.ACTION_OPEN_ASSISTIVE"
         const val ACTION_TOGGLE_EXTRA_DIM = "com.example.floatingvolume.ACTION_TOGGLE_EXTRA_DIM"

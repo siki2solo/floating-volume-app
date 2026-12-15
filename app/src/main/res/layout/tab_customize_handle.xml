@@ -1698,7 +1698,31 @@
                     android:paddingTop="8dp"
                     android:paddingBottom="8dp"
                     android:checked="false"
-                    android:text="Disable Edge Tab Dragging (Lock Spot)"
+                    android:text="Lock Handle Position (Prevent Accidental Drags)"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp" />
+
+                <Switch
+                    android:id="@+id/switchEdgeSnap"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:paddingTop="8dp"
+                    android:paddingBottom="8dp"
+                    android:checked="true"
+                    android:text="Snap Handle to Nearest Screen Edge on Release"
+                    android:textColor="@color/text_primary"
+                    android:textSize="13sp" />
+
+                <Switch
+                    android:id="@+id/switchAccidentalVolumeGuard"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:paddingTop="8dp"
+                    android:paddingBottom="8dp"
+                    android:checked="false"
+                    android:text="Accidental Volume Guard (Open Panel Instead of Stepping)"
                     android:textColor="@color/text_primary"
                     android:textSize="13sp" />
 

@@ -25,6 +25,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.StatFs
 import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -365,6 +366,7 @@ class AsmChatPanelController(
 
     // Models & Engine Settings views
     private lateinit var tvModelsRamBar: TextView
+    private lateinit var tvModelsStorageBar: TextView
     private lateinit var tvCtxValue: TextView
     private lateinit var tvThreadsValue: TextView
     private lateinit var tvKvLockHint: TextView
@@ -2904,15 +2906,29 @@ class AsmChatPanelController(
         modelsHost.orientation = LinearLayout.VERTICAL
         modelsHost.setBackgroundColor(colorBg)
 
-        // 1. Header Card
+        // 1. Header Card (Optional AI Framing + RAM & Live Storage Telemetry)
         val headerCard = makeCardContainer(padH = 16, padV = 16).apply {
             orientation = LinearLayout.VERTICAL
         }
         headerCard.addView(TextView(context).apply {
-            text = "v6.0 Triple-Engine Model Hub"
+            text = "Optional Offline AI Models"
             setTextColor(colorText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             typeface = Typeface.DEFAULT_BOLD
+        })
+        headerCard.addView(TextView(context).apply {
+            text = "AI models are 100% optional. Floating volume, brightness, EQ & presets work right away with zero downloads."
+            setTextColor(colorText)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = makeRoundDrawable(colorSurface, colorBorder, 10)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8)
+                bottomMargin = dp(8)
+            }
         })
         tvModelsRamBar = TextView(context).apply {
             text = "Active: Standby | Free OS: ${orchestrator.readAvailableRamMb()} MB | RAG: ${store.getFtsModeLabel()}"
@@ -2920,9 +2936,19 @@ class AsmChatPanelController(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.MONOSPACE
             fontFeatureSettings = "tnum"
-            setPadding(0, dp(4), 0, dp(12))
+            setPadding(0, dp(2), 0, dp(4))
         }
         headerCard.addView(tvModelsRamBar)
+
+        tvModelsStorageBar = TextView(context).apply {
+            text = buildStorageSummaryText()
+            setTextColor(colorCyan)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            setPadding(0, 0, 0, dp(12))
+        }
+        headerCard.addView(tvModelsStorageBar)
 
         val actionScroll = HorizontalScrollView(context).apply { isHorizontalScrollBarEnabled = false }
         val actionRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
@@ -3266,8 +3292,46 @@ class AsmChatPanelController(
         }
     }
 
+    private fun readModelsStorageInfo(): Triple<Long, Long, Int> {
+        val dir = runCatching { modelManager.getModelsDir() }.getOrNull()
+        val freeBytes = runCatching {
+            val target = if (dir != null && dir.exists()) dir else context.filesDir
+            StatFs(target.absolutePath).availableBytes
+        }.getOrDefault(0L)
+        val installed = runCatching { modelManager.listInstalledModels() }.getOrDefault(emptyList())
+        val usedBytes = installed.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+        return Triple(freeBytes, usedBytes, installed.size)
+    }
+
+    private fun formatStorageLabel(bytes: Long): String {
+        if (bytes <= 0L) return "0 MB"
+        val mb = bytes / (1024.0 * 1024.0)
+        return if (mb >= 1024.0) String.format(Locale.US, "%.2f GB", mb / 1024.0)
+        else String.format(Locale.US, "%.0f MB", mb)
+    }
+
+    private fun parseSizeLabelToBytes(label: String): Long {
+        val clean = label.trim().uppercase(Locale.US)
+        val num = Regex("""([0-9]+(?:\.[0-9]+)?)""").find(clean)?.groupValues?.getOrNull(1)?.toDoubleOrNull() ?: return 0L
+        return when {
+            clean.contains("GB") -> (num * 1024.0 * 1024.0 * 1024.0).toLong()
+            clean.contains("MB") -> (num * 1024.0 * 1024.0).toLong()
+            else -> 0L
+        }
+    }
+
+    private fun buildStorageSummaryText(): String {
+        val (freeBytes, usedBytes, count) = readModelsStorageInfo()
+        val countText = if (count == 0) "none installed" else "$count installed"
+        return "Free Storage: ${formatStorageLabel(freeBytes)} · Downloaded AI: ${formatStorageLabel(usedBytes)} ($countText)"
+    }
+
     fun renderModelsList() {
         if (!::modelsListContainer.isInitialized) return
+        if (::tvModelsStorageBar.isInitialized) {
+            tvModelsStorageBar.text = buildStorageSummaryText()
+        }
+        val (freeDiskBytes, _, _) = readModelsStorageInfo()
         modelsListContainer.removeAllViews()
         val snap = orchestrator.getSnapshot()
         val allPresets = modelManager.getAllModelsIncludingByom()
@@ -3322,6 +3386,9 @@ class AsmChatPanelController(
             val dlPct = downloadProgressMap[preset.id]
             val dlDetail = downloadDetailMap[preset.id]
             val cachedBench = orchestrator.getCachedBenchmark(preset.id)
+            val reqBytes = parseSizeLabelToBytes(preset.sizeLabel)
+            val lowDisk = !installed && freeDiskBytes > 0L && reqBytes > 0L &&
+                freeDiskBytes < (reqBytes + 500L * 1024L * 1024L)
 
             val card = makeCardContainer(padH = 16, padV = 14).apply {
                 orientation = LinearLayout.VERTICAL
@@ -3330,16 +3397,29 @@ class AsmChatPanelController(
                 }
             }
 
-            // Top Pill Row: Single crisp Role Tag + Headroom RAM Compatibility Badge + optional Gated / 12GB+ tag
-            val tagRow = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
+            // Top Pill Row: Role Tag + RAM Fit Badge + Storage Requirement + optional Low Disk / Gated / Pinned tags
+            val tagScroll = HorizontalScrollView(context).apply {
+                isHorizontalScrollBarEnabled = false
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     bottomMargin = dp(6)
                 }
             }
+            val tagRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
             tagRow.addView(makeBadgeView(preset.roleTag, roleTagColor(preset.roleTag)), wrapMarginEnd(6))
             tagRow.addView(makeBadgeView(fitLabel, fitColor), wrapMarginEnd(6))
+            tagRow.addView(
+                makeBadgeView(
+                    if (installed) "Installed · ${preset.sizeLabel}" else "Storage: ${preset.sizeLabel}",
+                    if (installed) colorSuccess else colorMuted
+                ),
+                wrapMarginEnd(6)
+            )
+            if (lowDisk) {
+                tagRow.addView(makeBadgeView("Low Disk Space", colorDanger), wrapMarginEnd(6))
+            }
             if (preset.requiresHfToken) {
                 tagRow.addView(makeBadgeView("HF Token Required", colorWarning), wrapMarginEnd(6))
             }
@@ -3351,7 +3431,8 @@ class AsmChatPanelController(
             } else if (isPinned) {
                 tagRow.addView(makeBadgeView("Pinned Default", colorCyan))
             }
-            card.addView(tagRow)
+            tagScroll.addView(tagRow)
+            card.addView(tagScroll)
 
             // Model Title
             card.addView(TextView(context).apply {

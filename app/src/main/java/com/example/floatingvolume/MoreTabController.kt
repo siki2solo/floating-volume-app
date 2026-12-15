@@ -58,7 +58,9 @@ class MoreTabController(
     private val onOpenAssistiveSheet: () -> Unit,
     private val onOpenSmartShotTab: () -> Unit,
     private val onRagChanged: () -> Unit,
-    private val onReloadSavedSettings: () -> Unit = {}
+    private val onReloadSavedSettings: () -> Unit = {},
+    private val onOpenGuidedSetup: () -> Unit = {},
+    private val onRestartFloatingService: () -> Unit = {}
 ) {
 
     private data class SearchableRow(
@@ -132,6 +134,8 @@ class MoreTabController(
     private var tvPermBatteryBadge: TextView? = null
     private var rowPermAutostart: View? = null
     private var tvPermAutostartBadge: TextView? = null
+    private var btnMoreGuidedSetup: TextView? = null
+    private var btnMoreRestartService: TextView? = null
 
     // Power Tools card views
     private var cardMorePowerTools: View? = null
@@ -180,6 +184,8 @@ class MoreTabController(
         tvPermBatteryBadge = activity.findViewById(R.id.tvMorePermBatteryBadge)
         rowPermAutostart = activity.findViewById(R.id.rowMorePermAutostart)
         tvPermAutostartBadge = activity.findViewById(R.id.tvMorePermAutostartBadge)
+        btnMoreGuidedSetup = activity.findViewById(R.id.btnMoreGuidedSetup)
+        btnMoreRestartService = activity.findViewById(R.id.btnMoreRestartService)
 
         cardMorePowerTools = activity.findViewById(R.id.cardMorePowerTools)
         rowMorePowerClipboard = activity.findViewById(R.id.rowMorePowerClipboard)
@@ -213,7 +219,7 @@ class MoreTabController(
             searchableCards.add(
                 SearchEntry(
                     it,
-                    "permissions health status system oem",
+                    "permissions health status system oem setup guide restart recovery troubleshoot stopped",
                     isPermissionsCard = true,
                     rows = permRows
                 )
@@ -362,6 +368,11 @@ class MoreTabController(
             onFixOemAutostart()
             refresh()
         }
+        btnMoreGuidedSetup?.setOnClickListener { onOpenGuidedSetup() }
+        btnMoreRestartService?.setOnClickListener {
+            onRestartFloatingService()
+            refresh()
+        }
     }
 
     private fun wirePowerToolsAndDiagnostics() {
@@ -388,6 +399,7 @@ class MoreTabController(
 
     private fun styleMoreControls() {
         val primaryText = Color.parseColor(if (isDarkTheme) "#F2F2F5" else "#0F172A")
+        val accentText = Color.parseColor(if (isDarkTheme) "#00E5FF" else "#0E7490")
         val hintText = Color.parseColor(if (isDarkTheme) "#8A8A98" else "#64748B")
         val subBg = Color.parseColor(if (isDarkTheme) "#16161D" else "#F1F5F9")
         val subStroke = Color.parseColor(if (isDarkTheme) "#242430" else "#CBD5E1")
@@ -395,6 +407,22 @@ class MoreTabController(
         etMoreSearch?.setTextColor(primaryText)
         etMoreSearch?.setHintTextColor(hintText)
         btnMoreSearchClear?.setTextColor(hintText)
+        btnMoreGuidedSetup?.apply {
+            setTextColor(primaryText)
+            background = GradientDrawable().apply {
+                setColor(subBg)
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), subStroke)
+            }
+        }
+        btnMoreRestartService?.apply {
+            setTextColor(accentText)
+            background = GradientDrawable().apply {
+                setColor(subBg)
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), subStroke)
+            }
+        }
         btnMoreCopyDiagnostics?.apply {
             setTextColor(primaryText)
             background = GradientDrawable().apply {
@@ -437,9 +465,19 @@ class MoreTabController(
         val states = readPermissionsState()
         val okCount = states.count { it.second }
         val allHealthy = okCount == 6
+        val stoppedUnexpectedly = !FloatingVolumeService.isInstanceRunning &&
+            prefs.getBoolean(FloatingVolumeService.KEY_USER_WANTED_SERVICE_RUNNING, false)
 
-        tvMorePermHealthTitle?.text = if (allHealthy) "✓ Permissions Healthy" else "Permissions & OEM Health"
-        styleStatusChip(tvMorePermHealthBadge, "$okCount / 6", allHealthy)
+        tvMorePermHealthTitle?.text = when {
+            stoppedUnexpectedly -> "⚠ Service Stopped · Recovery"
+            allHealthy -> "✓ Permissions Healthy"
+            else -> "Permissions & OEM Health"
+        }
+        styleStatusChip(
+            tvMorePermHealthBadge,
+            if (stoppedUnexpectedly) "Stopped" else "$okCount / 6",
+            allHealthy && !stoppedUnexpectedly
+        )
 
         styleStatusChip(tvPermOverlayBadge, if (states[0].second) "✓ Granted" else "! Fix", states[0].second)
         styleStatusChip(tvPermA11yBadge, if (states[1].second) "✓ Granted" else "! Fix", states[1].second)
@@ -448,11 +486,13 @@ class MoreTabController(
         styleStatusChip(tvPermBatteryBadge, if (states[4].second) "✓ Unrestricted" else "! Fix", states[4].second)
         styleStatusChip(tvPermAutostartBadge, if (states[5].second) "✓ Confirmed" else "! Configure", states[5].second)
 
-        updatePermissionsCollapseState(allHealthy)
+        updatePermissionsCollapseState(allHealthy && !stoppedUnexpectedly)
     }
 
     private fun updatePermissionsCollapseState(allHealthyOverride: Boolean? = null) {
-        val allHealthy = allHealthyOverride ?: (readPermissionsState().count { it.second } == 6)
+        val stoppedUnexpectedly = !FloatingVolumeService.isInstanceRunning &&
+            prefs.getBoolean(FloatingVolumeService.KEY_USER_WANTED_SERVICE_RUNNING, false)
+        val allHealthy = allHealthyOverride ?: ((readPermissionsState().count { it.second } == 6) && !stoppedUnexpectedly)
         val expanded = !allHealthy || userExpandedPermissions || activeQuery.isNotEmpty()
         layoutMorePermHealthBody?.visibility = if (expanded) View.VISIBLE else View.GONE
         tvMorePermHealthChevron?.text = if (expanded) "▴" else "▾"

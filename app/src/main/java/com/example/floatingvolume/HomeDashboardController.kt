@@ -1,9 +1,11 @@
 package com.example.floatingvolume
 
+import android.Manifest
 import android.app.Activity
 import android.app.Dialog
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
@@ -22,6 +24,7 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import org.json.JSONArray
@@ -45,7 +48,12 @@ class HomeDashboardController(
     private val onOpenModelsTab: () -> Unit,
     private val onOpenEqSheet: () -> Unit,
     private val onOpenAppExclusionsSheet: () -> Unit,
-    private val onPresetOrSettingsChanged: () -> Unit
+    private val onPresetOrSettingsChanged: () -> Unit,
+    private val onOpenGuidedSetup: () -> Unit = {},
+    private val onTestFloatingControl: () -> Unit = {},
+    private val onFixBatteryOpt: () -> Unit = {},
+    private val onFixNotifications: () -> Unit = {},
+    private val onUndoVolumeChange: () -> Unit = {}
 ) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -102,13 +110,20 @@ class HomeDashboardController(
         }
     }
 
-    // Card 1: Service & Slime Status views
+    // Card 1: Service, Setup, Recovery & Slime Status views
     private var viewHomeServiceDot: View? = null
     private var tvHomeServiceStatusTitle: TextView? = null
     private var tvHomeServiceStatusSubtitle: TextView? = null
+    private var btnHomeGuidedSetup: TextView? = null
+    private var btnHomeTestPanel: TextView? = null
     private var pillHomeOverlay: TextView? = null
+    private var pillHomeBattery: TextView? = null
     private var pillHomeA11y: TextView? = null
     private var pillHomeThermal: TextView? = null
+    private var cardHomeRecoveryAttention: View? = null
+    private var tvHomeRecoveryTitle: TextView? = null
+    private var tvHomeRecoveryBody: TextView? = null
+    private var btnHomeRecoveryFix: TextView? = null
     private var tvHomeServiceHint: TextView? = null
     private var cardHomeAccessibilityTip: View? = null
     private var rowHomeSlimeCompanion: View? = null
@@ -131,7 +146,7 @@ class HomeDashboardController(
     private var tvTileSleepTimerTitle: TextView? = null
     private var tvTileSleepTimerValue: TextView? = null
 
-    // Card 3: Offline AI & Memory Pulse
+    // Card 3: Optional Offline AI & Memory Pulse
     private var tvHomeAiModelName: TextView? = null
     private var tvHomeAiBackend: TextView? = null
     private var btnHomeAiStatePill: TextView? = null
@@ -144,7 +159,10 @@ class HomeDashboardController(
     private var tvHomeNightStudyUndoLabel: TextView? = null
     private var btnHomeNightStudyUndo: TextView? = null
 
-    // Card 4: Drill-Down rows
+    // Card 4: Drill-Down rows & Volume Undo strip
+    private var layoutHomeVolumeUndo: View? = null
+    private var tvHomeVolumeUndoLabel: TextView? = null
+    private var btnHomeVolumeUndo: TextView? = null
     private var rowHomeSheetEq: View? = null
     private var tvHomeScentEq: TextView? = null
     private var rowHomeSheetAppExclusions: View? = null
@@ -157,9 +175,16 @@ class HomeDashboardController(
         viewHomeServiceDot = activity.findViewById(R.id.viewHomeServiceDot)
         tvHomeServiceStatusTitle = activity.findViewById(R.id.tvHomeServiceStatusTitle)
         tvHomeServiceStatusSubtitle = activity.findViewById(R.id.tvHomeServiceStatusSubtitle)
+        btnHomeGuidedSetup = activity.findViewById(R.id.btnHomeGuidedSetup)
+        btnHomeTestPanel = activity.findViewById(R.id.btnHomeTestPanel)
         pillHomeOverlay = activity.findViewById(R.id.pillHomeOverlay)
+        pillHomeBattery = activity.findViewById(R.id.pillHomeBattery)
         pillHomeA11y = activity.findViewById(R.id.pillHomeA11y)
         pillHomeThermal = activity.findViewById(R.id.pillHomeThermal)
+        cardHomeRecoveryAttention = activity.findViewById(R.id.cardHomeRecoveryAttention)
+        tvHomeRecoveryTitle = activity.findViewById(R.id.tvHomeRecoveryTitle)
+        tvHomeRecoveryBody = activity.findViewById(R.id.tvHomeRecoveryBody)
+        btnHomeRecoveryFix = activity.findViewById(R.id.btnHomeRecoveryFix)
         tvHomeServiceHint = activity.findViewById(R.id.tvHomeServiceHint)
         cardHomeAccessibilityTip = activity.findViewById(R.id.cardHomeAccessibilityTip)
         rowHomeSlimeCompanion = activity.findViewById(R.id.rowHomeSlimeCompanion)
@@ -193,6 +218,9 @@ class HomeDashboardController(
         tvHomeNightStudyUndoLabel = activity.findViewById(R.id.tvHomeNightStudyUndoLabel)
         btnHomeNightStudyUndo = activity.findViewById(R.id.btnHomeNightStudyUndo)
 
+        layoutHomeVolumeUndo = activity.findViewById(R.id.layoutHomeVolumeUndo)
+        tvHomeVolumeUndoLabel = activity.findViewById(R.id.tvHomeVolumeUndoLabel)
+        btnHomeVolumeUndo = activity.findViewById(R.id.btnHomeVolumeUndo)
         rowHomeSheetEq = activity.findViewById(R.id.rowHomeSheetEq)
         tvHomeScentEq = activity.findViewById(R.id.tvHomeScentEq)
         rowHomeSheetAppExclusions = activity.findViewById(R.id.rowHomeSheetAppExclusions)
@@ -205,11 +233,26 @@ class HomeDashboardController(
     }
 
     private fun wireListeners() {
+        btnHomeGuidedSetup?.setOnClickListener { onOpenGuidedSetup() }
+        btnHomeTestPanel?.setOnClickListener { onTestFloatingControl() }
+        btnHomeVolumeUndo?.setOnClickListener {
+            onUndoVolumeChange()
+            refresh()
+        }
         pillHomeOverlay?.setOnClickListener {
             if (!Settings.canDrawOverlays(activity)) {
                 onRequestOverlayPermission()
             } else {
                 Toast.makeText(activity, "Overlay permission granted", Toast.LENGTH_SHORT).show()
+            }
+        }
+        pillHomeBattery?.setOnClickListener {
+            val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val batteryOk = pm?.isIgnoringBatteryOptimizations(activity.packageName) == true
+            if (!batteryOk) {
+                onFixBatteryOpt()
+            } else {
+                Toast.makeText(activity, "Battery optimization is unrestricted", Toast.LENGTH_SHORT).show()
             }
         }
         pillHomeA11y?.setOnClickListener {
@@ -557,6 +600,7 @@ class HomeDashboardController(
         bindSlimeCompanion(snap)
         bindQuickTiles()
         bindAiPulse(snap)
+        bindVolumeUndoStrip()
         bindDrillDownScents()
         styleHomeSubcards()
         refreshRagCountAsync()
@@ -585,13 +629,18 @@ class HomeDashboardController(
             }
         }
 
+        applySubcardBg(btnHomeGuidedSetup, 12)
+        applySubcardBg(btnHomeTestPanel, 12)
         applySubcardBg(cardHomeAccessibilityTip, 14)
         applySubcardBg(rowHomeSlimeCompanion, 14)
         applySubcardBg(btnHomeChipOpenChat, 12)
         applySubcardBg(btnHomeChipModels, 12)
         applySubcardBg(btnHomeChipNightStudy, 12)
         applySubcardBg(layoutHomeNightStudyUndo, 12)
+        applySubcardBg(layoutHomeVolumeUndo, 12)
 
+        btnHomeGuidedSetup?.setTextColor(primaryText)
+        btnHomeTestPanel?.setTextColor(accentText)
         tvHomeSlimeForm?.setTextColor(primaryText)
         tvHomeSlimeXp?.setTextColor(secondaryText)
         tvHomeAiRagCount?.setTextColor(accentText)
@@ -600,30 +649,59 @@ class HomeDashboardController(
         btnHomeChipNightStudy?.setTextColor(accentText)
         tvHomeNightStudyUndoLabel?.setTextColor(primaryText)
         btnHomeNightStudyUndo?.setTextColor(accentText)
+        tvHomeVolumeUndoLabel?.setTextColor(primaryText)
+        btnHomeVolumeUndo?.setTextColor(accentText)
     }
 
     private fun bindServiceAndReadiness() {
         val running = FloatingVolumeService.isInstanceRunning
+        val wantedRunning = prefs.getBoolean(FloatingVolumeService.KEY_USER_WANTED_SERVICE_RUNNING, false)
         val hasOverlay = Settings.canDrawOverlays(activity)
         val hasA11y = isAccessibilityEnabled()
-        val thermalLabel = readThermalLabel()
-
-        tvHomeServiceStatusTitle?.text = if (running) "Floating Service Active" else "Floating Service Stopped"
-        tvHomeServiceStatusSubtitle?.text = if (running) {
-            "Edge handle, overlays & Tier-0 quick routines ready"
+        val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val batteryOk = pm?.isIgnoringBatteryOptimizations(activity.packageName) == true
+        val notifOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
         } else {
-            "Tap Start Service or any quick tile below to activate"
+            true
+        }
+        val thermalLabel = readThermalLabel()
+        val stoppedUnexpectedly = !running && wantedRunning
+
+        tvHomeServiceStatusTitle?.text = when {
+            running -> "Floating Service Active"
+            stoppedUnexpectedly -> "Floating Service Stopped Unexpectedly"
+            else -> "Floating Service Stopped"
+        }
+        tvHomeServiceStatusSubtitle?.text = when {
+            running && batteryOk -> "Core volume, brightness & presets running smoothly"
+            running -> "Active now · Set Battery to Unrestricted to prevent Android from closing it"
+            stoppedUnexpectedly && !hasOverlay -> "Overlay permission was turned off. Re-enable it to restart."
+            stoppedUnexpectedly && !batteryOk -> "Android likely paused Ferrite in the background. Restart or unrestrict battery."
+            stoppedUnexpectedly -> "Android stopped the background overlay. Tap Restart below to recover."
+            else -> "Works 100% without AI downloads · Tap Start or Setup Guide below"
         }
 
+        val dotHex = when {
+            running -> "#10B981"
+            stoppedUnexpectedly -> "#F59E0B"
+            else -> "#64748B"
+        }
         viewHomeServiceDot?.background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
-            setColor(Color.parseColor(if (running) "#10B981" else "#64748B"))
+            setColor(Color.parseColor(dotHex))
         }
 
         styleReadinessPill(
             pillHomeOverlay,
             label = if (hasOverlay) "✓ Overlay" else "! Overlay",
             ok = hasOverlay
+        )
+        styleReadinessPill(
+            pillHomeBattery,
+            label = if (batteryOk) "✓ Battery" else "! Battery",
+            ok = batteryOk
         )
         styleReadinessPill(
             pillHomeA11y,
@@ -637,9 +715,103 @@ class HomeDashboardController(
             ok = thermalOk
         )
 
+        // Recovery & troubleshooting attention banner: surfaces the exact setting or 1-tap restart needed
+        val warnBg = Color.parseColor(if (isDarkTheme) "#241910" else "#FFFBEB")
+        val warnStroke = Color.parseColor(if (isDarkTheme) "#78350F" else "#FCD34D")
+        val warnTitleHex = Color.parseColor(if (isDarkTheme) "#FBBF24" else "#92400E")
+        val warnBodyHex = Color.parseColor(if (isDarkTheme) "#FDE68A" else "#78350F")
+        val errBg = Color.parseColor(if (isDarkTheme) "#241518" else "#FEF2F2")
+        val errStroke = Color.parseColor(if (isDarkTheme) "#7F1D1D" else "#FECACA")
+        val errTitleHex = Color.parseColor(if (isDarkTheme) "#FCA5A5" else "#B91C1C")
+        val errBodyHex = Color.parseColor(if (isDarkTheme) "#FECACA" else "#7F1D1D")
+
+        when {
+            !hasOverlay -> {
+                cardHomeRecoveryAttention?.visibility = View.VISIBLE
+                cardHomeRecoveryAttention?.background = GradientDrawable().apply {
+                    setColor(errBg); cornerRadius = dp(12).toFloat(); setStroke(dp(1), errStroke)
+                }
+                tvHomeRecoveryTitle?.text = "Overlay Permission Required"
+                tvHomeRecoveryTitle?.setTextColor(errTitleHex)
+                tvHomeRecoveryBody?.text = "Ferrite needs Display Over Other Apps to show the floating volume handle and slider panel."
+                tvHomeRecoveryBody?.setTextColor(errBodyHex)
+                btnHomeRecoveryFix?.text = "Grant Overlay Permission"
+                btnHomeRecoveryFix?.setTextColor(errTitleHex)
+                btnHomeRecoveryFix?.setOnClickListener { onRequestOverlayPermission() }
+            }
+            stoppedUnexpectedly -> {
+                cardHomeRecoveryAttention?.visibility = View.VISIBLE
+                cardHomeRecoveryAttention?.background = GradientDrawable().apply {
+                    setColor(warnBg); cornerRadius = dp(12).toFloat(); setStroke(dp(1), warnStroke)
+                }
+                tvHomeRecoveryTitle?.text = "Floating Service Stopped"
+                tvHomeRecoveryTitle?.setTextColor(warnTitleHex)
+                tvHomeRecoveryBody?.text = if (!batteryOk) {
+                    "Battery optimization is still restricted, which lets Android stop floating controls in the background."
+                } else {
+                    "The floating service was closed by the system. Tap below to restore your edge handle immediately."
+                }
+                tvHomeRecoveryBody?.setTextColor(warnBodyHex)
+                btnHomeRecoveryFix?.text = if (!batteryOk) "Restart & Fix Battery" else "↻ Restart Floating Service"
+                btnHomeRecoveryFix?.setTextColor(warnTitleHex)
+                btnHomeRecoveryFix?.setOnClickListener {
+                    onEnsureServiceStarted()
+                    if (!batteryOk) onFixBatteryOpt()
+                }
+            }
+            !notifOk -> {
+                cardHomeRecoveryAttention?.visibility = View.VISIBLE
+                cardHomeRecoveryAttention?.background = GradientDrawable().apply {
+                    setColor(warnBg); cornerRadius = dp(12).toFloat(); setStroke(dp(1), warnStroke)
+                }
+                tvHomeRecoveryTitle?.text = "Notification Permission Needed"
+                tvHomeRecoveryTitle?.setTextColor(warnTitleHex)
+                tvHomeRecoveryBody?.text = "Android requires a quiet foreground notification so the floating control stays alive reliably."
+                tvHomeRecoveryBody?.setTextColor(warnBodyHex)
+                btnHomeRecoveryFix?.text = "Allow Notifications"
+                btnHomeRecoveryFix?.setTextColor(warnTitleHex)
+                btnHomeRecoveryFix?.setOnClickListener { onFixNotifications() }
+            }
+            running && !batteryOk -> {
+                cardHomeRecoveryAttention?.visibility = View.VISIBLE
+                cardHomeRecoveryAttention?.background = GradientDrawable().apply {
+                    setColor(warnBg); cornerRadius = dp(12).toFloat(); setStroke(dp(1), warnStroke)
+                }
+                tvHomeRecoveryTitle?.text = "Battery Setting Needs Attention"
+                tvHomeRecoveryTitle?.setTextColor(warnTitleHex)
+                tvHomeRecoveryBody?.text = "Set Ferrite to Unrestricted battery so Android won't kill the floating handle when your screen locks."
+                tvHomeRecoveryBody?.setTextColor(warnBodyHex)
+                btnHomeRecoveryFix?.text = "Set Unrestricted Battery"
+                btnHomeRecoveryFix?.setTextColor(warnTitleHex)
+                btnHomeRecoveryFix?.setOnClickListener { onFixBatteryOpt() }
+            }
+            else -> {
+                cardHomeRecoveryAttention?.visibility = View.GONE
+            }
+        }
+
         // Auto-collapse verbose warning banners once permissions are healthy
         tvHomeServiceHint?.visibility = if (hasOverlay && running) View.GONE else View.VISIBLE
         cardHomeAccessibilityTip?.visibility = if (hasA11y) View.GONE else View.VISIBLE
+    }
+
+    private fun bindVolumeUndoStrip() {
+        val undoTs = prefs.getLong(FloatingVolumeService.KEY_LAST_UNDO_TS_MS, 0L)
+        val undoVol = prefs.getInt(FloatingVolumeService.KEY_LAST_UNDO_VOL, -1)
+        val undoPct = prefs.getInt(FloatingVolumeService.KEY_LAST_UNDO_PCT, -1)
+        val undoReason = prefs.getString(FloatingVolumeService.KEY_LAST_UNDO_REASON, "") ?: ""
+        val valid = undoVol >= 0 && undoPct >= 0 && (System.currentTimeMillis() - undoTs) <= 5 * 60_000L
+        if (valid) {
+            layoutHomeVolumeUndo?.visibility = View.VISIBLE
+            tvHomeVolumeUndoLabel?.text = if (undoReason.isNotBlank()) {
+                "Changed by $undoReason · was ${undoPct}%"
+            } else {
+                "Previous volume: ${undoPct}%"
+            }
+            btnHomeVolumeUndo?.text = "↩ Undo to ${undoPct}%"
+        } else {
+            layoutHomeVolumeUndo?.visibility = View.GONE
+        }
     }
 
     private fun bindSlimeCompanion(snap: AsmRuntimeSnapshot) {
@@ -726,19 +898,25 @@ class HomeDashboardController(
 
     private fun bindAiPulse(snap: AsmRuntimeSnapshot) {
         val installed = runCatching { localModelManager.listInstalledModels() }.getOrDefault(emptyList())
+        val totalInstalledBytes = installed.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+        val storageLabel = formatBytesCompact(totalInstalledBytes)
         val pinnedId = runCatching { localModelManager.getPinnedModelId() }.getOrDefault("")
         val modelTitle = when {
             !snap.activeModelName.isNullOrBlank() -> snap.activeModelName
-            pinnedId.isNotBlank() -> pinnedId
+            pinnedId.isNotBlank() && installed.isNotEmpty() -> pinnedId
             installed.isNotEmpty() -> installed.first().name
-            else -> "No Offline Model Installed"
+            else -> "Core Controls Ready (No AI Required)"
         }
         tvHomeAiModelName?.text = modelTitle
 
-        val backendShort = when (snap.activeEngineRoute) {
-            EngineRoute.LITERT_CHAT -> "LiteRT · ${snap.delegateMode.uppercase(Locale.US)}"
-            EngineRoute.LLAMACPP_GGUF -> "llama.cpp NEON"
-            else -> snap.backendLabel
+        val backendShort = if (installed.isEmpty()) {
+            "Volume, brightness & presets work 100% offline with zero downloads"
+        } else {
+            when (snap.activeEngineRoute) {
+                EngineRoute.LITERT_CHAT -> "LiteRT · ${snap.delegateMode.uppercase(Locale.US)} · $storageLabel on disk"
+                EngineRoute.LLAMACPP_GGUF -> "llama.cpp NEON · $storageLabel on disk"
+                else -> "${snap.backendLabel} · $storageLabel on disk"
+            }
         }
         tvHomeAiBackend?.text = backendShort
 
@@ -748,7 +926,7 @@ class HomeDashboardController(
             snap.status == AsmRuntimeStatus.GENERATING -> "Thinking…" to true
             snap.status == AsmRuntimeStatus.LOADING -> "Loading…" to true
             snap.status == AsmRuntimeStatus.ERROR -> "Error · Retry" to false
-            installed.isEmpty() -> "Install Model" to false
+            installed.isEmpty() -> "Optional · Browse" to true
             else -> "Standby · Open" to true
         }
         styleReadinessPill(btnHomeAiStatePill, pillLabel, pillOk)
@@ -766,13 +944,21 @@ class HomeDashboardController(
         }
         val freeRam = snap.freeOsRamMb
         val (ramLabel, ramHex) = when {
-            freeRam <= 0 -> "RAM Auto" to (if (isDarkTheme) "#94A3B8" else "#475569")
+            installed.isEmpty() -> "0 MB AI used · Optional" to (if (isDarkTheme) "#10B981" else "#059669")
+            freeRam <= 0 -> "$storageLabel AI · RAM Auto" to (if (isDarkTheme) "#94A3B8" else "#475569")
             freeRam >= estModelRamMb + 400 -> "Fits RAM · ${freeRam}MB free" to (if (isDarkTheme) "#10B981" else "#059669")
             freeRam >= estModelRamMb -> "Tight · ${freeRam}MB free" to "#F59E0B"
             else -> "Exceeds RAM · ${freeRam}MB free" to "#EF4444"
         }
         tvHomeAiRamBadge?.text = ramLabel
         tvHomeAiRamBadge?.setTextColor(Color.parseColor(ramHex))
+    }
+
+    private fun formatBytesCompact(bytes: Long): String {
+        if (bytes <= 0L) return "0 MB"
+        val mb = bytes / (1024.0 * 1024.0)
+        return if (mb >= 1024.0) String.format(Locale.US, "%.2f GB", mb / 1024.0)
+        else String.format(Locale.US, "%.0f MB", mb)
     }
 
     // Guard #5: Off-main RAG count with strict activity lifecycle check

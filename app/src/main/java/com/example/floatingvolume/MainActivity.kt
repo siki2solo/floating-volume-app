@@ -115,6 +115,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private var moreSubTabIndex: Int = 0
     private var asmPanelController: AsmChatPanelController? = null
     private var homeDashboardController: HomeDashboardController? = null
+    private var guidedSetupController: GuidedSetupSheetController? = null
     private var customizeTabController: CustomizeTabController? = null
     private var moreTabController: MoreTabController? = null
 
@@ -266,6 +267,12 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
     @SuppressLint("UseSwitchCompatOrMaterialCode")
     private lateinit var switchLockPosition: Switch
+
+    @SuppressLint("UseSwitchCompatOrMaterialCode")
+    private lateinit var switchEdgeSnap: Switch
+
+    @SuppressLint("UseSwitchCompatOrMaterialCode")
+    private lateinit var switchAccidentalVolumeGuard: Switch
 
     @SuppressLint("UseSwitchCompatOrMaterialCode")
     private lateinit var switchRotateToast: Switch
@@ -806,25 +813,35 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         updateServiceButtonsUi()
         updateAudioRouteBadge()
         handleShortcutIntent(intent)
+        uiHandler.post {
+            guidedSetupController?.maybeShowOnFirstRun()
+        }
     }
 
     private fun attachV57Controllers() {
+        guidedSetupController = GuidedSetupSheetController(
+            activity = this,
+            prefs = prefs,
+            isDarkThemeProvider = { isDarkModeActive() },
+            isAccessibilityEnabled = { isAccessibilityServiceEnabled() },
+            onFixOverlay = { requestOverlayPermissionIfNeeded() },
+            onFixNotifications = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            },
+            onFixBatteryOpt = { requestDirectBatteryOptimization() },
+            onFixWriteSettings = { requestWriteSettingsPermissionIfNeeded() },
+            onFixAccessibility = { requestAccessibilityPermission() },
+            onStartAndTestFloatingControl = { restartFloatingService(openTestPanel = true) }
+        )
+
         homeDashboardController = HomeDashboardController(
             activity = this,
             prefs = prefs,
             slimeEvolutionManager = slimeEvolutionManager,
             isAccessibilityEnabled = { isAccessibilityServiceEnabled() },
-            onEnsureServiceStarted = {
-                if (!FloatingVolumeService.isInstanceRunning && Settings.canDrawOverlays(this)) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                        ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-                    ) {
-                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                    } else {
-                        launchFloatingService()
-                    }
-                }
-            },
+            onEnsureServiceStarted = { restartFloatingService(openTestPanel = false) },
             onRequestOverlayPermission = { requestOverlayPermissionIfNeeded() },
             onOpenAccessibilitySettings = { requestAccessibilityPermission() },
             onOpenCustomizeOrbs = {
@@ -852,7 +869,16 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 updatePresetPriorityStatusRow()
                 refreshAllSegmentedPills()
                 refreshDrillDownScents()
-            }
+            },
+            onOpenGuidedSetup = { guidedSetupController?.showSetupSheet(isFirstRun = false) },
+            onTestFloatingControl = { restartFloatingService(openTestPanel = true) },
+            onFixBatteryOpt = { requestDirectBatteryOptimization() },
+            onFixNotifications = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            },
+            onUndoVolumeChange = { triggerQuickUndoVolume() }
         ).also { it.attach() }
 
         customizeTabController = CustomizeTabController(
@@ -898,7 +924,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             onRagChanged = {
                 homeDashboardController?.refreshRagCountAsync()
             },
-            onReloadSavedSettings = { performFullSettingsResync() }
+            onReloadSavedSettings = { performFullSettingsResync() },
+            onOpenGuidedSetup = { guidedSetupController?.showSetupSheet(isFirstRun = false) },
+            onRestartFloatingService = { restartFloatingService(openTestPanel = false) }
         ).also { it.attach() }
     }
 
@@ -1041,6 +1069,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         customizeTabController?.refresh()
         customizeTabController?.setOrbsPreviewVisible(currentSlideIndex == 3 && customizeSubTabIndex == 1)
         moreTabController?.refresh()
+        guidedSetupController?.refreshIfShowing()
     }
 
     override fun onPause() {
@@ -1123,6 +1152,20 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 if (!syncingViews) {
                     syncingViews = true
                     switchLockPosition.isChecked = prefs.getBoolean(FloatingVolumeService.KEY_POSITION_LOCKED, false)
+                    syncingViews = false
+                }
+            }
+            FloatingVolumeService.KEY_EDGE_SNAP_ENABLED -> {
+                if (!syncingViews) {
+                    syncingViews = true
+                    switchEdgeSnap.isChecked = prefs.getBoolean(FloatingVolumeService.KEY_EDGE_SNAP_ENABLED, true)
+                    syncingViews = false
+                }
+            }
+            FloatingVolumeService.KEY_ACCIDENTAL_VOLUME_GUARD -> {
+                if (!syncingViews) {
+                    syncingViews = true
+                    switchAccidentalVolumeGuard.isChecked = prefs.getBoolean(FloatingVolumeService.KEY_ACCIDENTAL_VOLUME_GUARD, false)
                     syncingViews = false
                 }
             }
@@ -1455,6 +1498,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         switchHoldRepeat = findViewById(R.id.switchHoldRepeat)
         switchAutoBoot = findViewById(R.id.switchAutoBoot)
         switchLockPosition = findViewById(R.id.switchLockPosition)
+        switchEdgeSnap = findViewById(R.id.switchEdgeSnap)
+        switchAccidentalVolumeGuard = findViewById(R.id.switchAccidentalVolumeGuard)
         switchRotateToast = findViewById(R.id.switchRotateToast)
         switchOledPixelShift = findViewById(R.id.switchOledPixelShift)
         switchAvoidSafeZones = findViewById(R.id.switchAvoidSafeZones)
@@ -2661,11 +2706,11 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         val protectedHidden = prefs.getBoolean(FloatingVolumeService.KEY_IS_PROTECTED_APP_HIDDEN, false)
         val ruleText = when {
             protectedHidden -> "Auto-Hidden (Play Store / System)"
-            quietActive -> "Quiet Hours Active"
-            activeAppLabel.isNotEmpty() -> "App Rule: $activeAppLabel"
-            activeBtName.isNotEmpty() -> "BT Rule: $activeBtName"
-            headphonesActive -> "Headphone Rule Active"
-            else -> "Manual / Custom"
+            quietActive -> "Quiet Hours (Top Priority)"
+            activeAppLabel.isNotEmpty() -> "App Rule: $activeAppLabel (Wins over BT)"
+            activeBtName.isNotEmpty() -> "BT Profile: $activeBtName (Wins over Speaker)"
+            headphonesActive -> "Headphones Rule (Active)"
+            else -> "Speaker / Manual · Tap for Rule Order"
         }
         tvActiveRuleStatus.text = ruleText
 
@@ -2674,18 +2719,89 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         val activeId = prefs.getString(KEY_ACTIVE_PRESET_ID, "") ?: ""
         when {
             manualOverride -> {
-                tvPresetSyncBadge.text = "Manual Override"
+                tvPresetSyncBadge.text = "Manual ›"
                 tvPresetSyncBadge.setTextColor(Color.parseColor(if (dark) "#F59E0B" else "#D97706"))
             }
             activeId == "custom" || activeId.isEmpty() -> {
-                tvPresetSyncBadge.text = "Custom"
+                tvPresetSyncBadge.text = "Rules ›"
                 tvPresetSyncBadge.setTextColor(Color.parseColor(if (dark) "#60A5FA" else "#2563EB"))
             }
             else -> {
-                tvPresetSyncBadge.text = "Synced"
+                tvPresetSyncBadge.text = "Synced ›"
                 tvPresetSyncBadge.setTextColor(Color.parseColor(if (dark) "#34D399" else "#059669"))
             }
         }
+    }
+
+    private fun openRulePrecedenceSheet() {
+        val quietActive = isQuietHoursActiveLocal()
+        val perAppEnabled = prefs.getBoolean(FloatingVolumeService.KEY_PER_APP_RULES_ENABLED, false)
+        val activeAppLabel = if (perAppEnabled) {
+            prefs.getString(FloatingVolumeService.KEY_ACTIVE_APP_RULE_LABEL, "") ?: ""
+        } else ""
+        val btRulesEnabled = prefs.getBoolean(
+            FloatingVolumeService.KEY_BT_DEVICE_RULES_ENABLED,
+            true
+        )
+        val activeBtName = if (btRulesEnabled) {
+            prefs.getString(FloatingVolumeService.KEY_ACTIVE_BT_RULE_NAME, "") ?: ""
+        } else ""
+        val deviceMode = prefs.getString(
+            FloatingVolumeService.KEY_AUDIO_DEVICE_MODE,
+            FloatingVolumeService.DEFAULT_AUDIO_DEVICE_MODE
+        ) ?: FloatingVolumeService.DEVICE_MODE_OFF
+        val headphonesActive = deviceMode != FloatingVolumeService.DEVICE_MODE_OFF && isExternalAudioConnectedLocal()
+        val manualOverride = prefs.getBoolean(FloatingVolumeService.KEY_MANUAL_OVERRIDE, false)
+        val protectedHidden = prefs.getBoolean(FloatingVolumeService.KEY_IS_PROTECTED_APP_HIDDEN, false)
+
+        val undoTs = prefs.getLong(FloatingVolumeService.KEY_LAST_UNDO_TS_MS, 0L)
+        val undoVol = prefs.getInt(FloatingVolumeService.KEY_LAST_UNDO_VOL, -1)
+        val undoPct = prefs.getInt(FloatingVolumeService.KEY_LAST_UNDO_PCT, -1)
+        val undoReason = prefs.getString(FloatingVolumeService.KEY_LAST_UNDO_REASON, "") ?: ""
+        val canUndo = undoVol >= 0 && (System.currentTimeMillis() - undoTs) in 0L..300_000L
+        val undoLabel = if (canUndo) {
+            val suffix = if (undoReason.isNotBlank()) " ($undoReason)" else ""
+            "Undo Volume to ${undoPct.coerceIn(0, 100)}%$suffix"
+        } else ""
+
+        guidedSetupController?.showRulePrecedenceSheet(
+            quietActive = quietActive,
+            activeAppLabel = activeAppLabel,
+            activeBtName = activeBtName,
+            headphonesActive = headphonesActive,
+            manualOverride = manualOverride,
+            protectedHidden = protectedHidden,
+            canUndoVolume = canUndo,
+            undoLabel = undoLabel,
+            onUndoVolume = { triggerQuickUndoVolume() }
+        )
+    }
+
+    private fun triggerQuickUndoVolume() {
+        val undoStream = prefs.getInt(FloatingVolumeService.KEY_LAST_UNDO_STREAM, -1)
+        val undoVol = prefs.getInt(FloatingVolumeService.KEY_LAST_UNDO_VOL, -1)
+        val undoPct = prefs.getInt(FloatingVolumeService.KEY_LAST_UNDO_PCT, -1)
+        if (undoStream < 0 || undoVol < 0) {
+            Toast.makeText(this, "No recent volume change to undo", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (FloatingVolumeService.isInstanceRunning) {
+            try {
+                ContextCompat.startForegroundService(
+                    this,
+                    Intent(this, FloatingVolumeService::class.java).apply {
+                        action = FloatingVolumeService.ACTION_UNDO_VOLUME
+                    }
+                )
+            } catch (_: Exception) {
+                runCatching { audioManager.setStreamVolume(undoStream, undoVol, AudioManager.FLAG_SHOW_UI) }
+            }
+        } else {
+            runCatching { audioManager.setStreamVolume(undoStream, undoVol, AudioManager.FLAG_SHOW_UI) }
+            prefs.edit().remove(FloatingVolumeService.KEY_LAST_UNDO_VOL).remove(FloatingVolumeService.KEY_LAST_UNDO_TS_MS).apply()
+            Toast.makeText(this, "Volume restored to ${undoPct.coerceIn(0, 100)}%", Toast.LENGTH_SHORT).show()
+        }
+        homeDashboardController?.refresh()
     }
 
     private fun updateAudioRouteBadge() {
@@ -2701,6 +2817,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         if (prefs.getBoolean(FloatingVolumeService.KEY_IS_SERVICE_RUNNING, false) != running) {
             prefs.edit().putBoolean(FloatingVolumeService.KEY_IS_SERVICE_RUNNING, running).apply()
         }
+        val wantedRunning = prefs.getBoolean(FloatingVolumeService.KEY_USER_WANTED_SERVICE_RUNNING, false)
         val dark = isDarkModeActive()
         if (running) {
             btnStartService.text = "●  Floating Service Active"
@@ -2717,6 +2834,11 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 radiusDp = 10f
             )
             btnStopService.setTextColor(Color.parseColor(if (dark) "#FCA5A5" else "#B91C1C"))
+        } else if (wantedRunning) {
+            btnStartService.text = "↻  Restart Floating Service"
+            btnStartService.background = makePillDrawable("#D97706", "#F59E0B", radiusDp = 10f)
+            btnStartService.setTextColor(Color.WHITE)
+            btnStopService.visibility = View.GONE
         } else {
             btnStartService.text = "▶  Start Floating Service"
             btnStartService.background = makePillDrawable("#2563EB", "#3B82F6", radiusDp = 10f)
@@ -4207,6 +4329,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             prefs.getBoolean(FloatingVolumeService.KEY_AUTO_BOOT, false)
         switchLockPosition.isChecked =
             prefs.getBoolean(FloatingVolumeService.KEY_POSITION_LOCKED, false)
+        switchEdgeSnap.isChecked =
+            prefs.getBoolean(FloatingVolumeService.KEY_EDGE_SNAP_ENABLED, true)
+        switchAccidentalVolumeGuard.isChecked =
+            prefs.getBoolean(FloatingVolumeService.KEY_ACCIDENTAL_VOLUME_GUARD, false)
         switchRotateToast.isChecked =
             prefs.getBoolean(FloatingVolumeService.KEY_ROTATE_TOAST, true)
         switchOledPixelShift.isChecked =
@@ -4845,9 +4971,23 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             }
         }
 
+        layoutPresetStatusRow.setOnClickListener {
+            openRulePrecedenceSheet()
+        }
+
         switchLockPosition.setOnCheckedChangeListener { _, isChecked ->
             if (syncingViews) return@setOnCheckedChangeListener
             prefs.edit().putBoolean(FloatingVolumeService.KEY_POSITION_LOCKED, isChecked).apply()
+        }
+
+        switchEdgeSnap.setOnCheckedChangeListener { _, isChecked ->
+            if (syncingViews) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(FloatingVolumeService.KEY_EDGE_SNAP_ENABLED, isChecked).apply()
+        }
+
+        switchAccidentalVolumeGuard.setOnCheckedChangeListener { _, isChecked ->
+            if (syncingViews) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(FloatingVolumeService.KEY_ACCIDENTAL_VOLUME_GUARD, isChecked).apply()
         }
 
         switchRotateToast.setOnCheckedChangeListener { _, isChecked ->
@@ -5556,7 +5696,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
 
         btnStopService.setOnClickListener {
+            prefs.edit().putBoolean(FloatingVolumeService.KEY_USER_WANTED_SERVICE_RUNNING, false).apply()
             stopService(Intent(this, FloatingVolumeService::class.java))
+            updateServiceButtonsUi()
+            homeDashboardController?.refresh()
         }
 
         bindPrecisionSlider(seekBarWidth, R.id.btnMinusWidth, R.id.btnPlusWidth) { progress, commit ->
@@ -6190,8 +6333,53 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     }
 
     private fun launchFloatingService() {
+        prefs.edit().putBoolean(FloatingVolumeService.KEY_USER_WANTED_SERVICE_RUNNING, true).apply()
         val serviceIntent = Intent(this, FloatingVolumeService::class.java)
         ContextCompat.startForegroundService(this, serviceIntent)
+    }
+
+    private fun restartFloatingService(openTestPanel: Boolean = false) {
+        if (!Settings.canDrawOverlays(this)) {
+            Toast.makeText(this, "Grant Display Over Other Apps permission first", Toast.LENGTH_SHORT).show()
+            requestOverlayPermissionIfNeeded()
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+        prefs.edit()
+            .putBoolean(FloatingVolumeService.KEY_EDGE_HANDLE_ENABLED, true)
+            .putBoolean(FloatingVolumeService.KEY_USER_WANTED_SERVICE_RUNNING, true)
+            .apply()
+        if (!FloatingVolumeService.isInstanceRunning) {
+            launchFloatingService()
+        }
+        if (openTestPanel) {
+            uiHandler.postDelayed({
+                if (!isFinishing && !isDestroyed) {
+                    runCatching {
+                        ContextCompat.startForegroundService(
+                            this,
+                            Intent(this, FloatingVolumeService::class.java).apply {
+                                action = FloatingVolumeService.ACTION_OPEN_PANEL
+                            }
+                        )
+                    }
+                    Toast.makeText(
+                        this,
+                        "Floating control is live! Try Compact/Expand, Lock, or Undo.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }, 350L)
+        } else {
+            Toast.makeText(this, "Floating service restarted", Toast.LENGTH_SHORT).show()
+        }
+        updateServiceButtonsUi()
+        homeDashboardController?.refresh()
     }
 
     private fun isAccessibilityServiceEnabled(): Boolean {
@@ -6986,6 +7174,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
     override fun onDestroy() {
         dismissActiveBottomSheet()
+        guidedSetupController?.detach()
+        guidedSetupController = null
         homeDashboardController?.detach()
         homeDashboardController = null
         customizeTabController?.detach()
