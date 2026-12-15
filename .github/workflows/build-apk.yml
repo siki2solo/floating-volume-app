@@ -95,11 +95,45 @@ jobs:
           mkdir -p dist-apk
           cp app/build/outputs/apk/release/app-release.apk "dist-apk/floating-volume-v${{ steps.meta.outputs.version_name }}-build${{ steps.meta.outputs.version_code }}.apk"
 
+      - name: Report Release APK Size & Top-15 Entries
+        run: |
+          APK_PATH="dist-apk/floating-volume-v${{ steps.meta.outputs.version_name }}-build${{ steps.meta.outputs.version_code }}.apk"
+          python3 -c '
+          import os, sys, zipfile
+          apk = sys.argv[1]
+          total = os.path.getsize(apk)
+          lines = [
+              "### Release APK Size Report",
+              f"- File: {os.path.basename(apk)}",
+              f"- Total Size: {total / (1024 * 1024):.2f} MB ({total:,} bytes)",
+              "",
+              "| # | Compressed (MB) | Uncompressed (MB) | Entry |",
+              "|---:|---:|---:|---|",
+          ]
+          with zipfile.ZipFile(apk, "r") as zf:
+              infos = sorted(zf.infolist(), key=lambda i: i.compress_size, reverse=True)[:15]
+              for idx, info in enumerate(infos, 1):
+                  lines.append(f"| {idx} | {info.compress_size / (1024 * 1024):.2f} | {info.file_size / (1024 * 1024):.2f} | {info.filename} |")
+          report = "\n".join(lines)
+          print(report)
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as fh:
+                  fh.write(report + "\n")
+          ' "$APK_PATH"
+
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v6
         with:
           name: floating-volume-v${{ steps.meta.outputs.version_name }}-apk
           path: dist-apk/*.apk
+
+      - name: Upload R8 Mapping Artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: floating-volume-v${{ steps.meta.outputs.version_name }}-r8-mapping
+          path: app/build/outputs/mapping/release/mapping.txt
+          if-no-files-found: warn
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3

@@ -48,6 +48,8 @@ class GuidedSetupSheetController(
     private var ruleDialog: Dialog? = null
     private var stepListHost: LinearLayout? = null
     private var progressTextView: TextView? = null
+    private var progressBarFillView: View? = null
+    private var progressBarTrackView: View? = null
     private var testControlBtn: Button? = null
 
     private val isDark: Boolean get() = isDarkThemeProvider()
@@ -58,10 +60,12 @@ class GuidedSetupSheetController(
         val dismissed = prefs.getBoolean(KEY_GUIDED_SETUP_DISMISSED, false)
         if (completed || dismissed) return
         val hasOverlay = Settings.canDrawOverlays(activity)
-        val isRunning = FloatingVolumeService.isInstanceRunning
-        if (!hasOverlay || !isRunning) {
-            showSetupSheet(isFirstRun = true)
+        // Auto-skip first-run sheet for returning users who already granted Overlay permission
+        if (hasOverlay) {
+            prefs.edit().putBoolean(KEY_GUIDED_SETUP_COMPLETED, true).apply()
+            return
         }
+        showSetupSheet(isFirstRun = true)
     }
 
     fun refreshIfShowing() {
@@ -158,12 +162,40 @@ class GuidedSetupSheetController(
             typeface = Typeface.MONOSPACE
             fontFeatureSettings = "tnum"
             setTextColor(Color.parseColor(if (dark) "#00E5FF" else "#0284C7"))
-            setPadding(0, dp(10), 0, dp(10))
+            setPadding(0, dp(10), 0, dp(6))
         }
         progressTextView = progressTv
         root.addView(progressTv)
 
-        val maxScrollH = (activity.resources.displayMetrics.heightPixels * 0.48f).toInt().coerceAtLeast(dp(230))
+        // Visual setup progress bar (X / 5 steps)
+        val progressTrack = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(8)
+            ).apply { bottomMargin = dp(10) }
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(if (dark) "#1B1B24" else "#E2E8F0"))
+                cornerRadius = dp(99).toFloat()
+            }
+        }
+        val progressFill = View(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0f)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#00E5FF"))
+                cornerRadius = dp(99).toFloat()
+            }
+        }
+        val progressSpacer = View(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+        }
+        progressTrack.addView(progressFill)
+        progressTrack.addView(progressSpacer)
+        progressBarTrackView = progressTrack
+        progressBarFillView = progressFill
+        root.addView(progressTrack)
+
+        val maxScrollH = (activity.resources.displayMetrics.heightPixels * 0.46f).toInt().coerceAtLeast(dp(230))
         val scroll = ScrollView(activity).apply {
             overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, maxScrollH)
@@ -236,6 +268,8 @@ class GuidedSetupSheetController(
                 setupDialog = null
                 stepListHost = null
                 progressTextView = null
+                progressBarFillView = null
+                progressBarTrackView = null
                 testControlBtn = null
             }
         }
@@ -253,6 +287,7 @@ class GuidedSetupSheetController(
         val title: String,
         val tierTag: String,
         val whyText: String,
+        val howText: String,
         val granted: Boolean,
         val ctaLabel: String,
         val onFix: () -> Unit
@@ -282,7 +317,8 @@ class GuidedSetupSheetController(
                 stepNum = 1,
                 title = "Display Over Other Apps",
                 tierTag = "REQUIRED",
-                whyText = "Lets the floating edge handle and volume panel stay reachable over any app.",
+                whyText = "Why: Lets the floating edge handle and volume panel stay reachable over any app.",
+                howText = "How: Tap Grant → find Ferrite → toggle 'Allow display over other apps'.",
                 granted = overlayOk,
                 ctaLabel = "Grant",
                 onFix = onFixOverlay
@@ -290,8 +326,13 @@ class GuidedSetupSheetController(
             SetupStepItem(
                 stepNum = 2,
                 title = "Notifications",
-                tierTag = "REQUIRED",
-                whyText = "Keeps the floating service alive reliably and shows quick controls in the shade.",
+                tierTag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) "REQUIRED" else "AUTO-GRANTED",
+                whyText = "Why: Keeps the floating service alive reliably and adds quick controls in the shade.",
+                howText = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    "How: Tap Allow on the prompt (if previously denied, Notification Settings will open)."
+                } else {
+                    "How: Automatically enabled on Android 12 and below."
+                },
                 granted = notifOk,
                 ctaLabel = "Allow",
                 onFix = onFixNotifications
@@ -300,7 +341,8 @@ class GuidedSetupSheetController(
                 stepNum = 3,
                 title = "Unrestricted Battery",
                 tierTag = "RECOMMENDED",
-                whyText = "Prevents Android from silently stopping the floating control after screen lock.",
+                whyText = "Why: Prevents Android/MIUI/Samsung from silently stopping the floating control after screen lock.",
+                howText = "How: Tap Fix → select 'Allow' or 'No restrictions' / 'Unrestricted'.",
                 granted = batteryOk,
                 ctaLabel = "Fix",
                 onFix = onFixBatteryOpt
@@ -309,7 +351,8 @@ class GuidedSetupSheetController(
                 stepNum = 4,
                 title = "Modify System Settings",
                 tierTag = "OPTIONAL · BRIGHTNESS",
-                whyText = "Only needed if you want to adjust screen brightness from the floating panel.",
+                whyText = "Why: Only needed if you want to adjust screen brightness from the floating panel.",
+                howText = "How: Tap Allow → toggle 'Allow modifying system settings'.",
                 granted = writeOk,
                 ctaLabel = "Allow",
                 onFix = onFixWriteSettings
@@ -318,7 +361,8 @@ class GuidedSetupSheetController(
                 stepNum = 5,
                 title = "Accessibility Service",
                 tierTag = "OPTIONAL · APP RULES",
-                whyText = "Detects the active app for per-app volume rules and powers nav/screenshot shortcuts.",
+                whyText = "Why: Detects the active app for per-app volume rules and quick nav/screenshot shortcuts.",
+                howText = "How: Tap Enable → Installed Apps → Ferrite. On Android 13–16, if greyed out: open App Info → ⋮ (top right) → 'Allow restricted settings', then return here.",
                 granted = a11yOk,
                 ctaLabel = "Enable",
                 onFix = onFixAccessibility
@@ -326,11 +370,28 @@ class GuidedSetupSheetController(
         )
 
         val requiredReady = overlayOk && notifOk
+        val reqDone = (if (overlayOk) 1 else 0) + (if (notifOk) 1 else 0)
         val readyCount = steps.count { it.granted }
+        val pct = (readyCount * 100) / steps.size
         progressTextView?.text = if (requiredReady) {
-            "Core Setup Ready ($readyCount / ${steps.size} enabled) · Tap below to test your floating control"
+            "Setup Progress: $readyCount / ${steps.size} (${pct}%) · Required Ready ✓"
         } else {
-            "Required Steps: ${(if (overlayOk) 1 else 0) + (if (notifOk) 1 else 0)} / 2 · Tap Grant to continue"
+            "Setup Progress: $readyCount / ${steps.size} (${pct}%) · Required: $reqDone / 2"
+        }
+
+        // Update horizontal progress bar fill weight
+        (progressBarTrackView as? LinearLayout)?.let { track ->
+            if (track.childCount >= 2) {
+                val fillFraction = (readyCount.toFloat() / steps.size.toFloat()).coerceIn(0f, 1f)
+                val fillView = track.getChildAt(0)
+                val spacerView = track.getChildAt(1)
+                fillView.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, fillFraction)
+                spacerView.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, (1f - fillFraction).coerceAtLeast(0f))
+                fillView.background = GradientDrawable().apply {
+                    setColor(Color.parseColor(if (requiredReady) "#00E5FF" else "#3B82F6"))
+                    cornerRadius = dp(99).toFloat()
+                }
+            }
         }
 
         steps.forEach { item ->
@@ -375,6 +436,7 @@ class GuidedSetupSheetController(
                 setTextColor(
                     when {
                         item.tierTag == "REQUIRED" -> Color.parseColor(if (dark) "#38BDF8" else "#0284C7")
+                        item.tierTag == "AUTO-GRANTED" -> Color.parseColor(if (dark) "#10B981" else "#059669")
                         item.tierTag == "RECOMMENDED" -> Color.parseColor("#F59E0B")
                         else -> secondaryText
                     }
@@ -387,6 +449,14 @@ class GuidedSetupSheetController(
                 setTextColor(secondaryText)
                 setPadding(0, dp(3), 0, 0)
             })
+            if (!item.granted) {
+                textCol.addView(TextView(activity).apply {
+                    text = item.howText
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    setTextColor(Color.parseColor(if (dark) "#7DD3FC" else "#0369A1"))
+                    setPadding(0, dp(3), 0, 0)
+                })
+            }
             card.addView(textCol)
 
             val pill = TextView(activity).apply {

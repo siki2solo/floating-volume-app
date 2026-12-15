@@ -200,12 +200,22 @@ class AsmChatPanelController(
         )
     }
 
-    private var activeSession: AsmChatSession = store.ensureDefaultSession()
+    private fun restoreLastActiveSession(): AsmChatSession {
+        val savedId = prefs.getString("last_active_chat_session_id", null)
+        val restored = if (!savedId.isNullOrBlank()) store.getSessionById(savedId) else null
+        val resolved = restored ?: store.ensureDefaultSession()
+        prefs.edit().putString("last_active_chat_session_id", resolved.id).apply()
+        return resolved
+    }
+
+    private var activeSession: AsmChatSession = restoreLastActiveSession()
     private var messages: MutableList<AsmChatMessageRecord> = store.getMessages(activeSession.id).toMutableList()
     private val sessionDrafts = HashMap<String, String>()
     private val messageToolTraces = HashMap<String, List<ChatToolTraceItem>>()
     private val activeGenerationSeq = AtomicLong(0L)
     private val isAutoLoading = AtomicBoolean(false)
+    @Volatile
+    private var activeStreamSessionId: String? = null
     private var isImeVisible: Boolean = false
     private var isPinnedNearBottom: Boolean = true
     private var pendingOcrAttachment: Pair<String, String>? = null
@@ -2111,19 +2121,64 @@ class AsmChatPanelController(
     // SEND / AUTO-LOAD / BOUNDED ReAct LOOP / 55ms THROTTLED STREAMING / SESSIONS
     // -------------------------------------------------------------------------
 
+    /**
+     * Synchronously persists any non-empty partial assistant reply to SQLite WAL
+     * BEFORE ragIoExecutor.shutdownNow() runs during Stop or detach(), so partial outputs
+     * are never silently dropped.
+     */
+    private fun flushPartialStreamSynchronously(tag: String = "[Stopped]") {
+        val raw = latestStreamRawSnapshot
+        val sid = activeStreamSessionId
+        if (!isGenerating || raw.isBlank() || sid.isNullOrBlank()) {
+            activeStreamSessionId = null
+            return
+        }
+        latestStreamRawSnapshot = ""
+        activeStreamSessionId = null
+        val parsed = AsmModelOrchestrator.parseThinkingOutput(raw)
+        val cleanAnswer = AgentToolParser.sanitizeDisplayOutput(
+            parsed.answer.ifBlank { raw }
+        ).trim()
+        if (cleanAnswer.isBlank()) return
+        val snap = orchestrator.getSnapshot()
+        val partialRecord = AsmChatMessageRecord(
+            id = UUID.randomUUID().toString(),
+            sessionId = sid,
+            role = "assistant",
+            content = "$cleanAnswer\n\n$tag",
+            thinking = if (thinkingMode != ThinkingBudgetMode.OFF) parsed.thinking else null,
+            modelLabel = snap.activeModelName ?: "Edge AI"
+        )
+        runCatching { store.saveMessage(partialRecord) }
+        if (activeSession.id == sid) {
+            messages.add(partialRecord)
+            if (isUiAlive()) {
+                runCatching { renderChatMessages() }
+            }
+        }
+    }
+
     private fun stopAgentOrLoad(reason: String = "Stopped by user") {
+        val wasGenerating = isGenerating
+        flushPartialStreamSynchronously("[Stopped]")
         activeGenerationSeq.incrementAndGet()
         isAutoLoading.set(false)
         isGenerating = false
         streamFlushScheduled.set(false)
         setKeepScreenOn(false)
         agentToolEngine.cancel()
-        reactUiHelper.cancelPendingConfirmation(reason)
+        reactUiHelper.cancelPendingConfirmation(if (reason == "Stopped by user") "Cancelled by user" else reason)
         orchestrator.cancelGeneration()
         runCatching { voiceLoopController.stopAll() }
         if (::btnSendStop.isInitialized) {
             btnSendStop.text = "Send"
             btnSendStop.background = makeRoundDrawable(colorAccent, colorAccent, 12)
+        }
+        if (wasGenerating && reason == "Stopped by user" && isUiAlive()) {
+            streamingStepBadge?.apply {
+                text = "Cancelled by user"
+                visibility = View.VISIBLE
+            }
         }
         streamingCardRef = null
         streamingStepBadge = null
@@ -2402,6 +2457,7 @@ class AsmChatPanelController(
         // Hold FLAG_KEEP_SCREEN_ON strictly during active generation
         val genSeq = activeGenerationSeq.incrementAndGet()
         val targetSessionId = activeSession.id
+        activeStreamSessionId = targetSessionId
         isGenerating = true
         isPinnedNearBottom = true
         setKeepScreenOn(true)
@@ -2614,7 +2670,34 @@ class AsmChatPanelController(
                         if (host == null) {
                             respond(false)
                         } else {
-                            reactUiHelper.attachInlineConfirmationCard(host, call, respond)
+                            reactUiHelper.attachInlineConfirmationCard(
+                                host = host,
+                                call = call,
+                                respond = respond,
+                                onCancelled = {
+                                    streamingStepBadge?.apply {
+                                        text = "Cancelled by user"
+                                        visibility = View.VISIBLE
+                                    }
+                                },
+                                onTimedOut = {
+                                    streamingStepBadge?.apply {
+                                        text = "⏱ Confirmation timed out after 90s (auto-declined)"
+                                        visibility = View.VISIBLE
+                                    }
+                                    val timeoutNote = AsmChatMessageRecord(
+                                        id = UUID.randomUUID().toString(),
+                                        sessionId = targetSessionId,
+                                        role = "assistant",
+                                        content = "⏱ Confirmation timed out after 90s (auto-declined) for: ${call.summary}",
+                                        modelLabel = "Safety Guard"
+                                    )
+                                    runCatching { store.saveMessage(timeoutNote) }
+                                    if (activeSession.id == targetSessionId) {
+                                        messages.add(timeoutNote)
+                                    }
+                                }
+                            )
                             scrollToBottom(force = true)
                         }
                     },
@@ -2633,6 +2716,13 @@ class AsmChatPanelController(
                             }
                         )
                         scrollToBottom(force = true)
+                    },
+                    onConfirmTimedOut = { call ->
+                        if (activeGenerationSeq.get() != genSeq) return@runBoundedReActLoop
+                        streamingStepBadge?.apply {
+                            text = "⏱ Confirmation timed out after 90s (auto-declined)"
+                            visibility = View.VISIBLE
+                        }
                     }
                 )
             } catch (t: Throwable) {
@@ -2670,6 +2760,8 @@ class AsmChatPanelController(
             return
         }
         isGenerating = false
+        activeStreamSessionId = null
+        latestStreamRawSnapshot = ""
         streamFlushScheduled.set(false)
         setKeepScreenOn(false)
         val doneBmp = inFlightImageBitmap
@@ -2722,6 +2814,7 @@ class AsmChatPanelController(
         }
         stopAgentOrLoad("Switched chat session")
         activeSession = target
+        prefs.edit().putString("last_active_chat_session_id", activeSession.id).apply()
         messages = store.getMessages(activeSession.id).toMutableList()
         orchestrator.setSharedSessionId(activeSession.id)
         if (::etPrompt.isInitialized) {

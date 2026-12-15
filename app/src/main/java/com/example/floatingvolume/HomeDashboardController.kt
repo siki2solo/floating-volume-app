@@ -114,7 +114,9 @@ class HomeDashboardController(
     private var viewHomeServiceDot: View? = null
     private var tvHomeServiceStatusTitle: TextView? = null
     private var tvHomeServiceStatusSubtitle: TextView? = null
+    private var tvHomeServiceStateBadge: TextView? = null
     private var btnHomeGuidedSetup: TextView? = null
+    private var btnHomeRestartService: TextView? = null
     private var btnHomeTestPanel: TextView? = null
     private var pillHomeOverlay: TextView? = null
     private var pillHomeBattery: TextView? = null
@@ -175,7 +177,9 @@ class HomeDashboardController(
         viewHomeServiceDot = activity.findViewById(R.id.viewHomeServiceDot)
         tvHomeServiceStatusTitle = activity.findViewById(R.id.tvHomeServiceStatusTitle)
         tvHomeServiceStatusSubtitle = activity.findViewById(R.id.tvHomeServiceStatusSubtitle)
+        tvHomeServiceStateBadge = activity.findViewById(R.id.tvHomeServiceStateBadge)
         btnHomeGuidedSetup = activity.findViewById(R.id.btnHomeGuidedSetup)
+        btnHomeRestartService = activity.findViewById(R.id.btnHomeRestartService)
         btnHomeTestPanel = activity.findViewById(R.id.btnHomeTestPanel)
         pillHomeOverlay = activity.findViewById(R.id.pillHomeOverlay)
         pillHomeBattery = activity.findViewById(R.id.pillHomeBattery)
@@ -234,6 +238,10 @@ class HomeDashboardController(
 
     private fun wireListeners() {
         btnHomeGuidedSetup?.setOnClickListener { onOpenGuidedSetup() }
+        btnHomeRestartService?.setOnClickListener {
+            onEnsureServiceStarted()
+            refresh()
+        }
         btnHomeTestPanel?.setOnClickListener { onTestFloatingControl() }
         btnHomeVolumeUndo?.setOnClickListener {
             onUndoVolumeChange()
@@ -630,6 +638,7 @@ class HomeDashboardController(
         }
 
         applySubcardBg(btnHomeGuidedSetup, 12)
+        applySubcardBg(btnHomeRestartService, 12)
         applySubcardBg(btnHomeTestPanel, 12)
         applySubcardBg(cardHomeAccessibilityTip, 14)
         applySubcardBg(rowHomeSlimeCompanion, 14)
@@ -640,6 +649,7 @@ class HomeDashboardController(
         applySubcardBg(layoutHomeVolumeUndo, 12)
 
         btnHomeGuidedSetup?.setTextColor(primaryText)
+        btnHomeRestartService?.setTextColor(primaryText)
         btnHomeTestPanel?.setTextColor(accentText)
         tvHomeSlimeForm?.setTextColor(primaryText)
         tvHomeSlimeXp?.setTextColor(secondaryText)
@@ -655,7 +665,6 @@ class HomeDashboardController(
 
     private fun bindServiceAndReadiness() {
         val running = FloatingVolumeService.isInstanceRunning
-        val wantedRunning = prefs.getBoolean(FloatingVolumeService.KEY_USER_WANTED_SERVICE_RUNNING, false)
         val hasOverlay = Settings.canDrawOverlays(activity)
         val hasA11y = isAccessibilityEnabled()
         val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
@@ -667,7 +676,7 @@ class HomeDashboardController(
             true
         }
         val thermalLabel = readThermalLabel()
-        val stoppedUnexpectedly = !running && wantedRunning
+        val stoppedUnexpectedly = FloatingVolumeService.isStoppedUnexpectedly(activity, prefs)
 
         tvHomeServiceStatusTitle?.text = when {
             running -> "Floating Service Active"
@@ -681,6 +690,36 @@ class HomeDashboardController(
             stoppedUnexpectedly && !batteryOk -> "Android likely paused Ferrite in the background. Restart or unrestrict battery."
             stoppedUnexpectedly -> "Android stopped the background overlay. Tap Restart below to recover."
             else -> "Works 100% without AI downloads · Tap Start or Setup Guide below"
+        }
+
+        val (badgeLabel, badgeFill, badgeStroke, badgeText) = when {
+            running -> arrayOf(
+                "● RUNNING",
+                if (isDarkTheme) "#064E3B" else "#ECFDF5",
+                "#10B981",
+                if (isDarkTheme) "#6EE7B7" else "#047857"
+            )
+            stoppedUnexpectedly -> arrayOf(
+                "⚠ STOPPED",
+                if (isDarkTheme) "#451A03" else "#FFFBEB",
+                "#F59E0B",
+                if (isDarkTheme) "#FBBF24" else "#B45309"
+            )
+            else -> arrayOf(
+                "● STOPPED",
+                if (isDarkTheme) "#1E293B" else "#F1F5F9",
+                if (isDarkTheme) "#334155" else "#CBD5E1",
+                if (isDarkTheme) "#94A3B8" else "#475569"
+            )
+        }
+        tvHomeServiceStateBadge?.apply {
+            text = badgeLabel
+            setTextColor(Color.parseColor(badgeText))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(badgeFill))
+                cornerRadius = dp(99).toFloat()
+                setStroke(dp(1), Color.parseColor(badgeStroke))
+            }
         }
 
         val dotHex = when {

@@ -654,6 +654,27 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 applyBrightnessAppearance()
                 aiAgentController?.setHostAppForeground(inApp)
             }
+            ACTION_RESTART_OVERLAY -> {
+                val isDark = prefs.getBoolean(KEY_DARK_THEME, true)
+                prefs.edit()
+                    .putBoolean(KEY_USER_WANTED_SERVICE_RUNNING, true)
+                    .putInt(KEY_USER_WANTED_BOOT_COUNT, readDeviceBootCount(this))
+                    .apply()
+                removeMiniSlider()
+                removeAssistiveMenu()
+                applyAppearanceFromPrefs(addIfMissing = true)
+                applyBrightnessAppearance()
+                syncBrightnessOverlay()
+                syncExtraDimOverlay()
+                smartScreenshotController?.applyThemePalette(isDark)
+                smartScreenshotController?.syncOrbVisibility(isOverlayCurrentlyHidden())
+                aiAgentController?.applyThemePalette(isDark)
+                aiAgentController?.syncVisibility(isOverlayCurrentlyHidden())
+                handleOrientationCheck(showNotice = false)
+                scheduleAutoDim()
+                refreshForegroundNotification()
+                Toast.makeText(this, "Floating overlay restarted", Toast.LENGTH_SHORT).show()
+            }
             ACTION_REFRESH_APPEARANCE -> {
                 val isDark = prefs.getBoolean(KEY_DARK_THEME, true)
                 enforceActiveStreamMaxCap()
@@ -1820,12 +1841,13 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(pendingIntent)
-            .addAction(0, "Preset ↻", buildServiceActionPendingIntent(ACTION_CYCLE_PRESET, 13))
             .addAction(0, muteLabel, buildServiceActionPendingIntent(ACTION_TOGGLE_MUTE, 14))
+            .addAction(0, lockLabel, buildServiceActionPendingIntent(ACTION_TOGGLE_LOCK, 12))
         if (castActive) {
             builder.addAction(0, "Stop Cast", buildServiceActionPendingIntent(ACTION_STOP_CAPTURE_SESSION, 15))
         } else {
-            builder.addAction(0, lockLabel, buildServiceActionPendingIntent(ACTION_TOGGLE_LOCK, 12))
+            // Immutable PendingIntent to cleanly rebuild/recover a glitched live overlay from the shade
+            builder.addAction(0, "↻ Restart Overlay", buildServiceActionPendingIntent(ACTION_RESTART_OVERLAY, 16))
         }
         return builder.build()
     }
@@ -5973,6 +5995,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val KEY_DIM_OPACITY_PCT = "dim_opacity_pct"
         const val KEY_IS_SERVICE_RUNNING = "is_service_running"
         const val KEY_USER_WANTED_SERVICE_RUNNING = "user_wanted_service_running"
+        const val KEY_USER_WANTED_BOOT_COUNT = "user_wanted_boot_count"
         const val KEY_EDGE_HANDLE_ENABLED = "edge_handle_enabled"
         const val KEY_EDGE_SNAP_ENABLED = "edge_snap_enabled"
         const val KEY_ACCIDENTAL_VOLUME_GUARD = "accidental_volume_guard"
@@ -6174,6 +6197,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val ACTION_REVERT_AI_TOOL = "com.example.floatingvolume.ACTION_REVERT_AI_TOOL"
         const val ACTION_HOST_APP_FOREGROUND = "com.example.floatingvolume.ACTION_HOST_APP_FOREGROUND"
         const val ACTION_REFRESH_APPEARANCE = "com.example.floatingvolume.ACTION_REFRESH_APPEARANCE"
+        const val ACTION_RESTART_OVERLAY = "com.example.floatingvolume.ACTION_RESTART_OVERLAY"
         const val EXTRA_IN_APP_FOREGROUND = "extra_in_app_foreground"
         const val EXTRA_SMART_SHOT_MODE = "extra_smart_shot_mode"
         const val EXTRA_OPEN_CHAT_PROMPT = "extra_open_chat_prompt"
@@ -6191,5 +6215,26 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         private const val MULTI_TAP_WINDOW_MS = 295L
         private const val OLED_SHIFT_INTERVAL_MS = 60_000L
         private const val AUTOMATION_TICK_MS = 1_500L
+
+        fun readDeviceBootCount(context: Context): Int {
+            return runCatching {
+                Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1)
+            }.getOrDefault(-1)
+        }
+
+        /**
+         * Distinguishes an unexpected background kill from a normal device reboot when Autostart is OFF.
+         */
+        fun isStoppedUnexpectedly(context: Context, prefs: SharedPreferences): Boolean {
+            if (isInstanceRunning) return false
+            if (!prefs.getBoolean(KEY_USER_WANTED_SERVICE_RUNNING, false)) return false
+            val savedBoot = prefs.getInt(KEY_USER_WANTED_BOOT_COUNT, -1)
+            val currentBoot = readDeviceBootCount(context)
+            val autoStartBoot = prefs.getBoolean(KEY_AUTO_BOOT, false)
+            if (savedBoot >= 0 && currentBoot >= 0 && savedBoot != currentBoot && !autoStartBoot) {
+                return false
+            }
+            return true
+        }
     }
 }

@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -40,16 +41,31 @@ data class AgentToolResult(
 
 object AgentToolParser {
 
-    private val TOOL_TAG_RX = Regex("""<tool>\s*(\{[\s\S]*?\})\s*</tool>""", RegexOption.IGNORE_CASE)
-    private val TOOL_CALL_TAG_RX = Regex("""<tool_call>\s*(\{[\s\S]*?\})\s*</tool_call>""", RegexOption.IGNORE_CASE)
+    private val TOOL_TAG_RX = Regex(
+        """<tool>\s*(\{[\s\S]*?\})\s*(?:</tool>|>\s*(?:<tool>["']?)?|$)""",
+        RegexOption.IGNORE_CASE
+    )
+    private val TOOL_CALL_TAG_RX = Regex(
+        """<tool_call>\s*(\{[\s\S]*?\})\s*(?:</tool_call>|>\s*(?:<tool[\s_]?call>["']?)?|$)""",
+        RegexOption.IGNORE_CASE
+    )
     private val GEMMA4_CALL_RX = Regex("""<\|tool_call>\s*call:([a-zA-Z0-9_]+)\s*(\{[\s\S]*?\})(?:\s*<tool_call\|>)?""")
     private val GEMMA_KV_QUOTED_RX = Regex("""([a-zA-Z0-9_]+)\s*:\s*<\|"\|>([\s\S]*?)<\|"\|>""")
     private val GEMMA_KV_PLAIN_RX = Regex("""([a-zA-Z0-9_]+)\s*:\s*([^,}]+)""")
 
+    private val THINK_CLOSED_RX = Regex("""<think>[\s\S]*?</think>""", RegexOption.IGNORE_CASE)
+    private val THINK_UNCLOSED_RX = Regex("""<think>[\s\S]*$""", RegexOption.IGNORE_CASE)
+    private val THOUGHT_CHANNEL_RX = Regex("""<\|channel>thought[\s\S]*?(?:<channel\|>|$)""", RegexOption.IGNORE_CASE)
+
     private val STRIP_ALL_TOOLS_RX = Regex(
-        """(<tool>[\s\S]*?</tool>|<tool_call>[\s\S]*?</tool_call>|<\|tool_call>[\s\S]*?(?:<tool_call\|>|$))""",
+        """(<tool>[\s\S]*?(?:</tool>|>\s*(?:<tool>["']?)?|$)|<tool_call>[\s\S]*?(?:</tool_call>|>\s*(?:<tool[\s_]?call>["']?)?|$)|<\|tool_call>[\s\S]*?(?:<tool_call\|>|$))""",
         RegexOption.IGNORE_CASE
     )
+    private val STRAY_CONTROL_TAGS_RX = Regex(
+        """</?think>|</?tool(?:[\s_]?call)?>["']?|/no_think""",
+        RegexOption.IGNORE_CASE
+    )
+    private val EXCESS_NEWLINES_RX = Regex("""\n{3,}""")
 
     private val CONFIRM_REQUIRED_TOOLS = setOf(
         "ui_tap",
@@ -138,7 +154,26 @@ object AgentToolParser {
     }
 
     fun stripToolMarkup(raw: String): String {
-        return STRIP_ALL_TOOLS_RX.replace(raw, "").trim()
+        val noTools = STRIP_ALL_TOOLS_RX.replace(raw, "")
+        return Regex("""</?tool(?:[\s_]?call)?>["']?""", RegexOption.IGNORE_CASE)
+            .replace(noTools, "")
+            .trim()
+    }
+
+    /**
+     * Defense-in-depth display sanitizer for Floating Agent Card, Circle & Explain, and TTS.
+     * Strips closed/unclosed <think> and <|channel>thought blocks, closed/unclosed/malformed
+     * <tool_call>/<tool>/<|tool_call> fragments, and stray control tags.
+     */
+    fun sanitizeDisplayOutput(raw: String): String {
+        if (raw.isBlank()) return ""
+        var cleaned = THINK_CLOSED_RX.replace(raw, "")
+        cleaned = THOUGHT_CHANNEL_RX.replace(cleaned, "")
+        cleaned = THINK_UNCLOSED_RX.replace(cleaned, "")
+        cleaned = STRIP_ALL_TOOLS_RX.replace(cleaned, "")
+        cleaned = STRAY_CONTROL_TAGS_RX.replace(cleaned, "")
+        cleaned = EXCESS_NEWLINES_RX.replace(cleaned, "\n\n")
+        return cleaned.trim()
     }
 
     private fun parseJsonToolBlock(jsonStr: String, rawFormat: String): AgentToolCall? {
@@ -210,8 +245,8 @@ object AgentToolParser {
     private fun buildCall(name: String, args: Map<String, String>, rawFormat: String): AgentToolCall {
         val summary = when (name) {
             "ui_inspect" -> "Inspect numbered controls [1..48] on screen"
-            "ui_tap" -> "Tap UI control #${args["index"] ?: "?"}"
-            "ui_type" -> "Type into UI control #${args["index"] ?: "?"}: ${(args["text"] ?: "").take(28)}"
+            "ui_tap" -> "Tap #${args["index"] ?: "?"}"
+            "ui_type" -> "Type into #${args["index"] ?: "?"}: \"${(args["text"] ?: "").take(28)}\""
             "ui_scroll" -> "Scroll screen ${args["direction"] ?: "down"}"
             "rag_search" -> "Search local memory: ${(args["query"] ?: "").take(32)}"
             "core_fact_save" -> "Pin Core Fact: ${(args["fact"] ?: "").take(32)}"
@@ -221,13 +256,13 @@ object AgentToolParser {
             "set_extra_dim" -> "Set Extra Dim ${if (args["enabled"] == "false") "OFF" else "ON"}"
             "set_sleep_timer" -> "Set Sleep Timer (${args["minutes"] ?: "20"}m)"
             "apply_eq_preset" -> "Apply ${args["preset"] ?: "flat"} EQ preset"
-            "intent_alarm" -> "Set Alarm ${args["hour"] ?: "7"}:${(args["minute"] ?: "0").padStart(2, '0')} ${args["label"].orEmpty()}".trim()
-            "intent_timer" -> "Set Timer (${args["seconds"] ?: "300"}s) ${args["label"].orEmpty()}".trim()
-            "intent_calendar" -> "Create Calendar Event: ${(args["title"] ?: "Reminder").take(30)}"
-            "intent_launch_app" -> "Launch app: ${(args["app_name"] ?: args["app"] ?: "").take(28)}"
+            "intent_alarm" -> "Set alarm ${(args["hour"] ?: "7").padStart(2, '0')}:${(args["minute"] ?: "0").padStart(2, '0')} ${args["label"].orEmpty()}".trim()
+            "intent_timer" -> "Set timer (${args["seconds"] ?: "300"}s) ${args["label"].orEmpty()}".trim()
+            "intent_calendar" -> "Add calendar event: ${(args["title"] ?: "Reminder").take(30)}"
+            "intent_launch_app" -> "Open app: ${(args["app_name"] ?: args["app"] ?: "").take(28)}"
             "mcp_list_tools" -> "List tools from Local MCP server"
-            "mcp_call" -> "Call MCP tool ${args["tool_name"] ?: args["name"] ?: "?"}"
-            else -> "$name(${args.entries.joinToString(", ") { "${it.key}=${it.value.take(18)}" }})"
+            "mcp_call" -> "Run MCP tool: ${args["tool_name"] ?: args["name"] ?: "?"}"
+            else -> "Run $name"
         }
         return AgentToolCall(
             id = "tc_" + UUID.randomUUID().toString().take(8),
@@ -507,7 +542,8 @@ class AgentToolEngine(
         hideOverlayBeforeGesture: (actionAfterHide: () -> Boolean) -> Boolean,
         isFullScreenChatForeground: Boolean = false,
         onToolTraceRecorded: ((toolName: String, ok: Boolean, durationMs: Long, observation: String) -> Unit)? = null,
-        onRequestOrbHandoff: ((call: AgentToolCall) -> Unit)? = null
+        onRequestOrbHandoff: ((call: AgentToolCall) -> Unit)? = null,
+        onConfirmTimedOut: ((call: AgentToolCall) -> Unit)? = null
     ): String {
         resetCancellation()
         val mcpEnabled = LocalMcpBridgeClient.isEnabled(prefs)
@@ -535,17 +571,17 @@ class AgentToolEngine(
                 }
             }
             if (cancelled.get()) {
-                return AgentToolParser.stripToolMarkup(rawReply).ifBlank { "Stopped by user." }
+                return AgentToolParser.sanitizeDisplayOutput(rawReply).ifBlank { "Stopped by user." }
             }
 
             val parsedCall = AgentToolParser.parseFirstToolCall(rawReply)
             if (parsedCall == null) {
-                finalAnswer = AgentToolParser.stripToolMarkup(rawReply)
+                finalAnswer = AgentToolParser.sanitizeDisplayOutput(rawReply)
                 break
             }
 
             if (step == MAX_REACT_STEPS) {
-                finalAnswer = AgentToolParser.stripToolMarkup(rawReply)
+                finalAnswer = AgentToolParser.sanitizeDisplayOutput(rawReply)
                     .ifBlank { "Reached 4-step tool limit before executing ${parsedCall.name}." }
                 break
             }
@@ -596,24 +632,42 @@ class AgentToolEngine(
                 continue
             }
 
-            // Safety gate: Auto-run safe tools; confirm mutating UI/Intent/MCP actions with 90s auto-decline timeout (Upgrade #3)
-            var approved = !parsedCall.requiresConfirmation
+            // Safety gate: Auto-run safe tools; confirm mutating UI/Intent/MCP actions with monotonic 90s auto-decline timeout (v6.1)
+            val displayCall = when (parsedCall.name) {
+                "ui_tap" -> {
+                    val idx = parsedCall.args["index"]?.toIntOrNull()
+                    val node = lastIndexedSnapshot.firstOrNull { it.index == idx }
+                    if (node != null && node.label.isNotBlank()) {
+                        parsedCall.copy(summary = "Tap #${node.index} \"${node.label.take(28)}\"")
+                    } else parsedCall
+                }
+                "ui_type" -> {
+                    val idx = parsedCall.args["index"]?.toIntOrNull()
+                    val node = lastIndexedSnapshot.firstOrNull { it.index == idx }
+                    val typed = (parsedCall.args["text"] ?: "").take(24)
+                    if (node != null && node.label.isNotBlank()) {
+                        parsedCall.copy(summary = "Type into #${node.index} \"${node.label.take(20)}\": \"$typed\"")
+                    } else parsedCall
+                }
+                else -> parsedCall
+            }
+            var approved = !displayCall.requiresConfirmation
             var timedOut = false
-            if (parsedCall.requiresConfirmation) {
-                mainHandler.post { onStepStatus("Step $step/$MAX_REACT_STEPS · Awaiting confirm: ${parsedCall.summary}") }
+            if (displayCall.requiresConfirmation) {
+                mainHandler.post { onStepStatus("Step $step/$MAX_REACT_STEPS · Awaiting confirm: ${displayCall.summary}") }
                 val latch = CountDownLatch(1)
                 activeConfirmLatch.set(latch)
                 val decision = AtomicBoolean(false)
-                val deadlineMs = System.currentTimeMillis() + CONFIRM_TIMEOUT_MS
+                val deadlineElapsedMs = SystemClock.elapsedRealtime() + CONFIRM_TIMEOUT_MS
                 mainHandler.post {
-                    onRequestConfirm(parsedCall) { ok ->
+                    onRequestConfirm(displayCall) { ok ->
                         decision.set(ok)
                         latch.countDown()
                     }
                 }
                 while (!cancelled.get()) {
-                    if (latch.await(250L, TimeUnit.MILLISECONDS)) break
-                    if (System.currentTimeMillis() >= deadlineMs) {
+                    if (latch.await(200L, TimeUnit.MILLISECONDS)) break
+                    if (SystemClock.elapsedRealtime() >= deadlineElapsedMs) {
                         timedOut = true
                         latch.countDown()
                         break
@@ -621,16 +675,26 @@ class AgentToolEngine(
                 }
                 activeConfirmLatch.compareAndSet(latch, null)
                 if (cancelled.get()) {
-                    return "Agent stopped while waiting for confirmation."
+                    mainHandler.post { onStepStatus("Cancelled by user") }
+                    return "Cancelled by user."
                 }
                 approved = !timedOut && decision.get()
             }
 
             if (!approved) {
-                val reason = if (timedOut) "Confirmation timed out after 90s (auto-declined)." else "User declined action."
-                onToolTraceRecorded?.invoke(parsedCall.name, false, 0L, reason)
-                transcript.appendLine("Assistant called: ${parsedCall.name}")
-                transcript.appendLine("Tool observation (${parsedCall.name}): $reason")
+                val reason = if (timedOut) {
+                    mainHandler.post {
+                        onStepStatus("⏱ Confirmation timed out after 90s (auto-declined)")
+                        onConfirmTimedOut?.invoke(displayCall)
+                    }
+                    "⏱ Confirmation timed out after 90s (auto-declined)."
+                } else {
+                    mainHandler.post { onStepStatus("Cancelled by user") }
+                    "Cancelled by user."
+                }
+                onToolTraceRecorded?.invoke(displayCall.name, false, 0L, reason)
+                transcript.appendLine("Assistant called: ${displayCall.name}")
+                transcript.appendLine("Tool observation (${displayCall.name}): $reason")
                 transcript.appendLine("Briefly acknowledge and finish without retrying the declined action.")
                 continue
             }

@@ -1,3 +1,6 @@
+# Preserve readable source filenames & line numbers for R8 mapping.txt stack trace deobfuscation
+-keepattributes SourceFile,LineNumberTable
+
 # Keep all JNI native methods & C++ GetMethodID callback interfaces intact
 -keepclasseswithmembernames,includedescriptorclasses class * {
     native <methods>;
@@ -15,20 +18,30 @@
 -keep class com.example.floatingvolume.data.engine.EmbeddingGemmaEngineImpl { *; }
 -keep class com.example.floatingvolume.data.engine.EmbeddingGemmaEngineImpl$* { *; }
 
-# Keep Tier-0 Undo snapshot, Slime evolution/mood enums, v6.0 agent/RAG data classes, and Model Profile specs
+# Keep Tier-0 Undo snapshot, Slime evolution/mood enums, v5.5-v6.1 backup/agent/RAG/MCP data classes, and Model Profile specs
 -keep class com.example.floatingvolume.FerriteApplication { *; }
 -keep class com.example.floatingvolume.SettingsBackupManager { *; }
 -keep class com.example.floatingvolume.SettingsBackupManager$* { *; }
+-keep class com.example.floatingvolume.SettingsBackupManager$BackupValidationResult$* { *; }
 -keep class com.example.floatingvolume.Tier0CommandRouter$ActionUndoSnapshot { *; }
 -keep class com.example.floatingvolume.Tier0CommandRouter$ParsedCommand { *; }
 -keep class com.example.floatingvolume.Tier0CommandRouter$ExecutionResult { *; }
 -keep class com.example.floatingvolume.AgentToolCall { *; }
+-keep class com.example.floatingvolume.AgentToolResult { *; }
 -keep class com.example.floatingvolume.AgentToolParser { *; }
 -keep class com.example.floatingvolume.AgentToolParser$* { *; }
+-keep class com.example.floatingvolume.AgentToolEngine { *; }
+-keep class com.example.floatingvolume.AgentToolEngine$* { *; }
 -keep class com.example.floatingvolume.SkillPackRepository$SkillPack { *; }
 -keep class com.example.floatingvolume.CoreFactRecord { *; }
 -keep class com.example.floatingvolume.ClipboardVaultEntry { *; }
 -keep class com.example.floatingvolume.ChatToolTraceItem { *; }
+-keep class com.example.floatingvolume.AsmChatSession { *; }
+-keep class com.example.floatingvolume.AsmChatMessageRecord { *; }
+-keep class com.example.floatingvolume.AsmRagDocument { *; }
+-keep class com.example.floatingvolume.AsmRagChunk { *; }
+-keep class com.example.floatingvolume.LocalMcpBridgeClient { *; }
+-keep class com.example.floatingvolume.LocalMcpBridgeClient$* { *; }
 -keep class com.example.floatingvolume.LocalModelManager$ModelPreset { *; }
 -keep class com.example.floatingvolume.LocalModelManager$InstalledModel { *; }
 -keep class com.example.floatingvolume.ModelProfileRegistry { *; }
@@ -39,6 +52,16 @@
 -keep class com.example.floatingvolume.SlimeEvolutionManager$SlimeForm { *; }
 -keep class com.example.floatingvolume.SlimeOrbCanvasView$SlimeMood { *; }
 
-# Keep LiteRT-LM & MediaPipe UniversalEmbedder reflection/native bindings
+# Keep LiteRT-LM, MediaPipe UniversalEmbedder, and ML Kit Text Recognition reflection/native bindings
 -keep class com.google.ai.edge.litertlm.** { *; }
 -keep class com.google.mediapipe.** { *; }
+-keep class com.google.mlkit.** { *; }
+
+# Targeted -dontwarn rules for optional/unused transitive library references only
+-dontwarn com.google.ai.edge.litertlm.**
+-dontwarn com.google.mediapipe.**
+-dontwarn com.google.mlkit.**
+-dontwarn javax.annotation.**
+-dontwarn org.codehaus.mojo.animal_sniffer.**
+-dontwarn com.google.errorprone.annotations.**
+-dontwarn java.lang.invoke.StringConcatFactory

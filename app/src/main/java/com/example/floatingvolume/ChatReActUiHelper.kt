@@ -6,6 +6,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -38,8 +39,9 @@ class ChatReActUiHelper(
     private var activeConfirmCallback: ((Boolean) -> Unit)? = null
     private var activeConfirmResolved = AtomicBoolean(true)
     private var activeConfirmStatusView: TextView? = null
+    private var activeConfirmCountdownPill: TextView? = null
     private var activeConfirmButtonsRow: LinearLayout? = null
-    private var activeTimeoutRunnable: Runnable? = null
+    private var activeCountdownRunnable: Runnable? = null
 
     private val isDark: Boolean get() = isDarkThemeProvider()
     private val colorSurface: Int get() = if (isDark) 0xFF16161D.toInt() else 0xFFF1F5F9.toInt()
@@ -49,21 +51,24 @@ class ChatReActUiHelper(
     private val colorCyan: Int get() = if (isDark) 0xFF00E5FF.toInt() else 0xFF0284C7.toInt()
     private val colorReasoning: Int get() = if (isDark) 0xFFA78BFA.toInt() else 0xFF7C3AED.toInt()
     private val colorSuccess: Int get() = 0xFF10B981.toInt()
-    private val colorWarning: Int get() = 0xFFF59E0B.toInt()
+    private val colorWarning: Int get() = if (isDark) 0xFFF59E0B.toInt() else 0xFFB45309.toInt()
+    private val colorDanger: Int get() = if (isDark) 0xFFEF4444.toInt() else 0xFFDC2626.toInt()
     private val colorAccent: Int get() = if (isDark) 0xFF1D4ED8.toInt() else 0xFF2563EB.toInt()
 
     /**
      * Unconditionally resolves any in-flight confirmation latch as declined (false)
-     * so background ReAct threads can NEVER deadlock on switchSession / stopAgent / detach.
+     * and cancels the monotonic countdown ticker so background ReAct threads can NEVER deadlock
+     * on switchSession / stopAgent / detach.
      */
-    fun cancelPendingConfirmation(reason: String = "Cancelled") {
-        activeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-        activeTimeoutRunnable = null
+    fun cancelPendingConfirmation(reason: String = "Cancelled by user") {
+        activeCountdownRunnable?.let { mainHandler.removeCallbacks(it) }
+        activeCountdownRunnable = null
         val cb = activeConfirmCallback
         activeConfirmCallback = null
         if (activeConfirmResolved.compareAndSet(false, true)) {
             runCatching { cb?.invoke(false) }
             mainHandler.post {
+                activeConfirmCountdownPill?.text = reason
                 activeConfirmStatusView?.text = reason
                 activeConfirmButtonsRow?.visibility = View.GONE
             }
@@ -96,7 +101,9 @@ class ChatReActUiHelper(
     fun attachInlineConfirmationCard(
         host: LinearLayout,
         call: AgentToolCall,
-        respond: (Boolean) -> Unit
+        respond: (Boolean) -> Unit,
+        onCancelled: (() -> Unit)? = null,
+        onTimedOut: (() -> Unit)? = null
     ) {
         cancelPendingConfirmation("Superseded")
         activeConfirmResolved.set(false)
@@ -105,30 +112,46 @@ class ChatReActUiHelper(
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = makeRoundDrawable(if (isDark) 0xFF161024.toInt() else 0xFFF5F3FF.toInt(), colorWarning, 12)
+            background = makeRoundDrawable(if (isDark) 0xFF1B140C.toInt() else 0xFFFFFBEB.toInt(), colorWarning, 12)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(8)
             }
         }
-        val tvTitle = TextView(context).apply {
-            text = "⚠ Confirm Agent Action · ${call.name}"
-            setTextColor(colorWarning)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.MONOSPACE
+        val hdrRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
+        val tvTitle = TextView(context).apply {
+            text = "⚠ Action Confirmation"
+            setTextColor(colorWarning)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val tvCountdownPill = TextView(context).apply {
+            text = "Auto-declines in 90s"
+            setTextColor(colorWarning)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            background = makeRoundDrawable(if (isDark) 0xFF2A1D0E.toInt() else 0xFFFEF3C7.toInt(), colorWarning, 999)
+        }
+        hdrRow.addView(tvTitle)
+        hdrRow.addView(tvCountdownPill)
+
         val tvSummary = TextView(context).apply {
             text = call.summary
             setTextColor(colorText)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, dp(4), 0, dp(6))
+            setPadding(0, dp(6), 0, dp(4))
         }
         val tvStatus = TextView(context).apply {
-            text = "Auto-declines in 90s if unattended"
+            text = "Review this action before allowing Ferrite to execute it."
             setTextColor(colorMuted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.MONOSPACE
-            fontFeatureSettings = "tnum"
             setPadding(0, 0, 0, dp(8))
         }
         val btnRow = LinearLayout(context).apply {
@@ -136,58 +159,100 @@ class ChatReActUiHelper(
             gravity = Gravity.CENTER_VERTICAL
         }
 
-        fun resolve(approved: Boolean, label: String) {
+        lateinit var btnApprove: TextView
+        lateinit var btnDecline: TextView
+
+        fun resolve(approved: Boolean, label: String, isTimeout: Boolean = false, isCancel: Boolean = false) {
+            // Immediately disable buttons on first tap to prevent double-triggers
+            btnApprove.isEnabled = false
+            btnDecline.isEnabled = false
+            btnApprove.alpha = 0.45f
+            btnDecline.alpha = 0.45f
             if (!activeConfirmResolved.compareAndSet(false, true)) return
-            activeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-            activeTimeoutRunnable = null
+            activeCountdownRunnable?.let { mainHandler.removeCallbacks(it) }
+            activeCountdownRunnable = null
             activeConfirmCallback = null
+            tvCountdownPill.text = when {
+                approved -> "Approved ✓"
+                isTimeout -> "Timed out"
+                else -> "Cancelled"
+            }
+            tvCountdownPill.setTextColor(if (approved) colorSuccess else if (isTimeout) colorDanger else colorMuted)
             tvStatus.text = label
-            tvStatus.setTextColor(if (approved) colorSuccess else colorMuted)
+            tvStatus.setTextColor(if (approved) colorSuccess else if (isTimeout) colorDanger else colorMuted)
             btnRow.visibility = View.GONE
             respond(approved)
+            if (isCancel) onCancelled?.invoke()
+            if (isTimeout) onTimedOut?.invoke()
         }
 
-        val btnApprove = TextView(context).apply {
-            text = "Approve Action"
+        btnApprove = TextView(context).apply {
+            text = "✓ Allow"
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             minHeight = dp(48)
-            setPadding(dp(14), dp(8), dp(14), dp(8))
+            setPadding(dp(16), dp(8), dp(16), dp(8))
             background = makeRoundDrawable(colorAccent, colorAccent, 10)
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(8)
             }
             setOnClickListener { resolve(true, "Approved ✓") }
         }
-        val btnDecline = TextView(context).apply {
-            text = "Decline"
+        btnDecline = TextView(context).apply {
+            text = "✕ Cancel"
             setTextColor(colorText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             minHeight = dp(48)
-            setPadding(dp(14), dp(8), dp(14), dp(8))
+            setPadding(dp(16), dp(8), dp(16), dp(8))
             background = makeRoundDrawable(colorSurface, colorBorder, 10)
-            setOnClickListener { resolve(false, "Declined") }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { resolve(false, "Cancelled by user", isCancel = true) }
         }
         btnRow.addView(btnApprove)
         btnRow.addView(btnDecline)
-        card.addView(tvTitle)
+        card.addView(hdrRow)
         card.addView(tvSummary)
         card.addView(tvStatus)
         card.addView(btnRow)
         host.addView(card)
 
         activeConfirmStatusView = tvStatus
+        activeConfirmCountdownPill = tvCountdownPill
         activeConfirmButtonsRow = btnRow
 
-        val timeoutTask = Runnable {
-            resolve(false, "Timed out after 90s (auto-declined)")
+        // Monotonic elapsedRealtime() countdown ticker synced to AgentToolEngine.CONFIRM_TIMEOUT_MS (90s)
+        val deadlineElapsedMs = SystemClock.elapsedRealtime() + AgentToolEngine.CONFIRM_TIMEOUT_MS
+        val ticker = object : Runnable {
+            override fun run() {
+                if (activeConfirmResolved.get()) return
+                val remainingMs = deadlineElapsedMs - SystemClock.elapsedRealtime()
+                if (remainingMs <= 0L) {
+                    resolve(
+                        approved = false,
+                        label = "⏱ Confirmation timed out after 90s (auto-declined)",
+                        isTimeout = true
+                    )
+                    return
+                }
+                val sec = ((remainingMs + 999L) / 1000L).coerceAtLeast(1L)
+                tvCountdownPill.text = "Auto-declines in ${sec}s"
+                if (sec <= 15L) {
+                    tvCountdownPill.setTextColor(colorDanger)
+                    tvCountdownPill.background = makeRoundDrawable(
+                        if (isDark) 0xFF2B1114.toInt() else 0xFFFEE2E2.toInt(),
+                        colorDanger,
+                        999
+                    )
+                }
+                mainHandler.postDelayed(this, 500L)
+            }
         }
-        activeTimeoutRunnable = timeoutTask
-        mainHandler.postDelayed(timeoutTask, AgentToolEngine.CONFIRM_TIMEOUT_MS)
+        activeCountdownRunnable = ticker
+        mainHandler.post(ticker)
     }
 
     /**

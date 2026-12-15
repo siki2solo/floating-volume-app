@@ -698,6 +698,11 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
     }
 
+    private val backupIoExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "FerriteBackupIo").apply { isDaemon = true }
+    }
+    private val activeBackupDialogs = java.util.concurrent.CopyOnWriteArrayList<Dialog>()
+
     private val importBackupLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -825,11 +830,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             isDarkThemeProvider = { isDarkModeActive() },
             isAccessibilityEnabled = { isAccessibilityServiceEnabled() },
             onFixOverlay = { requestOverlayPermissionIfNeeded() },
-            onFixNotifications = {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                }
-            },
+            onFixNotifications = { requestNotificationPermissionSmart() },
             onFixBatteryOpt = { requestDirectBatteryOptimization() },
             onFixWriteSettings = { requestWriteSettingsPermissionIfNeeded() },
             onFixAccessibility = { requestAccessibilityPermission() },
@@ -873,11 +874,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             onOpenGuidedSetup = { guidedSetupController?.showSetupSheet(isFirstRun = false) },
             onTestFloatingControl = { restartFloatingService(openTestPanel = true) },
             onFixBatteryOpt = { requestDirectBatteryOptimization() },
-            onFixNotifications = {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                }
-            },
+            onFixNotifications = { requestNotificationPermissionSmart() },
             onUndoVolumeChange = { triggerQuickUndoVolume() }
         ).also { it.attach() }
 
@@ -896,11 +893,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             onFixOverlay = { requestOverlayPermissionIfNeeded() },
             onFixAccessibility = { requestAccessibilityPermission() },
             onFixWriteSettings = { requestWriteSettingsPermissionIfNeeded() },
-            onFixNotifications = {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                }
-            },
+            onFixNotifications = { requestNotificationPermissionSmart() },
             onFixBatteryOpt = { requestDirectBatteryOptimization() },
             onFixOemAutostart = { requestBackgroundAutostartPermission() },
             onOpenClipboardSheet = {
@@ -2817,7 +2810,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         if (prefs.getBoolean(FloatingVolumeService.KEY_IS_SERVICE_RUNNING, false) != running) {
             prefs.edit().putBoolean(FloatingVolumeService.KEY_IS_SERVICE_RUNNING, running).apply()
         }
-        val wantedRunning = prefs.getBoolean(FloatingVolumeService.KEY_USER_WANTED_SERVICE_RUNNING, false)
+        val stoppedUnexpectedly = FloatingVolumeService.isStoppedUnexpectedly(this, prefs)
         val dark = isDarkModeActive()
         if (running) {
             btnStartService.text = "●  Floating Service Active"
@@ -2834,7 +2827,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 radiusDp = 10f
             )
             btnStopService.setTextColor(Color.parseColor(if (dark) "#FCA5A5" else "#B91C1C"))
-        } else if (wantedRunning) {
+        } else if (stoppedUnexpectedly) {
             btnStartService.text = "↻  Restart Floating Service"
             btnStartService.background = makePillDrawable("#D97706", "#F59E0B", radiusDp = 10f)
             btnStartService.setTextColor(Color.WHITE)
@@ -5872,11 +5865,52 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     }
 
     private fun readBackupFromUri(uri: Uri) {
+        backupIoExecutor.execute {
+            val validation = SettingsBackupManager.readAndValidateBackupUri(
+                context = this,
+                prefs = prefs,
+                uri = uri,
+                gestureActionIds = gestureActionIds,
+                smartShotModeIds = smartShotModeIds,
+                aiOrbSkinIds = aiOrbSkinIds,
+                aiOrbColorModeIds = aiOrbColorModeIds,
+                aiOrbReactivityIds = aiOrbReactivityIds,
+                aiOrbTapModeIds = aiOrbTapModeIds
+            )
+            uiHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                when (validation) {
+                    is SettingsBackupManager.BackupValidationResult.Invalid -> {
+                        Toast.makeText(this, validation.errorMessage, Toast.LENGTH_LONG).show()
+                    }
+                    is SettingsBackupManager.BackupValidationResult.Valid -> {
+                        val preview = validation.preview
+                        val dialog = SettingsBackupManager.buildRestorePreviewDialog(
+                            activity = this,
+                            preview = preview,
+                            isDark = isDarkModeActive()
+                        ) {
+                            applyValidatedBackupRestore(preview.rawJsonText)
+                        }
+                        val moreCtrl = moreTabController
+                        if (moreCtrl != null) {
+                            moreCtrl.showTrackedDialog(dialog)
+                        } else {
+                            activeBackupDialogs.add(dialog)
+                            dialog.setOnDismissListener { activeBackupDialogs.remove(dialog) }
+                            runCatching { dialog.show() }.onFailure { activeBackupDialogs.remove(dialog) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun applyValidatedBackupRestore(rawJsonText: String) {
         try {
-            val jsonText = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: return
             val result = SettingsBackupManager.restoreBackupJson(
                 prefs = prefs,
-                jsonText = jsonText,
+                jsonText = rawJsonText,
                 gestureActionIds = gestureActionIds,
                 smartShotModeIds = smartShotModeIds,
                 aiOrbSkinIds = aiOrbSkinIds,
@@ -5896,14 +5930,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 )
             }
 
-            loadSavedSettingsIntoViews()
-            refreshSlimeEvolutionUi()
-            homeDashboardController?.refresh()
-            customizeTabController?.refresh()
-            moreTabController?.refresh()
-            Toast.makeText(this, "Backup restored", Toast.LENGTH_SHORT).show()
+            performFullSettingsResync()
+            Toast.makeText(this, "Backup restored (${result.appliedKeyCount} settings)", Toast.LENGTH_SHORT).show()
         } catch (e: Exception) {
-            Toast.makeText(this, "Invalid backup file", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Restore aborted: ${e.message ?: "invalid backup"}", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -6332,8 +6362,49 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
     }
 
+    private fun requestNotificationPermissionSmart() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            Toast.makeText(this, "Notifications are automatically enabled on this Android version", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            Toast.makeText(this, "Notifications already granted", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val askedBefore = prefs.getBoolean("notif_perm_requested_once", false)
+        val canAskDialog = !askedBefore || shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)
+        if (canAskDialog) {
+            prefs.edit().putBoolean("notif_perm_requested_once", true).apply()
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            // Permanently denied: open Android App Notification Settings directly
+            markTemporarySettingsPause()
+            runCatching {
+                startActivity(
+                    Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                        putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                    }
+                )
+            }.onFailure {
+                runCatching {
+                    startActivity(
+                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+                    )
+                }
+            }
+        }
+    }
+
     private fun launchFloatingService() {
-        prefs.edit().putBoolean(FloatingVolumeService.KEY_USER_WANTED_SERVICE_RUNNING, true).apply()
+        val bootCount = FloatingVolumeService.readDeviceBootCount(this)
+        prefs.edit()
+            .putBoolean(FloatingVolumeService.KEY_USER_WANTED_SERVICE_RUNNING, true)
+            .putInt(FloatingVolumeService.KEY_USER_WANTED_BOOT_COUNT, bootCount)
+            .apply()
         val serviceIntent = Intent(this, FloatingVolumeService::class.java)
         ContextCompat.startForegroundService(this, serviceIntent)
     }
@@ -6347,15 +6418,26 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            requestNotificationPermissionSmart()
             return
         }
+        val bootCount = FloatingVolumeService.readDeviceBootCount(this)
         prefs.edit()
             .putBoolean(FloatingVolumeService.KEY_EDGE_HANDLE_ENABLED, true)
             .putBoolean(FloatingVolumeService.KEY_USER_WANTED_SERVICE_RUNNING, true)
+            .putInt(FloatingVolumeService.KEY_USER_WANTED_BOOT_COUNT, bootCount)
             .apply()
         if (!FloatingVolumeService.isInstanceRunning) {
             launchFloatingService()
+        } else {
+            runCatching {
+                ContextCompat.startForegroundService(
+                    this,
+                    Intent(this, FloatingVolumeService::class.java).apply {
+                        action = FloatingVolumeService.ACTION_RESTART_OVERLAY
+                    }
+                )
+            }
         }
         if (openTestPanel) {
             uiHandler.postDelayed({
@@ -7174,6 +7256,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
     override fun onDestroy() {
         dismissActiveBottomSheet()
+        activeBackupDialogs.forEach { d -> runCatching { if (d.isShowing) d.dismiss() } }
+        activeBackupDialogs.clear()
+        runCatching { backupIoExecutor.shutdownNow() }
         guidedSetupController?.detach()
         guidedSetupController = null
         homeDashboardController?.detach()

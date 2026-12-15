@@ -681,9 +681,10 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
         temperature: Float = 0.70f,
         topP: Float = 0.90f,
         imageBitmap: Bitmap? = null,
+        thinkingModeOverride: ThinkingBudgetMode? = null,
         onToken: ((String, Float) -> Unit)? = null
     ): Result<Pair<String, Float>> {
-        val thinkMode = ThinkingBudgetMode.fromId(
+        val thinkMode = thinkingModeOverride ?: ThinkingBudgetMode.fromId(
             prefs.getString(ModelProfileRegistry.PREF_THINKING_BUDGET, ThinkingBudgetMode.SHORT_256.id)
         )
         val visBudget = VisionTokenBudget.fromTokens(
@@ -878,8 +879,17 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
                         LlmAsmEngineImpl.bitmapToRgbBytes(imageBitmap, visionBudget.maxEdgePx)
                     } else null
 
+                    val ggufSystemPrompt = if (
+                        thinkingMode == ThinkingBudgetMode.OFF &&
+                        !effectiveSystemPrompt.contains("/no_think")
+                    ) {
+                        effectiveSystemPrompt.replace("<think>", "").trim() + "\n/no_think"
+                    } else {
+                        effectiveSystemPrompt
+                    }
+
                     ggufEngine.generateChatBlocking(
-                        systemPrompt = effectiveSystemPrompt,
+                        systemPrompt = ggufSystemPrompt,
                         history = history,
                         maxTokens = maxTokens,
                         temperature = temperature,

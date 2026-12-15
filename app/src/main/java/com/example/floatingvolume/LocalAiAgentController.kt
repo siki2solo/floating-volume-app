@@ -133,13 +133,17 @@ class LocalAiAgentController(
     private var recallDrawerView: LinearLayout? = null
     private var clipboardNudgeStripView: LinearLayout? = null
     private var reactConfirmBannerView: LinearLayout? = null
+    private var reactConfirmTitleView: TextView? = null
+    private var reactConfirmCountdownView: TextView? = null
     private var reactConfirmTextView: TextView? = null
     private var reactConfirmAllowBtn: TextView? = null
     private var reactConfirmDenyBtn: TextView? = null
     private var pendingReactConfirmCallback: ((Boolean) -> Unit)? = null
+    private val reactConfirmResolved = AtomicBoolean(true)
     private var reactConfirmTimeoutRunnable: Runnable? = null
     private val orbPromptSeq = AtomicLong(0L)
     private val isAutoLoadingOrbModel = AtomicBoolean(false)
+    private var hasLoadedFloatingHistory: Boolean = false
     private var isRecallDrawerExpanded: Boolean = false
     private var cachedEnabledMemoryCount: Int = 0
     private var cachedCoreFactCount: Int = 0
@@ -508,8 +512,17 @@ class LocalAiAgentController(
 
         reactConfirmBannerView?.background = GradientDrawable().apply {
             cornerRadius = dpF(11f)
-            setColor(Color.parseColor(if (isDark) "#1A1326" else "#F5F3FF"))
-            setStroke(dp(1.2f), accentViolet)
+            setColor(Color.parseColor(if (isDark) "#1B140C" else "#FFFBEB"))
+            setStroke(dp(1.2f), accentAmber)
+        }
+        reactConfirmTitleView?.setTextColor(accentAmber)
+        reactConfirmCountdownView?.apply {
+            setTextColor(accentAmber)
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(99f)
+                setColor(Color.parseColor(if (isDark) "#2A1D0E" else "#FEF3C7"))
+                setStroke(dp(1f), accentAmber)
+            }
         }
         reactConfirmTextView?.setTextColor(textPrimary)
         reactConfirmAllowBtn?.apply {
@@ -674,9 +687,26 @@ class LocalAiAgentController(
         }
     }
 
-    fun unloadModelRam() {
+    fun unloadModelRam(showFeedback: Boolean = false) {
+        val ramBeforeMb = sharedOrchestrator.readAvailableRamMb()
         sharedOrchestrator.unloadModelAsync("Unloaded from AI Search Orb") {
-            refreshHeaderStatus()
+            handler.post {
+                if (isDestroyed) return@post
+                refreshHeaderStatus()
+                if (showFeedback) {
+                    handler.postDelayed({
+                        if (isDestroyed) return@postDelayed
+                        refreshHeaderStatus()
+                        val freedMb = (sharedOrchestrator.readAvailableRamMb() - ramBeforeMb).coerceAtLeast(0)
+                        val msg = if (freedMb >= 8) {
+                            "Unloaded local LLM (freed ~${freedMb} MB RAM)"
+                        } else {
+                            "Unloaded local LLM from RAM"
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }, 220L)
+                }
+            }
         }
         handler.postDelayed({ refreshHeaderStatus() }, 180L)
     }
@@ -824,11 +854,16 @@ class LocalAiAgentController(
     private fun updateInsideSlimeStripUi() {
         val snap = sharedOrchestrator.getSnapshot()
         val brainLabel = if (sharedOrchestrator.isModelLoaded()) {
-            snap.activeModelName?.trim()?.ifBlank { "Local LLM" }?.take(18) ?: "Local LLM"
+            snap.activeModelName
+                ?.substringBefore(" (")
+                ?.trim()
+                ?.ifBlank { "Local LLM" }
+                ?.take(16)
+                ?: "Local LLM"
         } else {
             "Empty"
         }
-        insideSlimeTextView?.text = "Brain: $brainLabel · Belly: $cachedEnabledMemoryCount · Facts: $cachedCoreFactCount"
+        insideSlimeTextView?.text = "Brain: $brainLabel · Mem: $cachedEnabledMemoryCount · Facts: $cachedCoreFactCount"
         btnInsideSlimeRecall?.text = if (isRecallDrawerExpanded) "Recall ▴" else "Recall ▾"
     }
 
@@ -1667,11 +1702,18 @@ class LocalAiAgentController(
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         }
 
-        // 1. Draggable Top Header
+        // 1. Draggable Two-Row Top Header (v6.1: Row 1 = Avatar + Title/Status + Minimize; Row 2 = Horizontal Action Pills)
         val header = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(4f), dp(2f), dp(2f), dp(6f))
+        }
+        val headerTopRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4f), dp(2f), dp(2f), dp(6f))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
 
         // Interactive 36dp Slime Avatar in card header (tap = zero-LLM Poke squish; rub = tactile pet reaction)
@@ -1739,21 +1781,28 @@ class LocalAiAgentController(
         cardAvatarView = avatar
         avatar.setScreenInteractive(isScreenInteractive)
         applyContextualIdleMood(avatar)
-        header.addView(avatar)
+        headerTopRow.addView(avatar)
 
         val titleCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6f)
+            }
         }
         val tvTitle = TextView(context).apply {
             text = "✦ Ferrite Slime"
-            textSize = 13f
+            textSize = 13.5f
+            typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
+            setSingleLine(true)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
         cardTitleView = tvTitle
         val tvStatus = TextView(context).apply {
             textSize = 10f
             setTextColor(Color.parseColor("#38BDF8"))
+            setSingleLine(true)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
@@ -1763,9 +1812,10 @@ class LocalAiAgentController(
 
         val btnCircleAgain = TextView(context).apply {
             text = "Circle"
-            textSize = 10f
+            textSize = 10.5f
+            setSingleLine(true)
             setTextColor(Color.parseColor("#DDD6FE"))
-            setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
+            setPadding(dp(9f), dp(4f), dp(9f), dp(4f))
             background = GradientDrawable().apply {
                 cornerRadius = dpF(8f)
                 setColor(Color.parseColor("#337C3AED"))
@@ -1773,15 +1823,16 @@ class LocalAiAgentController(
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(4f) }
+            ).apply { marginEnd = dp(6f) }
             setOnClickListener { startCircleToSearchFlow() }
         }
 
         val btnUnload = TextView(context).apply {
             text = "Free RAM"
-            textSize = 10f
+            textSize = 10.5f
+            setSingleLine(true)
             setTextColor(Color.parseColor("#FBBF24"))
-            setPadding(dp(7f), dp(4f), dp(7f), dp(4f))
+            setPadding(dp(9f), dp(4f), dp(9f), dp(4f))
             background = GradientDrawable().apply {
                 cornerRadius = dpF(8f)
                 setColor(Color.parseColor("#26F59E0B"))
@@ -1789,19 +1840,19 @@ class LocalAiAgentController(
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(4f) }
+            ).apply { marginEnd = dp(6f) }
             setOnClickListener {
-                unloadModelRam()
-                Toast.makeText(context, "Unloaded local LLM from RAM", Toast.LENGTH_SHORT).show()
+                unloadModelRam(showFeedback = true)
             }
         }
         unloadBtnView = btnUnload
 
         val btnClear = TextView(context).apply {
             text = "Clear"
-            textSize = 10f
+            textSize = 10.5f
+            setSingleLine(true)
             setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(dp(7f), dp(4f), dp(7f), dp(4f))
+            setPadding(dp(9f), dp(4f), dp(9f), dp(4f))
             background = GradientDrawable().apply {
                 cornerRadius = dpF(8f)
                 setColor(Color.parseColor("#1E293B"))
@@ -1809,7 +1860,7 @@ class LocalAiAgentController(
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(4f) }
+            )
             setOnClickListener {
                 visualSessionSeq++
                 lensClient.cancelActiveSearch()
@@ -1824,16 +1875,22 @@ class LocalAiAgentController(
                 isLiveLensExpanded = false
                 clearAttachedContext()
                 hideSafetyBanner()
+                clearReactConfirmBanner(invokeDeny = true)
                 renderVisualHeroUi()
                 renderChatMessages()
+                // v6.1: Clear ONLY the dedicated Floating Agent session, never touching Full Chat sessions
+                ragTelemetryExecutor.execute {
+                    runCatching { ragStore.clearSessionMessages(AsmChatRagStore.FLOATING_AGENT_SESSION_ID) }
+                }
             }
         }
 
         val btnContinueChat = TextView(context).apply {
             text = "Full Chat ↗"
-            textSize = 10f
+            textSize = 10.5f
+            setSingleLine(true)
             setTextColor(Color.parseColor("#00E5FF"))
-            setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
+            setPadding(dp(9f), dp(4f), dp(9f), dp(4f))
             background = GradientDrawable().apply {
                 cornerRadius = dpF(8f)
                 setColor(Color.parseColor("#2200E5FF"))
@@ -1842,7 +1899,7 @@ class LocalAiAgentController(
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(4f) }
+            ).apply { marginEnd = dp(6f) }
             setOnClickListener { openContinueInFullChat() }
         }
 
@@ -1863,19 +1920,36 @@ class LocalAiAgentController(
         btnClearView = btnClear
         btnContinueChatView = btnContinueChat
         btnMinimizeView = btnMinimize
-        header.addView(titleCol)
-        header.addView(btnContinueChat)
-        header.addView(btnCircleAgain)
-        header.addView(btnUnload)
-        header.addView(btnClear)
-        header.addView(btnMinimize)
+        headerTopRow.addView(titleCol)
+        headerTopRow.addView(btnMinimize)
 
-        // Drag card by header
+        val headerActionsScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6f) }
+        }
+        val headerActionsRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        headerActionsRow.addView(btnContinueChat)
+        headerActionsRow.addView(btnCircleAgain)
+        headerActionsRow.addView(btnUnload)
+        headerActionsRow.addView(btnClear)
+        headerActionsScroll.addView(headerActionsRow)
+
+        header.addView(headerTopRow)
+        header.addView(headerActionsScroll)
+
+        // Drag card by Row 1 header (so horizontal scrolling of Row 2 pills never fights drag)
         var dragDownX = 0f
         var dragDownY = 0f
         var dragOrigX = 0
         var dragOrigY = 0
-        header.setOnTouchListener { _, ev ->
+        headerTopRow.setOnTouchListener { _, ev ->
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     dragDownX = ev.rawX
@@ -1914,7 +1988,7 @@ class LocalAiAgentController(
             ).apply { bottomMargin = dp(5f) }
         }
         val tvInsideSlime = TextView(context).apply {
-            text = "Brain: Empty · Belly: 0 memories"
+            text = "Brain: Empty · Mem: 0 · Facts: 0"
             textSize = 9.8f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#CBD5E1"))
@@ -1984,38 +2058,71 @@ class LocalAiAgentController(
         clipboardNudgeStripView = nudgeStrip
         root.addView(nudgeStrip)
 
-        // Wave 2 Guard #2: Inline 1-tap ReAct Confirmation Card for UI taps/typing/intents/MCP calls
+        // Wave 2 Guard #2 + v6.1 Safety: High-Visibility ReAct Confirmation Card with monotonic 90s countdown pill
         val confirmBanner = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            setPadding(dp(9f), dp(7f), dp(9f), dp(7f))
+            setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
             background = GradientDrawable().apply {
                 cornerRadius = dpF(11f)
-                setColor(Color.parseColor("#1A1326"))
-                setStroke(dp(1.2f), Color.parseColor("#A78BFA"))
+                setColor(Color.parseColor("#1B140C"))
+                setStroke(dp(1.2f), Color.parseColor("#FBBF24"))
             }
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(6f) }
         }
+        val confirmHdrRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(5f) }
+        }
+        val tvConfirmTitle = TextView(context).apply {
+            text = "⚠ Action Confirmation"
+            textSize = 10.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#FBBF24"))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val tvConfirmCountdown = TextView(context).apply {
+            text = "Auto-declines in 90s"
+            textSize = 9.8f
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            setTextColor(Color.parseColor("#FBBF24"))
+            setPadding(dp(7f), dp(2f), dp(7f), dp(2f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(99f)
+                setColor(Color.parseColor("#2A1D0E"))
+                setStroke(dp(1f), Color.parseColor("#FBBF24"))
+            }
+        }
+        confirmHdrRow.addView(tvConfirmTitle)
+        confirmHdrRow.addView(tvConfirmCountdown)
+
         val tvConfirm = TextView(context).apply {
-            textSize = 11f
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#F2F2F5"))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(6f) }
+            ).apply { bottomMargin = dp(7f) }
         }
         val confirmBtnRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
         }
         val btnAllow = TextView(context).apply {
-            text = "✓ Confirm"
+            text = "✓ Allow"
             textSize = 10.5f
+            typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#041218"))
-            setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
+            setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
             background = GradientDrawable().apply {
                 cornerRadius = dpF(8f)
                 setColor(Color.parseColor("#00E5FF"))
@@ -2027,9 +2134,10 @@ class LocalAiAgentController(
         val btnDeny = TextView(context).apply {
             text = "✕ Cancel"
             textSize = 10.5f
+            typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#E2E8F0"))
-            setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
+            setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
             background = GradientDrawable().apply {
                 cornerRadius = dpF(8f)
                 setColor(Color.parseColor("#262635"))
@@ -2038,9 +2146,12 @@ class LocalAiAgentController(
         }
         confirmBtnRow.addView(btnAllow)
         confirmBtnRow.addView(btnDeny)
+        confirmBanner.addView(confirmHdrRow)
         confirmBanner.addView(tvConfirm)
         confirmBanner.addView(confirmBtnRow)
         reactConfirmBannerView = confirmBanner
+        reactConfirmTitleView = tvConfirmTitle
+        reactConfirmCountdownView = tvConfirmCountdown
         reactConfirmTextView = tvConfirm
         reactConfirmAllowBtn = btnAllow
         reactConfirmDenyBtn = btnDeny
@@ -2705,11 +2816,7 @@ class LocalAiAgentController(
             renderVisualHeroUi()
             updateContextBarUi()
             if (messages.isEmpty() && !isVisualLoading && latestVisualResult == null) {
-                appendMessage(
-                    isUser = false,
-                    text = "Offline AI ready (${evolutionManager.getActiveForm().shortLabel}). Type instant commands like 'volume 40', 'extra dim on', or 'sleep timer 20m', or tap the Slime avatar to poke!",
-                    badge = "AI Search Orb"
-                )
+                loadPersistedFloatingMessagesIfNeeded(showGreetingIfEmpty = true)
             } else {
                 renderChatMessages()
             }
@@ -2785,6 +2892,8 @@ class LocalAiAgentController(
         recallDrawerView = null
         clipboardNudgeStripView = null
         reactConfirmBannerView = null
+        reactConfirmTitleView = null
+        reactConfirmCountdownView = null
         reactConfirmTextView = null
         reactConfirmAllowBtn = null
         reactConfirmDenyBtn = null
@@ -2881,6 +2990,11 @@ class LocalAiAgentController(
         val bar = contextBarView ?: return
         val hasCrop = attachedCropBitmap != null && attachedCropBitmap?.isRecycled == false
         val hasText = attachedOcrText.isNotBlank() || attachedUiNodes.isNotEmpty()
+        // v6.1: Avoid duplicating the cropped thumbnail/word strip while Visual Hero Card is active
+        if ((isVisualLoading || latestVisualResult != null) && hasCrop) {
+            bar.visibility = View.GONE
+            return
+        }
         if (!hasCrop && !hasText) {
             bar.visibility = View.GONE
             return
@@ -2912,7 +3026,7 @@ class LocalAiAgentController(
     private fun appendMessage(isUser: Boolean, text: String, badge: String? = null): ChatEntry {
         val entry = ChatEntry(isUser = isUser, text = text, badge = badge)
         messages.add(entry)
-        if (messages.size > 30) {
+        if (messages.size > 40) {
             messages.removeAt(0)
         }
         renderChatMessages(scrollToBottom = true)
@@ -3101,7 +3215,7 @@ class LocalAiAgentController(
         reactConfirmBannerView?.visibility = View.GONE
         val cb = pendingReactConfirmCallback
         pendingReactConfirmCallback = null
-        if (invokeDeny) {
+        if (reactConfirmResolved.compareAndSet(false, true) && invokeDeny) {
             runCatching { cb?.invoke(false) }
         }
     }
@@ -3122,24 +3236,76 @@ class LocalAiAgentController(
             return
         }
         clearReactConfirmBanner(invokeDeny = true)
+        reactConfirmResolved.set(false)
         pendingReactConfirmCallback = onRespond
-        reactConfirmTextView?.text = "⚡ Confirm Agent Action:\n${call.summary}"
-        reactConfirmAllowBtn?.setOnClickListener {
+        reactConfirmTextView?.text = call.summary
+        reactConfirmAllowBtn?.apply {
+            isEnabled = true
+            alpha = 1f
+        }
+        reactConfirmDenyBtn?.apply {
+            isEnabled = true
+            alpha = 1f
+        }
+
+        fun resolveCard(approved: Boolean, isCancel: Boolean = false, isTimeout: Boolean = false) {
+            // Immediately disable buttons on first tap to prevent double-triggers
+            reactConfirmAllowBtn?.apply { isEnabled = false; alpha = 0.45f }
+            reactConfirmDenyBtn?.apply { isEnabled = false; alpha = 0.45f }
+            if (!reactConfirmResolved.compareAndSet(false, true)) return
+            reactConfirmTimeoutRunnable?.let { handler.removeCallbacks(it) }
+            reactConfirmTimeoutRunnable = null
             val cb = pendingReactConfirmCallback
-            clearReactConfirmBanner(invokeDeny = false)
-            cb?.invoke(true)
-        }
-        reactConfirmDenyBtn?.setOnClickListener {
-            clearReactConfirmBanner(invokeDeny = true)
-        }
-        banner.visibility = View.VISIBLE
-        val timeoutTask = Runnable {
-            if (pendingReactConfirmCallback != null) {
-                clearReactConfirmBanner(invokeDeny = true)
+            pendingReactConfirmCallback = null
+            banner.visibility = View.GONE
+            runCatching { cb?.invoke(approved) }
+            if (isCancel) {
+                statusBadgeView?.text = "Cancelled by user"
+                appendMessage(isUser = false, text = "Cancelled by user.", badge = "Safety")
+                val sid = ensureSharedOrbSession()
+                ragTelemetryExecutor.execute {
+                    runCatching { ragStore.appendMessage(sid, "assistant", "Cancelled by user.", "Safety") }
+                }
+            } else if (isTimeout) {
+                val msg = "⏱ Confirmation timed out after 90s (auto-declined)"
+                statusBadgeView?.text = msg
+                appendMessage(isUser = false, text = msg, badge = "Timeout")
+                val sid = ensureSharedOrbSession()
+                ragTelemetryExecutor.execute {
+                    runCatching { ragStore.appendMessage(sid, "assistant", msg, "Timeout") }
+                }
             }
         }
-        reactConfirmTimeoutRunnable = timeoutTask
-        handler.postDelayed(timeoutTask, AgentToolEngine.CONFIRM_TIMEOUT_MS)
+
+        reactConfirmAllowBtn?.setOnClickListener { resolveCard(approved = true) }
+        reactConfirmDenyBtn?.setOnClickListener { resolveCard(approved = false, isCancel = true) }
+        banner.visibility = View.VISIBLE
+
+        val deadlineElapsedMs = SystemClock.elapsedRealtime() + AgentToolEngine.CONFIRM_TIMEOUT_MS
+        val ticker = object : Runnable {
+            override fun run() {
+                if (isDestroyed || reactConfirmResolved.get()) return
+                val remainingMs = deadlineElapsedMs - SystemClock.elapsedRealtime()
+                if (remainingMs <= 0L) {
+                    resolveCard(approved = false, isTimeout = true)
+                    return
+                }
+                val sec = ((remainingMs + 999L) / 1000L).coerceAtLeast(1L)
+                reactConfirmCountdownView?.text = "Auto-declines in ${sec}s"
+                if (sec <= 15L) {
+                    val urgentColor = Color.parseColor(if (isDarkTheme) "#EF4444" else "#DC2626")
+                    reactConfirmCountdownView?.setTextColor(urgentColor)
+                    reactConfirmCountdownView?.background = GradientDrawable().apply {
+                        cornerRadius = dpF(99f)
+                        setColor(Color.parseColor(if (isDarkTheme) "#2B1114" else "#FEE2E2"))
+                        setStroke(dp(1f), urgentColor)
+                    }
+                }
+                handler.postDelayed(this, 500L)
+            }
+        }
+        reactConfirmTimeoutRunnable = ticker
+        handler.post(ticker)
     }
 
     /**
@@ -3176,13 +3342,19 @@ class LocalAiAgentController(
     }
 
     private fun handleSendOrStopClick() {
-        if (isRunningInference || isAutoLoadingOrbModel.get()) {
-            // Wave 2 Guard #2: Immediate [Stop Agent] cancellation (including in-flight cold-start model load)
+        if (isRunningInference || isAutoLoadingOrbModel.get() || pendingReactConfirmCallback != null) {
+            // Wave 2 Guard #2 + v6.1: Immediate [Stop Agent] cancellation including pending confirmation latch
+            val hadConfirm = pendingReactConfirmCallback != null
             cancelActiveOrbInference()
             applyContextualIdleMood(orbView)
             applyContextualIdleMood(cardAvatarView)
             updateSendButtonState()
-            refreshHeaderStatus()
+            if (hadConfirm) {
+                statusBadgeView?.text = "Cancelled by user"
+                appendMessage(isUser = false, text = "Cancelled by user.", badge = "Safety")
+            } else {
+                refreshHeaderStatus()
+            }
             return
         }
         val text = inputField?.text?.toString()?.trim().orEmpty()
@@ -3277,14 +3449,28 @@ class LocalAiAgentController(
                                     uiNodes = uiNodes,
                                     foregroundPkg = fgPkg,
                                     attachedBitmap = croppedBmp,
+                                    enableTools = false,
+                                    enableThinking = false,
                                     onTokenChunk = {},
                                     onComplete = { finalText ->
                                         if (isDestroyed || reqSeq != visualSessionSeq || orbPromptSeq.get() != visualRunSeq) return@generateViaOrchestrator
                                         isVisualLoading = false
-                                        val shortText = finalText.lineSequence().take(3).joinToString(" ").take(220)
+                                        val cleanFull = AgentToolParser.sanitizeDisplayOutput(finalText)
+                                        val resolvedFull = when {
+                                            cleanFull.isNotBlank() -> cleanFull
+                                            ocr.isNotBlank() -> "Detected text: ${ocr.take(220)}"
+                                            else -> "Could not generate an offline explanation. Tap Web Lens ▸ to search online."
+                                        }
+                                        val shortText = resolvedFull
+                                            .lineSequence()
+                                            .map { it.trim() }
+                                            .filter { it.isNotBlank() }
+                                            .take(3)
+                                            .joinToString(" ")
+                                            .take(220)
                                         latestVisualResult = GoogleLensSearchClient.VisualSearchResult(
                                             shortSummary = shortText,
-                                            fullInfo = finalText,
+                                            fullInfo = resolvedFull,
                                             relatedImages = emptyList(),
                                             sourceMode = "100% Offline Engine",
                                             liveLensUrl = "",
@@ -3312,9 +3498,11 @@ class LocalAiAgentController(
             hero.visibility = View.GONE
             btnReparseLensView?.visibility = View.GONE
             updateWebViewHostLayout(expanded = false, liveUrl = "")
+            updateContextBarUi()
             return
         }
         hero.visibility = View.VISIBLE
+        updateContextBarUi()
 
         val cropBmp = attachedCropBitmap
         if (cropBmp != null && !cropBmp.isRecycled) {
@@ -3520,7 +3708,7 @@ class LocalAiAgentController(
     }
 
     private fun speakSummaryText(text: String) {
-        val clean = text.trim()
+        val clean = AgentToolParser.sanitizeDisplayOutput(text)
         if (clean.isBlank()) return
         if (!ttsReady) {
             pendingSpeakText = clean
@@ -3816,17 +4004,54 @@ class LocalAiAgentController(
         )
     }
 
-    private fun ensureSharedOrbSession(firstTitleHint: String): String {
-        val existing = sharedOrbSessionId ?: sharedOrchestrator.getSharedSessionId()
-        if (!existing.isNullOrBlank()) {
-            sharedOrbSessionId = existing
-            return existing
+    private fun ensureSharedOrbSession(firstTitleHint: String = ""): String {
+        val session = ragStore.ensureFloatingAgentSession()
+        sharedOrbSessionId = session.id
+        sharedOrchestrator.setSharedSessionId(session.id)
+        return session.id
+    }
+
+    private fun loadPersistedFloatingMessagesIfNeeded(showGreetingIfEmpty: Boolean = false) {
+        if (hasLoadedFloatingHistory) {
+            if (showGreetingIfEmpty && messages.isEmpty() && !isVisualLoading && latestVisualResult == null) {
+                appendMessage(
+                    isUser = false,
+                    text = "Offline AI ready (${evolutionManager.getActiveForm().shortLabel}). Type instant commands like 'volume 40', 'extra dim on', or 'sleep timer 20m', or tap the Slime avatar to poke!",
+                    badge = "AI Search Orb"
+                )
+            }
+            return
         }
-        val title = ("Orb: " + firstTitleHint.trim()).take(44)
-        val created = ragStore.createSession(title)
-        sharedOrbSessionId = created.id
-        sharedOrchestrator.setSharedSessionId(created.id)
-        return created.id
+        hasLoadedFloatingHistory = true
+        ragTelemetryExecutor.execute {
+            val sid = runCatching { ragStore.ensureFloatingAgentSession().id }.getOrNull()
+            val loaded = if (sid != null) {
+                sharedOrbSessionId = sid
+                runCatching { ragStore.getLatestMessages(sid, 40) }.getOrDefault(emptyList())
+            } else emptyList()
+            handler.post {
+                if (isDestroyed) return@post
+                if (loaded.isNotEmpty() && messages.isEmpty()) {
+                    loaded.forEach { rec ->
+                        messages.add(
+                            ChatEntry(
+                                isUser = rec.role == "user",
+                                text = rec.content,
+                                badge = rec.modelLabel
+                            )
+                        )
+                    }
+                    while (messages.size > 40) messages.removeAt(0)
+                    renderChatMessages(scrollToBottom = true)
+                } else if (showGreetingIfEmpty && messages.isEmpty() && !isVisualLoading && latestVisualResult == null) {
+                    appendMessage(
+                        isUser = false,
+                        text = "Offline AI ready (${evolutionManager.getActiveForm().shortLabel}). Type instant commands like 'volume 40', 'extra dim on', or 'sleep timer 20m', or tap the Slime avatar to poke!",
+                        badge = "AI Search Orb"
+                    )
+                }
+            }
+        }
     }
 
     private fun openContinueInFullChat() {
@@ -4068,6 +4293,8 @@ class LocalAiAgentController(
         uiNodes: List<String>,
         foregroundPkg: String,
         attachedBitmap: Bitmap?,
+        enableTools: Boolean = true,
+        enableThinking: Boolean = true,
         onTokenChunk: (String) -> Unit,
         onComplete: (String) -> Unit
     ) {
@@ -4122,17 +4349,19 @@ class LocalAiAgentController(
                 }
                 if (isDestroyed || orbPromptSeq.get() != expectedSeq) return@execute
 
-                // Wave 1: Inject Mem0 Core Facts + Hybrid FTS+RRF RAG memories
-                val workingMem = runCatching { ragStore.buildWorkingMemoryBlock(userPrompt) }.getOrDefault("")
-                val ragChunks = runCatching { ragStore.searchTopChunks(userPrompt, 3) }.getOrDefault(emptyList())
                 val ctxParts = mutableListOf<String>()
-                if (workingMem.isNotBlank()) ctxParts.add(workingMem)
-                if (ragChunks.isNotEmpty()) {
-                    ctxParts.add(
-                        "Relevant Local Memories:\n" + ragChunks.joinToString("\n") { c ->
-                            "- [${c.docTitle}] ${c.chunkText.take(260)}"
-                        }
-                    )
+                if (enableTools) {
+                    // Wave 1: Inject Mem0 Core Facts + Hybrid FTS+RRF RAG memories for full agent chat
+                    val workingMem = runCatching { ragStore.buildWorkingMemoryBlock(userPrompt) }.getOrDefault("")
+                    val ragChunks = runCatching { ragStore.searchTopChunks(userPrompt, 3) }.getOrDefault(emptyList())
+                    if (workingMem.isNotBlank()) ctxParts.add(workingMem)
+                    if (ragChunks.isNotEmpty()) {
+                        ctxParts.add(
+                            "Relevant Local Memories:\n" + ragChunks.joinToString("\n") { c ->
+                                "- [${c.docTitle}] ${c.chunkText.take(260)}"
+                            }
+                        )
+                    }
                 }
                 if (foregroundPkg.isNotBlank()) ctxParts.add("Foreground app: $foregroundPkg")
                 if (screenOcrText.isNotBlank()) ctxParts.add("Screen OCR:\n${screenOcrText.take(1400)}")
@@ -4140,6 +4369,39 @@ class LocalAiAgentController(
                 val fullUserMsg = if (ctxParts.isNotEmpty()) {
                     "${ctxParts.joinToString("\n\n")}\n\nUser request: $userPrompt"
                 } else userPrompt
+
+                val thinkOverride = if (enableThinking) null else ThinkingBudgetMode.OFF
+                if (!enableTools) {
+                    // v6.1: Direct-answer fast path for Circle & Explain — no 12-tool ReAct loop, thinking disabled at engine level
+                    val directSysPrompt = "You are Ferrite, a concise offline Android assistant. Answer directly in 1 to 3 plain sentences describing what is shown in the cropped area or OCR text. Do not output <think> tags or tool calls."
+                    val directSb = StringBuilder()
+                    val res = sharedOrchestrator.generateChatBlocking(
+                        systemPrompt = directSysPrompt,
+                        history = listOf("user" to fullUserMsg),
+                        maxTokens = 256,
+                        imageBitmap = attachedBitmap,
+                        thinkingModeOverride = thinkOverride,
+                        onToken = { chunk, _ ->
+                            directSb.append(chunk)
+                            val activeSlime = if (cardRoot != null && cardRoot?.visibility == View.VISIBLE) {
+                                cardAvatarView
+                            } else {
+                                orbView
+                            }
+                            activeSlime?.onTokenPulse()
+                            val visibleSoFar = AgentToolParser.sanitizeDisplayOutput(directSb.toString())
+                            if (visibleSoFar.isNotBlank()) {
+                                handler.post { onTokenChunk(visibleSoFar) }
+                            }
+                        }
+                    )
+                    val rawDirect = res.getOrNull()?.first?.trim()?.ifBlank { directSb.toString().trim() }
+                        ?: ("Local inference error: " + (res.exceptionOrNull()?.message ?: "unknown"))
+                    val cleanDirect = AgentToolParser.sanitizeDisplayOutput(rawDirect)
+                    voiceLoopController.onStreamComplete(cleanDirect)
+                    handler.post { onComplete(cleanDirect) }
+                    return@execute
+                }
 
                 val modelIdOrName = sharedOrchestrator.getSnapshot().activeModelName.orEmpty()
                 val sysPrompt = "You are Ferrite, a fast offline Android floating AI assistant. Be accurate and concise."
@@ -4155,6 +4417,7 @@ class LocalAiAgentController(
                             history = listOf("user" to stepPrompt),
                             maxTokens = 384,
                             imageBitmap = if (stepIndex == 1) attachedBitmap else null,
+                            thinkingModeOverride = thinkOverride,
                             onToken = { chunk, _ ->
                                 stepSb.append(chunk)
                                 val activeSlime = if (cardRoot != null && cardRoot?.visibility == View.VISIBLE) {
@@ -4164,7 +4427,7 @@ class LocalAiAgentController(
                                 }
                                 activeSlime?.onTokenPulse()
                                 onDelta(chunk)
-                                val visibleSoFar = AgentToolParser.stripToolMarkup(stepSb.toString())
+                                val visibleSoFar = AgentToolParser.sanitizeDisplayOutput(stepSb.toString())
                                 if (visibleSoFar.isNotBlank()) {
                                     handler.post { onTokenChunk(visibleSoFar) }
                                 }
@@ -4186,8 +4449,9 @@ class LocalAiAgentController(
                         hideOverlayBrieflyForGesture(actionAfterHide)
                     }
                 )
-                voiceLoopController.onStreamComplete(finalOutput)
-                handler.post { onComplete(finalOutput) }
+                val cleanFinal = AgentToolParser.sanitizeDisplayOutput(finalOutput).ifBlank { finalOutput.trim() }
+                voiceLoopController.onStreamComplete(cleanFinal)
+                handler.post { onComplete(cleanFinal) }
             } catch (e: Exception) {
                 val errMsg = "Inference error: ${e.message ?: "unknown"}"
                 voiceLoopController.onStreamComplete(errMsg)

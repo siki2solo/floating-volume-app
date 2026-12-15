@@ -22,8 +22,9 @@ android {
         applicationId = "com.example.floatingvolume"
         minSdk = 26
         targetSdk = 35
-        versionCode = 28
-        versionName = "6.0.1"
+        versionCode = 29
+        versionName = "6.1"
+        resourceConfigurations += "en"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -31,7 +32,8 @@ android {
 
         externalNativeBuild {
             cmake {
-                cppFlags += listOf("-std=c++17", "-O3", "-DNDEBUG")
+                cFlags += listOf("-O3", "-DNDEBUG", "-ffunction-sections", "-fdata-sections")
+                cppFlags += listOf("-std=c++17", "-O3", "-DNDEBUG", "-ffunction-sections", "-fdata-sections")
                 arguments += listOf(
                     "-DANDROID_STL=c++_shared",
                     "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
@@ -80,12 +82,22 @@ android {
     }
 
     buildTypes {
-        release {
+        debug {
             isMinifyEnabled = false
+            isShrinkResources = false
+        }
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            externalNativeBuild {
+                cmake {
+                    arguments += listOf("-DCMAKE_BUILD_TYPE=Release")
+                }
+            }
             val releaseConfig = signingConfigs.getByName("release")
             signingConfig = if (releaseConfig.storeFile?.exists() == true) {
                 releaseConfig
@@ -105,7 +117,14 @@ android {
             excludes += listOf("lib/armeabi-v7a/**", "lib/x86/**", "lib/x86_64/**")
         }
         resources {
-            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += listOf(
+                "/META-INF/{AL2.0,LGPL2.1}",
+                "/META-INF/LICENSE*",
+                "/META-INF/NOTICE*",
+                "/META-INF/DEPENDENCIES",
+                "/DebugProbesKt.bin",
+                "/kotlin-tooling-metadata.json"
+            )
         }
     }
 

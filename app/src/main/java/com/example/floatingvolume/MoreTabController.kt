@@ -90,7 +90,7 @@ class MoreTabController(
     private var ragManagerDialog: Dialog? = null
     private val activeDialogs = java.util.concurrent.CopyOnWriteArrayList<Dialog>()
 
-    private fun showTrackedDialog(dialog: Dialog) {
+    fun showTrackedDialog(dialog: Dialog) {
         if (isDetached || activity.isFinishing || activity.isDestroyed) return
         activeDialogs.add(dialog)
         dialog.setOnDismissListener { activeDialogs.remove(dialog) }
@@ -465,8 +465,7 @@ class MoreTabController(
         val states = readPermissionsState()
         val okCount = states.count { it.second }
         val allHealthy = okCount == 6
-        val stoppedUnexpectedly = !FloatingVolumeService.isInstanceRunning &&
-            prefs.getBoolean(FloatingVolumeService.KEY_USER_WANTED_SERVICE_RUNNING, false)
+        val stoppedUnexpectedly = FloatingVolumeService.isStoppedUnexpectedly(activity, prefs)
 
         tvMorePermHealthTitle?.text = when {
             stoppedUnexpectedly -> "⚠ Service Stopped · Recovery"
@@ -490,8 +489,7 @@ class MoreTabController(
     }
 
     private fun updatePermissionsCollapseState(allHealthyOverride: Boolean? = null) {
-        val stoppedUnexpectedly = !FloatingVolumeService.isInstanceRunning &&
-            prefs.getBoolean(FloatingVolumeService.KEY_USER_WANTED_SERVICE_RUNNING, false)
+        val stoppedUnexpectedly = FloatingVolumeService.isStoppedUnexpectedly(activity, prefs)
         val allHealthy = allHealthyOverride ?: ((readPermissionsState().count { it.second } == 6) && !stoppedUnexpectedly)
         val expanded = !allHealthy || userExpandedPermissions || activeQuery.isNotEmpty()
         layoutMorePermHealthBody?.visibility = if (expanded) View.VISIBLE else View.GONE

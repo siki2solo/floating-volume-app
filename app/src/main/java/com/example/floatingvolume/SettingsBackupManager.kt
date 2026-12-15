@@ -1,22 +1,41 @@
 package com.example.floatingvolume
 
+import android.app.Activity
+import android.app.Dialog
 import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.ViewGroup
+import android.view.Window
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.max
 import kotlin.math.min
 
 /**
  * Focused JSON settings backup & restore engine extracted from MainActivity.
- * - Supports camelCase and snake_case fallback aliases (darkTheme/dark_theme,
- *   aiAgentOrbReactivity/ai_agent_orb_reactivity, edge_handle_enabled/edgeHandleEnabled,
- *   custom_panel_enabled/customPanelEnabled).
- * - Uses safe opt* fallbacks across all v5.5-v6.0 keys.
- * - Strictly redacts mcp_bearer_token: NEVER exported in JSON backups.
+ * - Enforces 2 MB max file-size guard before parsing so model files (.gguf/.litertlm) never cause OOM.
+ * - Validates JSON structure, schema version, and numeric/enum bounds without touching live preferences.
+ * - Builds an AMOLED + Light themed Restore Preview Dialog and commits atomically via Editor.commit().
+ * - Strictly redacts mcp_bearer_token: NEVER exported in JSON backups and always preserved on restore.
  */
 object SettingsBackupManager {
+
+    const val MAX_BACKUP_BYTES = 2L * 1024L * 1024L
+    const val CURRENT_SCHEMA_VERSION = 15
 
     private const val MIN_WIDTH_DP = 12
     private const val MAX_WIDTH_DP = 48
@@ -27,8 +46,32 @@ object SettingsBackupManager {
 
     data class RestoreResult(
         val prevDarkTheme: Boolean,
-        val newDarkTheme: Boolean
+        val newDarkTheme: Boolean,
+        val appliedKeyCount: Int = 0
     )
+
+    data class BackupPreview(
+        val rawJsonText: String,
+        val fileSizeBytes: Long,
+        val schemaVersion: Int,
+        val appVersion: String,
+        val exportedAtLabel: String,
+        val presetCount: Int,
+        val perAppRuleCount: Int,
+        val btRuleCount: Int,
+        val willChangeTheme: Boolean,
+        val targetDarkTheme: Boolean,
+        val eqSummary: String,
+        val validKeyCount: Int,
+        val skippedFieldCount: Int,
+        val skippedReasons: List<String>,
+        val mcpTokenPreservedNote: String
+    )
+
+    sealed class BackupValidationResult {
+        data class Valid(val preview: BackupPreview) : BackupValidationResult()
+        data class Invalid(val errorMessage: String) : BackupValidationResult()
+    }
 
     fun buildBackupJson(
         context: Context,
@@ -175,11 +218,426 @@ object SettingsBackupManager {
             put("custom_panel_enabled", prefs.getBoolean(FloatingVolumeService.KEY_CUSTOM_PANEL_ENABLED, true))
             put("oem_autostart_confirmed", prefs.getBoolean(FloatingVolumeService.KEY_OEM_AUTOSTART_CONFIRMED, false))
         }
+        val versionName = runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "6.1"
+        }.getOrDefault("6.1")
         return JSONObject().apply {
-            put("schemaVersion", 15)
+            put("schemaVersion", CURRENT_SCHEMA_VERSION)
+            put("appVersion", versionName)
+            put("exportedAtMs", System.currentTimeMillis())
             put("packageName", context.packageName)
             put("settings", settingsObj)
         }
+    }
+
+    /**
+     * Reads & validates a backup Uri strictly OFF the main thread without modifying SharedPreferences.
+     * Enforces a 2 MB hard cap so accidentally picking a .gguf / .litertlm model fails safely.
+     */
+    fun readAndValidateBackupUri(
+        context: Context,
+        prefs: SharedPreferences,
+        uri: Uri,
+        gestureActionIds: List<String>,
+        smartShotModeIds: List<String>,
+        aiOrbSkinIds: List<String>,
+        aiOrbColorModeIds: List<String>,
+        aiOrbReactivityIds: List<String>,
+        aiOrbTapModeIds: List<String>
+    ): BackupValidationResult {
+        val reportedLen = runCatching {
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+        }.getOrDefault(-1L)
+        if (reportedLen > MAX_BACKUP_BYTES) {
+            val mb = reportedLen / (1024.0 * 1024.0)
+            return BackupValidationResult.Invalid(
+                String.format(Locale.US, "Backup file too large (%.1f MB, max 2 MB). Select a JSON settings backup.", mb)
+            )
+        }
+
+        val rawBytes = try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(8192)
+                var total = 0L
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    if (total > MAX_BACKUP_BYTES) {
+                        return BackupValidationResult.Invalid(
+                            "Backup file exceeds 2 MB limit. Select a JSON settings backup, not a model file."
+                        )
+                    }
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            } ?: return BackupValidationResult.Invalid("Unable to open selected backup file.")
+        } catch (e: Exception) {
+            return BackupValidationResult.Invalid("Could not read backup file: ${e.message ?: "I/O error"}")
+        }
+
+        if (rawBytes.isEmpty()) {
+            return BackupValidationResult.Invalid("Selected backup file is empty.")
+        }
+        // Reject GGUF / binary headers immediately before UTF-8 decode
+        if (rawBytes.size >= 4 &&
+            rawBytes[0] == 0x47.toByte() && rawBytes[1] == 0x47.toByte() &&
+            rawBytes[2] == 0x55.toByte() && rawBytes[3] == 0x46.toByte()
+        ) {
+            return BackupValidationResult.Invalid("This is a GGUF model file, not a JSON settings backup.")
+        }
+
+        val jsonText = rawBytes.toString(Charsets.UTF_8).trim()
+        if (!jsonText.startsWith("{")) {
+            return BackupValidationResult.Invalid("Invalid backup format: file must contain a JSON object.")
+        }
+
+        val root = try {
+            JSONObject(jsonText)
+        } catch (e: Exception) {
+            return BackupValidationResult.Invalid("Corrupt JSON backup: ${e.message ?: "parse error"}")
+        }
+
+        val schemaVersion = root.optInt("schemaVersion", 0)
+        if (schemaVersion < 0 || schemaVersion > 99) {
+            return BackupValidationResult.Invalid("Unsupported backup schema version ($schemaVersion).")
+        }
+        val s = root.optJSONObject("settings") ?: root
+        val recognizedProbeKeys = listOf(
+            "widthDp", "heightDp", "transparencyPct", "darkTheme", "dark_theme",
+            "audioStream", "presets", "perAppRules", "btDeviceRules",
+            "edge_handle_enabled", "edgeHandleEnabled", "aiAgentOrbEnabled", "eqEnabled"
+        )
+        if (recognizedProbeKeys.none { s.has(it) }) {
+            return BackupValidationResult.Invalid("Unrecognized JSON file: no Ferrite / FloatingVolume settings found.")
+        }
+
+        val validStreams = setOf(
+            FloatingVolumeService.STREAM_MUSIC, FloatingVolumeService.STREAM_RING,
+            FloatingVolumeService.STREAM_ALARM, FloatingVolumeService.STREAM_VOICE
+        )
+        val validDisplayModes = setOf(
+            FloatingVolumeService.DISPLAY_MINIMAL, FloatingVolumeService.DISPLAY_PERCENT_BADGE, "slider_focus"
+        )
+        val validHaptics = setOf(
+            FloatingVolumeService.HAPTIC_OFF, FloatingVolumeService.HAPTIC_LIGHT,
+            FloatingVolumeService.HAPTIC_MEDIUM, FloatingVolumeService.HAPTIC_STRONG
+        )
+        val skippedReasons = mutableListOf<String>()
+        var validKeys = 0
+
+        fun checkIntBound(key: String, minV: Int, maxV: Int) {
+            if (!s.has(key)) return
+            val rawVal = s.opt(key)
+            val parsed = (rawVal as? Number)?.toInt()
+            if (parsed == null) {
+                skippedReasons.add("$key (not a number)")
+            } else if (parsed !in minV..maxV) {
+                skippedReasons.add("$key ($parsed clamped to $minV..$maxV)")
+                validKeys++
+            } else {
+                validKeys++
+            }
+        }
+
+        checkIntBound("widthDp", MIN_WIDTH_DP, MAX_WIDTH_DP)
+        checkIntBound("heightDp", MIN_HEIGHT_DP, MAX_HEIGHT_DP)
+        checkIntBound("transparencyPct", MIN_ALPHA_PCT, MAX_ALPHA_PCT)
+        checkIntBound("maxVolumeLimitPct", 30, 100)
+        checkIntBound("bassBoostPct", 0, 100)
+        checkIntBound("extraDimOpacityPct", 5, 85)
+        checkIntBound("extraDimWarmthPct", 0, 100)
+
+        if (s.has("colorHex")) {
+            val ok = runCatching { Color.parseColor(s.optString("colorHex")) }.isSuccess
+            if (ok) validKeys++ else skippedReasons.add("colorHex (invalid color)")
+        }
+        if (s.has("brightnessColorHex")) {
+            val ok = runCatching { Color.parseColor(s.optString("brightnessColorHex")) }.isSuccess
+            if (ok) validKeys++ else skippedReasons.add("brightnessColorHex (invalid color)")
+        }
+        if (s.has("audioStream")) {
+            if (s.optString("audioStream") in validStreams) validKeys++ else skippedReasons.add("audioStream (unsupported)")
+        }
+        if (s.has("overlayDisplayMode")) {
+            if (s.optString("overlayDisplayMode") in validDisplayModes) validKeys++ else skippedReasons.add("overlayDisplayMode (unsupported)")
+        }
+        if (s.has("hapticStrength")) {
+            if (s.optString("hapticStrength") in validHaptics) validKeys++ else skippedReasons.add("hapticStrength (unsupported)")
+        }
+        if (s.has("screenshotDefaultMode")) {
+            if (s.optString("screenshotDefaultMode") in smartShotModeIds) validKeys++ else skippedReasons.add("screenshotDefaultMode (unsupported)")
+        }
+        if (s.has("aiAgentOrbSkin")) {
+            if (s.optString("aiAgentOrbSkin") in aiOrbSkinIds) validKeys++ else skippedReasons.add("aiAgentOrbSkin (unsupported)")
+        }
+        if (s.has("aiAgentOrbColorMode")) {
+            if (s.optString("aiAgentOrbColorMode") in aiOrbColorModeIds) validKeys++ else skippedReasons.add("aiAgentOrbColorMode (unsupported)")
+        }
+        if (s.has("aiAgentOrbReactivity")) {
+            if (s.optString("aiAgentOrbReactivity") in aiOrbReactivityIds) validKeys++ else skippedReasons.add("aiAgentOrbReactivity (unsupported)")
+        }
+        if (s.has("aiAgentTapMode")) {
+            if (s.optString("aiAgentTapMode") in aiOrbTapModeIds) validKeys++ else skippedReasons.add("aiAgentTapMode (unsupported)")
+        }
+        if (s.has("v60_mcp_endpoint")) {
+            val ep = s.optString("v60_mcp_endpoint", "").trim()
+            if (ep.startsWith("http://") || ep.startsWith("https://")) validKeys++ else skippedReasons.add("v60_mcp_endpoint (invalid URL)")
+        }
+        if (s.has("mcp_bearer_token") || s.has("v60_mcp_bearer_token")) {
+            skippedReasons.add("mcp_bearer_token (ignored for security)")
+        }
+        s.optJSONObject("gestureActions")?.let { g ->
+            val validAct = gestureActionIds.toSet()
+            listOf("doubleTap", "tripleTap", "inwardFlick", "lockedLongPress", "swipeUpDiagonal", "swipeDownDiagonal").forEach { gk ->
+                if (g.has(gk)) {
+                    if (g.optString(gk) in validAct) validKeys++ else skippedReasons.add("gesture.$gk (unknown action)")
+                }
+            }
+        }
+
+        // Count remaining valid recognized top-level settings
+        val totalKeys = s.length()
+        val presetCount = s.optJSONArray("presets")?.length() ?: 0
+        val perAppCount = s.optJSONArray("perAppRules")?.length() ?: 0
+        val btCount = s.optJSONArray("btDeviceRules")?.length() ?: 0
+
+        val currentDark = prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true)
+        val targetDark = when {
+            s.has("darkTheme") -> s.optBoolean("darkTheme", currentDark)
+            s.has("dark_theme") -> s.optBoolean("dark_theme", currentDark)
+            else -> currentDark
+        }
+        val eqOn = s.optBoolean("eqEnabled", prefs.getBoolean(FloatingVolumeService.KEY_EQ_ENABLED, false))
+        val eqPreset = s.optString("eqPresetId", "flat").replaceFirstChar { it.uppercase() }
+        val bassPct = s.optInt("bassBoostPct", 0).coerceIn(0, 100)
+        val eqSummary = if (eqOn) "ON ($eqPreset · Bass $bassPct%)" else "OFF"
+
+        val appVer = root.optString("appVersion", "").ifBlank {
+            if (schemaVersion > 0) "Schema v$schemaVersion" else "Legacy"
+        }
+        val exportedAtMs = root.optLong("exportedAtMs", 0L)
+        val exportedAtLabel = if (exportedAtMs > 0L) {
+            runCatching {
+                SimpleDateFormat("MMM d, yyyy · HH:mm", Locale.getDefault()).format(Date(exportedAtMs))
+            }.getOrDefault("Recorded")
+        } else {
+            "Not recorded"
+        }
+
+        val effectiveValidCount = max(validKeys, (totalKeys - skippedReasons.size).coerceAtLeast(1))
+        return BackupValidationResult.Valid(
+            BackupPreview(
+                rawJsonText = jsonText,
+                fileSizeBytes = rawBytes.size.toLong(),
+                schemaVersion = if (schemaVersion > 0) schemaVersion else CURRENT_SCHEMA_VERSION,
+                appVersion = appVer,
+                exportedAtLabel = exportedAtLabel,
+                presetCount = presetCount,
+                perAppRuleCount = perAppCount,
+                btRuleCount = btCount,
+                willChangeTheme = targetDark != currentDark,
+                targetDarkTheme = targetDark,
+                eqSummary = eqSummary,
+                validKeyCount = effectiveValidCount,
+                skippedFieldCount = skippedReasons.size,
+                skippedReasons = skippedReasons.take(5),
+                mcpTokenPreservedNote = "Security: mcp_bearer_token is excluded from backups and your existing token will be preserved."
+            )
+        )
+    }
+
+    /**
+     * Builds an AMOLED / Light Mode themed Restore Preview Dialog so users inspect exact counts
+     * before applying any changes. Caller registers the returned Dialog in activeDialogs for detach() cleanup.
+     */
+    fun buildRestorePreviewDialog(
+        activity: Activity,
+        preview: BackupPreview,
+        isDark: Boolean,
+        onConfirmApply: () -> Unit
+    ): Dialog {
+        val d = activity.resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * d).toInt()
+        fun roundBg(fill: Int, stroke: Int, radiusDp: Int): GradientDrawable = GradientDrawable().apply {
+            cornerRadius = radiusDp * d
+            setColor(fill)
+            setStroke(dp(1), stroke)
+        }
+
+        val cardBg = if (isDark) 0xFF0E0E12.toInt() else 0xFFFFFFFF.toInt()
+        val insetBg = if (isDark) 0xFF16161D.toInt() else 0xFFF1F5F9.toInt()
+        val border = if (isDark) 0xFF1E1E26.toInt() else 0xFFCBD5E1.toInt()
+        val textPrimary = if (isDark) 0xFFF2F2F5.toInt() else 0xFF121318.toInt()
+        val textSecondary = if (isDark) 0xFF9CA3AF.toInt() else 0xFF475569.toInt()
+        val accentCyan = if (isDark) 0xFF00E5FF.toInt() else 0xFF0284C7.toInt()
+        val accentAmber = if (isDark) 0xFFFBBF24.toInt() else 0xFFB45309.toInt()
+
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(18), dp(18), dp(16))
+            background = roundBg(cardBg, border, 18)
+        }
+
+        root.addView(TextView(activity).apply {
+            text = "Restore Backup Preview"
+            setTextColor(textPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        val sizeKb = (preview.fileSizeBytes / 1024.0).coerceAtLeast(0.1)
+        root.addView(TextView(activity).apply {
+            text = String.format(
+                Locale.US,
+                "App %s · Schema v%d · %.1f KB · Exported: %s",
+                preview.appVersion,
+                preview.schemaVersion,
+                sizeKb,
+                preview.exportedAtLabel
+            )
+            setTextColor(textSecondary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            setPadding(0, dp(4), 0, dp(12))
+        })
+
+        val summaryCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = roundBg(insetBg, border, 12)
+        }
+        val themeDesc = if (preview.willChangeTheme) {
+            if (preview.targetDarkTheme) "Switches to AMOLED Dark" else "Switches to Light Mode"
+        } else {
+            if (preview.targetDarkTheme) "Keeps AMOLED Dark" else "Keeps Light Mode"
+        }
+        val rows = listOf(
+            "Presets" to "${preview.presetCount}",
+            "Per-App Rules" to "${preview.perAppRuleCount}",
+            "Bluetooth Rules" to "${preview.btRuleCount}",
+            "Equalizer" to preview.eqSummary,
+            "Theme" to themeDesc,
+            "Validated Settings" to "${preview.validKeyCount} fields"
+        )
+        rows.forEachIndexed { idx, (label, value) ->
+            val r = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, if (idx == 0) 0 else dp(5), 0, 0)
+            }
+            r.addView(TextView(activity).apply {
+                text = label
+                setTextColor(textSecondary)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            r.addView(TextView(activity).apply {
+                text = value
+                setTextColor(textPrimary)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = Typeface.MONOSPACE
+                fontFeatureSettings = "tnum"
+            })
+            summaryCard.addView(r)
+        }
+        root.addView(summaryCard)
+
+        if (preview.skippedFieldCount > 0) {
+            val warnBox = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                background = roundBg(if (isDark) 0xFF1F170B.toInt() else 0xFFFFFBEB.toInt(), accentAmber, 10)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(10)
+                }
+            }
+            warnBox.addView(TextView(activity).apply {
+                text = "⚠ ${preview.skippedFieldCount} field(s) skipped or clamped:"
+                setTextColor(accentAmber)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                typeface = Typeface.DEFAULT_BOLD
+            })
+            warnBox.addView(TextView(activity).apply {
+                text = preview.skippedReasons.joinToString("\n") { "• $it" }
+                setTextColor(textSecondary)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setPadding(0, dp(3), 0, 0)
+            })
+            root.addView(warnBox)
+        }
+
+        // Explicit mcp_bearer_token preservation notice
+        root.addView(TextView(activity).apply {
+            text = "🔒 ${preview.mcpTokenPreservedNote}"
+            setTextColor(accentCyan)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = roundBg(if (isDark) 0xFF0A161F.toInt() else 0xFFE0F2FE.toInt(), accentCyan, 10)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(10)
+            }
+        })
+
+        val btnRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(14)
+            }
+        }
+        val dialog = Dialog(activity).apply {
+            requestWindowFeature(Window.FEATURE_NO_TITLE)
+            setCancelable(true)
+            setCanceledOnTouchOutside(true)
+        }
+        val btnCancel = TextView(activity).apply {
+            text = "Cancel"
+            setTextColor(textPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            minHeight = dp(46)
+            background = roundBg(insetBg, border, 12)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(8)
+            }
+            setOnClickListener { dialog.dismiss() }
+        }
+        val btnApply = TextView(activity).apply {
+            text = "Apply Restore"
+            setTextColor(if (isDark) 0xFF041218.toInt() else Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            minHeight = dp(46)
+            background = roundBg(accentCyan, accentCyan, 12)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f)
+            setOnClickListener {
+                isEnabled = false
+                alpha = 0.5f
+                dialog.dismiss()
+                onConfirmApply()
+            }
+        }
+        btnRow.addView(btnCancel)
+        btnRow.addView(btnApply)
+        root.addView(btnRow)
+
+        val scroller = ScrollView(activity).apply {
+            addView(root)
+        }
+        dialog.setContentView(scroller)
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setLayout(
+                (activity.resources.displayMetrics.widthPixels * 0.92f).toInt(),
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            setDimAmount(0.66f)
+        }
+        return dialog
     }
 
     fun restoreBackupJson(
@@ -336,9 +794,10 @@ object SettingsBackupManager {
             editor.putBoolean(SlimeSalienceSensor.KEY_CLIPBOARD_NUDGE_ENABLED, s.optBoolean("v60_clipboard_nudge_enabled", true))
         }
         if (s.has("v60_skill_packs_json")) {
-            val spJson = s.optString("v60_skill_packs_json", "")
-            if (spJson.isNotBlank()) {
-                SkillPackRepository.importJson(prefs, spJson)
+            val spJson = s.optString("v60_skill_packs_json", "").trim()
+            if (spJson.isNotBlank() && runCatching { JSONArray(spJson) }.isSuccess) {
+                // Included in the same atomic SharedPreferences.Editor commit
+                editor.putString(SkillPackRepository.KEY_SKILL_PACKS_JSON, spJson)
             }
         }
         if (s.has("voice_loop_auto_continue")) {
@@ -533,9 +992,14 @@ object SettingsBackupManager {
         }
         val nextSeq = prefs.getInt(FloatingVolumeService.KEY_PRESET_APPLY_SEQ, 0) + 1
         editor.putInt(FloatingVolumeService.KEY_PRESET_APPLY_SEQ, nextSeq)
-        editor.apply()
+        // Atomic commit so all restored preferences land together before full settings resync
+        editor.commit()
 
         val newDark = prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true)
-        return RestoreResult(prevDarkTheme = prevDark, newDarkTheme = newDark)
+        return RestoreResult(
+            prevDarkTheme = prevDark,
+            newDarkTheme = newDark,
+            appliedKeyCount = s.length()
+        )
     }
 }

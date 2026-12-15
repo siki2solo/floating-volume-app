@@ -5,6 +5,12 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+# Enable function/data section splitting for C/C++ (excluding ASM) so linker GC trims unused llama.cpp code
+add_compile_options(
+    $<$<COMPILE_LANGUAGE:C,CXX>:-ffunction-sections>
+    $<$<COMPILE_LANGUAGE:C,CXX>:-fdata-sections>
+)
+
 find_library(log-lib log)
 find_library(android-lib android)
 
@@ -53,5 +59,8 @@ else()
     )
 endif()
 
-# Android 15/16+ 16 KB memory page alignment invariant for arm64-v8a
-target_link_options(llm_asm_jni PRIVATE "-Wl,-z,max-page-size=16384")
+# Android 15/16+ 16 KB memory page alignment invariant for arm64-v8a + safe linker section GC
+target_link_options(llm_asm_jni PRIVATE
+    "-Wl,-z,max-page-size=16384"
+    "-Wl,--gc-sections"
+)

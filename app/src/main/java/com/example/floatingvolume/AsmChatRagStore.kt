@@ -328,8 +328,38 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
 
     fun ensureDefaultSession(): AsmChatSession {
         val existing = listSessions()
-        if (existing.isNotEmpty()) return existing.first()
+        val preferred = existing.firstOrNull { it.id != FLOATING_AGENT_SESSION_ID } ?: existing.firstOrNull()
+        if (preferred != null) return preferred
         return createSession("New Offline Chat")
+    }
+
+    fun ensureFloatingAgentSession(): AsmChatSession {
+        getSessionById(FLOATING_AGENT_SESSION_ID)?.let { return it }
+        val now = System.currentTimeMillis()
+        writableDatabase.insertWithOnConflict(
+            "chat_sessions",
+            null,
+            ContentValues().apply {
+                put("id", FLOATING_AGENT_SESSION_ID)
+                put("title", FLOATING_AGENT_SESSION_TITLE)
+                put("created_at", now)
+                put("updated_at", now)
+            },
+            SQLiteDatabase.CONFLICT_IGNORE
+        )
+        return getSessionById(FLOATING_AGENT_SESSION_ID)
+            ?: AsmChatSession(FLOATING_AGENT_SESSION_ID, FLOATING_AGENT_SESSION_TITLE, now, now, 0)
+    }
+
+    fun clearSessionMessages(sessionId: String) {
+        val db = writableDatabase
+        db.delete("chat_messages", "session_id = ?", arrayOf(sessionId))
+        db.update(
+            "chat_sessions",
+            ContentValues().apply { put("updated_at", System.currentTimeMillis()) },
+            "id = ?",
+            arrayOf(sessionId)
+        )
     }
 
     fun getSessionById(sessionId: String): AsmChatSession? {
@@ -498,6 +528,45 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
                 )
             }
         }
+        return out
+    }
+
+    /**
+     * Paginated fast loader (latest N messages in chronological order) for Floating Agent Card overlay.
+     */
+    fun getLatestMessages(sessionId: String, limit: Int = 40): List<AsmChatMessageRecord> {
+        val safeLimit = limit.coerceIn(1, 200)
+        val out = mutableListOf<AsmChatMessageRecord>()
+        readableDatabase.rawQuery(
+            """
+            SELECT id, session_id, role, content, thinking, attachment_label, rag_sources, model_label, tps, created_at
+            FROM chat_messages
+            WHERE session_id = ?
+            ORDER BY created_at DESC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(sessionId, safeLimit.toString())
+        ).use { c ->
+            while (c.moveToNext()) {
+                val sourcesRaw = c.getString(6).orEmpty()
+                val sources = if (sourcesRaw.isBlank()) emptyList() else sourcesRaw.split("|").filter { it.isNotBlank() }
+                out.add(
+                    AsmChatMessageRecord(
+                        id = c.getString(0),
+                        sessionId = c.getString(1),
+                        role = c.getString(2),
+                        content = c.getString(3),
+                        thinking = c.getString(4)?.takeIf { it.isNotBlank() },
+                        attachmentLabel = c.getString(5)?.takeIf { it.isNotBlank() },
+                        ragSources = sources,
+                        modelLabel = c.getString(7)?.takeIf { it.isNotBlank() },
+                        tokensPerSec = c.getFloat(8),
+                        createdAtMs = c.getLong(9)
+                    )
+                )
+            }
+        }
+        out.reverse()
         return out
     }
 
@@ -1318,6 +1387,8 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
     companion object {
         private const val DB_NAME = "ferrite_asm_chat_rag.db"
         private const val DB_VERSION = 4
+        const val FLOATING_AGENT_SESSION_ID = "ferrite_floating_agent_session"
+        const val FLOATING_AGENT_SESSION_TITLE = "Floating Agent"
         const val MAX_RAG_DOCUMENTS = 200
         const val MAX_CORE_FACTS = 40
         const val MAX_CLIPBOARD_VAULT = 50
