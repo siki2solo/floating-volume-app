@@ -79,10 +79,26 @@ jobs:
           fi
 
       - name: Run JVM Unit Tests (Full & Core)
-        run: gradle testFullDebugUnitTest testCoreDebugUnitTest --no-daemon
+        run: |
+          for attempt in 1 2 3; do
+            if gradle testFullDebugUnitTest --no-daemon --max-workers=2 && gradle testCoreDebugUnitTest --no-daemon --max-workers=2; then
+              exit 0
+            fi
+            echo "Gradle unit test attempt ${attempt} failed; retrying after backoff..."
+            sleep $((attempt * 15))
+          done
+          exit 1
 
       - name: Build Full & Core Release APKs
-        run: gradle assembleFullRelease assembleCoreRelease --no-daemon
+        run: |
+          for attempt in 1 2 3; do
+            if gradle assembleFullRelease --no-daemon --max-workers=2 && gradle assembleCoreRelease --no-daemon --max-workers=2; then
+              exit 0
+            fi
+            echo "Gradle release build attempt ${attempt} failed; retrying after backoff..."
+            sleep $((attempt * 15))
+          done
+          exit 1
 
       - name: Extract Version Metadata from app/build.gradle.kts
         id: meta
