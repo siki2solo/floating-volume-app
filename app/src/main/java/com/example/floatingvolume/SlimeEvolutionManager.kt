@@ -20,8 +20,8 @@ import java.util.concurrent.atomic.AtomicInteger
  * - Injects compact <35-token persona ONLY for human-facing replies (stripped for tool passes).
  */
 class SlimeEvolutionManager(
-    private val context: Context,
-    private val prefs: SharedPreferences = FloatingVolumeService.openCanonicalPrefs(context)
+    private val context: Context?,
+    private val prefs: SharedPreferences = FloatingVolumeService.openCanonicalPrefs(requireNotNull(context))
 ) {
 
     enum class SlimeForm(
@@ -74,53 +74,57 @@ class SlimeEvolutionManager(
     @Volatile
     private var lastPokeXpMs: Long = 0L
 
-    fun onSessionActiveStart() {
+    fun onSessionActiveStart(nowElapsedMs: Long = SystemClock.elapsedRealtime()) {
         if (activeSessionStartElapsedMs == 0L) {
-            activeSessionStartElapsedMs = SystemClock.elapsedRealtime()
+            activeSessionStartElapsedMs = nowElapsedMs
         }
     }
 
     /**
      * Commits elapsedRealtime() active diff on sleep/close and returns any newly unlocked SlimeForm.
      */
-    fun onSessionActiveEnd(): SlimeForm? {
+    fun onSessionActiveEnd(nowElapsedMs: Long = SystemClock.elapsedRealtime()): SlimeForm? {
         val started = activeSessionStartElapsedMs
         if (started <= 0L) return null
         activeSessionStartElapsedMs = 0L
-        val diffSec = ((SystemClock.elapsedRealtime() - started) / 1000L).coerceIn(0L, 1800L)
+        val diffSec = ((nowElapsedMs - started) / 1000L).coerceIn(0L, 1800L)
         if (diffSec <= 0L) return null
-        val beforeMax = getHighestUnlockedLevel()
-        val total = getActiveSeconds() + diffSec
+        val beforeMax = getHighestUnlockedLevel(nowElapsedMs)
+        val total = getActiveSeconds(nowElapsedMs) + diffSec
         prefs.edit().putLong(KEY_ACTIVE_SECONDS, total).apply()
-        val afterMax = getHighestUnlockedLevel()
+        val afterMax = getHighestUnlockedLevel(nowElapsedMs)
         return if (afterMax > beforeMax) {
             SlimeForm.entries.firstOrNull { it.level == afterMax }
         } else null
     }
 
-    fun recordInteractionXp(points: Int, rateLimitPoke: Boolean = false): SlimeForm? {
+    fun recordInteractionXp(
+        points: Int,
+        rateLimitPoke: Boolean = false,
+        nowElapsedMs: Long = SystemClock.elapsedRealtime()
+    ): SlimeForm? {
         if (points <= 0) return null
-        val now = SystemClock.elapsedRealtime()
-        if (rateLimitPoke && lastPokeXpMs > 0L && now - lastPokeXpMs < POKE_XP_COOLDOWN_MS) return null
-        if (rateLimitPoke) lastPokeXpMs = now
-        val beforeMax = getHighestUnlockedLevel()
+        if (rateLimitPoke && lastPokeXpMs > 0L && nowElapsedMs - lastPokeXpMs < POKE_XP_COOLDOWN_MS) return null
+        if (rateLimitPoke) lastPokeXpMs = nowElapsedMs
+        val beforeMax = getHighestUnlockedLevel(nowElapsedMs)
         val nextXp = getXpPoints() + points
         prefs.edit().putInt(KEY_XP_POINTS, nextXp).apply()
-        val afterMax = getHighestUnlockedLevel()
+        val afterMax = getHighestUnlockedLevel(nowElapsedMs)
         return if (afterMax > beforeMax) {
             SlimeForm.entries.firstOrNull { it.level == afterMax }
         } else null
     }
 
-    fun getActiveSeconds(): Long {
+    fun getActiveSeconds(nowElapsedMs: Long = SystemClock.elapsedRealtime()): Long {
         val base = prefs.getLong(KEY_ACTIVE_SECONDS, 0L)
         val live = if (activeSessionStartElapsedMs > 0L) {
-            ((SystemClock.elapsedRealtime() - activeSessionStartElapsedMs) / 1000L).coerceIn(0L, 1800L)
+            ((nowElapsedMs - activeSessionStartElapsedMs) / 1000L).coerceIn(0L, 1800L)
         } else 0L
         return base + live
     }
 
-    fun getActiveMinutes(): Int = (getActiveSeconds() / 60L).toInt()
+    fun getActiveMinutes(nowElapsedMs: Long = SystemClock.elapsedRealtime()): Int =
+        (getActiveSeconds(nowElapsedMs) / 60L).toInt()
 
     fun getXpPoints(): Int = prefs.getInt(KEY_XP_POINTS, 0)
 
@@ -136,36 +140,37 @@ class SlimeEvolutionManager(
         prefs.edit().putBoolean(KEY_POKE_QUIPS_ENABLED, enabled).apply()
     }
 
-    fun isUnlocked(form: SlimeForm): Boolean {
+    fun isUnlocked(form: SlimeForm, nowElapsedMs: Long = 0L): Boolean {
         if (isUnlockAllEnabled() || form == SlimeForm.PLAYFUL_L1) return true
-        return getActiveMinutes() >= form.requiredMinutes || getXpPoints() >= form.requiredXp
+        val mins = if (nowElapsedMs > 0L) getActiveMinutes(nowElapsedMs) else (prefs.getLong(KEY_ACTIVE_SECONDS, 0L) / 60L).toInt()
+        return mins >= form.requiredMinutes || getXpPoints() >= form.requiredXp
     }
 
-    fun getHighestUnlockedLevel(): Int {
+    fun getHighestUnlockedLevel(nowElapsedMs: Long = 0L): Int {
         return when {
-            isUnlocked(SlimeForm.ANIME_L3) -> 3
-            isUnlocked(SlimeForm.UTILITY_L2) -> 2
+            isUnlocked(SlimeForm.ANIME_L3, nowElapsedMs) -> 3
+            isUnlocked(SlimeForm.UTILITY_L2, nowElapsedMs) -> 2
             else -> 1
         }
     }
 
     fun getActiveForm(): SlimeForm {
         val stored = SlimeForm.fromId(prefs.getString(KEY_ACTIVE_FORM, SlimeForm.PLAYFUL_L1.id))
-        return if (isUnlocked(stored)) stored else SlimeForm.PLAYFUL_L1
+        return if (isUnlocked(stored, 0L)) stored else SlimeForm.PLAYFUL_L1
     }
 
     fun setActiveForm(form: SlimeForm): Boolean {
-        if (!isUnlocked(form)) return false
+        if (!isUnlocked(form, 0L)) return false
         prefs.edit().putString(KEY_ACTIVE_FORM, form.id).apply()
         return true
     }
 
     fun getProgressPercent(): Int {
-        val mins = getActiveMinutes()
+        val mins = (prefs.getLong(KEY_ACTIVE_SECONDS, 0L) / 60L).toInt()
         val xp = getXpPoints()
         return when {
-            isUnlocked(SlimeForm.ANIME_L3) -> 100
-            isUnlocked(SlimeForm.UTILITY_L2) -> {
+            isUnlocked(SlimeForm.ANIME_L3, 0L) -> 100
+            isUnlocked(SlimeForm.UTILITY_L2, 0L) -> {
                 val mPct = ((mins - 15).coerceAtLeast(0) * 100) / 30
                 val xPct = ((xp - 15).coerceAtLeast(0) * 100) / 30
                 maxOf(mPct, xPct).coerceIn(0, 99)
@@ -180,12 +185,12 @@ class SlimeEvolutionManager(
 
     fun getProgressSummary(): String {
         val active = getActiveForm()
-        val mins = getActiveMinutes()
+        val mins = (prefs.getLong(KEY_ACTIVE_SECONDS, 0L) / 60L).toInt()
         val xp = getXpPoints()
         return when {
             isUnlockAllEnabled() -> "${active.shortLabel} · All 3 Forms Unlocked · ${mins}m · ${xp} XP"
-            isUnlocked(SlimeForm.ANIME_L3) -> "${active.shortLabel} · Max Evolution Awakened (${mins}m · ${xp} XP)"
-            isUnlocked(SlimeForm.UTILITY_L2) -> "${active.shortLabel} · ${mins}/45m or ${xp}/45 XP to Lv.3 Anime"
+            isUnlocked(SlimeForm.ANIME_L3, 0L) -> "${active.shortLabel} · Max Evolution Awakened (${mins}m · ${xp} XP)"
+            isUnlocked(SlimeForm.UTILITY_L2, 0L) -> "${active.shortLabel} · ${mins}/45m or ${xp}/45 XP to Lv.3 Anime"
             else -> "${active.shortLabel} · ${mins}/15m or ${xp}/15 XP to Lv.2 Utility"
         }
     }
@@ -222,8 +227,9 @@ class SlimeEvolutionManager(
      * Lazy sticky battery query (no persistent broadcast receiver).
      */
     fun isBatteryLow(): Boolean {
+        val ctx = context ?: return false
         return runCatching {
-            val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val intent = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
                 ?: return false
             val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
             val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)

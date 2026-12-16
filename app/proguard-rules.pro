@@ -51,6 +51,15 @@
 -keep class com.example.floatingvolume.VisionTokenBudget { *; }
 -keep class com.example.floatingvolume.SlimeEvolutionManager$SlimeForm { *; }
 -keep class com.example.floatingvolume.SlimeOrbCanvasView$SlimeMood { *; }
+-keep class com.example.floatingvolume.FloatingVolumeWidgetProvider { *; }
+-keep class com.example.floatingvolume.FloatingSleepTimerWidgetProvider { *; }
+-keep class com.example.floatingvolume.AutomationActionReceiver { *; }
+-keep class com.example.floatingvolume.VolumeHistoryStore { *; }
+-keep class com.example.floatingvolume.VolumeHistoryStore$* { *; }
+-keep class com.example.floatingvolume.HeadphoneSafetyGuard { *; }
+-keep class com.example.floatingvolume.HeadphoneSafetyGuard$* { *; }
+-keep class com.example.floatingvolume.PlacementPreviewSheet { *; }
+-keep class com.example.floatingvolume.PlacementPreviewSheet$* { *; }
 
 # Keep LiteRT-LM, MediaPipe UniversalEmbedder, and ML Kit Text Recognition reflection/native bindings
 -keep class com.google.ai.edge.litertlm.** { *; }

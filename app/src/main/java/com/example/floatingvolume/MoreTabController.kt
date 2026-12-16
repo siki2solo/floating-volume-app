@@ -6,6 +6,7 @@ import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -97,6 +98,15 @@ class MoreTabController(
         runCatching { dialog.show() }.onFailure { activeDialogs.remove(dialog) }
     }
 
+    private fun trackExternalDialog(dialog: Dialog) {
+        if (isDetached || activity.isFinishing || activity.isDestroyed) {
+            runCatching { dialog.dismiss() }
+            return
+        }
+        activeDialogs.add(dialog)
+        dialog.setOnDismissListener { activeDialogs.remove(dialog) }
+    }
+
     // Guard #1: strong field reference so Android's WeakHashMap cannot GC listener
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
         if (!isDetached) {
@@ -154,6 +164,11 @@ class MoreTabController(
     private var cardMoreDataSafety: View? = null
     private var rowSheetPerAppRules: View? = null
     private var rowSheetBackupRestore: View? = null
+    private var rowMoreHeadphoneGuard: View? = null
+    private var tvMoreScentHeadphoneGuard: TextView? = null
+    private var rowMoreVolumeHistory: View? = null
+    private var tvMoreScentVolumeHistory: TextView? = null
+    private var rowMoreTaskerIntents: View? = null
     private var btnMoreCopyDiagnostics: TextView? = null
     private var cardMoreMaintenance: View? = null
 
@@ -202,6 +217,11 @@ class MoreTabController(
         cardMoreDataSafety = activity.findViewById(R.id.cardMoreDataSafety)
         rowSheetPerAppRules = activity.findViewById(R.id.rowSheetPerAppRules)
         rowSheetBackupRestore = activity.findViewById(R.id.rowSheetBackupRestore)
+        rowMoreHeadphoneGuard = activity.findViewById(R.id.rowMoreHeadphoneGuard)
+        tvMoreScentHeadphoneGuard = activity.findViewById(R.id.tvMoreScentHeadphoneGuard)
+        rowMoreVolumeHistory = activity.findViewById(R.id.rowMoreVolumeHistory)
+        tvMoreScentVolumeHistory = activity.findViewById(R.id.tvMoreScentVolumeHistory)
+        rowMoreTaskerIntents = activity.findViewById(R.id.rowMoreTaskerIntents)
         btnMoreCopyDiagnostics = activity.findViewById(R.id.btnMoreCopyDiagnostics)
         cardMoreMaintenance = activity.findViewById(R.id.cardMoreMaintenance)
 
@@ -252,14 +272,17 @@ class MoreTabController(
             searchableCards.add(
                 SearchEntry(
                     it,
-                    "gestures double tap triple tap flick swipe diagonal long press quiet hours schedule bedtime preset"
+                    "gestures double tap triple tap flick swipe diagonal long press quiet hours schedule bedtime preset dnd do not disturb"
                 )
             )
         }
         cardMoreDataSafety?.let {
             val dataRows = listOfNotNull(
                 rowSheetPerAppRules?.let { r -> SearchableRow(r, "per app rules exclusions hide foreground") },
-                rowSheetBackupRestore?.let { r -> SearchableRow(r, "backup restore json export import config") },
+                rowSheetBackupRestore?.let { r -> SearchableRow(r, "backup restore json export import config undo rollback") },
+                rowMoreHeadphoneGuard?.let { r -> SearchableRow(r, "headphone safety guard ceiling limit volume listening reminder break") },
+                rowMoreVolumeHistory?.let { r -> SearchableRow(r, "volume history timeline privacy clear log audit changes triggers") },
+                rowMoreTaskerIntents?.let { r -> SearchableRow(r, "tasker macrodroid automate intent broadcast automation preset sleep timer") },
                 btnMoreCopyDiagnostics?.let { r -> SearchableRow(r, "copy diagnostics debug report ram thermal log") }
             )
             searchableCards.add(
@@ -380,6 +403,49 @@ class MoreTabController(
         rowMorePowerRag?.setOnClickListener { showRagMemoryManagerSheet() }
         rowMorePowerAssistive?.setOnClickListener { onOpenAssistiveSheet() }
         rowMorePowerSmartShot?.setOnClickListener { onOpenSmartShotTab() }
+        rowMoreHeadphoneGuard?.setOnClickListener {
+            HeadphoneSafetyGuard.showSafetySheet(activity, prefs, isDarkTheme) {
+                FloatingVolumeWidgetProvider.requestRefresh(activity)
+                FloatingSleepTimerWidgetProvider.requestRefresh(activity)
+                if (FloatingVolumeService.isInstanceRunning) {
+                    runCatching {
+                        activity.startService(
+                            Intent(activity, FloatingVolumeService::class.java).apply {
+                                action = FloatingVolumeService.ACTION_REFRESH_APPEARANCE
+                            }
+                        )
+                    }
+                }
+                refresh()
+            }?.let { trackExternalDialog(it) }
+        }
+        rowMoreVolumeHistory?.setOnClickListener {
+            val undoTs = prefs.getLong(FloatingVolumeService.KEY_LAST_UNDO_TS_MS, 0L)
+            val undoVol = prefs.getInt(FloatingVolumeService.KEY_LAST_UNDO_VOL, -1)
+            val canUndo = FloatingVolumeService.isInstanceRunning && undoVol >= 0 && (System.currentTimeMillis() - undoTs) <= 5 * 60_000L
+            VolumeHistoryStore.showHistorySheet(
+                activity = activity,
+                prefs = prefs,
+                isDark = isDarkTheme,
+                canUndoLatest = canUndo,
+                onUndoLatest = {
+                    if (FloatingVolumeService.isInstanceRunning) {
+                        runCatching {
+                            activity.startService(
+                                Intent(activity, FloatingVolumeService::class.java).apply {
+                                    action = FloatingVolumeService.ACTION_UNDO_VOLUME
+                                }
+                            )
+                        }
+                    }
+                    refresh()
+                },
+                onChanged = { refresh() }
+            )?.let { trackExternalDialog(it) }
+        }
+        rowMoreTaskerIntents?.setOnClickListener {
+            trackExternalDialog(AutomationActionReceiver.showTaskerReferenceDialog(activity, isDarkTheme))
+        }
         btnMoreCopyDiagnostics?.setOnClickListener { copyDiagnosticsAsync() }
     }
 
@@ -526,6 +592,17 @@ class MoreTabController(
             else -> "Rect"
         }
         tvMorePowerSmartShotStatus?.text = "$modeLabel · ${if (smartShotOn) "On" else "Off"} ›"
+
+        val guardOn = HeadphoneSafetyGuard.isEnabled(prefs)
+        val guardRem = HeadphoneSafetyGuard.getReminderMinutes(prefs)
+        tvMoreScentHeadphoneGuard?.text = if (guardOn) {
+            "${HeadphoneSafetyGuard.getCeilingPct(prefs)}% · ${if (guardRem > 0) "${guardRem}m" else "Off"} ›"
+        } else {
+            "Off ›"
+        }
+        val histOn = VolumeHistoryStore.isEnabled(prefs)
+        val histCount = VolumeHistoryStore.getCount(activity)
+        tvMoreScentVolumeHistory?.text = if (histOn) "$histCount events ›" else "Paused ›"
     }
 
     fun refreshRagCountAsync() {
@@ -789,8 +866,15 @@ class MoreTabController(
                 val perms = readPermissionsState()
                 val permSummary = perms.joinToString(", ") { "${it.first}=${if (it.second) "OK" else "MISSING"}" }
                 val versionName = runCatching {
-                    activity.packageManager.getPackageInfo(activity.packageName, 0).versionName ?: "6.0.1"
-                }.getOrDefault("6.0.1")
+                    val pm = activity.packageManager
+                    val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        pm.getPackageInfo(activity.packageName, PackageManager.PackageInfoFlags.of(0L))
+                    } else {
+                        @Suppress("DEPRECATION")
+                        pm.getPackageInfo(activity.packageName, 0)
+                    }
+                    info.versionName ?: "6.3"
+                }.getOrDefault("6.3")
                 val thermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
                     pm?.currentThermalStatus?.toString() ?: "0"

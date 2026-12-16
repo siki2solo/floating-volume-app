@@ -18,13 +18,18 @@ android {
     compileSdk = 35
     ndkVersion = "28.0.13004108"
 
+    buildFeatures {
+        buildConfig = true
+    }
+
     defaultConfig {
         applicationId = "com.example.floatingvolume"
         minSdk = 26
         targetSdk = 35
-        versionCode = 29
-        versionName = "6.1"
+        versionCode = 30
+        versionName = "6.2"
         resourceConfigurations += "en"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -44,6 +49,22 @@ android {
                     "-DGGML_BACKEND_DL=OFF"
                 )
             }
+        }
+    }
+
+    flavorDimensions += "edition"
+    productFlavors {
+        create("full") {
+            dimension = "edition"
+            isDefault = true
+            buildConfigField("boolean", "IS_FULL_EDITION", "true")
+            buildConfigField("String", "EDITION_NAME", "\"Full AI\"")
+        }
+        create("core") {
+            dimension = "edition"
+            versionNameSuffix = "-core"
+            buildConfigField("boolean", "IS_FULL_EDITION", "false")
+            buildConfigField("String", "EDITION_NAME", "\"Core\"")
         }
     }
 
@@ -128,9 +149,21 @@ android {
         }
     }
 
+    testOptions {
+        unitTests {
+            isReturnDefaultValues = true
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+androidComponents {
+    onVariants(selector().withFlavor("edition" to "core")) { variant ->
+        variant.packaging.jniLibs.excludes.addAll("**/libllm_asm_jni.so", "**/libc++_shared.so")
     }
 }
 
@@ -145,10 +178,16 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.activity:activity-ktx:1.9.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
-    // LiteRT-LM 0.19.1 (fixes Android OpenCL GPU SIGSEGV #3986 on external-weights .litertlm bundles)
-    implementation("com.google.ai.edge.litertlm:litertlm-android:0.19.1")
-    // MediaPipe Tasks Retrieval (isolated Slot 2 EmbeddingGemma 2 UniversalEmbedder)
-    implementation("com.google.mediapipe:tasks-retrieval:1.1.0")
-    // Bundled 100% Offline OCR (paired with ARM64 NEON llama.cpp libllm_asm_jni.so)
-    implementation("com.google.mlkit:text-recognition:16.0.1")
+
+    // Full AI Edition only (~53.8 MiB isolated out of Core flavor)
+    "fullImplementation"("com.google.ai.edge.litertlm:litertlm-android:0.19.1")
+    "fullImplementation"("com.google.mediapipe:tasks-retrieval:1.1.0")
+    "fullImplementation"("com.google.mlkit:text-recognition:16.0.1")
+
+    // Automated JVM Unit & Instrumentation Tests
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:core-ktx:1.6.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
 }

@@ -58,9 +58,6 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.TextRecognition
-import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
@@ -109,9 +106,7 @@ class LocalAiAgentController(
     @Volatile
     private var isDestroyed: Boolean = false
     private var isScreenInteractive: Boolean = true
-    private val ocrRecognizer by lazy {
-        TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-    }
+    private val ocrFacade by lazy { OfflineOcrFacade(context.applicationContext) }
     private var sharedOrbSessionId: String? = null
 
     private var orbView: SlimeOrbCanvasView? = null
@@ -343,10 +338,15 @@ class LocalAiAgentController(
         }
 
     private fun screenSize(): Pair<Int, Int> {
-        val dm = DisplayMetrics()
-        @Suppress("DEPRECATION")
-        windowManager.defaultDisplay.getRealMetrics(dm)
-        return dm.widthPixels to dm.heightPixels
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = windowManager.currentWindowMetrics.bounds
+            bounds.width() to bounds.height()
+        } else {
+            val dm = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.getRealMetrics(dm)
+            dm.widthPixels to dm.heightPixels
+        }
     }
 
     private fun isLandscape(): Boolean =
@@ -770,7 +770,7 @@ class LocalAiAgentController(
         try { tts?.shutdown() } catch (_: Exception) {}
         tts = null
         ttsReady = false
-        try { ocrRecognizer.close() } catch (_: Exception) {}
+        try { ocrFacade.close() } catch (_: Exception) {}
         lensClient.destroy()
         closeFloatingCard(restoreOrb = false)
         removeOrbOnly()
@@ -4272,18 +4272,11 @@ class LocalAiAgentController(
             handler.post { onResult("") }
             return
         }
-        try {
-            val image = InputImage.fromBitmap(bitmap, 0)
-            ocrRecognizer.process(image)
-                .addOnSuccessListener { visionText ->
-                    handler.post { onResult(visionText.text.trim()) }
-                }
-                .addOnFailureListener {
-                    handler.post { onResult("") }
-                }
-        } catch (_: Exception) {
-            handler.post { onResult("") }
-        }
+        ocrFacade.recognizeBitmap(
+            bitmap = bitmap,
+            onSuccess = { text -> handler.post { onResult(text) } },
+            onFailure = { handler.post { onResult("") } }
+        )
     }
 
     private fun generateViaOrchestrator(

@@ -231,6 +231,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var btnResetPresets: Button
     private lateinit var btnExportBackup: Button
     private lateinit var btnImportBackup: Button
+    private lateinit var tvBackupRollbackStatus: TextView
+    private lateinit var btnUndoBackupRestore: Button
 
     private lateinit var tvCurrentAudioRoute: TextView
     private lateinit var btnDeviceOff: Button
@@ -291,6 +293,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
     @SuppressLint("UseSwitchCompatOrMaterialCode")
     private lateinit var switchQuietHours: Switch
+
+    @SuppressLint("UseSwitchCompatOrMaterialCode")
+    private lateinit var switchDndSync: Switch
 
     @SuppressLint("UseSwitchCompatOrMaterialCode")
     private lateinit var switchPerAppRules: Switch
@@ -458,6 +463,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var btnQuietStartTime: Button
     private lateinit var btnQuietEndTime: Button
     private lateinit var spinnerQuietPreset: Spinner
+    private lateinit var spinnerDndPreset: Spinner
     private lateinit var btnAddPerAppRule: Button
     private lateinit var perAppRulesContainer: LinearLayout
 
@@ -834,7 +840,18 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             onFixBatteryOpt = { requestDirectBatteryOptimization() },
             onFixWriteSettings = { requestWriteSettingsPermissionIfNeeded() },
             onFixAccessibility = { requestAccessibilityPermission() },
-            onStartAndTestFloatingControl = { restartFloatingService(openTestPanel = true) }
+            onStartAndTestFloatingControl = { restartFloatingService(openTestPanel = true) },
+            onPreviewPlacement = {
+                PlacementPreviewSheet.showPlacementPreview(
+                    activity = this,
+                    prefs = prefs,
+                    isDark = isDarkModeActive(),
+                    safeTopPx = safeInsetTop,
+                    safeBottomPx = safeInsetBottom
+                ) {
+                    performFullSettingsResync()
+                }
+            }
         )
 
         homeDashboardController = HomeDashboardController(
@@ -941,6 +958,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         customizeTabController?.refresh()
         moreTabController?.refresh()
         notifyServiceRefreshAppearance()
+        FloatingVolumeWidgetProvider.requestRefresh(this)
+        FloatingSleepTimerWidgetProvider.requestRefresh(this)
+        refreshBackupRollbackUi()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -1059,6 +1079,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         refreshSlimeEvolutionUi()
         refreshDrillDownScents()
         homeDashboardController?.refresh()
+        homeDashboardController?.setHomeSlimeVisible(currentSlideIndex == 0)
         customizeTabController?.refresh()
         customizeTabController?.setOrbsPreviewVisible(currentSlideIndex == 3 && customizeSubTabIndex == 1)
         moreTabController?.refresh()
@@ -1067,6 +1088,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
     override fun onPause() {
         super.onPause()
+        homeDashboardController?.setHomeSlimeVisible(false)
         customizeTabController?.setOrbsPreviewVisible(false)
         notifyServiceHostAppForeground(false)
         prefs.unregisterOnSharedPreferenceChangeListener(this)
@@ -1162,7 +1184,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                     syncingViews = false
                 }
             }
-            LocalAiAgentController.KEY_AI_ORB_ENABLED -> {
+            LocalAiAgentController.KEY_AI_ORB_ENABLED,
+            SmartScreenshotController.KEY_SMART_SHOT_ENABLED -> {
                 if (!syncingViews) {
                     syncingViews = true
                     switchSmartShotEnabled.isChecked = prefs.getBoolean(
@@ -1171,6 +1194,15 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                     )
                     syncingViews = false
                 }
+                homeDashboardController?.refresh()
+                customizeTabController?.refresh()
+            }
+            SlimeEvolutionManager.KEY_ACTIVE_FORM,
+            SlimeEvolutionManager.KEY_UNLOCK_ALL,
+            SlimeEvolutionManager.KEY_XP_POINTS -> {
+                refreshSlimeEvolutionUi()
+                homeDashboardController?.refresh()
+                customizeTabController?.refresh()
             }
             LocalModelManager.KEY_ACTIVE_MODEL_PATH,
             LocalModelManager.KEY_ACTIVE_MODEL_NAME -> {
@@ -1471,6 +1503,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         btnResetPresets = findViewById(R.id.btnResetPresets)
         btnExportBackup = findViewById(R.id.btnExportBackup)
         btnImportBackup = findViewById(R.id.btnImportBackup)
+        tvBackupRollbackStatus = findViewById(R.id.tvBackupRollbackStatus)
+        btnUndoBackupRestore = findViewById(R.id.btnUndoBackupRestore)
 
         tvCurrentAudioRoute = findViewById(R.id.tvCurrentAudioRoute)
         btnDeviceOff = findViewById(R.id.btnDeviceOff)
@@ -1499,6 +1533,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         switchBrightnessHandle = findViewById(R.id.switchBrightnessHandle)
         switchBrightnessInSlider = findViewById(R.id.switchBrightnessInSlider)
         switchQuietHours = findViewById(R.id.switchQuietHours)
+        switchDndSync = findViewById(R.id.switchDndSync)
         switchPerAppRules = findViewById(R.id.switchPerAppRules)
 
         btnBrightLeft = findViewById(R.id.btnBrightLeft)
@@ -1621,6 +1656,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         btnQuietStartTime = findViewById(R.id.btnQuietStartTime)
         btnQuietEndTime = findViewById(R.id.btnQuietEndTime)
         spinnerQuietPreset = findViewById(R.id.spinnerQuietPreset)
+        spinnerDndPreset = findViewById(R.id.spinnerDndPreset)
         btnAddPerAppRule = findViewById(R.id.btnAddPerAppRule)
         perAppRulesContainer = findViewById(R.id.perAppRulesContainer)
 
@@ -2470,6 +2506,13 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             radiusDp = 10f
         )
         btnImportBackup.setTextColor(btnText)
+        btnUndoBackupRestore.background = makePillDrawable(
+            fillHex = if (dark) "#241908" else "#FFFBEB",
+            strokeHex = "#F59E0B",
+            radiusDp = 10f
+        )
+        btnUndoBackupRestore.setTextColor(Color.parseColor(if (dark) "#FCD34D" else "#B45309"))
+        tvBackupRollbackStatus.setTextColor(Color.parseColor(if (dark) "#9CA3AF" else "#475569"))
 
         btnAiGoogleSignIn.background = makePillDrawable(
             fillHex = if (dark) "#16161D" else "#FFFFFF",
@@ -2601,6 +2644,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             selectMoreSubTab(moreSubTabIndex)
             moreTabController?.refresh()
         }
+        homeDashboardController?.setHomeSlimeVisible(currentSlideIndex == 0)
         customizeTabController?.setOrbsPreviewVisible(currentSlideIndex == 3 && customizeSubTabIndex == 1)
 
         val dark = isDarkModeActive()
@@ -4102,17 +4146,21 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             spinnerHeadphonePreset.adapter = adapter
             spinnerSpeakerPreset.adapter = adapter
             spinnerQuietPreset.adapter = adapter
+            spinnerDndPreset.adapter = adapter
         }
 
         val hpId = prefs.getString(FloatingVolumeService.KEY_HEADPHONE_PRESET_ID, "bedtime")
         val spId = prefs.getString(FloatingVolumeService.KEY_SPEAKER_PRESET_ID, "gaming")
         val qId = prefs.getString(FloatingVolumeService.KEY_QUIET_PRESET_ID, "bedtime")
+        val dndId = prefs.getString(FloatingVolumeService.KEY_DND_PRESET_ID, "bedtime")
         val hpIdx = presetIdsCache.indexOf(hpId).let { if (it >= 0) it else 0 }
         val spIdx = presetIdsCache.indexOf(spId).let { if (it >= 0) it else 0 }
         val qIdx = presetIdsCache.indexOf(qId).let { if (it >= 0) it else 0 }
+        val dndIdx = presetIdsCache.indexOf(dndId).let { if (it >= 0) it else 0 }
         spinnerHeadphonePreset.setSelection(hpIdx, false)
         spinnerSpeakerPreset.setSelection(spIdx, false)
         spinnerQuietPreset.setSelection(qIdx, false)
+        spinnerDndPreset.setSelection(dndIdx, false)
     }
 
     private fun applyPresetObject(obj: JSONObject) {
@@ -4338,6 +4386,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             prefs.getBoolean(FloatingVolumeService.KEY_SHOW_BRIGHTNESS_IN_SLIDER, true)
         switchQuietHours.isChecked =
             prefs.getBoolean(FloatingVolumeService.KEY_QUIET_HOURS_ENABLED, false)
+        switchDndSync.isChecked =
+            prefs.getBoolean(FloatingVolumeService.KEY_DND_SYNC_ENABLED, false)
         switchPerAppRules.isChecked =
             prefs.getBoolean(FloatingVolumeService.KEY_PER_APP_RULES_ENABLED, false)
 
@@ -4517,6 +4567,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         updateEqSummaryUi()
         updatePresetPriorityStatusRow()
         syncInlinePresetEditorViews(preserveFocusedInputs = true)
+        refreshBackupRollbackUi()
         spinnerQuietPreset.post {
             if (myGen == syncGeneration) {
                 syncingViews = false
@@ -4611,9 +4662,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             )
         }
         rowSheetBackupRestore.setOnClickListener {
+            refreshBackupRollbackUi()
             openSectionBottomSheet(
                 title = "Backup & Restore JSON",
-                subtitle = "Export or restore all FloatingVolume preferences",
+                subtitle = "Export, validate & restore settings with 1-tap rollback",
                 contentView = sheetContentBackup
             )
         }
@@ -4947,6 +4999,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             importBackupLauncher.launch(arrayOf("application/json", "*/*"))
         }
 
+        btnUndoBackupRestore.setOnClickListener {
+            undoLastBackupRestore()
+        }
+
         switchHoldRepeat.setOnCheckedChangeListener { _, isChecked ->
             if (syncingViews) return@setOnCheckedChangeListener
             markCustomPresetAndApply { it.putBoolean(FloatingVolumeService.KEY_HOLD_TO_REPEAT, isChecked) }
@@ -5074,7 +5130,11 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                     Toast.LENGTH_LONG
                 ).show()
             } catch (_: Exception) {
-                Toast.makeText(this, "Unable to open App Info", Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    this,
+                    "Could not open App Info directly. Open Android Settings → Apps → Ferrite manually.",
+                    Toast.LENGTH_LONG
+                ).show()
             }
         }
 
@@ -5227,6 +5287,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         switchSmartShotEnabled.setOnCheckedChangeListener { _, isChecked ->
             if (syncingViews) return@setOnCheckedChangeListener
             prefs.edit().putBoolean(LocalAiAgentController.KEY_AI_ORB_ENABLED, isChecked).apply()
+            notifyServiceRefreshAppearance()
+            homeDashboardController?.refresh()
+            customizeTabController?.refresh()
         }
 
         switchOrbAutoFade.setOnCheckedChangeListener { _, isChecked ->
@@ -5257,6 +5320,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             btn.setOnClickListener {
                 if (slimeEvolutionManager.setActiveForm(form)) {
                     refreshSlimeEvolutionUi()
+                    notifyServiceRefreshAppearance()
+                    homeDashboardController?.refresh()
+                    customizeTabController?.refresh()
+                    customizeTabController?.playPreviewEvolutionCelebration()
                 } else {
                     Toast.makeText(this, slimeEvolutionManager.getLockedHint(form), Toast.LENGTH_SHORT).show()
                 }
@@ -5272,41 +5339,12 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             if (syncingViews) return@setOnCheckedChangeListener
             slimeEvolutionManager.setUnlockAllEnabled(isChecked)
             refreshSlimeEvolutionUi()
-        }
-
-        btnToggleGoogleLensFallback.setOnClickListener {
-            val showing = layoutGoogleLensFallbackBody.visibility == View.VISIBLE
-            layoutGoogleLensFallbackBody.visibility = if (showing) View.GONE else View.VISIBLE
-            btnToggleGoogleLensFallback.text = if (showing) {
-                "Optional Web Fallback: Google Lens Session ▸"
-            } else {
-                "Optional Web Fallback: Google Lens Session ▾"
+            notifyServiceRefreshAppearance()
+            homeDashboardController?.refresh()
+            customizeTabController?.refresh()
+            if (isChecked) {
+                customizeTabController?.playPreviewEvolutionCelebration()
             }
-        }
-
-        listOf(
-            btnSlimeFormPlayful to SlimeEvolutionManager.SlimeForm.PLAYFUL_L1,
-            btnSlimeFormUtility to SlimeEvolutionManager.SlimeForm.UTILITY_L2,
-            btnSlimeFormAnime to SlimeEvolutionManager.SlimeForm.ANIME_L3
-        ).forEach { (btn, form) ->
-            btn.setOnClickListener {
-                if (slimeEvolutionManager.setActiveForm(form)) {
-                    refreshSlimeEvolutionUi()
-                } else {
-                    Toast.makeText(this, slimeEvolutionManager.getLockedHint(form), Toast.LENGTH_SHORT).show()
-                }
-            }
-        }
-
-        switchSlimePokeQuips.setOnCheckedChangeListener { _, isChecked ->
-            if (syncingViews) return@setOnCheckedChangeListener
-            slimeEvolutionManager.setPokeQuipsEnabled(isChecked)
-        }
-
-        switchSlimeUnlockAll.setOnCheckedChangeListener { _, isChecked ->
-            if (syncingViews) return@setOnCheckedChangeListener
-            slimeEvolutionManager.setUnlockAllEnabled(isChecked)
-            refreshSlimeEvolutionUi()
         }
 
         btnToggleGoogleLensFallback.setOnClickListener {
@@ -5482,6 +5520,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         switchOrbAnimAwake.setOnCheckedChangeListener { _, isChecked ->
             if (syncingViews) return@setOnCheckedChangeListener
             prefs.edit().putBoolean(LocalAiAgentController.KEY_AI_ORB_ANIM_AWAKE, isChecked).apply()
+            notifyServiceRefreshAppearance()
+            homeDashboardController?.refresh()
+            customizeTabController?.refresh()
         }
 
         listOf(
@@ -5649,6 +5690,19 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
         }
 
+        switchDndSync.setOnCheckedChangeListener { _, isChecked ->
+            if (syncingViews) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(FloatingVolumeService.KEY_DND_SYNC_ENABLED, isChecked).apply()
+        }
+
+        spinnerDndPreset.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (syncingViews || position !in presetIdsCache.indices) return
+                prefs.edit().putString(FloatingVolumeService.KEY_DND_PRESET_ID, presetIdsCache[position]).apply()
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+
         switchPerAppRules.setOnCheckedChangeListener { _, isChecked ->
             if (syncingViews) return@setOnCheckedChangeListener
             prefs.edit().putBoolean(FloatingVolumeService.KEY_PER_APP_RULES_ENABLED, isChecked).apply()
@@ -5668,8 +5722,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             if (!Settings.canDrawOverlays(this)) {
                 Toast.makeText(
                     this,
-                    "Grant Display Over Other Apps permission first",
-                    Toast.LENGTH_SHORT
+                    "Cannot start floating service: Display Over Other Apps permission is off. Enable it in the Permissions screen opening now.",
+                    Toast.LENGTH_LONG
                 ).show()
                 openMorePermissions()
                 requestOverlayPermissionIfNeeded()
@@ -5693,6 +5747,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             stopService(Intent(this, FloatingVolumeService::class.java))
             updateServiceButtonsUi()
             homeDashboardController?.refresh()
+            FloatingVolumeWidgetProvider.requestRefresh(this)
+            FloatingSleepTimerWidgetProvider.requestRefresh(this)
         }
 
         bindPrecisionSlider(seekBarWidth, R.id.btnMinusWidth, R.id.btnPlusWidth) { progress, commit ->
@@ -5860,7 +5916,11 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             }
             Toast.makeText(this, "Backup exported successfully", Toast.LENGTH_SHORT).show()
         } catch (e: Exception) {
-            Toast.makeText(this, "Export failed: ${e.message}", Toast.LENGTH_SHORT).show()
+            Toast.makeText(
+                this,
+                "Backup export failed (${e.message ?: "storage access error"}). Pick a writable folder in Files and try again.",
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 
@@ -5931,10 +5991,63 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             }
 
             performFullSettingsResync()
-            Toast.makeText(this, "Backup restored (${result.appliedKeyCount} settings)", Toast.LENGTH_SHORT).show()
+            Toast.makeText(
+                this,
+                "Backup restored (${result.appliedKeyCount} settings). Undo snapshot saved.",
+                Toast.LENGTH_SHORT
+            ).show()
         } catch (e: Exception) {
-            Toast.makeText(this, "Restore aborted: ${e.message ?: "invalid backup"}", Toast.LENGTH_LONG).show()
+            Toast.makeText(
+                this,
+                "Restore aborted (${e.message ?: "invalid backup"}). Check the JSON file and try again.",
+                Toast.LENGTH_LONG
+            ).show()
         }
+    }
+
+    private fun refreshBackupRollbackUi() {
+        if (!::btnUndoBackupRestore.isInitialized || !::tvBackupRollbackStatus.isInitialized) return
+        val label = SettingsBackupManager.getUndoRestoreLabel(prefs)
+        if (label != null) {
+            tvBackupRollbackStatus.text = "Rollback ready: $label"
+            tvBackupRollbackStatus.visibility = View.VISIBLE
+            btnUndoBackupRestore.visibility = View.VISIBLE
+        } else {
+            tvBackupRollbackStatus.visibility = View.GONE
+            btnUndoBackupRestore.visibility = View.GONE
+        }
+    }
+
+    private fun undoLastBackupRestore() {
+        val result = SettingsBackupManager.restorePreImportRollback(
+            prefs = prefs,
+            gestureActionIds = gestureActionIds,
+            smartShotModeIds = smartShotModeIds,
+            aiOrbSkinIds = aiOrbSkinIds,
+            aiOrbColorModeIds = aiOrbColorModeIds,
+            aiOrbReactivityIds = aiOrbReactivityIds,
+            aiOrbTapModeIds = aiOrbTapModeIds,
+            assistiveCatalogIds = assistiveCatalogIds,
+            activePresetKey = KEY_ACTIVE_PRESET_ID
+        )
+        if (result == null) {
+            Toast.makeText(
+                this,
+                "No rollback snapshot available because no backup restore has run yet.",
+                Toast.LENGTH_SHORT
+            ).show()
+            refreshBackupRollbackUi()
+            return
+        }
+        ensurePresetsExist()
+        snapAllOrientationsToEdgeIfNeeded()
+        if (result.newDarkTheme != result.prevDarkTheme) {
+            AppCompatDelegate.setDefaultNightMode(
+                if (result.newDarkTheme) AppCompatDelegate.MODE_NIGHT_YES else AppCompatDelegate.MODE_NIGHT_NO
+            )
+        }
+        performFullSettingsResync()
+        Toast.makeText(this, "Reverted to pre-restore snapshot", Toast.LENGTH_SHORT).show()
     }
 
     private fun saveOverlayColor(colorInt: Int) {
@@ -6480,7 +6593,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
     }
 
-    private fun requestAccessibilityPermission() {
+    private fun launchAccessibilitySettingsDirect() {
         markTemporarySettingsPause()
         try {
             accessibilityPermissionLauncher.launch(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -6489,6 +6602,37 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
             )
         }
+    }
+
+    private fun requestAccessibilityPermission() {
+        if (isAccessibilityServiceEnabled()) {
+            launchAccessibilitySettingsDirect()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Accessibility Service Privacy Notice")
+            .setMessage(
+                "What it reads (ONLY when you enable optional automation):
+" +
+                    "• Active foreground app package name (for Per-App Volume Rules).
+" +
+                    "• Active screen layout or capture only when you tap Smart Screenshot or AI Orb tools.
+
+" +
+                    "What it NEVER collects or sends:
+" +
+                    "• Never reads passwords, keystrokes, private notifications, or banking text.
+" +
+                    "• Never uploads screen data off-device.
+
+" +
+                    "This service is completely optional. Volume slider, widgets, and presets work without it."
+            )
+            .setPositiveButton("Continue to Settings") { _, _ ->
+                launchAccessibilitySettingsDirect()
+            }
+            .setNegativeButton("Not Now", null)
+            .show()
     }
 
     private fun toggleHomeTorch() {
@@ -6515,13 +6659,21 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
             }
             if (backCameraId == null) {
-                Toast.makeText(this, "No flashlight available on this device", Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    this,
+                    "No camera flashlight hardware was found on this device. Flashlight shortcuts cannot be used here.",
+                    Toast.LENGTH_LONG
+                ).show()
                 return
             }
             cm.setTorchMode(backCameraId, nextOn)
             prefs.edit().putBoolean(FloatingVolumeService.KEY_FLASHLIGHT_ON, nextOn).apply()
-        } catch (_: Exception) {
-            Toast.makeText(this, "Could not toggle flashlight", Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            Toast.makeText(
+                this,
+                "Could not toggle flashlight (${e.message ?: "camera in use"}). Close any open camera app and try again.",
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 
@@ -6577,6 +6729,15 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
     private fun handleShortcutIntent(shortcutIntent: Intent?) {
         val safeIntent = shortcutIntent ?: return
+        if (safeIntent.getBooleanExtra(FloatingVolumeWidgetProvider.EXTRA_WIDGET_START_OVERLAY, false)) {
+            safeIntent.removeExtra(FloatingVolumeWidgetProvider.EXTRA_WIDGET_START_OVERLAY)
+            if (Settings.canDrawOverlays(this)) {
+                restartFloatingService(openTestPanel = false)
+            } else {
+                requestOverlayPermissionIfNeeded()
+            }
+            return
+        }
         val orbSessionId = safeIntent.getStringExtra(FloatingVolumeService.EXTRA_OPEN_CHAT_SESSION_ID)
         if (!orbSessionId.isNullOrBlank()) {
             safeIntent.removeExtra(FloatingVolumeService.EXTRA_OPEN_CHAT_SESSION_ID)

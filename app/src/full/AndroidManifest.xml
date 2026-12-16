@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- MediaPipe tasks-retrieval & tasks-core declare minSdk 28; EmbeddingGemmaEngineImpl gates usage on API 28+ with BM25 fallback on API 26-27 -->
+    <uses-sdk tools:overrideLibrary="com.google.mediapipe.tasks.retrieval,com.google.mediapipe.tasks.core,com.google.mediapipe.tasks.components,com.google.mediapipe.framework" />
+</manifest>

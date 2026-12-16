@@ -98,6 +98,7 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
         set(value) {
             if (field == value) return
             field = value
+            updateAccessibilityDescription()
             invalidate()
         }
 
@@ -113,6 +114,7 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
             } else {
                 scheduleNextIdleBlink()
             }
+            updateAccessibilityDescription()
             refreshAnimationLoop()
             invalidate()
         }
@@ -167,9 +169,10 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
     private var eatingUntilMs: Long = 0L
     private var happyUntilMs: Long = 0L
     private var pokeSquishUntilMs: Long = 0L
+    private var evolutionCelebUntilMs: Long = 0L
     private var animTickMs: Long = 0L
 
-    // Event-driven blink impulse (strictly zero-idle at rest in IDLE_PEEK)
+    // Event-driven blink impulse & evolution celebration
     private var blinkEndMs: Long = 0L
     private var idleBlinkRunnable: Runnable? = null
     private var blinkEndRunnable: Runnable? = null
@@ -180,7 +183,12 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
     private var transientMoodResetRunnable: Runnable? = null
     private var pokeResetRunnable: Runnable? = null
     private var petResetRunnable: Runnable? = null
+    private var celebResetRunnable: Runnable? = null
     private var restingMoodBeforeTransient: SlimeMood = SlimeMood.IDLE_PEEK
+
+    init {
+        updateAccessibilityDescription()
+    }
 
     private val density = context.resources.displayMetrics.density
 
@@ -215,6 +223,7 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
     }
 
     private val slimePath = Path()
+    private val accentPath = Path()
     private val motePath = Path()
     private val mouthPath = Path()
     private val sweatPath = Path()
@@ -224,13 +233,14 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
     private val hsvScratch = FloatArray(3)
     private val colorPairScratch = IntArray(2)
 
-    // Pre-allocated suspended internal motes (up to 7) & feeding sparkle burst (3)
+    // Pre-allocated suspended internal motes (up to 7), feeding sparkles (3), & evolution stars (5)
     private val moteBaseAngle = floatArrayOf(0.45f, 1.52f, 2.68f, 3.85f, 4.92f, 5.75f, 2.10f)
     private val moteRadialFrac = floatArrayOf(0.48f, 0.56f, 0.42f, 0.60f, 0.50f, 0.36f, 0.64f)
     private val moteSpeed = floatArrayOf(0.55f, -0.42f, 0.68f, -0.50f, 0.38f, -0.62f, 0.48f)
     private val moteSizeFrac = floatArrayOf(0.055f, 0.044f, 0.060f, 0.040f, 0.052f, 0.038f, 0.046f)
     private val motePhaseOffset = floatArrayOf(0.0f, 1.3f, 2.7f, 4.1f, 0.9f, 3.4f, 5.1f)
     private val sparkleAngles = floatArrayOf(-2.25f, -0.90f, 0.45f)
+    private val celebStarAngles = floatArrayOf(-2.55f, -1.95f, -1.35f, -0.75f, -0.25f)
 
     // Cached shaders (Guard #1 & #3: rebuilt ONLY when radius > 1f and key changes; zero onDraw allocations)
     private var cachedFresnelShader: RadialGradient? = null
@@ -339,6 +349,25 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
         moodHandler.postDelayed(r, delayMs)
     }
 
+    private fun updateAccessibilityDescription() {
+        val moodDesc = when {
+            isSleepingTucked || currentMood == SlimeMood.SLEEPY -> "Sleepy"
+            currentMood == SlimeMood.THINKING -> "Thinking"
+            currentMood == SlimeMood.EATING_MEMORY -> "Feeding memory"
+            currentMood == SlimeMood.HAPPY -> "Happy"
+            currentMood == SlimeMood.DIZZY_ERROR -> "Warning or evicted"
+            currentMood == SlimeMood.DRAG_CURIOUS -> "Curious"
+            else -> "Awake"
+        }
+        val skinDesc = when (skin) {
+            LocalAiAgentController.SKIN_CYBER_RING -> "Cyber Ring orb"
+            LocalAiAgentController.SKIN_PLASMA -> "Plasma orb"
+            LocalAiAgentController.SKIN_CLASSIC -> "Classic orb"
+            else -> "${evolutionForm.shortLabel} Slime companion"
+        }
+        contentDescription = "$skinDesc, $moodDesc"
+    }
+
     private fun cancelTransientFallbacks() {
         transientMoodResetRunnable?.let { moodHandler.removeCallbacks(it) }
         transientMoodResetRunnable = null
@@ -346,9 +375,12 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
         pokeResetRunnable = null
         petResetRunnable?.let { moodHandler.removeCallbacks(it) }
         petResetRunnable = null
+        celebResetRunnable?.let { moodHandler.removeCallbacks(it) }
+        celebResetRunnable = null
         audioAuraResetRunnable?.let { moodHandler.removeCallbacks(it) }
         audioAuraResetRunnable = null
         audioAuraUntilMs = 0L
+        evolutionCelebUntilMs = 0L
         cancelIdleBlinkSchedule()
     }
 
@@ -543,6 +575,7 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
             restingMoodBeforeTransient = currentMood
         }
         currentMood = mood
+        updateAccessibilityDescription()
         val now = SystemClock.uptimeMillis()
         when (mood) {
             SlimeMood.EATING_MEMORY -> {
@@ -555,10 +588,12 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
                     if (currentMood == SlimeMood.EATING_MEMORY) {
                         currentMood = SlimeMood.HAPPY
                         squishVel += 0.65f
+                        updateAccessibilityDescription()
                         invalidate()
                         scheduleTransientMoodFallback(920L) {
                             if (currentMood == SlimeMood.HAPPY) {
                                 currentMood = restingMoodBeforeTransient
+                                updateAccessibilityDescription()
                                 refreshAnimationLoop()
                                 invalidate()
                             }
@@ -572,6 +607,7 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
                 scheduleTransientMoodFallback(920L) {
                     if (currentMood == SlimeMood.HAPPY) {
                         currentMood = restingMoodBeforeTransient
+                        updateAccessibilityDescription()
                         refreshAnimationLoop()
                         invalidate()
                     }
@@ -587,6 +623,39 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
 
     fun triggerHappyBounce() = setMood(SlimeMood.HAPPY)
 
+    fun triggerEvolutionCelebration() {
+        val now = SystemClock.uptimeMillis()
+        evolutionCelebUntilMs = now + 1150L
+        happyUntilMs = max(happyUntilMs, now + 1150L)
+        squishVel += 1.25f
+        if (currentMood == SlimeMood.SLEEPY || currentMood == SlimeMood.IDLE_PEEK) {
+            restingMoodBeforeTransient = currentMood
+        }
+        if (currentMood != SlimeMood.THINKING && currentMood != SlimeMood.DIZZY_ERROR) {
+            currentMood = SlimeMood.HAPPY
+            updateAccessibilityDescription()
+            scheduleTransientMoodFallback(1160L) {
+                if (currentMood == SlimeMood.HAPPY) {
+                    currentMood = restingMoodBeforeTransient
+                    updateAccessibilityDescription()
+                    refreshAnimationLoop()
+                    invalidate()
+                }
+            }
+        }
+        celebResetRunnable?.let { moodHandler.removeCallbacks(it) }
+        val cr = Runnable {
+            celebResetRunnable = null
+            evolutionCelebUntilMs = 0L
+            refreshAnimationLoop()
+            invalidate()
+        }
+        celebResetRunnable = cr
+        moodHandler.postDelayed(cr, 1170L)
+        refreshAnimationLoop()
+        invalidate()
+    }
+
     fun triggerPokeSquish() {
         val now = SystemClock.uptimeMillis()
         pokeSquishUntilMs = now + 520L
@@ -597,9 +666,11 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
         }
         if (currentMood != SlimeMood.THINKING && currentMood != SlimeMood.DIZZY_ERROR) {
             currentMood = SlimeMood.HAPPY
+            updateAccessibilityDescription()
             scheduleTransientMoodFallback(920L) {
                 if (currentMood == SlimeMood.HAPPY) {
                     currentMood = restingMoodBeforeTransient
+                    updateAccessibilityDescription()
                     refreshAnimationLoop()
                     invalidate()
                 }
@@ -700,6 +771,7 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
             now < happyUntilMs ||
             now < pokeSquishUntilMs ||
             now < petGlowUntilMs ||
+            now < evolutionCelebUntilMs ||
             (skin == LocalAiAgentController.SKIN_SLIME && now < audioAuraUntilMs) ||
             petActive
         if (hasTransient) return true
@@ -708,7 +780,7 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
         }
         if (!areSpringsSettled()) return true
         if (skin == LocalAiAgentController.SKIN_SLIME) {
-            // Strict zero-idle rest posture: stop completely in IDLE_PEEK / SLEEPY once springs settle
+            if (currentMood == SlimeMood.IDLE_PEEK) return animateWhileAwake
             return false
         }
         // Guard #3 & #4: Orbs (Classic halo, Cyber Ring dual-arcs, Plasma breathing) animate cleanly while awake
@@ -778,14 +850,25 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
                 interpolator = LinearInterpolator()
                 addUpdateListener {
                     val now = SystemClock.uptimeMillis()
-                    if (thermalCoolMode && now - animTickMs < 48L) return@addUpdateListener
+                    val minInterval = when {
+                        thermalCoolMode -> 48L
+                        skin == LocalAiAgentController.SKIN_SLIME &&
+                            currentMood == SlimeMood.IDLE_PEEK &&
+                            !petActive &&
+                            now >= evolutionCelebUntilMs &&
+                            areSpringsSettled() -> 42L
+                        else -> 0L
+                    }
+                    if (minInterval > 0L && now - animTickMs < minInterval) return@addUpdateListener
                     animTickMs = now
                     val r = max(12f, min(width, height) / 2f - dpF(3f))
                     stepSprings(now, r)
                     if (currentMood == SlimeMood.EATING_MEMORY && now >= eatingUntilMs) {
                         currentMood = SlimeMood.HAPPY
+                        updateAccessibilityDescription()
                     } else if (currentMood == SlimeMood.HAPPY && now >= happyUntilMs) {
                         currentMood = restingMoodBeforeTransient
+                        updateAccessibilityDescription()
                     }
                     if (!shouldRunAnimator()) {
                         awakeAnimator?.cancel()
@@ -1157,9 +1240,17 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
         } else 0f
         val eatSquish = if (eatRem > 0L && animating) sin(eatProg * PI).toFloat() * 0.13f else 0f
 
+        val celebRem = if (animating) (evolutionCelebUntilMs - nowMs).coerceAtLeast(0L) else 0L
+        val celebProg = if (celebRem > 0L) (1f - (celebRem / 1150f)).coerceIn(0f, 1f) else 0f
+        val celebHop = if (celebRem > 0L) {
+            -abs(sin(celebProg * PI * 3.0)).toFloat() * radius * 0.16f * amp
+        } else 0f
+
         val happyRem = if (animating && currentMood == SlimeMood.HAPPY) (happyUntilMs - nowMs).coerceAtLeast(0L) else 0L
         val happyProg = if (happyRem > 0L) 1f - (happyRem / 920f) else 0f
-        val happyHop = if (happyRem > 0L) {
+        val happyHop = if (celebRem > 0L) {
+            celebHop
+        } else if (happyRem > 0L) {
             -abs(sin(happyProg * PI * 2.0)).toFloat() * radius * 0.15f * amp
         } else 0f
 
@@ -1171,6 +1262,7 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
         val activeBreath = when {
             !animating -> 0f
             currentMood == SlimeMood.THINKING -> sin(phase * 1.4f) * 0.055f * amp
+            currentMood == SlimeMood.IDLE_PEEK && animateWhileAwake -> sin(phase) * 0.028f * amp
             else -> 0f
         }
 
@@ -1181,18 +1273,19 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
         val sx = rawSx
         val sy = ((1f / rawSx) + sleepyMeltY).coerceIn(0.74f, 1.28f)
 
-        val baseY = cy + radius * 0.88f + happyHop
+        val baseY = cy + radius * 0.86f + happyHop
         val dizzyTilt = if (currentMood == SlimeMood.DIZZY_ERROR && animating) sin(phase * 2.2f) * 0.11f else 0f
         val petSkew = if (petActive) petNormX * 0.12f else 0f
         val tiltSkew = ((dragTiltX / 16f) * 0.14f * amp) + dizzyTilt + petSkew
 
         val coreColor = resolveCoreTelemetryColor()
         val auraColor = when {
+            celebRem > 0L -> COLOR_READY_CYAN
             currentMood == SlimeMood.THINKING || brainThinking -> COLOR_TRACE_VIOLET
             currentMood == SlimeMood.DIZZY_ERROR -> COLOR_AMBER_ALERT
             else -> c1
         }
-        val auraPulse = if ((currentMood == SlimeMood.THINKING || brainThinking) && animating) {
+        val auraPulse = if ((currentMood == SlimeMood.THINKING || brainThinking || celebRem > 0L) && animating) {
             1.02f + (0.07f * (0.5f + 0.5f * sin(phase * 2f))) + tokenPulseEnergy * 0.06f
         } else 1.03f
 
@@ -1214,17 +1307,48 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
         canvas.skew(tiltSkew, 0f)
         canvas.translate(-cx, -baseY)
 
-        // LAYER 1: Volume-preserving organic jelly contour Path
-        val topY = cy - radius * 0.80f
-        val bottomY = cy + radius * 0.82f
-        val wHalf = radius * 0.94f
+        // LAYER 1: Distinct procedural silhouette per evolution form (top headroom reserves 24% radius for sprout/antennae/ears)
+        val topY = when (evolutionForm) {
+            SlimeEvolutionManager.SlimeForm.UTILITY_L2 -> cy - radius * 0.72f
+            SlimeEvolutionManager.SlimeForm.ANIME_L3 -> cy - radius * 0.70f
+            else -> cy - radius * 0.72f
+        }
+        val bottomY = cy + radius * 0.80f
+        val wHalf = when (evolutionForm) {
+            SlimeEvolutionManager.SlimeForm.UTILITY_L2 -> radius * 0.86f
+            SlimeEvolutionManager.SlimeForm.ANIME_L3 -> radius * 0.90f
+            else -> radius * 0.94f
+        }
         val wobbleTop = if (animating && !isSleepy) sin(phase * 1.5f) * radius * 0.025f * amp else 0f
         slimePath.reset()
-        slimePath.moveTo(cx + wobbleTop, topY)
-        slimePath.cubicTo(cx + wHalf * 0.62f, topY, cx + wHalf, cy - radius * 0.05f, cx + wHalf * 0.96f, cy + radius * 0.44f)
-        slimePath.cubicTo(cx + wHalf * 0.92f, bottomY + radius * 0.06f, cx + wHalf * 0.44f, bottomY, cx, bottomY)
-        slimePath.cubicTo(cx - wHalf * 0.44f, bottomY, cx - wHalf * 0.92f, bottomY + radius * 0.06f, cx - wHalf * 0.96f, cy + radius * 0.44f)
-        slimePath.cubicTo(cx - wHalf, cy - radius * 0.05f, cx - wHalf * 0.62f, topY, cx + wobbleTop, topY)
+        when (evolutionForm) {
+            SlimeEvolutionManager.SlimeForm.UTILITY_L2 -> {
+                // Crisp beveled tactical dome
+                slimePath.moveTo(cx + wobbleTop * 0.6f, topY)
+                slimePath.cubicTo(cx + wHalf * 0.58f, topY, cx + wHalf * 0.95f, topY + radius * 0.34f, cx + wHalf, cy + radius * 0.10f)
+                slimePath.cubicTo(cx + wHalf * 0.96f, bottomY - radius * 0.04f, cx + wHalf * 0.50f, bottomY, cx, bottomY)
+                slimePath.cubicTo(cx - wHalf * 0.50f, bottomY, cx - wHalf * 0.96f, bottomY - radius * 0.04f, cx - wHalf, cy + radius * 0.10f)
+                slimePath.cubicTo(cx - wHalf * 0.95f, topY + radius * 0.34f, cx - wHalf * 0.58f, topY, cx + wobbleTop * 0.6f, topY)
+            }
+            SlimeEvolutionManager.SlimeForm.ANIME_L3 -> {
+                // Sleek dome + twin translucent cat-ear/winglet tufts integrated into contour
+                slimePath.moveTo(cx + wobbleTop, topY + radius * 0.06f)
+                slimePath.cubicTo(cx + wHalf * 0.25f, topY + radius * 0.05f, cx + wHalf * 0.42f, topY - radius * 0.16f, cx + wHalf * 0.58f, topY - radius * 0.15f)
+                slimePath.cubicTo(cx + wHalf * 0.72f, topY - radius * 0.14f, cx + wHalf * 0.84f, cy - radius * 0.20f, cx + wHalf, cy + radius * 0.18f)
+                slimePath.cubicTo(cx + wHalf * 0.94f, bottomY + radius * 0.04f, cx + wHalf * 0.44f, bottomY, cx, bottomY)
+                slimePath.cubicTo(cx - wHalf * 0.44f, bottomY, cx - wHalf * 0.94f, bottomY + radius * 0.04f, cx - wHalf, cy + radius * 0.18f)
+                slimePath.cubicTo(cx - wHalf * 0.84f, cy - radius * 0.20f, cx - wHalf * 0.72f, topY - radius * 0.14f, cx - wHalf * 0.58f, topY - radius * 0.15f)
+                slimePath.cubicTo(cx - wHalf * 0.42f, topY - radius * 0.16f, cx - wHalf * 0.25f, topY + radius * 0.05f, cx + wobbleTop, topY + radius * 0.06f)
+            }
+            else -> {
+                // Lv.1 Playful soft pillowy dome with chubby cheeks
+                slimePath.moveTo(cx + wobbleTop, topY)
+                slimePath.cubicTo(cx + wHalf * 0.62f, topY, cx + wHalf, cy - radius * 0.02f, cx + wHalf * 0.97f, cy + radius * 0.44f)
+                slimePath.cubicTo(cx + wHalf * 0.92f, bottomY + radius * 0.06f, cx + wHalf * 0.44f, bottomY, cx, bottomY)
+                slimePath.cubicTo(cx - wHalf * 0.44f, bottomY, cx - wHalf * 0.92f, bottomY + radius * 0.06f, cx - wHalf * 0.97f, cy + radius * 0.44f)
+                slimePath.cubicTo(cx - wHalf, cy - radius * 0.02f, cx - wHalf * 0.62f, topY, cx + wobbleTop, topY)
+            }
+        }
         slimePath.close()
 
         // Clip all internal jelly layers strictly inside bodyPath
@@ -1380,10 +1504,19 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
                 canvas.drawCircle(faceCx + radius * 0.03f, faceCy + radius * 0.27f, max(dpF(1.35f), radius * 0.044f), eyePaint)
             }
             isSleepy || isBlinking -> {
+                val winkRightOnly = !isSleepy && evolutionForm == SlimeEvolutionManager.SlimeForm.ANIME_L3 && ((nowMs / 350L) % 3L == 0L)
                 strokePaint.color = COLOR_FACE_INK
                 strokePaint.strokeWidth = max(dpF(1.55f), radius * 0.074f)
                 strokePaint.strokeCap = Paint.Cap.ROUND
-                if (currentMood == SlimeMood.SLEEPY && !isSleepingTucked) {
+                if (winkRightOnly) {
+                    // ANIME_L3 occasional cute left-eye open + right-eye wink
+                    rectTmp.set(faceCx - eyeSep - eyeW, eyeY - eyeH, faceCx - eyeSep + eyeW, eyeY + eyeH)
+                    canvas.drawOval(rectTmp, eyePaint)
+                    canvas.drawCircle(faceCx - eyeSep - eyeW * 0.25f, eyeY - eyeH * 0.36f, max(dpF(1.25f), radius * 0.046f), whitePaint)
+                    canvas.drawCircle(faceCx - eyeSep + eyeW * 0.22f, eyeY + eyeH * 0.34f, max(dpF(0.9f), radius * 0.028f), whitePaint)
+                    rectTmp.set(faceCx + eyeSep - eyeW, eyeY - eyeW * 0.4f, faceCx + eyeSep + eyeW, eyeY + eyeW * 0.8f)
+                    canvas.drawArc(rectTmp, 200f, 140f, false, strokePaint)
+                } else if (currentMood == SlimeMood.SLEEPY && !isSleepingTucked) {
                     rectTmp.set(faceCx - eyeSep - eyeW, eyeY - eyeW * 0.4f, faceCx - eyeSep + eyeW, eyeY + eyeW * 0.8f)
                     canvas.drawArc(rectTmp, 15f, 150f, false, strokePaint)
                     rectTmp.set(faceCx + eyeSep - eyeW, eyeY - eyeW * 0.4f, faceCx + eyeSep + eyeW, eyeY + eyeW * 0.8f)
@@ -1406,7 +1539,7 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
                 canvas.drawCircle(faceCx + eyeSep - eyeW * 0.25f, eyeY - eyeH * 0.36f, sparkleR, whitePaint)
 
                 if (evolutionForm == SlimeEvolutionManager.SlimeForm.ANIME_L3) {
-                    val miniR = max(dpF(0.9f), radius * 0.028f)
+                    val miniR = max(dpF(0.95f), radius * 0.032f)
                     canvas.drawCircle(faceCx - eyeSep + eyeW * 0.24f, eyeY + eyeH * 0.34f, miniR, whitePaint)
                     canvas.drawCircle(faceCx + eyeSep + eyeW * 0.24f, eyeY + eyeH * 0.34f, miniR, whitePaint)
                 }
@@ -1433,7 +1566,28 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
             }
         }
 
-        // Exit clipPath(bodyPath) BEFORE drawing the rim stroke
+        // Lv.2 Utility translucent cyber brow visor strip + sweeping scan glint
+        if (evolutionForm == SlimeEvolutionManager.SlimeForm.UTILITY_L2 && !isSleepingTucked) {
+            val visorL = faceCx - eyeSep - eyeW * 1.65f
+            val visorR = faceCx + eyeSep + eyeW * 1.65f
+            val visorT = eyeY - eyeH * 1.25f
+            val visorB = eyeY + eyeH * 0.92f
+            rectTmp.set(visorL, visorT, visorR, visorB)
+            pelletPaint.color = Color.argb(66, 0, 229, 255)
+            canvas.drawRoundRect(rectTmp, dpF(5f), dpF(5f), pelletPaint)
+            strokePaint.color = Color.argb(180, 0, 229, 255)
+            strokePaint.strokeWidth = max(dpF(1.1f), radius * 0.040f)
+            canvas.drawRoundRect(rectTmp, dpF(5f), dpF(5f), strokePaint)
+            if (animating) {
+                val scanT = (0.5f + 0.5f * sin(phase * 1.5f)).coerceIn(0.08f, 0.92f)
+                val scanX = visorL + (visorR - visorL) * scanT
+                strokePaint.color = Color.argb(190, 255, 255, 255)
+                strokePaint.strokeWidth = max(dpF(1.1f), radius * 0.036f)
+                canvas.drawLine(scanX, visorT + dpF(1f), scanX, visorB - dpF(1f), strokePaint)
+            }
+        }
+
+        // Exit clipPath(bodyPath) BEFORE drawing the rim stroke & form crown accessories
         canvas.restoreToCount(clipSave)
 
         // Guard #1: Unclipped 1.5dp translucent inner rim stroke drawn AFTER canvas.restore() to mask clipPath edge aliasing
@@ -1441,15 +1595,170 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
             currentMood == SlimeMood.THINKING || brainThinking -> Color.parseColor("#D8A78BFA")
             currentMood == SlimeMood.DIZZY_ERROR -> Color.parseColor("#E6F59E0B")
             evolutionForm == SlimeEvolutionManager.SlimeForm.UTILITY_L2 -> Color.parseColor("#D800E5FF")
+            evolutionForm == SlimeEvolutionManager.SlimeForm.ANIME_L3 -> Color.parseColor("#D8C4B5FD")
             else -> Color.parseColor("#BDFFFFFF")
         }
         rimPaint.strokeWidth = dpF(1.5f)
         canvas.drawPath(slimePath, rimPaint)
 
+        // LAYER 7: Form-distinct crown accessories & sleepy Zz micro-glyphs (zero-allocation)
+        drawEvolutionFormAccessories(canvas, cx, cy, radius, topY, wHalf, c1, wobbleTop, phase, animating, isSleepy)
+
         // v6.0 Proactive Hardware Salience visual cues (zero allocations, respects sleep/zero-motion)
         drawSlimeHardwareSensorCues(canvas, cx, cy, radius, topY, wHalf, phase, animating, nowMs)
 
         canvas.restoreToCount(outerSave)
+
+        // Unsquashed Celebration expanding ring & 5 rising 4-point stars on evolution/level-up test
+        if (celebRem > 0L) {
+            drawEvolutionCelebrationOverlay(canvas, cx, cy, radius, celebProg)
+        }
+    }
+
+    private fun drawEvolutionFormAccessories(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        radius: Float,
+        topY: Float,
+        wHalf: Float,
+        c1: Int,
+        wobbleTop: Float,
+        phase: Float,
+        animating: Boolean,
+        isSleepy: Boolean
+    ) {
+        when (evolutionForm) {
+            SlimeEvolutionManager.SlimeForm.PLAYFUL_L1 -> {
+                // Spring-coupled bouncing jelly sprout (ahoge) + droplet leaf
+                val rootX = cx + wobbleTop
+                val rootY = topY + radius * 0.02f
+                val swayX = (wobbleTop * 1.45f) + (coreOffsetX * 0.50f) + if (animating && !isSleepy) sin(phase * 1.5f) * radius * 0.05f else 0f
+                val tipX = rootX + swayX
+                val tipY = topY - radius * 0.21f + (squishSpring * radius * 0.14f)
+                strokePaint.color = (c1 and 0x00FFFFFF) or 0xE6000000.toInt()
+                strokePaint.strokeWidth = max(dpF(1.8f), radius * 0.072f)
+                strokePaint.strokeCap = Paint.Cap.ROUND
+                accentPath.reset()
+                accentPath.moveTo(rootX, rootY)
+                accentPath.quadTo(rootX + swayX * 0.25f, topY - radius * 0.12f, tipX, tipY)
+                canvas.drawPath(accentPath, strokePaint)
+                // Tiny jelly droplet leaf on tip
+                pelletPaint.color = COLOR_READY_CYAN
+                canvas.save()
+                canvas.translate(tipX, tipY)
+                canvas.rotate(18f + (swayX * 1.4f).coerceIn(-25f, 25f))
+                rectTmp.set(0f, -radius * 0.055f, radius * 0.135f, radius * 0.055f)
+                canvas.drawOval(rectTmp, pelletPaint)
+                canvas.restore()
+                strokePaint.strokeCap = Paint.Cap.BUTT
+            }
+            SlimeEvolutionManager.SlimeForm.UTILITY_L2 -> {
+                // Twin glowing cyan HUD antennae above crown temples
+                val antSpan = wHalf * 0.42f
+                val antH = radius * 0.19f
+                val nodeR = max(dpF(2.0f), radius * 0.070f)
+                strokePaint.color = COLOR_READY_CYAN
+                strokePaint.strokeWidth = max(dpF(1.5f), radius * 0.054f)
+                strokePaint.strokeCap = Paint.Cap.ROUND
+                val lx0 = cx - antSpan
+                val ly0 = topY + radius * 0.10f
+                val lx1 = cx - antSpan * 1.24f
+                val ly1 = topY - antH
+                val rx0 = cx + antSpan
+                val ry0 = topY + radius * 0.10f
+                val rx1 = cx + antSpan * 1.24f
+                val ry1 = topY - antH
+                canvas.drawLine(lx0, ly0, lx1, ly1, strokePaint)
+                canvas.drawLine(rx0, ry0, rx1, ry1, strokePaint)
+                pelletPaint.color = COLOR_READY_CYAN
+                canvas.drawCircle(lx1, ly1, nodeR, pelletPaint)
+                canvas.drawCircle(rx1, ry1, nodeR, pelletPaint)
+                whitePaint.alpha = 215
+                canvas.drawCircle(lx1, ly1, nodeR * 0.45f, whitePaint)
+                canvas.drawCircle(rx1, ry1, nodeR * 0.45f, whitePaint)
+                whitePaint.alpha = 255
+                strokePaint.strokeCap = Paint.Cap.BUTT
+            }
+            SlimeEvolutionManager.SlimeForm.ANIME_L3 -> {
+                // Floating 4-point star halo above crown
+                val haloBob = if (animating && !isSleepy) sin(phase * 1.3f) * radius * 0.032f else 0f
+                val hx = cx + wobbleTop * 0.5f
+                val hy = topY - radius * 0.16f + haloBob
+                val outer = max(dpF(4.0f), radius * 0.155f)
+                val inner = outer * 0.34f
+                pelletPaint.color = COLOR_TRACE_VIOLET
+                canvas.drawCircle(hx, hy, outer * 0.85f, pelletPaint.apply { alpha = 70 })
+                pelletPaint.alpha = 255
+                accentPath.reset()
+                accentPath.moveTo(hx, hy - outer)
+                accentPath.lineTo(hx + inner, hy - inner)
+                accentPath.lineTo(hx + outer, hy)
+                accentPath.lineTo(hx + inner, hy + inner)
+                accentPath.lineTo(hx, hy + outer)
+                accentPath.lineTo(hx - inner, hy + inner)
+                accentPath.lineTo(hx - outer, hy)
+                accentPath.lineTo(hx - inner, hy - inner)
+                accentPath.close()
+                canvas.drawPath(accentPath, whitePaint)
+            }
+        }
+
+        // Floating 'Z z' stroke micro-glyphs when Sleepy (zero DrawText alloc)
+        if (isSleepy) {
+            strokePaint.color = Color.argb(215, 226, 232, 240)
+            strokePaint.strokeCap = Paint.Cap.ROUND
+            strokePaint.strokeJoin = Paint.Join.ROUND
+            val z1x = cx + wHalf * 0.48f
+            val z1y = topY - radius * 0.06f
+            val z1s = max(dpF(3.5f), radius * 0.11f)
+            strokePaint.strokeWidth = max(dpF(1.3f), radius * 0.045f)
+            accentPath.reset()
+            accentPath.moveTo(z1x - z1s * 0.5f, z1y - z1s * 0.5f)
+            accentPath.lineTo(z1x + z1s * 0.5f, z1y - z1s * 0.5f)
+            accentPath.lineTo(z1x - z1s * 0.5f, z1y + z1s * 0.5f)
+            accentPath.lineTo(z1x + z1s * 0.5f, z1y + z1s * 0.5f)
+            canvas.drawPath(accentPath, strokePaint)
+
+            val z2x = cx + wHalf * 0.72f
+            val z2y = topY - radius * 0.19f
+            val z2s = z1s * 0.72f
+            strokePaint.strokeWidth = max(dpF(1.1f), radius * 0.036f)
+            accentPath.reset()
+            accentPath.moveTo(z2x - z2s * 0.5f, z2y - z2s * 0.5f)
+            accentPath.lineTo(z2x + z2s * 0.5f, z2y - z2s * 0.5f)
+            accentPath.lineTo(z2x - z2s * 0.5f, z2y + z2s * 0.5f)
+            accentPath.lineTo(z2x + z2s * 0.5f, z2y + z2s * 0.5f)
+            canvas.drawPath(accentPath, strokePaint)
+            strokePaint.strokeCap = Paint.Cap.BUTT
+        }
+    }
+
+    private fun drawEvolutionCelebrationOverlay(canvas: Canvas, cx: Float, cy: Float, radius: Float, prog: Float) {
+        val alpha = ((1f - prog) * 235f).roundToInt().coerceIn(0, 235)
+        strokePaint.color = Color.argb(alpha, 0, 229, 255)
+        strokePaint.strokeWidth = max(dpF(1.8f), radius * 0.065f * (1f - prog * 0.5f))
+        canvas.drawCircle(cx, cy, radius * (0.72f + prog * 0.34f), strokePaint)
+        for (i in celebStarAngles.indices) {
+            val angle = celebStarAngles[i]
+            val dist = radius * (0.38f + prog * 0.60f)
+            val sx = cx + cos(angle) * dist
+            val sy = cy + sin(angle) * dist - (prog * radius * 0.16f)
+            val starR = max(dpF(2.2f), radius * 0.088f * (1f - prog * 0.35f))
+            val inner = starR * 0.36f
+            pelletPaint.color = Color.argb(alpha, if (i % 2 == 0) 0 else 167, if (i % 2 == 0) 229 else 139, 255)
+            accentPath.reset()
+            accentPath.moveTo(sx, sy - starR)
+            accentPath.lineTo(sx + inner, sy - inner)
+            accentPath.lineTo(sx + starR, sy)
+            accentPath.lineTo(sx + inner, sy + inner)
+            accentPath.lineTo(sx, sy + starR)
+            accentPath.lineTo(sx - inner, sy + inner)
+            accentPath.lineTo(sx - starR, sy)
+            accentPath.lineTo(sx - inner, sy - inner)
+            accentPath.close()
+            canvas.drawPath(accentPath, pelletPaint)
+        }
     }
 
     private fun drawSlimeHardwareSensorCues(

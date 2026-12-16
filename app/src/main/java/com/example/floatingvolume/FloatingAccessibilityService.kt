@@ -492,11 +492,17 @@ class FloatingAccessibilityService : AccessibilityService() {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
             return try {
                 val wm = svc.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
-                val dm = DisplayMetrics()
-                @Suppress("DEPRECATION")
-                wm?.defaultDisplay?.getRealMetrics(dm)
-                val sw = if (dm.widthPixels > 0) dm.widthPixels.toFloat() else 1080f
-                val sh = if (dm.heightPixels > 0) dm.heightPixels.toFloat() else 2200f
+                val (sw, sh) = if (wm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val b = wm.currentWindowMetrics.bounds
+                    (if (b.width() > 0) b.width().toFloat() else 1080f) to
+                        (if (b.height() > 0) b.height().toFloat() else 2200f)
+                } else {
+                    val dm = DisplayMetrics()
+                    @Suppress("DEPRECATION")
+                    wm?.defaultDisplay?.getRealMetrics(dm)
+                    (if (dm.widthPixels > 0) dm.widthPixels.toFloat() else 1080f) to
+                        (if (dm.heightPixels > 0) dm.heightPixels.toFloat() else 2200f)
+                }
                 val path = Path()
                 when (direction.trim().lowercase(Locale.US)) {
                     "up" -> {

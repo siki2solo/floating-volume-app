@@ -4,11 +4,13 @@ import android.app.Activity
 import android.app.Dialog
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.ViewGroup
@@ -29,13 +31,15 @@ import kotlin.math.min
  * Focused JSON settings backup & restore engine extracted from MainActivity.
  * - Enforces 2 MB max file-size guard before parsing so model files (.gguf/.litertlm) never cause OOM.
  * - Validates JSON structure, schema version, and numeric/enum bounds without touching live preferences.
- * - Builds an AMOLED + Light themed Restore Preview Dialog and commits atomically via Editor.commit().
- * - Strictly redacts mcp_bearer_token: NEVER exported in JSON backups and always preserved on restore.
+ * - Saves an automatic pre-restore rollback snapshot before applying changes (1-tap Undo Last Restore).
+ * - Strictly redacts mcp_bearer_token & private VolumeHistoryStore: NEVER exported and always preserved.
  */
 object SettingsBackupManager {
 
     const val MAX_BACKUP_BYTES = 2L * 1024L * 1024L
-    const val CURRENT_SCHEMA_VERSION = 15
+    const val CURRENT_SCHEMA_VERSION = 16
+    const val KEY_PRE_RESTORE_ROLLBACK_JSON = "backup_pre_restore_rollback_json"
+    const val KEY_PRE_RESTORE_ROLLBACK_TS = "backup_pre_restore_rollback_ts"
 
     private const val MIN_WIDTH_DP = 12
     private const val MAX_WIDTH_DP = 48
@@ -217,16 +221,159 @@ object SettingsBackupManager {
             put("edge_handle_enabled", prefs.getBoolean(FloatingVolumeService.KEY_EDGE_HANDLE_ENABLED, true))
             put("custom_panel_enabled", prefs.getBoolean(FloatingVolumeService.KEY_CUSTOM_PANEL_ENABLED, true))
             put("oem_autostart_confirmed", prefs.getBoolean(FloatingVolumeService.KEY_OEM_AUTOSTART_CONFIRMED, false))
+            put("headphoneGuardEnabled", prefs.getBoolean(HeadphoneSafetyGuard.KEY_GUARD_ENABLED, false))
+            put("headphoneCeilingPct", HeadphoneSafetyGuard.getCeilingPct(prefs))
+            put("headphoneReminderMinutes", HeadphoneSafetyGuard.getReminderMinutes(prefs))
+            put("volumeHistoryEnabled", VolumeHistoryStore.isEnabled(prefs))
+            put("dndSyncEnabled", prefs.getBoolean(FloatingVolumeService.KEY_DND_SYNC_ENABLED, false))
+            put("dndPresetId", prefs.getString(FloatingVolumeService.KEY_DND_PRESET_ID, "bedtime"))
+            // Privacy guard: private VolumeHistoryStore entries are NEVER exported in JSON backups.
         }
         val versionName = runCatching {
-            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "6.1"
-        }.getOrDefault("6.1")
+            val pm = context.packageManager
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(context.packageName, 0)
+            }
+            info.versionName ?: "6.3"
+        }.getOrDefault("6.3")
         return JSONObject().apply {
             put("schemaVersion", CURRENT_SCHEMA_VERSION)
             put("appVersion", versionName)
             put("exportedAtMs", System.currentTimeMillis())
             put("packageName", context.packageName)
             put("settings", settingsObj)
+        }
+    }
+
+    /**
+     * Captures a compact JSON snapshot from live SharedPreferences without requiring Activity/Context,
+     * stored right before applying an imported backup so the user can Undo Last Restore.
+     */
+    fun buildSnapshotFromPrefs(
+        prefs: SharedPreferences,
+        activePresetKey: String = "active_preset_id"
+    ): JSONObject {
+        val colorInt = prefs.getInt(FloatingVolumeService.KEY_OVERLAY_COLOR, 0xFF2563EB.toInt())
+        val colorHex = String.format(Locale.US, "#%06X", 0xFFFFFF and colorInt)
+        val brightInt = prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_COLOR, 0xFFF59E0B.toInt())
+        val brightHex = String.format(Locale.US, "#%06X", 0xFFFFFF and brightInt)
+        val perAppArr = runCatching {
+            JSONArray(prefs.getString(FloatingVolumeService.KEY_PER_APP_RULES_JSON, "[]") ?: "[]")
+        }.getOrDefault(JSONArray())
+        val btArr = runCatching {
+            JSONArray(prefs.getString(FloatingVolumeService.KEY_BT_DEVICE_RULES_JSON, "[]") ?: "[]")
+        }.getOrDefault(JSONArray())
+        val presetsArr = runCatching {
+            JSONArray(prefs.getString(FloatingVolumeService.KEY_PRESETS_JSON, "[]") ?: "[]")
+        }.getOrDefault(JSONArray())
+        val assistiveCsv = prefs.getString(FloatingVolumeService.KEY_ASSISTIVE_ACTIONS, "") ?: ""
+        val assistiveArr = JSONArray(assistiveCsv.split(",").map { it.trim() }.filter { it.isNotEmpty() })
+
+        val settingsObj = JSONObject().apply {
+            put("widthDp", prefs.getInt(FloatingVolumeService.KEY_WIDTH_DP, FloatingVolumeService.DEFAULT_WIDTH_DP).coerceIn(MIN_WIDTH_DP, MAX_WIDTH_DP))
+            put("heightDp", prefs.getInt(FloatingVolumeService.KEY_HEIGHT_DP, FloatingVolumeService.DEFAULT_HEIGHT_DP).coerceIn(MIN_HEIGHT_DP, MAX_HEIGHT_DP))
+            put("transparencyPct", prefs.getInt(FloatingVolumeService.KEY_TRANSPARENCY_PCT, FloatingVolumeService.DEFAULT_TRANSPARENCY_PCT))
+            put("colorHex", colorHex)
+            put("brightnessColorHex", brightHex)
+            put("audioStream", prefs.getString(FloatingVolumeService.KEY_AUDIO_STREAM, FloatingVolumeService.DEFAULT_STREAM))
+            put("darkTheme", prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true))
+            put("hapticStrength", prefs.getString(FloatingVolumeService.KEY_HAPTIC_STRENGTH, FloatingVolumeService.DEFAULT_HAPTIC_STRENGTH))
+            put("holdToRepeat", prefs.getBoolean(FloatingVolumeService.KEY_HOLD_TO_REPEAT, true))
+            put("autoStartBoot", prefs.getBoolean(FloatingVolumeService.KEY_AUTO_BOOT, false))
+            put("positionLocked", prefs.getBoolean(FloatingVolumeService.KEY_POSITION_LOCKED, false))
+            put("rotateToast", prefs.getBoolean(FloatingVolumeService.KEY_ROTATE_TOAST, true))
+            put("autoDimSeconds", prefs.getInt(FloatingVolumeService.KEY_AUTO_DIM_SEC, 0))
+            put("dimOpacityPct", prefs.getInt(FloatingVolumeService.KEY_DIM_OPACITY_PCT, 15))
+            put("volumeStep", prefs.getInt(FloatingVolumeService.KEY_VOLUME_STEP, 1))
+            put("maxVolumeLimitPct", prefs.getInt(FloatingVolumeService.KEY_MAX_VOLUME_LIMIT_PCT, 100))
+            put("swipeScrub", prefs.getBoolean(FloatingVolumeService.KEY_SWIPE_SCRUB, true))
+            put("singleTapBehavior", prefs.getString(FloatingVolumeService.KEY_SINGLE_TAP_BEHAVIOR, FloatingVolumeService.DEFAULT_SINGLE_TAP_BEHAVIOR))
+            put("overlayDisplayMode", prefs.getString(FloatingVolumeService.KEY_DISPLAY_MODE, FloatingVolumeService.DISPLAY_MINIMAL))
+            put("handleIconStyle", prefs.getString(FloatingVolumeService.KEY_HANDLE_ICON_STYLE, FloatingVolumeService.DEFAULT_HANDLE_ICON_STYLE))
+            put("smoothFadeAnimation", prefs.getBoolean(FloatingVolumeService.KEY_SMOOTH_FADE, true))
+            put("hideInFullscreen", prefs.getBoolean(FloatingVolumeService.KEY_HIDE_FULLSCREEN, false))
+            put("pauseInProtectedApps", prefs.getBoolean(FloatingVolumeService.KEY_PAUSE_IN_PROTECTED_APPS, FloatingVolumeService.DEFAULT_PAUSE_IN_PROTECTED_APPS))
+            put("oledPixelShift", prefs.getBoolean(FloatingVolumeService.KEY_OLED_PIXEL_SHIFT, false))
+            put("avoidSafeZones", prefs.getBoolean(FloatingVolumeService.KEY_AVOID_SAFE_ZONES, FloatingVolumeService.DEFAULT_AVOID_SAFE_ZONES))
+            put("brightnessHandleEnabled", prefs.getBoolean(FloatingVolumeService.KEY_BRIGHTNESS_HANDLE_ENABLED, false))
+            put("showBrightnessInSlider", prefs.getBoolean(FloatingVolumeService.KEY_SHOW_BRIGHTNESS_IN_SLIDER, true))
+            put("activePreset", prefs.getString(activePresetKey, "custom"))
+            put("quietHours", JSONObject().apply {
+                put("enabled", prefs.getBoolean(FloatingVolumeService.KEY_QUIET_HOURS_ENABLED, false))
+                put("startTime", prefs.getString(FloatingVolumeService.KEY_QUIET_START, "22:30"))
+                put("endTime", prefs.getString(FloatingVolumeService.KEY_QUIET_END, "07:00"))
+                put("presetId", prefs.getString(FloatingVolumeService.KEY_QUIET_PRESET_ID, "bedtime"))
+            })
+            put("dndSyncEnabled", prefs.getBoolean(FloatingVolumeService.KEY_DND_SYNC_ENABLED, false))
+            put("dndPresetId", prefs.getString(FloatingVolumeService.KEY_DND_PRESET_ID, "bedtime"))
+            put("perAppRulesEnabled", prefs.getBoolean(FloatingVolumeService.KEY_PER_APP_RULES_ENABLED, false))
+            put("perAppRules", perAppArr)
+            put("audioDeviceMode", prefs.getString(FloatingVolumeService.KEY_AUDIO_DEVICE_MODE, FloatingVolumeService.DEFAULT_AUDIO_DEVICE_MODE))
+            put("headphonePresetId", prefs.getString(FloatingVolumeService.KEY_HEADPHONE_PRESET_ID, "bedtime"))
+            put("speakerPresetId", prefs.getString(FloatingVolumeService.KEY_SPEAKER_PRESET_ID, "gaming"))
+            put("btDeviceRulesEnabled", prefs.getBoolean(FloatingVolumeService.KEY_BT_DEVICE_RULES_ENABLED, true))
+            put("btDeviceRules", btArr)
+            put("presets", presetsArr)
+            put("volumePanelSkin", prefs.getString(FloatingVolumeService.KEY_VOLUME_PANEL_SKIN, FloatingVolumeService.DEFAULT_VOLUME_PANEL_SKIN))
+            put("showAllStreamsInPanel", prefs.getBoolean(FloatingVolumeService.KEY_SHOW_ALL_STREAMS, true))
+            put("extraDimEnabled", prefs.getBoolean(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED, false))
+            put("extraDimOpacityPct", prefs.getInt(FloatingVolumeService.KEY_EXTRA_DIM_OPACITY_PCT, FloatingVolumeService.DEFAULT_EXTRA_DIM_OPACITY_PCT))
+            put("extraDimWarmthPct", prefs.getInt(FloatingVolumeService.KEY_EXTRA_DIM_WARMTH_PCT, FloatingVolumeService.DEFAULT_EXTRA_DIM_WARMTH_PCT))
+            put("eqEnabled", prefs.getBoolean(FloatingVolumeService.KEY_EQ_ENABLED, true))
+            put("eqPresetId", prefs.getString(FloatingVolumeService.KEY_EQ_PRESET_ID, "flat"))
+            put("eqBandsCsv", prefs.getString(FloatingVolumeService.KEY_EQ_BANDS_CSV, "0,0,0,0,0"))
+            put("bassBoostPct", prefs.getInt(FloatingVolumeService.KEY_EQ_BASS_BOOST_PCT, 20))
+            put("clipboardVaultEnabled", prefs.getBoolean(FloatingVolumeService.KEY_CLIPBOARD_VAULT_ENABLED, true))
+            put("edgeGesturesEnabled", prefs.getBoolean(FloatingVolumeService.KEY_EDGE_GESTURES_ENABLED, true))
+            put("assistiveMenuEnabled", prefs.getBoolean(FloatingVolumeService.KEY_ASSISTIVE_MENU_ENABLED, true))
+            put("assistiveActions", assistiveArr)
+            put("sleepTimerMinutes", prefs.getInt(FloatingVolumeService.KEY_SLEEP_TIMER_MINUTES, FloatingVolumeService.DEFAULT_SLEEP_TIMER_MINUTES))
+            put("sleepTimerFadeAudio", prefs.getBoolean(FloatingVolumeService.KEY_SLEEP_TIMER_FADE_AUDIO, true))
+            put("edge_handle_enabled", prefs.getBoolean(FloatingVolumeService.KEY_EDGE_HANDLE_ENABLED, true))
+            put("custom_panel_enabled", prefs.getBoolean(FloatingVolumeService.KEY_CUSTOM_PANEL_ENABLED, true))
+            put("headphoneGuardEnabled", prefs.getBoolean(HeadphoneSafetyGuard.KEY_GUARD_ENABLED, false))
+            put("headphoneCeilingPct", HeadphoneSafetyGuard.getCeilingPct(prefs))
+            put("headphoneReminderMinutes", HeadphoneSafetyGuard.getReminderMinutes(prefs))
+            put("volumeHistoryEnabled", VolumeHistoryStore.isEnabled(prefs))
+        }
+        return JSONObject().apply {
+            put("schemaVersion", CURRENT_SCHEMA_VERSION)
+            put("appVersion", "rollback")
+            put("exportedAtMs", System.currentTimeMillis())
+            put("settings", settingsObj)
+        }
+    }
+
+    fun hasUndoRestoreSnapshot(prefs: SharedPreferences): Boolean {
+        return !prefs.getString(KEY_PRE_RESTORE_ROLLBACK_JSON, "").isNullOrBlank()
+    }
+
+    fun getUndoRestoreLabel(prefs: SharedPreferences): String? {
+        if (!hasUndoRestoreSnapshot(prefs)) return null
+        val ts = prefs.getLong(KEY_PRE_RESTORE_ROLLBACK_TS, 0L)
+        return if (ts > 0L) {
+            val stamp = runCatching {
+                SimpleDateFormat("MMM d · HH:mm", Locale.getDefault()).format(Date(ts))
+            }.getOrDefault("Saved")
+            "Pre-restore snapshot ($stamp)"
+        } else {
+            "Pre-restore snapshot available"
+        }
+    }
+
+    fun parseHexColorSafe(rawHex: String?): Int? {
+        val clean = rawHex?.trim().orEmpty()
+        if (!clean.startsWith("#")) return null
+        val digits = clean.substring(1)
+        if (digits.length != 6 && digits.length != 8) return null
+        val parsed = digits.toLongOrNull(16) ?: return null
+        return if (digits.length == 6) {
+            (0xFF000000L or parsed).toInt()
+        } else {
+            parsed.toInt()
         }
     }
 
@@ -288,20 +435,51 @@ object SettingsBackupManager {
             return BackupValidationResult.Invalid("This is a GGUF model file, not a JSON settings backup.")
         }
 
-        val jsonText = rawBytes.toString(Charsets.UTF_8).trim()
-        if (!jsonText.startsWith("{")) {
-            return BackupValidationResult.Invalid("Invalid backup format: file must contain a JSON object.")
+        val jsonText = rawBytes.toString(Charsets.UTF_8)
+        return validateBackupJsonText(
+            prefs = prefs,
+            jsonText = jsonText,
+            fileSizeBytes = rawBytes.size.toLong(),
+            gestureActionIds = gestureActionIds,
+            smartShotModeIds = smartShotModeIds,
+            aiOrbSkinIds = aiOrbSkinIds,
+            aiOrbColorModeIds = aiOrbColorModeIds,
+            aiOrbReactivityIds = aiOrbReactivityIds,
+            aiOrbTapModeIds = aiOrbTapModeIds
+        )
+    }
+
+    /**
+     * Pure JSON validator that does not require Android Context (safe for unit tests and background threads).
+     */
+    fun validateBackupJsonText(
+        prefs: SharedPreferences,
+        jsonText: String,
+        fileSizeBytes: Long = jsonText.toByteArray(Charsets.UTF_8).size.toLong(),
+        gestureActionIds: List<String>,
+        smartShotModeIds: List<String>,
+        aiOrbSkinIds: List<String>,
+        aiOrbColorModeIds: List<String>,
+        aiOrbReactivityIds: List<String>,
+        aiOrbTapModeIds: List<String>
+    ): BackupValidationResult {
+        val trimmed = jsonText.trim()
+        if (trimmed.isEmpty()) {
+            return BackupValidationResult.Invalid("Backup file is empty. Select a valid JSON backup exported from Ferrite.")
+        }
+        if (!trimmed.startsWith("{")) {
+            return BackupValidationResult.Invalid("Invalid backup format: file must contain a JSON object starting with '{'.")
         }
 
         val root = try {
-            JSONObject(jsonText)
+            JSONObject(trimmed)
         } catch (e: Exception) {
-            return BackupValidationResult.Invalid("Corrupt JSON backup: ${e.message ?: "parse error"}")
+            return BackupValidationResult.Invalid("Corrupt JSON backup (${e.message ?: "parse error"}). Choose an uncorrupted .json export.")
         }
 
         val schemaVersion = root.optInt("schemaVersion", 0)
         if (schemaVersion < 0 || schemaVersion > 99) {
-            return BackupValidationResult.Invalid("Unsupported backup schema version ($schemaVersion).")
+            return BackupValidationResult.Invalid("Unsupported backup schema version ($schemaVersion). Export a fresh backup from this app.")
         }
         val s = root.optJSONObject("settings") ?: root
         val recognizedProbeKeys = listOf(
@@ -350,12 +528,10 @@ object SettingsBackupManager {
         checkIntBound("extraDimWarmthPct", 0, 100)
 
         if (s.has("colorHex")) {
-            val ok = runCatching { Color.parseColor(s.optString("colorHex")) }.isSuccess
-            if (ok) validKeys++ else skippedReasons.add("colorHex (invalid color)")
+            if (parseHexColorSafe(s.optString("colorHex")) != null) validKeys++ else skippedReasons.add("colorHex (invalid color)")
         }
         if (s.has("brightnessColorHex")) {
-            val ok = runCatching { Color.parseColor(s.optString("brightnessColorHex")) }.isSuccess
-            if (ok) validKeys++ else skippedReasons.add("brightnessColorHex (invalid color)")
+            if (parseHexColorSafe(s.optString("brightnessColorHex")) != null) validKeys++ else skippedReasons.add("brightnessColorHex (invalid color)")
         }
         if (s.has("audioStream")) {
             if (s.optString("audioStream") in validStreams) validKeys++ else skippedReasons.add("audioStream (unsupported)")
@@ -429,8 +605,8 @@ object SettingsBackupManager {
         val effectiveValidCount = max(validKeys, (totalKeys - skippedReasons.size).coerceAtLeast(1))
         return BackupValidationResult.Valid(
             BackupPreview(
-                rawJsonText = jsonText,
-                fileSizeBytes = rawBytes.size.toLong(),
+                rawJsonText = trimmed,
+                fileSizeBytes = fileSizeBytes,
                 schemaVersion = if (schemaVersion > 0) schemaVersion else CURRENT_SCHEMA_VERSION,
                 appVersion = appVer,
                 exportedAtLabel = exportedAtLabel,
@@ -443,7 +619,7 @@ object SettingsBackupManager {
                 validKeyCount = effectiveValidCount,
                 skippedFieldCount = skippedReasons.size,
                 skippedReasons = skippedReasons.take(5),
-                mcpTokenPreservedNote = "Security: mcp_bearer_token is excluded from backups and your existing token will be preserved."
+                mcpTokenPreservedNote = "Security & Rollback: mcp_bearer_token is preserved, history stays private, and your current config is saved for 1-tap Undo."
             )
         )
     }
@@ -650,8 +826,16 @@ object SettingsBackupManager {
         aiOrbReactivityIds: List<String>,
         aiOrbTapModeIds: List<String>,
         assistiveCatalogIds: List<String>,
-        activePresetKey: String
+        activePresetKey: String,
+        saveRollbackSnapshot: Boolean = true
     ): RestoreResult {
+        if (saveRollbackSnapshot) {
+            val rollbackJson = buildSnapshotFromPrefs(prefs, activePresetKey).toString()
+            prefs.edit()
+                .putString(KEY_PRE_RESTORE_ROLLBACK_JSON, rollbackJson)
+                .putLong(KEY_PRE_RESTORE_ROLLBACK_TS, System.currentTimeMillis())
+                .commit()
+        }
         val root = JSONObject(jsonText)
         val s = root.optJSONObject("settings") ?: root
         val editor = prefs.edit()
@@ -685,10 +869,14 @@ object SettingsBackupManager {
         if (s.has("heightDp")) editor.putInt(FloatingVolumeService.KEY_HEIGHT_DP, s.optInt("heightDp", FloatingVolumeService.DEFAULT_HEIGHT_DP).coerceIn(MIN_HEIGHT_DP, MAX_HEIGHT_DP))
         if (s.has("transparencyPct")) editor.putInt(FloatingVolumeService.KEY_TRANSPARENCY_PCT, s.optInt("transparencyPct", FloatingVolumeService.DEFAULT_TRANSPARENCY_PCT).coerceIn(MIN_ALPHA_PCT, MAX_ALPHA_PCT))
         if (s.has("colorHex")) {
-            runCatching { editor.putInt(FloatingVolumeService.KEY_OVERLAY_COLOR, Color.parseColor(s.getString("colorHex"))) }
+            parseHexColorSafe(s.optString("colorHex"))?.let {
+                editor.putInt(FloatingVolumeService.KEY_OVERLAY_COLOR, it)
+            }
         }
         if (s.has("brightnessColorHex")) {
-            runCatching { editor.putInt(FloatingVolumeService.KEY_BRIGHTNESS_COLOR, Color.parseColor(s.getString("brightnessColorHex"))) }
+            parseHexColorSafe(s.optString("brightnessColorHex"))?.let {
+                editor.putInt(FloatingVolumeService.KEY_BRIGHTNESS_COLOR, it)
+            }
         }
         if (s.has("audioStream")) {
             val streamVal = s.optString("audioStream")
@@ -986,6 +1174,29 @@ object SettingsBackupManager {
             editor.putInt(FloatingVolumeService.KEY_SLEEP_TIMER_MINUTES, mins)
         }
         if (s.has("sleepTimerFadeAudio")) editor.putBoolean(FloatingVolumeService.KEY_SLEEP_TIMER_FADE_AUDIO, s.optBoolean("sleepTimerFadeAudio"))
+        if (s.has("headphoneGuardEnabled")) editor.putBoolean(HeadphoneSafetyGuard.KEY_GUARD_ENABLED, s.optBoolean("headphoneGuardEnabled"))
+        if (s.has("headphoneCeilingPct")) {
+            editor.putInt(
+                HeadphoneSafetyGuard.KEY_CEILING_PCT,
+                s.optInt("headphoneCeilingPct", HeadphoneSafetyGuard.DEFAULT_CEILING_PCT).coerceIn(30, 100)
+            )
+        }
+        if (s.has("headphoneReminderMinutes")) {
+            val rm = s.optInt("headphoneReminderMinutes", HeadphoneSafetyGuard.DEFAULT_REMINDER_MINUTES)
+            editor.putInt(
+                HeadphoneSafetyGuard.KEY_REMINDER_MINUTES,
+                if (rm in listOf(0, 60, 90, 120)) rm else HeadphoneSafetyGuard.DEFAULT_REMINDER_MINUTES
+            )
+        }
+        if (s.has("volumeHistoryEnabled")) {
+            editor.putBoolean(VolumeHistoryStore.KEY_VOLUME_HISTORY_ENABLED, s.optBoolean("volumeHistoryEnabled"))
+        }
+        if (s.has("dndSyncEnabled")) {
+            editor.putBoolean(FloatingVolumeService.KEY_DND_SYNC_ENABLED, s.optBoolean("dndSyncEnabled"))
+        }
+        if (s.has("dndPresetId")) {
+            editor.putString(FloatingVolumeService.KEY_DND_PRESET_ID, s.optString("dndPresetId", "bedtime"))
+        }
         val presetsArr = s.optJSONArray("presets")
         if (presetsArr != null && presetsArr.length() > 0) {
             editor.putString(FloatingVolumeService.KEY_PRESETS_JSON, presetsArr.toString())
@@ -1001,5 +1212,38 @@ object SettingsBackupManager {
             newDarkTheme = newDark,
             appliedKeyCount = s.length()
         )
+    }
+
+    fun restorePreImportRollback(
+        prefs: SharedPreferences,
+        gestureActionIds: List<String>,
+        smartShotModeIds: List<String>,
+        aiOrbSkinIds: List<String>,
+        aiOrbColorModeIds: List<String>,
+        aiOrbReactivityIds: List<String>,
+        aiOrbTapModeIds: List<String>,
+        assistiveCatalogIds: List<String>,
+        activePresetKey: String
+    ): RestoreResult? {
+        val raw = prefs.getString(KEY_PRE_RESTORE_ROLLBACK_JSON, null)?.trim() ?: return null
+        if (raw.isEmpty()) return null
+        val res = restoreBackupJson(
+            prefs = prefs,
+            jsonText = raw,
+            gestureActionIds = gestureActionIds,
+            smartShotModeIds = smartShotModeIds,
+            aiOrbSkinIds = aiOrbSkinIds,
+            aiOrbColorModeIds = aiOrbColorModeIds,
+            aiOrbReactivityIds = aiOrbReactivityIds,
+            aiOrbTapModeIds = aiOrbTapModeIds,
+            assistiveCatalogIds = assistiveCatalogIds,
+            activePresetKey = activePresetKey,
+            saveRollbackSnapshot = false
+        )
+        prefs.edit()
+            .remove(KEY_PRE_RESTORE_ROLLBACK_JSON)
+            .remove(KEY_PRE_RESTORE_ROLLBACK_TS)
+            .commit()
+        return res
     }
 }

@@ -37,7 +37,8 @@ class GuidedSetupSheetController(
     private val onFixBatteryOpt: () -> Unit,
     private val onFixWriteSettings: () -> Unit,
     private val onFixAccessibility: () -> Unit,
-    private val onStartAndTestFloatingControl: () -> Unit
+    private val onStartAndTestFloatingControl: () -> Unit,
+    private val onPreviewPlacement: () -> Unit = {}
 ) {
     companion object {
         const val KEY_GUIDED_SETUP_COMPLETED = "guided_setup_completed"
@@ -145,8 +146,9 @@ class GuidedSetupSheetController(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             setTextColor(secondaryText)
             gravity = Gravity.CENTER
-            minWidth = dp(40)
-            minHeight = dp(40)
+            minWidth = dp(48)
+            minHeight = dp(48)
+            contentDescription = "Dismiss guided setup"
             setOnClickListener {
                 if (isFirstRun) {
                     prefs.edit().putBoolean(KEY_GUIDED_SETUP_DISMISSED, true).apply()
@@ -207,6 +209,31 @@ class GuidedSetupSheetController(
         scroll.addView(listHost)
         root.addView(scroll)
 
+        val btnPreviewPlacement = Button(activity).apply {
+            text = "Preview Placement & Check Overlap"
+            isAllCaps = false
+            minHeight = dp(44)
+            minimumHeight = dp(44)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(primaryText)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(if (dark) "#16161D" else "#F1F5F9"))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), cardBorder)
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(12)
+            }
+            setOnClickListener {
+                onPreviewPlacement()
+            }
+        }
+        root.addView(btnPreviewPlacement)
+
         // Primary CTA: Start & Test Floating Control
         val btnTest = Button(activity).apply {
             isAllCaps = false
@@ -218,18 +245,26 @@ class GuidedSetupSheetController(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = dp(12)
+                topMargin = dp(8)
             }
             setOnClickListener {
                 if (!Settings.canDrawOverlays(activity)) {
-                    Toast.makeText(activity, "Grant Display Over Other Apps first (Step 1).", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(
+                        activity,
+                        "Cannot test floating control: Display Over Other Apps is not granted. Enable Step 1 in Settings next.",
+                        Toast.LENGTH_LONG
+                    ).show()
                     onFixOverlay()
                     return@setOnClickListener
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                     ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
                 ) {
-                    Toast.makeText(activity, "Allow Notifications (Step 2) so Android keeps the service alive.", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(
+                        activity,
+                        "Notifications are currently blocked, so Android may kill the overlay. Allow Step 2 Notifications next.",
+                        Toast.LENGTH_LONG
+                    ).show()
                     onFixNotifications()
                     return@setOnClickListener
                 }
@@ -361,18 +396,26 @@ class GuidedSetupSheetController(
                 stepNum = 5,
                 title = "Accessibility Service",
                 tierTag = "OPTIONAL · APP RULES",
-                whyText = "Why: Detects the active app for per-app volume rules and quick nav/screenshot shortcuts.",
-                howText = "How: Tap Enable → Installed Apps → Ferrite. On Android 13–16, if greyed out: open App Info → ⋮ (top right) → 'Allow restricted settings', then return here.",
+                whyText = "Reads ONLY foreground app package name for Per-App Rules & quick shortcuts. Never reads passwords, keystrokes, or sends data off-device.",
+                howText = "How: Tap Enable to review privacy details → Installed Apps → Ferrite. On Android 13–16, if greyed out: App Info → ⋮ → 'Allow restricted settings'.",
                 granted = a11yOk,
                 ctaLabel = "Enable",
                 onFix = onFixAccessibility
             )
         )
 
-        val requiredReady = overlayOk && notifOk
-        val reqDone = (if (overlayOk) 1 else 0) + (if (notifOk) 1 else 0)
-        val readyCount = steps.count { it.granted }
-        val pct = (readyCount * 100) / steps.size
+        val setupProgress = VolumeRulesAndStateEvaluator.evaluateGuidedSetupProgress(
+            overlayGranted = overlayOk,
+            notificationsGranted = notifOk,
+            batteryUnrestricted = batteryOk,
+            writeSettingsGranted = writeOk,
+            accessibilityEnabled = a11yOk,
+            notificationsRequired = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+        )
+        val requiredReady = setupProgress.requiredReady
+        val reqDone = setupProgress.requiredDone
+        val readyCount = setupProgress.readyCount
+        val pct = setupProgress.percent
         progressTextView?.text = if (requiredReady) {
             "Setup Progress: $readyCount / ${steps.size} (${pct}%) · Required Ready ✓"
         } else {

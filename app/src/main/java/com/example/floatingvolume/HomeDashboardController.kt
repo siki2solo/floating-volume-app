@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.app.Dialog
 import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -86,6 +87,15 @@ class HomeDashboardController(
         runCatching { dialog.show() }.onFailure { activeDialogs.remove(dialog) }
     }
 
+    private fun trackExternalDialog(dialog: Dialog) {
+        if (isDetached || activity.isFinishing || activity.isDestroyed) {
+            runCatching { dialog.dismiss() }
+            return
+        }
+        activeDialogs.add(dialog)
+        dialog.setOnDismissListener { activeDialogs.remove(dialog) }
+    }
+
     // Guard #1: strong field reference so Android's WeakHashMap cannot GC listener
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
         if (!isDetached) {
@@ -129,6 +139,9 @@ class HomeDashboardController(
     private var tvHomeServiceHint: TextView? = null
     private var cardHomeAccessibilityTip: View? = null
     private var rowHomeSlimeCompanion: View? = null
+    private var homeSlimeAvatarHost: FrameLayout? = null
+    private var homeSlimeCanvasView: SlimeOrbCanvasView? = null
+    private var isHomeSlimeVisible: Boolean = true
     private var tvHomeSlimeForm: TextView? = null
     private var tvHomeSlimeXp: TextView? = null
     private var progressHomeSlimeXp: ProgressBar? = null
@@ -169,6 +182,10 @@ class HomeDashboardController(
     private var tvHomeScentEq: TextView? = null
     private var rowHomeSheetAppExclusions: View? = null
     private var tvHomeScentAppExclusions: TextView? = null
+    private var rowHomeSheetHeadphoneGuard: View? = null
+    private var tvHomeScentHeadphoneGuard: TextView? = null
+    private var rowHomeSheetVolumeHistory: View? = null
+    private var tvHomeScentVolumeHistory: TextView? = null
 
     fun attach() {
         isDetached = false
@@ -192,10 +209,12 @@ class HomeDashboardController(
         tvHomeServiceHint = activity.findViewById(R.id.tvHomeServiceHint)
         cardHomeAccessibilityTip = activity.findViewById(R.id.cardHomeAccessibilityTip)
         rowHomeSlimeCompanion = activity.findViewById(R.id.rowHomeSlimeCompanion)
+        homeSlimeAvatarHost = activity.findViewById(R.id.homeSlimeAvatarHost)
         tvHomeSlimeForm = activity.findViewById(R.id.tvHomeSlimeForm)
         tvHomeSlimeXp = activity.findViewById(R.id.tvHomeSlimeXp)
         progressHomeSlimeXp = activity.findViewById(R.id.progressHomeSlimeXp)
         tvHomeSlimeMoodBadge = activity.findViewById(R.id.tvHomeSlimeMoodBadge)
+        setupHomeSlimeCanvas()
 
         tileHomeEdgeHandle = activity.findViewById(R.id.tileHomeEdgeHandle)
         tvTileEdgeHandleTitle = activity.findViewById(R.id.tvTileEdgeHandleTitle)
@@ -229,6 +248,10 @@ class HomeDashboardController(
         tvHomeScentEq = activity.findViewById(R.id.tvHomeScentEq)
         rowHomeSheetAppExclusions = activity.findViewById(R.id.rowHomeSheetAppExclusions)
         tvHomeScentAppExclusions = activity.findViewById(R.id.tvHomeScentAppExclusions)
+        rowHomeSheetHeadphoneGuard = activity.findViewById(R.id.rowHomeSheetHeadphoneGuard)
+        tvHomeScentHeadphoneGuard = activity.findViewById(R.id.tvHomeScentHeadphoneGuard)
+        rowHomeSheetVolumeHistory = activity.findViewById(R.id.rowHomeSheetVolumeHistory)
+        tvHomeScentVolumeHistory = activity.findViewById(R.id.tvHomeScentVolumeHistory)
 
         wireListeners()
         prefs.registerOnSharedPreferenceChangeListener(prefListener)
@@ -386,6 +409,37 @@ class HomeDashboardController(
 
         rowHomeSheetEq?.setOnClickListener { onOpenEqSheet() }
         rowHomeSheetAppExclusions?.setOnClickListener { onOpenAppExclusionsSheet() }
+        rowHomeSheetHeadphoneGuard?.setOnClickListener {
+            HeadphoneSafetyGuard.showSafetySheet(activity, prefs, isDarkTheme) {
+                FloatingVolumeWidgetProvider.requestRefresh(activity)
+                if (FloatingVolumeService.isInstanceRunning) {
+                    runCatching {
+                        activity.startService(
+                            Intent(activity, FloatingVolumeService::class.java).apply {
+                                action = FloatingVolumeService.ACTION_REFRESH_APPEARANCE
+                            }
+                        )
+                    }
+                }
+                refresh()
+            }?.let { trackExternalDialog(it) }
+        }
+        rowHomeSheetVolumeHistory?.setOnClickListener {
+            val undoTs = prefs.getLong(FloatingVolumeService.KEY_LAST_UNDO_TS_MS, 0L)
+            val undoVol = prefs.getInt(FloatingVolumeService.KEY_LAST_UNDO_VOL, -1)
+            val canUndo = undoVol >= 0 && (System.currentTimeMillis() - undoTs) <= 5 * 60_000L
+            VolumeHistoryStore.showHistorySheet(
+                activity = activity,
+                prefs = prefs,
+                isDark = isDarkTheme,
+                canUndoLatest = canUndo,
+                onUndoLatest = {
+                    onUndoVolumeChange()
+                    refresh()
+                },
+                onChanged = { refresh() }
+            )?.let { trackExternalDialog(it) }
+        }
     }
 
     private fun triggerNightStudyRoutine() {
@@ -545,6 +599,8 @@ class HomeDashboardController(
                         )
                     }
                     Toast.makeText(activity, "Sleep Timer set for ${mins}m", Toast.LENGTH_SHORT).show()
+                    FloatingVolumeWidgetProvider.requestRefresh(activity)
+                    FloatingSleepTimerWidgetProvider.requestRefresh(activity)
                     dialog.dismiss()
                     refresh()
                 }
@@ -584,6 +640,8 @@ class HomeDashboardController(
                         )
                     }
                     Toast.makeText(activity, "Sleep Timer cancelled", Toast.LENGTH_SHORT).show()
+                    FloatingVolumeWidgetProvider.requestRefresh(activity)
+                    FloatingSleepTimerWidgetProvider.requestRefresh(activity)
                     dialog.dismiss()
                     refresh()
                 }
@@ -853,9 +911,30 @@ class HomeDashboardController(
         }
     }
 
+    private fun setupHomeSlimeCanvas() {
+        val host = homeSlimeAvatarHost ?: return
+        host.removeAllViews()
+        val slime = SlimeOrbCanvasView(activity).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(38), dp(38), Gravity.CENTER)
+            isClickable = false
+            isFocusable = false
+        }
+        host.addView(slime)
+        homeSlimeCanvasView = slime
+        rowHomeSlimeCompanion?.setOnClickListener {
+            homeSlimeCanvasView?.triggerPokeSquish()
+        }
+    }
+
+    fun setHomeSlimeVisible(visible: Boolean) {
+        isHomeSlimeVisible = visible
+        bindSlimeCompanion(orchestrator.getSnapshot())
+    }
+
     private fun bindSlimeCompanion(snap: AsmRuntimeSnapshot) {
         val form = slimeEvolutionManager.getActiveForm()
         val xp = slimeEvolutionManager.getXpPoints()
+        val mins = slimeEvolutionManager.getActiveMinutes()
         val pct = slimeEvolutionManager.getProgressPercent()
         val targetXp = when (form) {
             SlimeEvolutionManager.SlimeForm.PLAYFUL_L1 -> 15
@@ -864,9 +943,9 @@ class HomeDashboardController(
         }
         tvHomeSlimeForm?.text = "Lv.${form.level} ${form.fullTitle}"
         tvHomeSlimeXp?.text = if (form == SlimeEvolutionManager.SlimeForm.ANIME_L3 || slimeEvolutionManager.isUnlockAllEnabled()) {
-            "$xp XP · Max Form"
+            "$xp XP · ${mins}m · Max Form"
         } else {
-            "$xp / $targetXp XP"
+            "$xp / $targetXp XP · ${mins}m"
         }
         progressHomeSlimeXp?.progress = pct
 
@@ -887,6 +966,41 @@ class HomeDashboardController(
             label = moodText,
             ok = moodText == "Awake" || moodText == "Thinking"
         )
+
+        homeSlimeCanvasView?.let { slime ->
+            val skin = prefs.getString(LocalAiAgentController.KEY_AI_ORB_SKIN, LocalAiAgentController.DEFAULT_ORB_SKIN)
+                ?: LocalAiAgentController.DEFAULT_ORB_SKIN
+            val colorMode = prefs.getString(LocalAiAgentController.KEY_AI_ORB_COLOR_MODE, LocalAiAgentController.DEFAULT_ORB_COLOR_MODE)
+                ?: LocalAiAgentController.DEFAULT_ORB_COLOR_MODE
+            val colorHex = prefs.getString(LocalAiAgentController.KEY_AI_ORB_COLOR, LocalAiAgentController.DEFAULT_ORB_COLOR)
+                ?: LocalAiAgentController.DEFAULT_ORB_COLOR
+            val activeVisible = !isDetached && isHomeSlimeVisible && orbEnabled
+            slime.skin = skin
+            slime.colorMode = colorMode
+            slime.accentColor = runCatching { Color.parseColor(colorHex) }.getOrDefault(Color.parseColor("#00E5FF"))
+            slime.animateWhileAwake = prefs.getBoolean(
+                LocalAiAgentController.KEY_AI_ORB_ANIM_AWAKE,
+                LocalAiAgentController.DEFAULT_ORB_ANIM_AWAKE
+            )
+            slime.evolutionForm = form
+            slime.isSleepingTucked = !activeVisible || !FloatingVolumeService.isInstanceRunning
+            slime.setScreenInteractive(activeVisible)
+            slime.setBrainState(
+                loaded = orchestrator.isModelLoaded(),
+                thinking = snap.status == AsmRuntimeStatus.GENERATING,
+                warm = false,
+                cozyDim = slimeEvolutionManager.isSleepyEnvironment() ||
+                    prefs.getBoolean(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED, false)
+            )
+            val canvasMood = when (moodText) {
+                "Thinking", "Waking" -> SlimeOrbCanvasView.SlimeMood.THINKING
+                "Dizzy" -> SlimeOrbCanvasView.SlimeMood.DIZZY_ERROR
+                "Resting" -> SlimeOrbCanvasView.SlimeMood.SLEEPY
+                else -> SlimeOrbCanvasView.SlimeMood.IDLE_PEEK
+            }
+            slime.setMood(canvasMood)
+            slime.invalidate()
+        }
     }
 
     private fun bindQuickTiles() {
@@ -936,6 +1050,14 @@ class HomeDashboardController(
     }
 
     private fun bindAiPulse(snap: AsmRuntimeSnapshot) {
+        if (!BuildConfig.IS_FULL_EDITION) {
+            tvHomeAiModelName?.text = "Core Lite Edition (AI Excluded)"
+            tvHomeAiBackend?.text = "Volume, presets, EQ, timers & widgets active · Install Full AI APK for local LLMs & OCR"
+            styleReadinessPill(btnHomeAiStatePill, "Core APK", true)
+            tvHomeAiRamBadge?.text = "0 MB AI used · Compact build"
+            tvHomeAiRamBadge?.setTextColor(Color.parseColor(if (isDarkTheme) "#10B981" else "#059669"))
+            return
+        }
         val installed = runCatching { localModelManager.listInstalledModels() }.getOrDefault(emptyList())
         val totalInstalledBytes = installed.sumOf { it.sizeBytes.coerceAtLeast(0L) }
         val storageLabel = formatBytesCompact(totalInstalledBytes)
@@ -1023,6 +1145,19 @@ class HomeDashboardController(
         val rulesJson = prefs.getString(FloatingVolumeService.KEY_PER_APP_RULES_JSON, "[]") ?: "[]"
         val count = runCatching { JSONArray(rulesJson).length() }.getOrDefault(0)
         tvHomeScentAppExclusions?.text = if (perAppOn && count > 0) "$count app rules" else "None active"
+
+        val guardOn = HeadphoneSafetyGuard.isEnabled(prefs)
+        val guardRem = HeadphoneSafetyGuard.getReminderMinutes(prefs)
+        tvHomeScentHeadphoneGuard?.text = if (guardOn) {
+            val remPart = if (guardRem > 0) "${guardRem}m" else "No break"
+            "${HeadphoneSafetyGuard.getCeilingPct(prefs)}% cap · $remPart"
+        } else {
+            "Off"
+        }
+
+        val histOn = VolumeHistoryStore.isEnabled(prefs)
+        val histCount = VolumeHistoryStore.getCount(activity)
+        tvHomeScentVolumeHistory?.text = if (histOn) "$histCount events" else "Paused · $histCount"
     }
 
     private fun readThermalLabel(): String {
@@ -1088,6 +1223,8 @@ class HomeDashboardController(
 
     fun detach() {
         isDetached = true
+        homeSlimeCanvasView?.setScreenInteractive(false)
+        homeSlimeCanvasView = null
         runCatching { prefs.unregisterOnSharedPreferenceChangeListener(prefListener) }
         runCatching { orchestrator.removeListener(orchestratorListener) }
         undoDismissRunnable?.let { mainHandler.removeCallbacks(it) }

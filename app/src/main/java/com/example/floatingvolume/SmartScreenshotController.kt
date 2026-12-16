@@ -173,11 +173,23 @@ class SmartScreenshotController(
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
+    private fun screenMetricsCompat(): Triple<Int, Int, Int> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = windowManager.currentWindowMetrics.bounds
+            val dpi = context.resources.configuration.densityDpi
+                .takeIf { it > 0 } ?: context.resources.displayMetrics.densityDpi
+            Triple(max(1, bounds.width()), max(1, bounds.height()), dpi)
+        } else {
+            val dm = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.getRealMetrics(dm)
+            Triple(max(1, dm.widthPixels), max(1, dm.heightPixels), dm.densityDpi)
+        }
+    }
+
     private fun screenSize(): Pair<Int, Int> {
-        val dm = DisplayMetrics()
-        @Suppress("DEPRECATION")
-        windowManager.defaultDisplay.getRealMetrics(dm)
-        return dm.widthPixels to dm.heightPixels
+        val (w, h, _) = screenMetricsCompat()
+        return w to h
     }
 
     private fun isLandscape(): Boolean =
@@ -1143,10 +1155,8 @@ class SmartScreenshotController(
 
     private fun resizeLiveProjectionIfNeeded() {
         if (virtualDisplay == null || mediaProjection == null) return
-        val dm = DisplayMetrics()
-        @Suppress("DEPRECATION")
-        windowManager.defaultDisplay.getRealMetrics(dm)
-        resizeLiveProjectionTo(max(1, dm.widthPixels), max(1, dm.heightPixels), dm.densityDpi)
+        val (w, h, dpi) = screenMetricsCompat()
+        resizeLiveProjectionTo(w, h, dpi)
     }
 
     private fun captureFromLiveProjectionSession(mode: String) {
@@ -1195,12 +1205,7 @@ class SmartScreenshotController(
             return
         }
         mediaProjection = projection
-        val dm = DisplayMetrics()
-        @Suppress("DEPRECATION")
-        windowManager.defaultDisplay.getRealMetrics(dm)
-        val width = max(1, dm.widthPixels)
-        val height = max(1, dm.heightPixels)
-        val densityDpi = dm.densityDpi
+        val (width, height, densityDpi) = screenMetricsCompat()
         projectionWidth = width
         projectionHeight = height
         projectionDensityDpi = densityDpi
@@ -1213,10 +1218,8 @@ class SmartScreenshotController(
             override fun onCapturedContentResize(width: Int, height: Int) {
                 handler.post {
                     if (mediaProjection === projection && virtualDisplay != null) {
-                        val dm = DisplayMetrics()
-                        @Suppress("DEPRECATION")
-                        windowManager.defaultDisplay.getRealMetrics(dm)
-                        resizeLiveProjectionTo(max(1, width), max(1, height), dm.densityDpi)
+                        val (_, _, currentDpi) = screenMetricsCompat()
+                        resizeLiveProjectionTo(max(1, width), max(1, height), currentDpi)
                     }
                 }
             }

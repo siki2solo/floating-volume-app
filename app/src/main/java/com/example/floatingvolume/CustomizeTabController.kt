@@ -60,6 +60,15 @@ class CustomizeTabController(
         runCatching { dialog.show() }.onFailure { activeDialogs.remove(dialog) }
     }
 
+    private fun trackExternalDialog(dialog: android.app.Dialog) {
+        if (isDetached || activity.isFinishing || activity.isDestroyed) {
+            runCatching { dialog.dismiss() }
+            return
+        }
+        activeDialogs.add(dialog)
+        dialog.setOnDismissListener { activeDialogs.remove(dialog) }
+    }
+
     // Guard #1: strong field reference so Android's WeakHashMap cannot GC listener
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
         if (!isDetached) {
@@ -78,6 +87,7 @@ class CustomizeTabController(
     private var previewHandleCanvas: FrameLayout? = null
     private var viewPreviewHandlePill: TextView? = null
     private var tvPreviewHandleMeta: TextView? = null
+    private var btnOpenPlacementPreview: TextView? = null
     private var btnResetCustomizeHandle: View? = null
 
     // Agent sub-tab views
@@ -89,6 +99,18 @@ class CustomizeTabController(
     private var previewSlimeView: SlimeOrbCanvasView? = null
     private var tvPreviewOrbsMeta: TextView? = null
     private var btnResetCustomizeOrbs: View? = null
+    private var btnSlimeInlineL1: TextView? = null
+    private var btnSlimeInlineL2: TextView? = null
+    private var btnSlimeInlineL3: TextView? = null
+    private var btnSlimeInlineUnlock: TextView? = null
+    private var btnSlimeTestIdle: TextView? = null
+    private var btnSlimeTestThink: TextView? = null
+    private var btnSlimeTestFeed: TextView? = null
+    private var btnSlimeTestHappy: TextView? = null
+    private var btnSlimeTestSleep: TextView? = null
+    private var btnSlimeTestDizzy: TextView? = null
+    private var btnSlimeTestEvolve: TextView? = null
+    private var switchSmartShotTabEnabled: Switch? = null
     // v6.0 Agent Intelligence & Bridge views (kept out of MainActivity.kt)
     private var btnPersonalityLongPressChat: TextView? = null
     private var btnPersonalityLongPressPoke: TextView? = null
@@ -122,6 +144,7 @@ class CustomizeTabController(
         previewHandleCanvas = activity.findViewById(R.id.previewHandleCanvas)
         viewPreviewHandlePill = activity.findViewById(R.id.viewPreviewHandlePill)
         tvPreviewHandleMeta = activity.findViewById(R.id.tvPreviewHandleMeta)
+        btnOpenPlacementPreview = activity.findViewById(R.id.btnOpenPlacementPreview)
         btnResetCustomizeHandle = activity.findViewById(R.id.btnResetCustomizeHandle)
 
         switchMasterOrbs = activity.findViewById(R.id.switchMasterOrbs)
@@ -131,6 +154,18 @@ class CustomizeTabController(
         previewOrbsHost = activity.findViewById(R.id.previewOrbsHost)
         tvPreviewOrbsMeta = activity.findViewById(R.id.tvPreviewOrbsMeta)
         btnResetCustomizeOrbs = activity.findViewById(R.id.btnResetCustomizeOrbs)
+        btnSlimeInlineL1 = activity.findViewById(R.id.btnSlimeInlineL1)
+        btnSlimeInlineL2 = activity.findViewById(R.id.btnSlimeInlineL2)
+        btnSlimeInlineL3 = activity.findViewById(R.id.btnSlimeInlineL3)
+        btnSlimeInlineUnlock = activity.findViewById(R.id.btnSlimeInlineUnlock)
+        btnSlimeTestIdle = activity.findViewById(R.id.btnSlimeTestIdle)
+        btnSlimeTestThink = activity.findViewById(R.id.btnSlimeTestThink)
+        btnSlimeTestFeed = activity.findViewById(R.id.btnSlimeTestFeed)
+        btnSlimeTestHappy = activity.findViewById(R.id.btnSlimeTestHappy)
+        btnSlimeTestSleep = activity.findViewById(R.id.btnSlimeTestSleep)
+        btnSlimeTestDizzy = activity.findViewById(R.id.btnSlimeTestDizzy)
+        btnSlimeTestEvolve = activity.findViewById(R.id.btnSlimeTestEvolve)
+        switchSmartShotTabEnabled = activity.findViewById(R.id.switchSmartShotTabEnabled)
         btnPersonalityLongPressChat = activity.findViewById(R.id.btnPersonalityLongPressChat)
         btnPersonalityLongPressPoke = activity.findViewById(R.id.btnPersonalityLongPressPoke)
         switchProactiveSensors = activity.findViewById(R.id.switchProactiveSensors)
@@ -204,6 +239,82 @@ class CustomizeTabController(
         btnConfigureMcpBridge?.setOnClickListener {
             showMcpBridgeConfigDialog()
         }
+
+        switchSmartShotTabEnabled?.setOnCheckedChangeListener { _, isChecked ->
+            if (isUpdatingSwitches) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(SmartScreenshotController.KEY_SMART_SHOT_ENABLED, isChecked).apply()
+            onFullResync()
+            refresh()
+        }
+
+        listOf(
+            btnSlimeInlineL1 to SlimeEvolutionManager.SlimeForm.PLAYFUL_L1,
+            btnSlimeInlineL2 to SlimeEvolutionManager.SlimeForm.UTILITY_L2,
+            btnSlimeInlineL3 to SlimeEvolutionManager.SlimeForm.ANIME_L3
+        ).forEach { (pill, form) ->
+            pill?.setOnClickListener {
+                if (slimeEvolutionManager.setActiveForm(form)) {
+                    if (prefs.getString(LocalAiAgentController.KEY_AI_ORB_SKIN, LocalAiAgentController.DEFAULT_ORB_SKIN) != LocalAiAgentController.SKIN_SLIME) {
+                        prefs.edit().putString(LocalAiAgentController.KEY_AI_ORB_SKIN, LocalAiAgentController.SKIN_SLIME).apply()
+                    }
+                    onFullResync()
+                    refresh()
+                    playPreviewEvolutionCelebration()
+                } else {
+                    Toast.makeText(activity, slimeEvolutionManager.getLockedHint(form), Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+
+        btnSlimeInlineUnlock?.setOnClickListener {
+            val next = !slimeEvolutionManager.isUnlockAllEnabled()
+            slimeEvolutionManager.setUnlockAllEnabled(next)
+            onFullResync()
+            refresh()
+            if (next) {
+                playPreviewEvolutionCelebration()
+            }
+        }
+
+        // Visual Mood & Animation tester buttons — NEVER award XP
+        fun ensureInteractivePreview(fn: (SlimeOrbCanvasView) -> Unit) {
+            val slime = previewSlimeView ?: return
+            slime.isSleepingTucked = false
+            slime.setScreenInteractive(true)
+            fn(slime)
+        }
+        btnSlimeTestIdle?.setOnClickListener {
+            ensureInteractivePreview { it.setMood(SlimeOrbCanvasView.SlimeMood.IDLE_PEEK) }
+        }
+        btnSlimeTestThink?.setOnClickListener {
+            ensureInteractivePreview { it.setMood(SlimeOrbCanvasView.SlimeMood.THINKING) }
+        }
+        btnSlimeTestFeed?.setOnClickListener {
+            ensureInteractivePreview { it.triggerEatingMemory() }
+        }
+        btnSlimeTestHappy?.setOnClickListener {
+            ensureInteractivePreview {
+                it.setMood(SlimeOrbCanvasView.SlimeMood.HAPPY)
+                it.triggerPokeSquish()
+            }
+        }
+        btnSlimeTestSleep?.setOnClickListener {
+            ensureInteractivePreview { it.setMood(SlimeOrbCanvasView.SlimeMood.SLEEPY) }
+        }
+        btnSlimeTestDizzy?.setOnClickListener {
+            ensureInteractivePreview { it.setMood(SlimeOrbCanvasView.SlimeMood.DIZZY_ERROR) }
+        }
+        btnSlimeTestEvolve?.setOnClickListener {
+            ensureInteractivePreview { it.triggerEvolutionCelebration() }
+        }
+    }
+
+    fun playPreviewEvolutionCelebration() {
+        previewSlimeView?.apply {
+            isSleepingTucked = false
+            setScreenInteractive(true)
+            triggerEvolutionCelebration()
+        }
     }
 
     private fun refreshV60AgentUi() {
@@ -217,6 +328,34 @@ class CustomizeTabController(
         switchClipboardNudge?.isChecked = SlimeSalienceSensor.isClipboardNudgeEnabled(prefs)
         switchVoiceAutoContinue?.isChecked = AgentVoiceLoopController.isAutoContinueEnabled(prefs)
         switchMcpBridgeEnabled?.isChecked = LocalMcpBridgeClient.isEnabled(prefs)
+        switchSmartShotTabEnabled?.isChecked = prefs.getBoolean(
+            SmartScreenshotController.KEY_SMART_SHOT_ENABLED,
+            SmartScreenshotController.DEFAULT_ENABLED
+        )
+
+        val activeForm = slimeEvolutionManager.getActiveForm()
+        val l2Open = slimeEvolutionManager.isUnlocked(SlimeEvolutionManager.SlimeForm.UTILITY_L2)
+        val l3Open = slimeEvolutionManager.isUnlocked(SlimeEvolutionManager.SlimeForm.ANIME_L3)
+        val unlockAll = slimeEvolutionManager.isUnlockAllEnabled()
+        btnSlimeInlineL1?.text = "Lv.1"
+        btnSlimeInlineL2?.text = if (l2Open) "Lv.2" else "🔒 Lv.2"
+        btnSlimeInlineL3?.text = if (l3Open) "Lv.3" else "🔒 Lv.3"
+        btnSlimeInlineUnlock?.text = if (unlockAll) "All Open ✓" else "Unlock"
+        styleSimplePill(btnSlimeInlineL1, activeForm == SlimeEvolutionManager.SlimeForm.PLAYFUL_L1)
+        styleSimplePill(btnSlimeInlineL2, activeForm == SlimeEvolutionManager.SlimeForm.UTILITY_L2)
+        styleSimplePill(btnSlimeInlineL3, activeForm == SlimeEvolutionManager.SlimeForm.ANIME_L3)
+        styleSimplePill(btnSlimeInlineUnlock, unlockAll)
+        btnSlimeInlineL2?.alpha = if (l2Open) 1f else 0.6f
+        btnSlimeInlineL3?.alpha = if (l3Open) 1f else 0.6f
+        listOf(
+            btnSlimeTestIdle,
+            btnSlimeTestThink,
+            btnSlimeTestFeed,
+            btnSlimeTestHappy,
+            btnSlimeTestSleep,
+            btnSlimeTestDizzy,
+            btnSlimeTestEvolve
+        ).forEach { styleSimplePill(it, false) }
     }
 
     private fun styleSimplePill(tv: TextView?, active: Boolean) {
@@ -525,6 +664,24 @@ class CustomizeTabController(
     }
 
     private fun wireScopedResets() {
+        btnOpenPlacementPreview?.setOnClickListener {
+            val rootInsets = androidx.core.view.ViewCompat.getRootWindowInsets(activity.window.decorView)
+            val safeTopPx = rootInsets?.getInsets(
+                androidx.core.view.WindowInsetsCompat.Type.statusBars() or androidx.core.view.WindowInsetsCompat.Type.displayCutout()
+            )?.top ?: 0
+            val safeBottomPx = rootInsets?.getInsets(androidx.core.view.WindowInsetsCompat.Type.navigationBars())?.bottom ?: 0
+            PlacementPreviewSheet.showPlacementPreview(
+                activity = activity,
+                prefs = prefs,
+                isDark = isDarkTheme,
+                safeTopPx = safeTopPx,
+                safeBottomPx = safeBottomPx
+            ) {
+                onFullResync()
+                refresh()
+            }?.let { trackExternalDialog(it) }
+        }
+
         btnResetCustomizeHandle?.setOnClickListener {
             confirmReset("Reset Handle Tab?", "Resets Handle size, opacity, color, icon, display mode, and brightness handle defaults.") {
                 prefs.edit()
@@ -683,6 +840,14 @@ class CustomizeTabController(
         tvPreviewHandleMeta?.setTextColor(metaColor)
         tvPreviewOrbsMeta?.setTextColor(metaColor)
         tvPreviewPanelMeta?.setTextColor(metaColor)
+        btnOpenPlacementPreview?.apply {
+            setTextColor(Color.parseColor(if (isDarkTheme) "#00E5FF" else "#0284C7"))
+            background = GradientDrawable().apply {
+                setColor(stripBg)
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), stripStroke)
+            }
+        }
     }
 
     private fun updateHandlePreview() {

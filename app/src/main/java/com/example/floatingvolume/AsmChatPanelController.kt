@@ -55,9 +55,6 @@ import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.TextRecognition
-import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -114,7 +111,7 @@ class AsmChatPanelController(
     private val ragIoExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "ChatRagIo").apply { isDaemon = true }
     }
-    private val ocrRecognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
+    private val ocrFacade by lazy { OfflineOcrFacade(context.applicationContext) }
 
     private fun isUiAlive(): Boolean {
         if (isDetached) return false
@@ -1085,8 +1082,7 @@ class AsmChatPanelController(
                 }
                 ivAttachmentThumb.setImageBitmap(scaled)
                 ivAttachmentThumb.visibility = View.VISIBLE
-                val input = InputImage.fromBitmap(scaled, 0)
-                runOcrOnInputImage(input, "Last Smart Screenshot", hasBitmap = true, indexIntoMultimodalRag = true)
+                runOcrOnBitmap(scaled, "Last Smart Screenshot", hasBitmap = true, indexIntoMultimodalRag = true)
             }
         }
     }
@@ -2889,15 +2885,9 @@ class AsmChatPanelController(
                     }
                     ivAttachmentThumb.setImageBitmap(decoded)
                     ivAttachmentThumb.visibility = View.VISIBLE
-                    val input = InputImage.fromBitmap(decoded, 0)
-                    runOcrOnInputImage(input, label, hasBitmap = true, indexIntoMultimodalRag = false)
+                    runOcrOnBitmap(decoded, label, hasBitmap = true, indexIntoMultimodalRag = false)
                 } else {
-                    try {
-                        val image = InputImage.fromFilePath(context, uri)
-                        runOcrOnInputImage(image, label, hasBitmap = false, indexIntoMultimodalRag = false)
-                    } catch (t: Throwable) {
-                        Toast.makeText(context, "Could not open image: ${t.message}", Toast.LENGTH_SHORT).show()
-                    }
+                    runOcrOnUri(uri, label, hasBitmap = false, indexIntoMultimodalRag = false)
                 }
             }
         }
@@ -2912,8 +2902,7 @@ class AsmChatPanelController(
         }
         ivAttachmentThumb.setImageBitmap(scaled)
         ivAttachmentThumb.visibility = View.VISIBLE
-        val image = InputImage.fromBitmap(scaled, 0)
-        runOcrOnInputImage(image, "Camera Capture", hasBitmap = true, indexIntoMultimodalRag = false)
+        runOcrOnBitmap(scaled, "Camera Capture", hasBitmap = true, indexIntoMultimodalRag = false)
     }
 
     private fun decodeScaledBitmapFromUri(uri: Uri, maxEdge: Int): Bitmap? {
@@ -2947,47 +2936,90 @@ class AsmChatPanelController(
         return Bitmap.createScaledBitmap(src, w, h, true)
     }
 
-    private fun runOcrOnInputImage(
-        image: InputImage,
+    private fun runOcrOnBitmap(
+        bitmap: Bitmap,
         label: String,
         hasBitmap: Boolean,
         indexIntoMultimodalRag: Boolean
     ) {
-        ocrRecognizer.process(image)
-            .addOnSuccessListener { result ->
-                val text = result.text.trim()
-                val visionReady = orchestrator.hasVisionSupport()
-                if (text.isEmpty() && !hasBitmap) {
-                    Toast.makeText(context, "No readable text found in $label", Toast.LENGTH_SHORT).show()
-                } else if (text.isEmpty()) {
-                    pendingOcrAttachment = (if (visionReady) "Vision: $label" else "Image: $label (load Vision model)") to ""
-                    refreshAttachmentBanner()
-                } else {
-                    val words = text.split("\\s+".toRegex()).size
-                    val prefix = if (visionReady) "Vision + OCR" else "OCR"
-                    pendingOcrAttachment = "$prefix: $label ($words words)" to text
-                    refreshAttachmentBanner()
-                }
-                if (indexIntoMultimodalRag && orchestrator.getSnapshot().embedderHasVision) {
-                    val bmpCopy = pendingOcrBitmap?.takeIf { !it.isRecycled }?.copy(Bitmap.Config.ARGB_8888, false)
-                    if (bmpCopy != null) {
-                        netExecutor.execute {
-                            val vec = orchestrator.embedImageForRag(bmpCopy)
-                            runCatching { bmpCopy.recycle() }
-                            if (vec != null) {
-                                store.ingestImageDocument("SmartShot ${System.currentTimeMillis() % 10000}", text, vec)
-                                postUiSafe { updateToggleLabels() }
-                            }
-                        }
-                    }
-                }
-            }
-            .addOnFailureListener {
+        if (!OfflineOcrFacade.isSupported) {
+            pendingOcrAttachment = (if (hasBitmap) "Image: $label (Core Edition)" else "OCR Unavailable") to ""
+            refreshAttachmentBanner()
+            Toast.makeText(
+                context,
+                "Offline OCR is omitted in Core Edition. Install Full AI Edition APK for on-device text recognition.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        ocrFacade.recognizeBitmap(
+            bitmap = bitmap,
+            onSuccess = { text -> handleOcrTextResult(text, label, hasBitmap, indexIntoMultimodalRag) },
+            onFailure = { errMsg ->
                 if (hasBitmap) {
                     pendingOcrAttachment = "Image: $label" to ""
                     refreshAttachmentBanner()
+                } else {
+                    Toast.makeText(context, errMsg, Toast.LENGTH_SHORT).show()
                 }
             }
+        )
+    }
+
+    private fun runOcrOnUri(
+        uri: Uri,
+        label: String,
+        hasBitmap: Boolean,
+        indexIntoMultimodalRag: Boolean
+    ) {
+        if (!OfflineOcrFacade.isSupported) {
+            Toast.makeText(
+                context,
+                "Offline OCR is omitted in Core Edition. Install Full AI Edition APK to read text from images.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        ocrFacade.recognizeUri(
+            uri = uri,
+            onSuccess = { text -> handleOcrTextResult(text, label, hasBitmap, indexIntoMultimodalRag) },
+            onFailure = { errMsg ->
+                Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
+            }
+        )
+    }
+
+    private fun handleOcrTextResult(
+        text: String,
+        label: String,
+        hasBitmap: Boolean,
+        indexIntoMultimodalRag: Boolean
+    ) {
+        val visionReady = orchestrator.hasVisionSupport()
+        if (text.isEmpty() && !hasBitmap) {
+            Toast.makeText(context, "No readable text found in $label. Try cropping closer to text.", Toast.LENGTH_SHORT).show()
+        } else if (text.isEmpty()) {
+            pendingOcrAttachment = (if (visionReady) "Vision: $label" else "Image: $label (load Vision model)") to ""
+            refreshAttachmentBanner()
+        } else {
+            val words = text.split("\\s+".toRegex()).size
+            val prefix = if (visionReady) "Vision + OCR" else "OCR"
+            pendingOcrAttachment = "$prefix: $label ($words words)" to text
+            refreshAttachmentBanner()
+        }
+        if (indexIntoMultimodalRag && orchestrator.getSnapshot().embedderHasVision) {
+            val bmpCopy = pendingOcrBitmap?.takeIf { !it.isRecycled }?.copy(Bitmap.Config.ARGB_8888, false)
+            if (bmpCopy != null) {
+                netExecutor.execute {
+                    val vec = orchestrator.embedImageForRag(bmpCopy)
+                    runCatching { bmpCopy.recycle() }
+                    if (vec != null) {
+                        store.ingestImageDocument("SmartShot ${System.currentTimeMillis() % 10000}", text, vec)
+                        postUiSafe { updateToggleLabels() }
+                    }
+                }
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -3004,17 +3036,25 @@ class AsmChatPanelController(
             orientation = LinearLayout.VERTICAL
         }
         headerCard.addView(TextView(context).apply {
-            text = "Optional Offline AI Models"
+            text = if (BuildConfig.IS_FULL_EDITION) {
+                "Optional Offline AI Models"
+            } else {
+                "Core Edition · AI Engines Excluded"
+            }
             setTextColor(colorText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             typeface = Typeface.DEFAULT_BOLD
         })
         headerCard.addView(TextView(context).apply {
-            text = "AI models are 100% optional. Floating volume, brightness, EQ & presets work right away with zero downloads."
+            text = if (BuildConfig.IS_FULL_EDITION) {
+                "AI models are 100% optional. Floating volume, brightness, EQ & presets work right away with zero downloads."
+            } else {
+                "This lightweight Core APK (~5–8 MB) omits LiteRT-LM, MediaPipe, ML Kit OCR & llama.cpp native weights so downloads stay tiny. Install the Full AI Edition APK if you want offline AI inference."
+            }
             setTextColor(colorText)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(dp(10), dp(8), dp(10), dp(8))
-            background = makeRoundDrawable(colorSurface, colorBorder, 10)
+            background = makeRoundDrawable(colorSurface, if (BuildConfig.IS_FULL_EDITION) colorBorder else colorWarning, 10)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -3051,6 +3091,9 @@ class AsmChatPanelController(
         }, wrapMarginEnd(8))
         actionRow.addView(makeMutedDestructiveChip("Unload RAM") {
             orchestrator.unloadModelAsync("Unloaded from Models tab")
+        }, wrapMarginEnd(8))
+        actionRow.addView(makeMutedDestructiveChip("Free Space") {
+            openStorageCleanupDialog()
         })
         actionScroll.addView(actionRow)
         headerCard.addView(actionScroll)
@@ -3417,6 +3460,49 @@ class AsmChatPanelController(
         val (freeBytes, usedBytes, count) = readModelsStorageInfo()
         val countText = if (count == 0) "none installed" else "$count installed"
         return "Free Storage: ${formatStorageLabel(freeBytes)} · Downloaded AI: ${formatStorageLabel(usedBytes)} ($countText)"
+    }
+
+    private fun openStorageCleanupDialog() {
+        val modelsDir = modelManager.getModelsDir()
+        val allFiles = modelsDir.listFiles()?.toList().orEmpty()
+        val partFiles = allFiles.filter { it.name.endsWith(".part", ignoreCase = true) }
+        val modelFiles = allFiles.filter { !it.name.endsWith(".part", ignoreCase = true) }
+        val partBytes = partFiles.sumOf { it.length() }
+        val modelBytes = modelFiles.sumOf { it.length() }
+        val (freeBytes, _, _) = readModelsStorageInfo()
+
+        val msg = "Free storage: ${formatStorageLabel(freeBytes)}\n" +
+            "Installed models (${modelFiles.size}): ${formatStorageLabel(modelBytes)}\n" +
+            "Incomplete downloads (${partFiles.size}): ${formatStorageLabel(partBytes)}"
+
+        showTrackedDialog(
+            AlertDialog.Builder(context, alertDialogTheme())
+                .setTitle("AI Model Storage Manager")
+                .setMessage(msg)
+                .setNeutralButton("Clear Partial (.part)") { _, _ ->
+                    var freed = 0L
+                    partFiles.forEach { pf ->
+                        val len = pf.length()
+                        if (runCatching { pf.delete() }.getOrDefault(false)) freed += len
+                    }
+                    renderModelsList()
+                    Toast.makeText(context, "Cleared partial downloads (freed ${formatStorageLabel(freed)})", Toast.LENGTH_SHORT).show()
+                }
+                .setNegativeButton("Delete All Models") { _, _ ->
+                    orchestrator.unloadModelBlocking("Deleting all local models")
+                    var freed = 0L
+                    allFiles.forEach { f ->
+                        val len = f.length()
+                        if (runCatching { f.delete() }.getOrDefault(false)) freed += len
+                    }
+                    modelManager.clearActiveModel()
+                    renderModelsList()
+                    onRuntimeStateChanged(orchestrator.getSnapshot())
+                    Toast.makeText(context, "Removed all local AI files (freed ${formatStorageLabel(freed)})", Toast.LENGTH_LONG).show()
+                }
+                .setPositiveButton("Close", null)
+                .create()
+        )
     }
 
     fun renderModelsList() {
