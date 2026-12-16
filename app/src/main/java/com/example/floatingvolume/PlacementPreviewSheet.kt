@@ -364,8 +364,7 @@ object PlacementPreviewSheet {
                         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
                     })
                     mockBackdropHost.addView(TextView(activity).apply {
-                        text = "Q W E R T Y U I O P
-A S D F G H J K L"
+                        text = "Q W E R T Y U I O P\nA S D F G H J K L"
                         gravity = Gravity.CENTER
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
                         setTextColor(Color.parseColor("#94A3B8"))

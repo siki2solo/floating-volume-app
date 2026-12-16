@@ -6612,20 +6612,12 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         AlertDialog.Builder(this)
             .setTitle("Accessibility Service Privacy Notice")
             .setMessage(
-                "What it reads (ONLY when you enable optional automation):
-" +
-                    "• Active foreground app package name (for Per-App Volume Rules).
-" +
-                    "• Active screen layout or capture only when you tap Smart Screenshot or AI Orb tools.
-
-" +
-                    "What it NEVER collects or sends:
-" +
-                    "• Never reads passwords, keystrokes, private notifications, or banking text.
-" +
-                    "• Never uploads screen data off-device.
-
-" +
+                "What it reads (ONLY when you enable optional automation):\n" +
+                    "• Active foreground app package name (for Per-App Volume Rules).\n" +
+                    "• Active screen layout or capture only when you tap Smart Screenshot or AI Orb tools.\n\n" +
+                    "What it NEVER collects or sends:\n" +
+                    "• Never reads passwords, keystrokes, private notifications, or banking text.\n" +
+                    "• Never uploads screen data off-device.\n\n" +
                     "This service is completely optional. Volume slider, widgets, and presets work without it."
             )
             .setPositiveButton("Continue to Settings") { _, _ ->
