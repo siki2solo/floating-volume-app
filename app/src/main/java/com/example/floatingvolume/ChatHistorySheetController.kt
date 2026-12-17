@@ -1,5 +1,6 @@
 package com.example.floatingvolume
 
+import android.app.Activity
 import android.app.AlertDialog
 import android.app.Dialog
 import android.content.Context
@@ -36,11 +37,27 @@ class ChatHistorySheetController(
     private val onSelectSession: (AsmChatSession) -> Unit,
     private val onCreateNewSession: () -> Unit,
     private val onSessionRenamed: (sessionId: String, newTitle: String) -> Unit,
-    private val onDeleteSession: (sessionId: String) -> Unit
+    private val onDeleteSession: (sessionId: String) -> Unit,
+    private val onExportSession: (session: AsmChatSession, format: DataExportHubController.SingleChatFormat) -> Unit = { _, _ -> }
 ) {
     private var activeDialog: Dialog? = null
+    private val activeSubDialogs = java.util.concurrent.CopyOnWriteArrayList<Dialog>()
     private var listContainer: LinearLayout? = null
     private var currentQuery: String = ""
+
+    private fun isUiAlive(): Boolean {
+        val act = context as? Activity ?: return true
+        return !act.isFinishing && !act.isDestroyed
+    }
+
+    private fun trackSubDialog(dialog: Dialog) {
+        if (!isUiAlive()) {
+            runCatching { dialog.dismiss() }
+            return
+        }
+        activeSubDialogs.add(dialog)
+        dialog.setOnDismissListener { activeSubDialogs.remove(dialog) }
+    }
 
     private val isDark: Boolean get() = isDarkThemeProvider()
     private val colorCard: Int get() = if (isDark) 0xFF0E0E12.toInt() else 0xFFFFFFFF.toInt()
@@ -57,6 +74,7 @@ class ChatHistorySheetController(
     private val colorDangerBorder: Int get() = if (isDark) 0xFF3F1D24.toInt() else 0xFFFECACA.toInt()
 
     fun show() {
+        if (!isUiAlive()) return
         dismiss()
         currentQuery = ""
         val dialog = Dialog(context)
@@ -187,6 +205,8 @@ class ChatHistorySheetController(
     }
 
     fun dismiss() {
+        activeSubDialogs.forEach { d -> runCatching { if (d.isShowing) d.dismiss() } }
+        activeSubDialogs.clear()
         runCatching { activeDialog?.dismiss() }
         activeDialog = null
         listContainer = null
@@ -270,19 +290,33 @@ class ChatHistorySheetController(
                 setPadding(0, dp(4), 0, dp(8))
             })
 
-            // Action row: Rename + Delete
+            // Action row: Export + Rename + Delete (48dp touch targets)
             val actionRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.END or Gravity.CENTER_VERTICAL
             }
+            actionRow.addView(TextView(context).apply {
+                text = "Export"
+                setTextColor(colorCyan)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                minHeight = dp(48)
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                background = makeRoundDrawable(colorActiveBg, colorCyan, 10)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(8)
+                }
+                setOnClickListener { openExportFormatChooser(session) }
+            })
             actionRow.addView(TextView(context).apply {
                 text = "Rename"
                 setTextColor(colorMutedBright)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                 typeface = Typeface.DEFAULT_BOLD
                 gravity = Gravity.CENTER
-                minHeight = dp(38)
-                setPadding(dp(12), dp(6), dp(12), dp(6))
+                minHeight = dp(48)
+                setPadding(dp(12), dp(8), dp(12), dp(8))
                 background = makeRoundDrawable(colorCard, colorBorder, 10)
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     marginEnd = dp(8)
@@ -295,14 +329,120 @@ class ChatHistorySheetController(
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                 typeface = Typeface.DEFAULT_BOLD
                 gravity = Gravity.CENTER
-                minHeight = dp(38)
-                setPadding(dp(12), dp(6), dp(12), dp(6))
+                minHeight = dp(48)
+                setPadding(dp(12), dp(8), dp(12), dp(8))
                 background = makeRoundDrawable(colorDangerBg, colorDangerBorder, 10)
                 setOnClickListener { confirmDeleteDialog(session) }
             })
             card.addView(actionRow)
             container.addView(card)
         }
+    }
+
+    private fun openExportFormatChooser(session: AsmChatSession) {
+        if (!isUiAlive()) return
+        val chooser = Dialog(context)
+        chooser.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        chooser.setCanceledOnTouchOutside(true)
+
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(18), dp(18), dp(16))
+            background = makeRoundDrawable(colorCard, colorBorder, 18)
+        }
+        root.addView(TextView(context).apply {
+            text = "Export Offline Chat"
+            setTextColor(colorText)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f)
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        root.addView(TextView(context).apply {
+            val countText = if (session.messageCount == 0) "Empty session" else "${session.messageCount} messages"
+            text = "${session.title.ifBlank { "Offline Chat" }} · $countText"
+            setTextColor(colorMuted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            setPadding(0, dp(4), 0, dp(12))
+        })
+
+        fun addFormatOption(
+            title: String,
+            subtitle: String,
+            highlight: Boolean,
+            format: DataExportHubController.SingleChatFormat
+        ) {
+            val card = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                minHeight = dp(48)
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                background = makeRoundDrawable(
+                    if (highlight) colorActiveBg else colorSurface,
+                    if (highlight) colorCyan else colorBorder,
+                    12
+                )
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(8) }
+                setOnClickListener {
+                    runCatching { chooser.dismiss() }
+                    if (isUiAlive()) {
+                        onExportSession(session, format)
+                    }
+                }
+            }
+            card.addView(TextView(context).apply {
+                text = title
+                setTextColor(if (highlight) colorCyan else colorText)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                typeface = Typeface.DEFAULT_BOLD
+            })
+            card.addView(TextView(context).apply {
+                text = subtitle
+                setTextColor(colorMuted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(0, dp(3), 0, 0)
+            })
+            root.addView(card)
+        }
+
+        addFormatOption(
+            title = "Markdown Transcript (.md)",
+            subtitle = "Readable document with timestamps, roles, <think> traces & tok/s",
+            highlight = true,
+            format = DataExportHubController.SingleChatFormat.MARKDOWN
+        )
+        addFormatOption(
+            title = "Structured JSON (.json)",
+            subtitle = "Streamed machine-readable record with full message metadata",
+            highlight = false,
+            format = DataExportHubController.SingleChatFormat.JSON
+        )
+
+        root.addView(TextView(context).apply {
+            text = "Cancel"
+            setTextColor(colorMutedBright)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            minHeight = dp(48)
+            background = makeRoundDrawable(colorSurface, colorBorder, 12)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(4) }
+            setOnClickListener { runCatching { chooser.dismiss() } }
+        })
+
+        chooser.setContentView(root)
+        trackSubDialog(chooser)
+        chooser.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setLayout((context.resources.displayMetrics.widthPixels * 0.90f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+            setDimAmount(0.66f)
+        }
+        runCatching { chooser.show() }.onFailure { activeSubDialogs.remove(chooser) }
     }
 
     private fun openRenameDialog(session: AsmChatSession) {

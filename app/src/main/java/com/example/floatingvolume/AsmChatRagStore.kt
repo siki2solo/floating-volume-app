@@ -119,6 +119,12 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
 
     enum class FtsEngineMode { FTS5, FTS4, NONE }
 
+    data class RagChunkExportRecord(
+        val chunkIndex: Int,
+        val body: String,
+        val hasEmbedding: Boolean
+    )
+
     @Volatile
     private var ftsMode: FtsEngineMode = FtsEngineMode.NONE
 
@@ -828,6 +834,41 @@ class AsmChatRagStore(context: Context) : SQLiteOpenHelper(
             }
         }
         return out
+    }
+
+    fun listChunksForDocumentExport(docId: String): List<RagChunkExportRecord> {
+        val out = mutableListOf<RagChunkExportRecord>()
+        readableDatabase.rawQuery(
+            "SELECT chunk_index, body, embedding FROM rag_chunks WHERE doc_id = ? ORDER BY chunk_index ASC",
+            arrayOf(docId)
+        ).use { c ->
+            while (c.moveToNext()) {
+                val blob = if (c.isNull(2)) null else c.getBlob(2)
+                out.add(
+                    RagChunkExportRecord(
+                        chunkIndex = c.getInt(0),
+                        body = c.getString(1) ?: "",
+                        hasEmbedding = (blob?.size ?: 0) >= 4
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    fun getDocumentSha256(docId: String): String? {
+        readableDatabase.rawQuery(
+            "SELECT content_sha256 FROM rag_documents WHERE id = ? LIMIT 1",
+            arrayOf(docId)
+        ).use { c ->
+            return if (c.moveToFirst() && !c.isNull(0)) c.getString(0) else null
+        }
+    }
+
+    fun getRagChunkCount(): Int {
+        readableDatabase.rawQuery("SELECT COUNT(*) FROM rag_chunks", null).use { c ->
+            return if (c.moveToFirst()) c.getInt(0) else 0
+        }
     }
 
     fun deleteRagDocument(docId: String) {

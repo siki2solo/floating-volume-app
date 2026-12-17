@@ -114,10 +114,13 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var slidePermissions: ScrollView
     private var moreSubTabIndex: Int = 0
     private var asmPanelController: AsmChatPanelController? = null
+    private var appStorageManagerController: AppStorageManagerController? = null
     private var homeDashboardController: HomeDashboardController? = null
     private var guidedSetupController: GuidedSetupSheetController? = null
     private var customizeTabController: CustomizeTabController? = null
     private var moreTabController: MoreTabController? = null
+    private var androidToolboxController: AndroidToolboxController? = null
+    private var dataExportHubController: DataExportHubController? = null
 
     // Thumb-zone bottom sheet host state (Safeguard #2: safe re-parenting)
     private var activeSheetDialog: Dialog? = null
@@ -717,6 +720,17 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
     }
 
+    private val dataExportSafLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val uri = if (result.resultCode == RESULT_OK) result.data?.data else null
+        if (uri != null) {
+            dataExportHubController?.handleCreateDocumentResult(uri)
+        } else {
+            dataExportHubController?.handleCreateDocumentCanceled()
+        }
+    }
+
     private val pickByomGgufLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -936,7 +950,44 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             },
             onReloadSavedSettings = { performFullSettingsResync() },
             onOpenGuidedSetup = { guidedSetupController?.showSetupSheet(isFirstRun = false) },
-            onRestartFloatingService = { restartFloatingService(openTestPanel = false) }
+            onRestartFloatingService = { restartFloatingService(openTestPanel = false) },
+            onOpenExportHub = { dataExportHubController?.openExportHubSheet() }
+        ).also { it.attach() }
+
+        androidToolboxController = AndroidToolboxController(
+            activity = this,
+            prefs = prefs
+        ).also { it.attach() }
+
+        val exportModelManager = LocalModelManager(this, prefs)
+        val exportOrchestrator = AsmModelOrchestrator.getInstance(this)
+        dataExportHubController = DataExportHubController(
+            activity = this,
+            prefs = prefs,
+            modelManager = exportModelManager,
+            orchestrator = exportOrchestrator,
+            isAccessibilityEnabled = { isAccessibilityServiceEnabled() },
+            buildSettingsBackupJson = {
+                SettingsBackupManager.buildBackupJson(
+                    context = this,
+                    prefs = prefs,
+                    maxPortraitBounds = getMaxBoundsForOrientation(false),
+                    maxLandscapeBounds = getMaxBoundsForOrientation(true),
+                    perAppRules = getSavedPerAppRulesArray(),
+                    btDeviceRules = getSavedBtDeviceRulesArray(),
+                    presets = getSavedPresetsArray(),
+                    assistiveActions = getAssistiveActionsList(),
+                    activePresetKey = KEY_ACTIVE_PRESET_ID
+                )
+            },
+            launchSafCreateDocument = { mimeType, suggestedName ->
+                val safIntent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = mimeType
+                    putExtra(Intent.EXTRA_TITLE, suggestedName)
+                }
+                dataExportSafLauncher.launch(safIntent)
+            }
         ).also { it.attach() }
     }
 
@@ -957,6 +1008,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         homeDashboardController?.refresh()
         customizeTabController?.refresh()
         moreTabController?.refresh()
+        androidToolboxController?.refresh()
+        dataExportHubController?.refresh()
         notifyServiceRefreshAppearance()
         FloatingVolumeWidgetProvider.requestRefresh(this)
         FloatingSleepTimerWidgetProvider.requestRefresh(this)
@@ -1083,6 +1136,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         customizeTabController?.refresh()
         customizeTabController?.setOrbsPreviewVisible(currentSlideIndex == 3 && customizeSubTabIndex == 1)
         moreTabController?.refresh()
+        androidToolboxController?.refresh()
+        dataExportHubController?.refresh()
+        appStorageManagerController?.refresh()
         guidedSetupController?.refreshIfShowing()
     }
 
@@ -1437,6 +1493,26 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         tvTabMore = findViewById(R.id.tvTabMore)
         viewPermDot = findViewById(R.id.viewPermDot)
 
+        val sharedModelManager = LocalModelManager(this, prefs)
+        val sharedOrchestrator = AsmModelOrchestrator.getInstance(this)
+        appStorageManagerController = AppStorageManagerController(
+            context = this,
+            prefs = prefs,
+            modelManager = sharedModelManager,
+            orchestrator = sharedOrchestrator,
+            onModelsInventoryChanged = {
+                asmPanelController?.onExternalModelsInventoryChanged()
+            },
+            onExportModelBinary = { sourceFile, pairedMmproj, displayName, roleLabel ->
+                dataExportHubController?.startModelBinarySafExport(
+                    sourceFile = sourceFile,
+                    pairedMmproj = pairedMmproj,
+                    displayName = displayName,
+                    roleLabel = roleLabel
+                )
+            }
+        )
+
         asmPanelController = AsmChatPanelController(
             context = this,
             chatHost = slideChat,
@@ -1451,6 +1527,11 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                     pendingCameraOcrLaunch = true
                     cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                 }
+            },
+            sharedModelManager = sharedModelManager,
+            storageManagerController = appStorageManagerController,
+            onExportSingleChat = { session, format ->
+                dataExportHubController?.startSingleChatSafExport(session, format)
             }
         ).also { it.attach() }
 
@@ -2410,9 +2491,12 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         applySystemBarTheme(dark)
         skinViewTree(mainRootLayout, dark)
         asmPanelController?.refreshTheme()
+        appStorageManagerController?.applyTheme(dark)
         homeDashboardController?.applyTheme(dark)
         customizeTabController?.applyTheme(dark)
         moreTabController?.applyTheme(dark)
+        androidToolboxController?.applyTheme(dark)
+        dataExportHubController?.applyTheme(dark)
 
         val btnText = Color.parseColor(if (dark) "#E2E8F0" else "#0F172A")
         btnThemeToggle.text = if (dark) "AMOLED" else "Light"
@@ -2637,12 +2721,15 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
         if (currentSlideIndex == 0) {
             homeDashboardController?.refresh()
+        } else if (currentSlideIndex == 2) {
+            appStorageManagerController?.refresh()
         } else if (currentSlideIndex == 3) {
             selectCustomizeSubTab(customizeSubTabIndex)
             customizeTabController?.refresh()
         } else if (currentSlideIndex == 4) {
             selectMoreSubTab(moreSubTabIndex)
             moreTabController?.refresh()
+            androidToolboxController?.refresh()
         }
         homeDashboardController?.setHomeSlimeVisible(currentSlideIndex == 0)
         customizeTabController?.setOrbsPreviewVisible(currentSlideIndex == 3 && customizeSubTabIndex == 1)
@@ -7420,8 +7507,14 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         customizeTabController = null
         moreTabController?.detach()
         moreTabController = null
+        androidToolboxController?.detach()
+        androidToolboxController = null
+        dataExportHubController?.detach()
+        dataExportHubController = null
         asmPanelController?.detach()
         asmPanelController = null
+        appStorageManagerController?.detach()
+        appStorageManagerController = null
         super.onDestroy()
     }
 

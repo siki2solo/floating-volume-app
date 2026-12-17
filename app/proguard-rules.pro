@@ -60,6 +60,12 @@
 -keep class com.example.floatingvolume.HeadphoneSafetyGuard$* { *; }
 -keep class com.example.floatingvolume.PlacementPreviewSheet { *; }
 -keep class com.example.floatingvolume.PlacementPreviewSheet$* { *; }
+-keep class com.example.floatingvolume.AppStorageManagerController { *; }
+-keep class com.example.floatingvolume.AppStorageManagerController$* { *; }
+-keep class com.example.floatingvolume.AndroidToolboxController { *; }
+-keep class com.example.floatingvolume.AndroidToolboxController$* { *; }
+-keep class com.example.floatingvolume.DataExportHubController { *; }
+-keep class com.example.floatingvolume.DataExportHubController$* { *; }
 
 # Keep LiteRT-LM, MediaPipe UniversalEmbedder, and ML Kit Text Recognition reflection/native bindings
 -keep class com.google.ai.edge.litertlm.** { *; }

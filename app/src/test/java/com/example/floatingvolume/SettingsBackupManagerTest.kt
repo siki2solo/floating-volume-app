@@ -138,4 +138,75 @@ class SettingsBackupManagerTest {
         assertFalse(SettingsBackupManager.hasUndoRestoreSnapshot(prefs))
         assertNull(SettingsBackupManager.getUndoRestoreLabel(prefs))
     }
+
+    @Test
+    fun validateAndRestoreBackup_syncsToolboxFavorites_andSupportsRollback() {
+        val prefs = InMemorySharedPreferences()
+        prefs.edit()
+            .putString(
+                AndroidToolboxController.KEY_TOOLBOX_FAVORITES_JSON,
+                """["com.example.original"]"""
+            )
+            .commit()
+
+        val favArr = org.json.JSONArray().apply {
+            put("com.spotify.music")
+            put("invalid entry with space")
+            put("com.spotify.music")
+            put("org.mozilla.firefox")
+        }
+        val incomingJson = JSONObject().apply {
+            put("schemaVersion", 16)
+            put("appVersion", "6.2")
+            put("settings", JSONObject().apply {
+                put("darkTheme", true)
+                put("toolboxFavoritePackages", favArr)
+            })
+        }.toString()
+
+        val validation = SettingsBackupManager.validateBackupJsonText(
+            prefs = prefs,
+            jsonText = incomingJson,
+            gestureActionIds = gestureIds,
+            smartShotModeIds = shotIds,
+            aiOrbSkinIds = skinIds,
+            aiOrbColorModeIds = colorModeIds,
+            aiOrbReactivityIds = reactivityIds,
+            aiOrbTapModeIds = tapModeIds
+        )
+        assertTrue(validation is SettingsBackupManager.BackupValidationResult.Valid)
+        val preview = (validation as SettingsBackupManager.BackupValidationResult.Valid).preview
+        assertEquals(2, preview.toolboxFavoritesCount)
+        assertTrue(preview.skippedReasons.any { it.contains("toolboxFavoritePackages") })
+
+        SettingsBackupManager.restoreBackupJson(
+            prefs = prefs,
+            jsonText = incomingJson,
+            gestureActionIds = gestureIds,
+            smartShotModeIds = shotIds,
+            aiOrbSkinIds = skinIds,
+            aiOrbColorModeIds = colorModeIds,
+            aiOrbReactivityIds = reactivityIds,
+            aiOrbTapModeIds = tapModeIds,
+            assistiveCatalogIds = assistiveIds,
+            activePresetKey = "active_preset_id",
+            saveRollbackSnapshot = true
+        )
+        val restored = AndroidToolboxController.parseFavoritesFromPrefs(prefs)
+        assertEquals(listOf("com.spotify.music", "org.mozilla.firefox"), restored)
+
+        val rollback = SettingsBackupManager.restorePreImportRollback(
+            prefs = prefs,
+            gestureActionIds = gestureIds,
+            smartShotModeIds = shotIds,
+            aiOrbSkinIds = skinIds,
+            aiOrbColorModeIds = colorModeIds,
+            aiOrbReactivityIds = reactivityIds,
+            aiOrbTapModeIds = tapModeIds,
+            assistiveCatalogIds = assistiveIds,
+            activePresetKey = "active_preset_id"
+        )
+        assertNotNull(rollback)
+        assertEquals(listOf("com.example.original"), AndroidToolboxController.parseFavoritesFromPrefs(prefs))
+    }
 }

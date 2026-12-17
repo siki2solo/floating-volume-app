@@ -61,7 +61,8 @@ class MoreTabController(
     private val onRagChanged: () -> Unit,
     private val onReloadSavedSettings: () -> Unit = {},
     private val onOpenGuidedSetup: () -> Unit = {},
-    private val onRestartFloatingService: () -> Unit = {}
+    private val onRestartFloatingService: () -> Unit = {},
+    private val onOpenExportHub: () -> Unit = {}
 ) {
 
     private data class SearchableRow(
@@ -147,6 +148,12 @@ class MoreTabController(
     private var btnMoreGuidedSetup: TextView? = null
     private var btnMoreRestartService: TextView? = null
 
+    // Android Toolbox card views
+    private var cardMoreAndroidToolbox: View? = null
+    private var rowMoreToolboxLauncher: View? = null
+    private var rowMoreToolboxFavorites: View? = null
+    private var rowMoreToolboxShortcuts: View? = null
+
     // Power Tools card views
     private var cardMorePowerTools: View? = null
     private var rowMorePowerClipboard: View? = null
@@ -164,6 +171,7 @@ class MoreTabController(
     private var cardMoreDataSafety: View? = null
     private var rowSheetPerAppRules: View? = null
     private var rowSheetBackupRestore: View? = null
+    private var rowMoreExportDataHub: View? = null
     private var rowMoreHeadphoneGuard: View? = null
     private var tvMoreScentHeadphoneGuard: TextView? = null
     private var rowMoreVolumeHistory: View? = null
@@ -202,6 +210,11 @@ class MoreTabController(
         btnMoreGuidedSetup = activity.findViewById(R.id.btnMoreGuidedSetup)
         btnMoreRestartService = activity.findViewById(R.id.btnMoreRestartService)
 
+        cardMoreAndroidToolbox = activity.findViewById(R.id.cardMoreAndroidToolbox)
+        rowMoreToolboxLauncher = activity.findViewById(R.id.rowMoreToolboxLauncher)
+        rowMoreToolboxFavorites = activity.findViewById(R.id.rowMoreToolboxFavorites)
+        rowMoreToolboxShortcuts = activity.findViewById(R.id.rowMoreToolboxShortcuts)
+
         cardMorePowerTools = activity.findViewById(R.id.cardMorePowerTools)
         rowMorePowerClipboard = activity.findViewById(R.id.rowMorePowerClipboard)
         tvMorePowerClipboardCount = activity.findViewById(R.id.tvMorePowerClipboardCount)
@@ -217,6 +230,7 @@ class MoreTabController(
         cardMoreDataSafety = activity.findViewById(R.id.cardMoreDataSafety)
         rowSheetPerAppRules = activity.findViewById(R.id.rowSheetPerAppRules)
         rowSheetBackupRestore = activity.findViewById(R.id.rowSheetBackupRestore)
+        rowMoreExportDataHub = activity.findViewById(R.id.rowMoreExportDataHub)
         rowMoreHeadphoneGuard = activity.findViewById(R.id.rowMoreHeadphoneGuard)
         tvMoreScentHeadphoneGuard = activity.findViewById(R.id.tvMoreScentHeadphoneGuard)
         rowMoreVolumeHistory = activity.findViewById(R.id.rowMoreVolumeHistory)
@@ -242,6 +256,20 @@ class MoreTabController(
                     "permissions health status system oem setup guide restart recovery troubleshoot stopped",
                     isPermissionsCard = true,
                     rows = permRows
+                )
+            )
+        }
+        cardMoreAndroidToolbox?.let {
+            val toolboxRows = listOfNotNull(
+                rowMoreToolboxLauncher?.let { r -> SearchableRow(r, "launcher apps app info search open") },
+                rowMoreToolboxFavorites?.let { r -> SearchableRow(r, "favorites pinned quick launch apps star") },
+                rowMoreToolboxShortcuts?.let { r -> SearchableRow(r, "storage all apps sound display battery accessibility developer settings shortcuts") }
+            )
+            searchableCards.add(
+                SearchEntry(
+                    it,
+                    "android toolbox launcher apps favorites storage all apps sound display battery accessibility developer",
+                    rows = toolboxRows
                 )
             )
         }
@@ -280,6 +308,7 @@ class MoreTabController(
             val dataRows = listOfNotNull(
                 rowSheetPerAppRules?.let { r -> SearchableRow(r, "per app rules exclusions hide foreground") },
                 rowSheetBackupRestore?.let { r -> SearchableRow(r, "backup restore json export import config undo rollback") },
+                rowMoreExportDataHub?.let { r -> SearchableRow(r, "export data hub chats zip archive reports markdown memory models bundle") },
                 rowMoreHeadphoneGuard?.let { r -> SearchableRow(r, "headphone safety guard ceiling limit volume listening reminder break") },
                 rowMoreVolumeHistory?.let { r -> SearchableRow(r, "volume history timeline privacy clear log audit changes triggers") },
                 rowMoreTaskerIntents?.let { r -> SearchableRow(r, "tasker macrodroid automate intent broadcast automation preset sleep timer") },
@@ -403,6 +432,7 @@ class MoreTabController(
         rowMorePowerRag?.setOnClickListener { showRagMemoryManagerSheet() }
         rowMorePowerAssistive?.setOnClickListener { onOpenAssistiveSheet() }
         rowMorePowerSmartShot?.setOnClickListener { onOpenSmartShotTab() }
+        rowMoreExportDataHub?.setOnClickListener { onOpenExportHub() }
         rowMoreHeadphoneGuard?.setOnClickListener {
             HeadphoneSafetyGuard.showSafetySheet(activity, prefs, isDarkTheme) {
                 FloatingVolumeWidgetProvider.requestRefresh(activity)

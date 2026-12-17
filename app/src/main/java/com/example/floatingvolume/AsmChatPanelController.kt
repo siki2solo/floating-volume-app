@@ -83,7 +83,10 @@ class AsmChatPanelController(
     private val onPickByomGguf: () -> Unit,
     private val onPickRagTxt: () -> Unit,
     private val onPickGalleryImage: () -> Unit,
-    private val onCaptureCameraImage: () -> Unit
+    private val onCaptureCameraImage: () -> Unit,
+    sharedModelManager: LocalModelManager? = null,
+    private val storageManagerController: AppStorageManagerController? = null,
+    private val onExportSingleChat: (AsmChatSession, DataExportHubController.SingleChatFormat) -> Unit = { _, _ -> }
 ) : AsmModelOrchestrator.StateListener {
 
     private data class HfRepoSummary(
@@ -100,7 +103,7 @@ class AsmChatPanelController(
 
     private val prefs = FloatingVolumeService.openCanonicalPrefs(context)
     private val orchestrator = AsmModelOrchestrator.getInstance(context)
-    private val modelManager = LocalModelManager(context)
+    private val modelManager = sharedModelManager ?: LocalModelManager(context, prefs)
     private val store = AsmChatRagStore(context)
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile
@@ -157,7 +160,8 @@ class AsmChatPanelController(
                     if (::tvSessionTitle.isInitialized) tvSessionTitle.text = "$newTitle ▾"
                 }
             },
-            onDeleteSession = { sid -> handleDeleteSession(sid) }
+            onDeleteSession = { sid -> handleDeleteSession(sid) },
+            onExportSession = { session, format -> onExportSingleChat(session, format) }
         )
     }
     private val toolsSheetsController by lazy {
@@ -400,6 +404,13 @@ class AsmChatPanelController(
         renderChatMessages()
         renderModelsList()
         onRuntimeStateChanged(orchestrator.getSnapshot())
+    }
+
+    fun onExternalModelsInventoryChanged() {
+        postUiSafe {
+            renderModelsList()
+            onRuntimeStateChanged(orchestrator.getSnapshot())
+        }
     }
 
     fun refreshTheme() {
@@ -3031,6 +3042,16 @@ class AsmChatPanelController(
         modelsHost.orientation = LinearLayout.VERTICAL
         modelsHost.setBackgroundColor(colorBg)
 
+        // 0. Compact Storage Summary Card (App & AI Storage Manager)
+        storageManagerController?.createOrBindSummaryCard(isDarkTheme)?.let { storageCard ->
+            modelsHost.addView(
+                storageCard,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(12)
+                }
+            )
+        }
+
         // 1. Header Card (Optional AI Framing + RAM & Live Storage Telemetry)
         val headerCard = makeCardContainer(padH = 16, padV = 16).apply {
             orientation = LinearLayout.VERTICAL
@@ -3092,8 +3113,9 @@ class AsmChatPanelController(
         actionRow.addView(makeMutedDestructiveChip("Unload RAM") {
             orchestrator.unloadModelAsync("Unloaded from Models tab")
         }, wrapMarginEnd(8))
-        actionRow.addView(makeMutedDestructiveChip("Free Space") {
-            openStorageCleanupDialog()
+        actionRow.addView(makeActionChip("Storage Manager", colorCyan) {
+            storageManagerController?.openStorageManagerSheet()
+                ?: Toast.makeText(context, "Storage manager initializing…", Toast.LENGTH_SHORT).show()
         })
         actionScroll.addView(actionRow)
         headerCard.addView(actionScroll)
@@ -3462,49 +3484,6 @@ class AsmChatPanelController(
         return "Free Storage: ${formatStorageLabel(freeBytes)} · Downloaded AI: ${formatStorageLabel(usedBytes)} ($countText)"
     }
 
-    private fun openStorageCleanupDialog() {
-        val modelsDir = modelManager.getModelsDir()
-        val allFiles = modelsDir.listFiles()?.toList().orEmpty()
-        val partFiles = allFiles.filter { it.name.endsWith(".part", ignoreCase = true) }
-        val modelFiles = allFiles.filter { !it.name.endsWith(".part", ignoreCase = true) }
-        val partBytes = partFiles.sumOf { it.length() }
-        val modelBytes = modelFiles.sumOf { it.length() }
-        val (freeBytes, _, _) = readModelsStorageInfo()
-
-        val msg = "Free storage: ${formatStorageLabel(freeBytes)}\n" +
-            "Installed models (${modelFiles.size}): ${formatStorageLabel(modelBytes)}\n" +
-            "Incomplete downloads (${partFiles.size}): ${formatStorageLabel(partBytes)}"
-
-        showTrackedDialog(
-            AlertDialog.Builder(context, alertDialogTheme())
-                .setTitle("AI Model Storage Manager")
-                .setMessage(msg)
-                .setNeutralButton("Clear Partial (.part)") { _, _ ->
-                    var freed = 0L
-                    partFiles.forEach { pf ->
-                        val len = pf.length()
-                        if (runCatching { pf.delete() }.getOrDefault(false)) freed += len
-                    }
-                    renderModelsList()
-                    Toast.makeText(context, "Cleared partial downloads (freed ${formatStorageLabel(freed)})", Toast.LENGTH_SHORT).show()
-                }
-                .setNegativeButton("Delete All Models") { _, _ ->
-                    orchestrator.unloadModelBlocking("Deleting all local models")
-                    var freed = 0L
-                    allFiles.forEach { f ->
-                        val len = f.length()
-                        if (runCatching { f.delete() }.getOrDefault(false)) freed += len
-                    }
-                    modelManager.clearActiveModel()
-                    renderModelsList()
-                    onRuntimeStateChanged(orchestrator.getSnapshot())
-                    Toast.makeText(context, "Removed all local AI files (freed ${formatStorageLabel(freed)})", Toast.LENGTH_LONG).show()
-                }
-                .setPositiveButton("Close", null)
-                .create()
-        )
-    }
-
     fun renderModelsList() {
         if (!::modelsListContainer.isInitialized) return
         if (::tvModelsStorageBar.isInitialized) {
@@ -3541,6 +3520,7 @@ class AsmChatPanelController(
                 downloadProgressMap.remove(key)
                 downloadDetailMap.remove(key)
                 renderModelsList()
+                storageManagerController?.refresh()
             })
             modelsListContainer.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(10)
@@ -3673,6 +3653,7 @@ class AsmChatPanelController(
                     downloadProgressMap.remove(preset.id)
                     downloadDetailMap.remove(preset.id)
                     renderModelsList()
+                    storageManagerController?.refresh()
                 })
             } else if (installed) {
                 if (isEmbedder) {
@@ -3743,6 +3724,7 @@ class AsmChatPanelController(
                             downloadProgressMap[preset.id] = 1
                             downloadDetailMap[preset.id] = "Fetching ${preset.mmprojFileName}..."
                             renderModelsList()
+                            storageManagerController?.refresh()
                             modelManager.downloadMmprojOnlyAsync(
                                 preset = preset,
                                 onProgress = { pct, det ->
@@ -3758,6 +3740,7 @@ class AsmChatPanelController(
                                         downloadDetailMap.remove(preset.id)
                                         Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                                         renderModelsList()
+                                        storageManagerController?.refresh()
                                     }
                                 }
                             )
@@ -3779,6 +3762,7 @@ class AsmChatPanelController(
                                 modelManager.deleteModel(preset)
                                 renderModelsList()
                                 onRuntimeStateChanged(orchestrator.getSnapshot())
+                                storageManagerController?.refresh()
                                 Toast.makeText(context, "Deleted ${preset.title}", Toast.LENGTH_SHORT).show()
                             }
                             .setNegativeButton("Cancel", null)
@@ -3865,6 +3849,7 @@ class AsmChatPanelController(
         downloadProgressMap[preset.id] = 1
         downloadDetailMap[preset.id] = "Connecting to Hugging Face..."
         renderModelsList()
+        storageManagerController?.refresh()
         modelManager.downloadModelAsync(
             preset = preset,
             onProgress = { pct, detail ->
@@ -3885,6 +3870,7 @@ class AsmChatPanelController(
                         Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                     }
                     renderModelsList()
+                    storageManagerController?.refresh()
                 }
             }
         )
@@ -3892,10 +3878,12 @@ class AsmChatPanelController(
 
     fun handleByomGgufUri(uri: Uri) {
         Toast.makeText(context, "Verifying model header & importing...", Toast.LENGTH_SHORT).show()
+        storageManagerController?.refresh()
         modelManager.importByomGgufAsync(uri) { _, msg ->
             postUiSafe {
                 Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                 renderModelsList()
+                storageManagerController?.refresh()
             }
         }
     }
@@ -4142,6 +4130,7 @@ class AsmChatPanelController(
         downloadDetailMap[dlKey] = "Connecting to Hugging Face..."
         Toast.makeText(context, "Downloading $fileName...", Toast.LENGTH_SHORT).show()
         renderModelsList()
+        storageManagerController?.refresh()
         modelManager.downloadModelFromUrl(
             fileName = fileName,
             urlString = url,
@@ -4162,6 +4151,7 @@ class AsmChatPanelController(
                         Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                     }
                     renderModelsList()
+                    storageManagerController?.refresh()
                 }
             }
         )

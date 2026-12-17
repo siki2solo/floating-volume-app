@@ -63,6 +63,7 @@ object SettingsBackupManager {
         val presetCount: Int,
         val perAppRuleCount: Int,
         val btRuleCount: Int,
+        val toolboxFavoritesCount: Int = 0,
         val willChangeTheme: Boolean,
         val targetDarkTheme: Boolean,
         val eqSummary: String,
@@ -227,6 +228,7 @@ object SettingsBackupManager {
             put("volumeHistoryEnabled", VolumeHistoryStore.isEnabled(prefs))
             put("dndSyncEnabled", prefs.getBoolean(FloatingVolumeService.KEY_DND_SYNC_ENABLED, false))
             put("dndPresetId", prefs.getString(FloatingVolumeService.KEY_DND_PRESET_ID, "bedtime"))
+            put("toolboxFavoritePackages", JSONArray(AndroidToolboxController.parseFavoritesFromPrefs(prefs)))
             // Privacy guard: private VolumeHistoryStore entries are NEVER exported in JSON backups.
         }
         val versionName = runCatching {
@@ -338,6 +340,7 @@ object SettingsBackupManager {
             put("headphoneCeilingPct", HeadphoneSafetyGuard.getCeilingPct(prefs))
             put("headphoneReminderMinutes", HeadphoneSafetyGuard.getReminderMinutes(prefs))
             put("volumeHistoryEnabled", VolumeHistoryStore.isEnabled(prefs))
+            put("toolboxFavoritePackages", JSONArray(AndroidToolboxController.parseFavoritesFromPrefs(prefs)))
         }
         return JSONObject().apply {
             put("schemaVersion", CURRENT_SCHEMA_VERSION)
@@ -485,7 +488,8 @@ object SettingsBackupManager {
         val recognizedProbeKeys = listOf(
             "widthDp", "heightDp", "transparencyPct", "darkTheme", "dark_theme",
             "audioStream", "presets", "perAppRules", "btDeviceRules",
-            "edge_handle_enabled", "edgeHandleEnabled", "aiAgentOrbEnabled", "eqEnabled"
+            "edge_handle_enabled", "edgeHandleEnabled", "aiAgentOrbEnabled", "eqEnabled",
+            "toolboxFavoritePackages"
         )
         if (recognizedProbeKeys.none { s.has(it) }) {
             return BackupValidationResult.Invalid("Unrecognized JSON file: no Ferrite / FloatingVolume settings found.")
@@ -579,6 +583,34 @@ object SettingsBackupManager {
         val perAppCount = s.optJSONArray("perAppRules")?.length() ?: 0
         val btCount = s.optJSONArray("btDeviceRules")?.length() ?: 0
 
+        var validatedFavCount = 0
+        if (s.has("toolboxFavoritePackages")) {
+            val favArr = s.opt("toolboxFavoritePackages") as? JSONArray
+            if (favArr == null) {
+                skippedReasons.add("toolboxFavoritePackages (not an array)")
+            } else {
+                val rawFavs = mutableListOf<String>()
+                var invalidFavs = 0
+                for (i in 0 until favArr.length()) {
+                    val item = favArr.optString(i, "").trim()
+                    if (item.isEmpty() || item.length > 200 || item.contains(" ") || !item.contains(".")) {
+                        invalidFavs++
+                    } else {
+                        rawFavs.add(item)
+                    }
+                }
+                val sanitizedFavs = AndroidToolboxController.sanitizeFavoritePackageList(rawFavs)
+                validatedFavCount = sanitizedFavs.size
+                if (rawFavs.size > AndroidToolboxController.MAX_FAVORITE_PACKAGES) {
+                    skippedReasons.add("toolboxFavoritePackages (capped at ${AndroidToolboxController.MAX_FAVORITE_PACKAGES})")
+                }
+                if (invalidFavs > 0) {
+                    skippedReasons.add("toolboxFavoritePackages ($invalidFavs invalid item(s) ignored)")
+                }
+                validKeys++
+            }
+        }
+
         val currentDark = prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true)
         val targetDark = when {
             s.has("darkTheme") -> s.optBoolean("darkTheme", currentDark)
@@ -613,6 +645,7 @@ object SettingsBackupManager {
                 presetCount = presetCount,
                 perAppRuleCount = perAppCount,
                 btRuleCount = btCount,
+                toolboxFavoritesCount = validatedFavCount,
                 willChangeTheme = targetDark != currentDark,
                 targetDarkTheme = targetDark,
                 eqSummary = eqSummary,
@@ -693,6 +726,7 @@ object SettingsBackupManager {
             "Presets" to "${preview.presetCount}",
             "Per-App Rules" to "${preview.perAppRuleCount}",
             "Bluetooth Rules" to "${preview.btRuleCount}",
+            "Toolbox Favorites" to "${preview.toolboxFavoritesCount}",
             "Equalizer" to preview.eqSummary,
             "Theme" to themeDesc,
             "Validated Settings" to "${preview.validKeyCount} fields"
@@ -1200,6 +1234,18 @@ object SettingsBackupManager {
         val presetsArr = s.optJSONArray("presets")
         if (presetsArr != null && presetsArr.length() > 0) {
             editor.putString(FloatingVolumeService.KEY_PRESETS_JSON, presetsArr.toString())
+        }
+        s.optJSONArray("toolboxFavoritePackages")?.let { favArr ->
+            val rawFavs = mutableListOf<String>()
+            for (i in 0 until favArr.length()) {
+                val item = favArr.optString(i, "").trim()
+                if (item.isNotEmpty()) rawFavs.add(item)
+            }
+            val sanitizedFavs = AndroidToolboxController.sanitizeFavoritePackageList(rawFavs)
+            editor.putString(
+                AndroidToolboxController.KEY_TOOLBOX_FAVORITES_JSON,
+                JSONArray(sanitizedFavs).toString()
+            )
         }
         val nextSeq = prefs.getInt(FloatingVolumeService.KEY_PRESET_APPLY_SEQ, 0) + 1
         editor.putInt(FloatingVolumeService.KEY_PRESET_APPLY_SEQ, nextSeq)

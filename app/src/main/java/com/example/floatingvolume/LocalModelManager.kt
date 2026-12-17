@@ -79,6 +79,27 @@ class LocalModelManager(
     var isDownloading: Boolean = false
         private set
 
+    @Volatile
+    var activeDownloadTargetNames: Set<String> = emptySet()
+        private set
+
+    @Volatile
+    var activeImportTargetName: String? = null
+        private set
+
+    fun isTargetTransferActive(fileName: String): Boolean =
+        activeDownloadTargetNames.contains(fileName) || activeImportTargetName == fileName
+
+    fun sanitizeDownloadFileName(raw: String): String =
+        raw.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+
+    fun getActiveDownloadPartNames(): Set<String> {
+        val combined = linkedSetOf<String>()
+        activeDownloadTargetNames.forEach { combined.add("$it.part") }
+        activeImportTargetName?.let { combined.add("$it.part") }
+        return combined
+    }
+
     fun getModelsDir(): File {
         val dir = File(context.filesDir, "asm_models")
         if (!dir.exists()) dir.mkdirs()
@@ -323,7 +344,7 @@ class LocalModelManager(
         ioExecutor.execute {
             try {
                 val rawName = resolveFileName(uri) ?: "custom_model_${System.currentTimeMillis()}.gguf"
-                val safeName = rawName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                val safeName = sanitizeDownloadFileName(rawName)
                 val isLiteRt = safeName.endsWith(".litertlm", ignoreCase = true) ||
                     safeName.endsWith(".task", ignoreCase = true) ||
                     safeName.endsWith(".tflite", ignoreCase = true)
@@ -333,12 +354,14 @@ class LocalModelManager(
                     else -> "$safeName.gguf"
                 }
 
+                activeImportTargetName = finalName
                 val totalBytes = resolveFileSize(uri)
                 val targetFile = File(getModelsDir(), finalName)
                 val tempFile = File(getModelsDir(), "$finalName.part")
 
                 val input = context.contentResolver.openInputStream(uri)
                 if (input == null) {
+                    activeImportTargetName = null
                     mainHandler.post { onComplete(false, "Unable to open selected model file") }
                     return@execute
                 }
@@ -372,6 +395,7 @@ class LocalModelManager(
                 }
                 if (!valid) {
                     tempFile.delete()
+                    activeImportTargetName = null
                     mainHandler.post {
                         val reason = if (finalName.endsWith(".gguf", ignoreCase = true)) {
                             "Invalid GGUF file (missing 0x47475546 GGUF magic header)"
@@ -394,14 +418,18 @@ class LocalModelManager(
                 ) {
                     setActiveModel(targetFile.absolutePath, targetFile.name)
                 }
+                activeImportTargetName = null
                 mainHandler.post {
                     onProgress(100)
                     onComplete(true, "Imported ${targetFile.name} (${formatSize(targetFile.length())})")
                 }
             } catch (e: Exception) {
+                activeImportTargetName = null
                 mainHandler.post {
                     onComplete(false, "Import failed: ${e.message ?: "unknown error"}")
                 }
+            } finally {
+                activeImportTargetName = null
             }
         }
     }
@@ -446,51 +474,64 @@ class LocalModelManager(
             !mmName.isNullOrBlank() &&
             preset.mmprojMirrorUrls.isNotEmpty()
         isDownloading = true
+        val targets = linkedSetOf(sanitizeDownloadFileName(preset.fileName))
+        if (hasVisionPair && mmName != null) {
+            targets.add(sanitizeDownloadFileName(mmName))
+        }
+        activeDownloadTargetNames = targets.toSet()
         cancelDownloadFlag.set(false)
 
         ioExecutor.execute {
-            val weightsSpan = if (hasVisionPair) 76 else 100
-            val (weightsFile, weightsErr) = downloadFileFromMirrorsSync(
-                fileName = preset.fileName,
-                mirrors = preset.mirrorUrls,
-                progressBase = 0,
-                progressSpan = weightsSpan,
-                stageLabel = preset.roleTag,
-                onProgress = onProgress
-            )
-            if (weightsFile == null) {
-                isDownloading = false
-                mainHandler.post { onComplete(false, weightsErr) }
-                return@execute
-            }
-
-            if (hasVisionPair && mmName != null) {
-                val (mmFile, mmErr) = downloadFileFromMirrorsSync(
-                    fileName = mmName,
-                    mirrors = preset.mmprojMirrorUrls,
-                    progressBase = weightsSpan,
-                    progressSpan = 100 - weightsSpan,
-                    stageLabel = "Vision mmproj-F16",
+            try {
+                val weightsSpan = if (hasVisionPair) 76 else 100
+                val (weightsFile, weightsErr) = downloadFileFromMirrorsSync(
+                    fileName = preset.fileName,
+                    mirrors = preset.mirrorUrls,
+                    progressBase = 0,
+                    progressSpan = weightsSpan,
+                    stageLabel = preset.roleTag,
                     onProgress = onProgress
                 )
-                if (mmFile == null) {
-                    setActiveModel(weightsFile.absolutePath, weightsFile.name)
+                if (weightsFile == null) {
+                    activeDownloadTargetNames = emptySet()
                     isDownloading = false
-                    mainHandler.post {
-                        onComplete(true, "Model ready (mmproj-F16 skipped: $mmErr)")
-                    }
+                    mainHandler.post { onComplete(false, weightsErr) }
                     return@execute
                 }
-            }
 
-            if (preset.engineRoute != EngineRoute.MEDIAPIPE_EMBEDDER) {
-                setActiveModel(weightsFile.absolutePath, weightsFile.name)
-            }
-            isDownloading = false
-            val fmtLabel = if (preset.fileName.endsWith(".litertlm", ignoreCase = true)) "LiteRT-LM" else "GGUF"
-            mainHandler.post {
-                onProgress(100, if (hasVisionPair) "Verified GGUF + mmproj-F16" else "Verified $fmtLabel (${formatSize(weightsFile.length())})")
-                onComplete(true, if (hasVisionPair) "Downloaded ${preset.title} + mmproj-F16" else "Downloaded ${weightsFile.name}")
+                if (hasVisionPair && mmName != null) {
+                    val (mmFile, mmErr) = downloadFileFromMirrorsSync(
+                        fileName = mmName,
+                        mirrors = preset.mmprojMirrorUrls,
+                        progressBase = weightsSpan,
+                        progressSpan = 100 - weightsSpan,
+                        stageLabel = "Vision mmproj-F16",
+                        onProgress = onProgress
+                    )
+                    if (mmFile == null) {
+                        setActiveModel(weightsFile.absolutePath, weightsFile.name)
+                        activeDownloadTargetNames = emptySet()
+                        isDownloading = false
+                        mainHandler.post {
+                            onComplete(true, "Model ready (mmproj-F16 skipped: $mmErr)")
+                        }
+                        return@execute
+                    }
+                }
+
+                if (preset.engineRoute != EngineRoute.MEDIAPIPE_EMBEDDER) {
+                    setActiveModel(weightsFile.absolutePath, weightsFile.name)
+                }
+                activeDownloadTargetNames = emptySet()
+                isDownloading = false
+                val fmtLabel = if (preset.fileName.endsWith(".litertlm", ignoreCase = true)) "LiteRT-LM" else "GGUF"
+                mainHandler.post {
+                    onProgress(100, if (hasVisionPair) "Verified GGUF + mmproj-F16" else "Verified $fmtLabel (${formatSize(weightsFile.length())})")
+                    onComplete(true, if (hasVisionPair) "Downloaded ${preset.title} + mmproj-F16" else "Downloaded ${weightsFile.name}")
+                }
+            } finally {
+                activeDownloadTargetNames = emptySet()
+                isDownloading = false
             }
         }
     }
@@ -520,31 +561,38 @@ class LocalModelManager(
             return
         }
         isDownloading = true
+        activeDownloadTargetNames = setOf(sanitizeDownloadFileName(fileName))
         cancelDownloadFlag.set(false)
 
         ioExecutor.execute {
-            val isLiteRt = fileName.endsWith(".litertlm", ignoreCase = true)
-            val (targetFile, err) = downloadFileFromMirrorsSync(
-                fileName = fileName,
-                mirrors = mirrors,
-                progressBase = 0,
-                progressSpan = 100,
-                stageLabel = if (isLiteRt) "LiteRT-LM" else "GGUF",
-                onProgress = onProgress
-            )
-            isDownloading = false
-            if (targetFile != null) {
-                if (!targetFile.name.contains("mmproj", ignoreCase = true) &&
-                    ModelProfileRegistry.detectEngineRoute(targetFile.name) != EngineRoute.MEDIAPIPE_EMBEDDER
-                ) {
-                    setActiveModel(targetFile.absolutePath, targetFile.name)
+            try {
+                val isLiteRt = fileName.endsWith(".litertlm", ignoreCase = true)
+                val (targetFile, err) = downloadFileFromMirrorsSync(
+                    fileName = fileName,
+                    mirrors = mirrors,
+                    progressBase = 0,
+                    progressSpan = 100,
+                    stageLabel = if (isLiteRt) "LiteRT-LM" else "GGUF",
+                    onProgress = onProgress
+                )
+                activeDownloadTargetNames = emptySet()
+                isDownloading = false
+                if (targetFile != null) {
+                    if (!targetFile.name.contains("mmproj", ignoreCase = true) &&
+                        ModelProfileRegistry.detectEngineRoute(targetFile.name) != EngineRoute.MEDIAPIPE_EMBEDDER
+                    ) {
+                        setActiveModel(targetFile.absolutePath, targetFile.name)
+                    }
+                    mainHandler.post {
+                        onProgress(100, "Verified ${targetFile.name} (${formatSize(targetFile.length())})")
+                        onComplete(true, "Downloaded ${targetFile.name}")
+                    }
+                } else {
+                    mainHandler.post { onComplete(false, err) }
                 }
-                mainHandler.post {
-                    onProgress(100, "Verified ${targetFile.name} (${formatSize(targetFile.length())})")
-                    onComplete(true, "Downloaded ${targetFile.name}")
-                }
-            } else {
-                mainHandler.post { onComplete(false, err) }
+            } finally {
+                activeDownloadTargetNames = emptySet()
+                isDownloading = false
             }
         }
     }
@@ -557,7 +605,7 @@ class LocalModelManager(
         stageLabel: String,
         onProgress: (Int, String) -> Unit
     ): Pair<File?, String> {
-        val safeName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val safeName = sanitizeDownloadFileName(fileName)
         val targetFile = File(getModelsDir(), safeName)
         if (isValidModelPayload(targetFile)) {
             mainHandler.post {
