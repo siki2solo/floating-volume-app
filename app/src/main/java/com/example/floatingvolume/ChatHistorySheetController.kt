@@ -374,7 +374,7 @@ class ChatHistorySheetController(
         ) {
             val card = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                minHeight = dp(48)
+                minimumHeight = dp(48)
                 setPadding(dp(14), dp(12), dp(14), dp(12))
                 background = makeRoundDrawable(
                     if (highlight) colorActiveBg else colorSurface,
