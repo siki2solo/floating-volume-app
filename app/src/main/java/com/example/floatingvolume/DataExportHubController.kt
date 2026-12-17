@@ -52,6 +52,7 @@ import java.util.concurrent.CancellationException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -78,7 +79,8 @@ class DataExportHubController(
         val includeModelsManifest: Boolean = true,
         val includeReports: Boolean = true,
         val includeClipboardVault: Boolean = false,
-        val includeVolumeHistory: Boolean = false
+        val includeVolumeHistory: Boolean = false,
+        val includeModelWeights: Boolean = false
     ) {
         fun anyCategorySelected(): Boolean =
             includeSettings ||
@@ -88,7 +90,8 @@ class DataExportHubController(
                 includeModelsManifest ||
                 includeReports ||
                 includeClipboardVault ||
-                includeVolumeHistory
+                includeVolumeHistory ||
+                includeModelWeights
 
         fun selectedStandardCount(): Int =
             listOf(
@@ -102,6 +105,8 @@ class DataExportHubController(
 
         fun selectedPrivateCount(): Int =
             listOf(includeClipboardVault, includeVolumeHistory).count { it }
+
+        fun selectedHeavyCount(): Int = if (includeModelWeights) 1 else 0
     }
 
     data class ExportInventorySnapshot(
@@ -123,7 +128,11 @@ class DataExportHubController(
         val clipboardVaultCount: Int?,
         val estClipboardVaultBytes: Long,
         val volumeHistoryCount: Int?,
-        val estVolumeHistoryBytes: Long
+        val estVolumeHistoryBytes: Long,
+        val installedWeightFileCount: Int = 0,
+        val installedMmprojFileCount: Int = 0,
+        val estModelWeightsBytes: Long = 0L,
+        val activeTransferModelCount: Int = 0
     ) {
         fun estimateSelectedBytes(opts: ExportOptions): Long {
             var total = 2048L // manifest.json overhead
@@ -135,9 +144,17 @@ class DataExportHubController(
             if (opts.includeReports) total += estReportsBytes
             if (opts.includeClipboardVault) total += estClipboardVaultBytes
             if (opts.includeVolumeHistory) total += estVolumeHistoryBytes
+            if (opts.includeModelWeights) total += estModelWeightsBytes
             return total.coerceAtLeast(1024L)
         }
     }
+
+    data class ModelWeightExportItem(
+        val file: File,
+        val zipPath: String = "models/weights/${file.name}",
+        val isMmproj: Boolean = false,
+        val skippedBecauseActiveTransfer: Boolean = false
+    )
 
     data class RagExportDocItem(
         val doc: AsmRagDocument,
@@ -158,7 +175,10 @@ class DataExportHubController(
         val messageCount: Int,
         val ragDocCount: Int,
         val coreFactCount: Int,
-        val modelManifestCount: Int
+        val modelManifestCount: Int,
+        val modelWeightFileCount: Int = 0,
+        val modelMmprojFileCount: Int = 0,
+        val skippedActiveWeightFiles: List<String> = emptyList()
     )
 
     interface ExportJsonSink {
@@ -209,6 +229,7 @@ class DataExportHubController(
         fun buildStorageSummaryJson(): JSONObject
         fun listClipboardVaultEntries(): List<ClipboardVaultEntry>
         fun listVolumeHistoryEntries(): List<VolumeHistoryStore.VolumeHistoryEntry>
+        fun listModelWeightFilesForExport(): List<ModelWeightExportItem> = emptyList()
     }
 
     private sealed class PendingSafOperation {
@@ -340,7 +361,7 @@ class DataExportHubController(
             return
         }
 
-        // Strict privacy default on every hub open: private logs start unchecked
+        // Strict privacy & lightweight default on every hub open: opt-in toggles start unchecked
         currentOptions = ExportOptions(
             includeSettings = true,
             includeChats = true,
@@ -349,7 +370,8 @@ class DataExportHubController(
             includeModelsManifest = true,
             includeReports = true,
             includeClipboardVault = false,
-            includeVolumeHistory = false
+            includeVolumeHistory = false,
+            includeModelWeights = false
         )
 
         val dialog = Dialog(activity)
@@ -512,18 +534,18 @@ class DataExportHubController(
         body.removeAllViews()
         val inv = latestInventory
 
-        // Redaction banner
+        // Redaction & weights banner
         val redactionCard = makeInnerCard(colorActiveCardBg, colorCyanStroke).apply {
             orientation = LinearLayout.VERTICAL
         }
         redactionCard.addView(TextView(activity).apply {
-            text = "Secrets Always Redacted · Model Weights Excluded"
+            text = "Secrets Always Redacted · Weights Optional"
             setTextColor(colorCyan)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = Typeface.DEFAULT_BOLD
         })
         redactionCard.addView(TextView(activity).apply {
-            text = "mcp_bearer_token and Hugging Face Bearer tokens are never exported. Heavy .gguf/.litertlm weights stay on disk (manifest included cleanly)."
+            text = "mcp_bearer_token and Hugging Face Bearer tokens are never exported. Downloaded .gguf/.litertlm weights stay excluded unless opted in below (uncompressed STORED mode)."
             setTextColor(colorMutedBright)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setPadding(0, dp(3), 0, 0)
@@ -661,6 +683,42 @@ class DataExportHubController(
                     renderHubBody()
                 }
             },
+            marginBottom(12)
+        )
+
+        body.addView(makeSectionHeader("HEAVY BINARY OPT-IN (UNCOMPRESSED STORED ZIP)"))
+
+        val totalExportableWeights = inv?.installedWeightFileCount ?: 0
+        val hasExportableWeights = inv == null || totalExportableWeights > 0
+        val weightsMetric = when {
+            inv == null -> "scanning downloaded models…"
+            totalExportableWeights == 0 && inv.activeTransferModelCount > 0 ->
+                "${inv.activeTransferModelCount} model transfer active · wait to export"
+            totalExportableWeights == 0 -> "No installed models on disk"
+            else -> {
+                val mmNote = if (inv.installedMmprojFileCount > 0) " + ${inv.installedMmprojFileCount} mmproj" else ""
+                val skipNote = if (inv.activeTransferModelCount > 0) " (${inv.activeTransferModelCount} active skipped)" else ""
+                if (currentOptions.includeModelWeights) {
+                    "Included (STORED) · ${inv.installedWeightFileCount} models$mmNote · ~${formatBytes(inv.estModelWeightsBytes)}$skipNote"
+                } else {
+                    "Excluded by default · ${inv.installedWeightFileCount} models$mmNote (${formatBytes(inv.estModelWeightsBytes)})$skipNote"
+                }
+            }
+        }
+        body.addView(
+            buildCategoryToggleRow(
+                title = "Downloaded Model Weights",
+                subtitle = "All installed .gguf/.litertlm weights + paired mmproj (active downloads & .part skipped)",
+                metric = weightsMetric,
+                checked = currentOptions.includeModelWeights && hasExportableWeights,
+                isPrivate = true,
+                badgeLabel = "STORED · Uncompressed",
+                enabled = hasExportableWeights
+            ) { isChecked ->
+                currentOptions = currentOptions.copy(includeModelWeights = isChecked && hasExportableWeights)
+                updateExportButtonState()
+                renderHubBody()
+            },
             marginBottom(4)
         )
 
@@ -673,6 +731,8 @@ class DataExportHubController(
         metric: String,
         checked: Boolean,
         isPrivate: Boolean,
+        badgeLabel: String = "Private · Plain-text",
+        enabled: Boolean = true,
         onToggle: (Boolean) -> Unit
     ): LinearLayout {
         val card = makeInnerCard(
@@ -682,10 +742,12 @@ class DataExportHubController(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = dp(56)
+            alpha = if (enabled) 1f else 0.62f
         }
 
         val checkBox = CheckBox(activity).apply {
             isChecked = checked
+            isEnabled = enabled
             minWidth = dp(48)
             minHeight = dp(48)
             gravity = Gravity.CENTER
@@ -717,7 +779,7 @@ class DataExportHubController(
         })
         if (isPrivate) {
             titleRow.addView(TextView(activity).apply {
-                text = "Private · Plain-text"
+                text = badgeLabel
                 setTextColor(colorWarning)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
                 typeface = Typeface.DEFAULT_BOLD
@@ -743,8 +805,10 @@ class DataExportHubController(
         })
 
         card.addView(textCol)
-        card.setOnClickListener {
-            checkBox.isChecked = !checkBox.isChecked
+        if (enabled) {
+            card.setOnClickListener {
+                checkBox.isChecked = !checkBox.isChecked
+            }
         }
         return card
     }
@@ -775,6 +839,17 @@ class DataExportHubController(
                 val installedModels = runCatching { modelManager.listInstalledModels() }.getOrDefault(emptyList())
                 val estManifest = (presets.size * 460L) + 512L
 
+                val exportableWeightItems = runCatching { collectExportableModelWeightFiles() }.getOrDefault(emptyList())
+                val readyWeights = exportableWeightItems.filter { !it.skippedBecauseActiveTransfer }
+                val readyWeightCount = readyWeights.count { !it.isMmproj }
+                val readyMmprojCount = readyWeights.count { it.isMmproj }
+                val estWeightsBytes = readyWeights.sumOf { it.file.length().coerceAtLeast(0L) }
+                val activeTransferWeightsCount = exportableWeightItems.count { it.skippedBecauseActiveTransfer }
+
+                if (readyWeightCount == 0 && currentOptions.includeModelWeights) {
+                    currentOptions = currentOptions.copy(includeModelWeights = false)
+                }
+
                 val estSettings = runCatching { buildSettingsBackupJson().toString().length.toLong() }.getOrDefault(4096L)
                 val estReports = 4096L
 
@@ -800,7 +875,11 @@ class DataExportHubController(
                     clipboardVaultCount = clipCount,
                     estClipboardVaultBytes = ((clipCount ?: 0) * 320L) + 128L,
                     volumeHistoryCount = volCount,
-                    estVolumeHistoryBytes = ((volCount ?: 0) * 180L) + 128L
+                    estVolumeHistoryBytes = ((volCount ?: 0) * 180L) + 128L,
+                    installedWeightFileCount = readyWeightCount,
+                    installedMmprojFileCount = readyMmprojCount,
+                    estModelWeightsBytes = estWeightsBytes,
+                    activeTransferModelCount = activeTransferWeightsCount
                 )
                 latestInventory = snapshot
                 postUiSafe {
@@ -839,7 +918,7 @@ class DataExportHubController(
         })
         val estText = if (inventory != null) formatBytes(inventory.estimateSelectedBytes(options)) else "Calculating…"
         root.addView(TextView(activity).apply {
-            text = "Estimated size: ~$estText · Standard: ${options.selectedStandardCount()}/6 · Private opt-ins: ${options.selectedPrivateCount()}/2"
+            text = "Estimated size: ~$estText · Standard: ${options.selectedStandardCount()}/6 · Opt-ins: ${options.selectedPrivateCount() + options.selectedHeavyCount()}/3"
             setTextColor(colorMuted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.MONOSPACE
@@ -859,6 +938,12 @@ class DataExportHubController(
             if (options.includeReports) add("Diagnostics & Storage" to "2 reports")
             if (options.includeClipboardVault) add("Clipboard Vault (Private)" to "${inventory?.clipboardVaultCount ?: 0} clips")
             if (options.includeVolumeHistory) add("Volume History (Private)" to "${inventory?.volumeHistoryCount ?: 0} events")
+            if (options.includeModelWeights) {
+                val wCount = inventory?.installedWeightFileCount ?: 0
+                val mmCount = inventory?.installedMmprojFileCount ?: 0
+                val mmSuffix = if (mmCount > 0) " + $mmCount mmproj" else ""
+                add("Model Weights (STORED)" to "$wCount models$mmSuffix · ${formatBytes(inventory?.estModelWeightsBytes ?: 0L)}")
+            }
         }
         rows.forEachIndexed { idx, (label, valText) ->
             val r = LinearLayout(activity).apply {
@@ -885,17 +970,28 @@ class DataExportHubController(
         }
         root.addView(summaryCard, marginBottom(10))
 
+        val hasOptInNotes = options.selectedPrivateCount() > 0 || options.includeModelWeights
         root.addView(TextView(activity).apply {
             text = "🔒 mcp_bearer_token and Hugging Face Bearer tokens remain strictly redacted across every file."
             setTextColor(colorCyan)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setPadding(dp(10), dp(8), dp(10), dp(8))
             background = makeRoundDrawable(colorActiveCardBg, colorCyanStroke, 10)
-        }, marginBottom(if (options.selectedPrivateCount() > 0) 8 else 14))
+        }, marginBottom(if (hasOptInNotes) 8 else 14))
 
         if (options.selectedPrivateCount() > 0) {
             root.addView(TextView(activity).apply {
                 text = "⚠ Private plain-text opt-in enabled: selected Clipboard Vault / Volume History entries will be written unencrypted into the ZIP."
+                setTextColor(colorWarning)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                background = makeRoundDrawable(colorWarningBg, colorWarning, 10)
+            }, marginBottom(if (options.includeModelWeights) 8 else 14))
+        }
+
+        if (options.includeModelWeights) {
+            root.addView(TextView(activity).apply {
+                text = "📦 Uncompressed STORED weights: streams straight to SAF with zero cacheDir copies. Active downloads & .part files are skipped; legacy FAT32 USB drives cap single files at 4 GB."
                 setTextColor(colorWarning)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                 setPadding(dp(10), dp(8), dp(10), dp(8))
@@ -1338,9 +1434,9 @@ class DataExportHubController(
     private fun formatActionableIoHint(t: Throwable?): String {
         val msg = t?.message.orEmpty()
         return if (msg.contains("ENOSPC", ignoreCase = true) || msg.contains("space", ignoreCase = true)) {
-            "Storage full — free space or choose an external drive and try again."
+            "Storage full — free space or choose an exFAT/external drive (FAT32 caps single files at 4 GB) and try again."
         } else {
-            "Export failed (${msg.ifBlank { "I/O error" }}). Verify folder write access and try again."
+            "Export failed (${msg.ifBlank { "I/O error" }}). Verify destination free space (note FAT32 4 GB file limit) and folder write access."
         }
     }
 
@@ -1696,25 +1792,61 @@ class DataExportHubController(
                         Toast.makeText(activity, "Export canceled — partial file removed.", Toast.LENGTH_SHORT).show()
                     }
                     failureError != null -> {
-                        val msg = failureError?.message.orEmpty()
-                        val hint = if (msg.contains("ENOSPC", ignoreCase = true) || msg.contains("space", ignoreCase = true)) {
-                            "Storage full — free space or choose an external drive and try again."
-                        } else {
-                            "Export failed (${msg.ifBlank { "I/O error" }}). Verify folder write access and try again."
-                        }
-                        Toast.makeText(activity, hint, Toast.LENGTH_LONG).show()
+                        Toast.makeText(activity, formatActionableIoHint(failureError), Toast.LENGTH_LONG).show()
                     }
                     summary != null -> {
                         val s = summary!!
+                        val weightNote = if (s.modelWeightFileCount > 0) {
+                            " · ${s.modelWeightFileCount} model weights"
+                        } else {
+                            ""
+                        }
                         Toast.makeText(
                             activity,
-                            "Exported ${s.entries.size} files (${formatBytes(s.totalUncompressedBytes)}) to .zip",
+                            "Exported ${s.entries.size} files (${formatBytes(s.totalUncompressedBytes)}$weightNote) to .zip",
                             Toast.LENGTH_LONG
                         ).show()
                     }
                 }
             }
         }
+    }
+
+    private fun collectExportableModelWeightFiles(): List<ModelWeightExportItem> {
+        val byName = LinkedHashMap<String, ModelWeightExportItem>()
+        val presets = runCatching { modelManager.getAllModelsIncludingByom() }.getOrDefault(emptyList())
+
+        fun registerCandidate(file: File, isMmproj: Boolean) {
+            if (!file.exists() || !file.isFile || file.name.endsWith(".part", ignoreCase = true)) return
+            if (byName.containsKey(file.name)) return
+            val busy = modelManager.isTargetTransferActive(file.name)
+            byName[file.name] = ModelWeightExportItem(
+                file = file,
+                zipPath = "models/weights/${file.name}",
+                isMmproj = isMmproj,
+                skippedBecauseActiveTransfer = busy
+            )
+        }
+
+        for (preset in presets) {
+            if (modelManager.isModelInstalled(preset)) {
+                registerCandidate(modelManager.getModelFile(preset), isMmproj = false)
+                modelManager.getMmprojFile(preset)?.let { mmFile ->
+                    registerCandidate(mmFile, isMmproj = true)
+                }
+            }
+        }
+
+        val dirFiles = runCatching { modelManager.getModelsDir().listFiles()?.toList().orEmpty() }.getOrDefault(emptyList())
+        for (f in dirFiles) {
+            if (!f.isFile || f.name.endsWith(".part", ignoreCase = true)) continue
+            if (f.name.contains("mmproj", ignoreCase = true)) continue
+            if (!byName.containsKey(f.name) && modelManager.isValidModelPayload(f)) {
+                registerCandidate(f, isMmproj = false)
+            }
+        }
+
+        return byName.values.toList()
     }
 
     // -------------------------------------------------------------------------
@@ -1900,6 +2032,9 @@ class DataExportHubController(
 
             override fun listVolumeHistoryEntries(): List<VolumeHistoryStore.VolumeHistoryEntry> =
                 VolumeHistoryStore.listEntries(activity.applicationContext)
+
+            override fun listModelWeightFilesForExport(): List<ModelWeightExportItem> =
+                collectExportableModelWeightFiles()
         }
     }
 
@@ -2484,8 +2619,121 @@ class DataExportHubController(
                 writeUtf8TextEntry("private/volume_history.json", histJson.toString(2))
             }
 
+            // 7b. Heavy Binary Opt-In: All Installed Model Weights + Paired mmproj (Uncompressed ZipEntry.STORED)
+            var exportedWeightFilesCount = 0
+            var exportedMmprojFilesCount = 0
+            val skippedActiveTransfers = mutableListOf<String>()
+            if (options.includeModelWeights) {
+                val rawWeightCandidates = dataSource.listModelWeightFilesForExport()
+                val seenPaths = HashSet<String>()
+                val readyItems = mutableListOf<ModelWeightExportItem>()
+                for (item in rawWeightCandidates) {
+                    if (item.skippedBecauseActiveTransfer) {
+                        skippedActiveTransfers.add(item.file.name)
+                        continue
+                    }
+                    if (!item.file.exists() || !item.file.isFile || item.file.name.endsWith(".part", ignoreCase = true)) {
+                        continue
+                    }
+                    if (seenPaths.add(item.zipPath)) {
+                        readyItems.add(item)
+                    }
+                }
+
+                val totalWeightsBytes = readyItems.sumOf { it.file.length().coerceAtLeast(0L) }.coerceAtLeast(1L)
+                var processedPassUnits = 0L
+                val totalPassUnits = totalWeightsBytes * 2L // Pass 1 (CRC-32) + Pass 2 (STORED write)
+
+                readyItems.forEachIndexed { idx, item ->
+                    checkCancel()
+                    val file = item.file
+                    val labelIndex = "${idx + 1}/${readyItems.size}"
+                    val baseUnits = processedPassUnits
+
+                    // Pass 1: Chunked CRC-32 calculation (constant 1 MiB RAM, cancel-aware)
+                    onProgress(
+                        (25 + ((processedPassUnits * 70L) / totalPassUnits)).toInt().coerceIn(25, 94),
+                        "CRC-32 verify ($labelIndex): ${file.name}",
+                        totalUncompressed
+                    )
+                    val (crcValue, verifiedSize) = computeFileCrc32AndSize(
+                        file = file,
+                        cancelCheck = cancelCheck
+                    ) { readBytes, fileBytes ->
+                        val curUnits = baseUnits + readBytes.coerceAtMost(fileBytes)
+                        val pct = (25 + ((curUnits * 70L) / totalPassUnits)).toInt().coerceIn(25, 94)
+                        onProgress(
+                            pct,
+                            "CRC-32 verify ($labelIndex): ${file.name} (${formatMb(readBytes)} / ${formatMb(fileBytes)})",
+                            totalUncompressed
+                        )
+                    }
+                    processedPassUnits += verifiedSize
+
+                    // Pass 2: Stream uncompressed ZipEntry.STORED directly through DigestCountingOutputStream
+                    val pass2Base = processedPassUnits
+                    val entry = ZipEntry(item.zipPath).apply {
+                        method = ZipEntry.STORED
+                        size = verifiedSize
+                        compressedSize = verifiedSize
+                        crc = crcValue
+                    }
+                    checkCancel()
+                    if (!file.exists() || !file.isFile || file.length() != verifiedSize) {
+                        throw IOException("Model file changed during export: ${file.name}")
+                    }
+                    zos.putNextEntry(entry)
+                    val digestOut = DigestCountingOutputStream(zos)
+                    FileInputStream(file).use { fis ->
+                        copyStreamChunkedWithProgress(
+                            input = fis,
+                            output = digestOut,
+                            totalBytes = verifiedSize,
+                            chunkSizeBytes = DEFAULT_BINARY_CHUNK_BYTES,
+                            minNotifyIntervalMs = PROGRESS_THROTTLE_MS,
+                            cancelCheck = cancelCheck
+                        ) { copied, total, _, mbPerSec ->
+                            val curUnits = pass2Base + copied.coerceAtMost(total)
+                            val pct = (25 + ((curUnits * 70L) / totalPassUnits)).toInt().coerceIn(25, 95)
+                            onProgress(
+                                pct,
+                                String.format(
+                                    Locale.US,
+                                    "Storing (%s): %s · %s / %s · %.1f MB/s",
+                                    labelIndex,
+                                    file.name,
+                                    formatMb(copied),
+                                    formatMb(total),
+                                    mbPerSec
+                                ),
+                                totalUncompressed + copied
+                            )
+                        }
+                    }
+                    digestOut.flush()
+                    zos.closeEntry()
+                    if (digestOut.byteCount != verifiedSize) {
+                        throw IOException("Stored size mismatch for ${file.name}")
+                    }
+                    processedPassUnits += verifiedSize
+                    totalUncompressed += digestOut.byteCount
+                    entries.add(
+                        WrittenEntryRecord(
+                            path = item.zipPath,
+                            bytes = digestOut.byteCount,
+                            sha256 = digestOut.sha256Hex()
+                        )
+                    )
+                    if (item.isMmproj) {
+                        exportedMmprojFilesCount++
+                    } else {
+                        exportedWeightFilesCount++
+                    }
+                }
+            }
+
             // 8. Guard #3 & #4: Write manifest.json STRICTLY LAST with exact written counts, bytes, and SHA-256 checksums.
-            // Unchecked private categories report {"included": false} with ZERO private counts or metadata.
+            // Unchecked opt-in categories report {"included": false} with ZERO private/binary metadata.
             onProgress(97, "Finalizing manifest.json checksums…", totalUncompressed)
             val entriesSnapshot = entries.toList()
             val entriesArr = JSONArray()
@@ -2521,7 +2769,17 @@ class DataExportHubController(
                     if (options.includeModelsManifest) JSONObject().apply {
                         put("included", true)
                         put("modelCount", exportedModelsCount)
-                        put("weightsBinariesIncluded", false)
+                        put("weightsBinariesIncluded", options.includeModelWeights && exportedWeightFilesCount > 0)
+                    } else JSONObject().put("included", false)
+                )
+                put(
+                    "modelWeights",
+                    if (options.includeModelWeights) JSONObject().apply {
+                        put("included", true)
+                        put("packagingMode", "STORED")
+                        put("weightFileCount", exportedWeightFilesCount)
+                        put("pairedMmprojCount", exportedMmprojFilesCount)
+                        put("skippedActiveTransfers", JSONArray(skippedActiveTransfers))
                     } else JSONObject().put("included", false)
                 )
                 put("reports", JSONObject().put("included", options.includeReports))
@@ -2563,8 +2821,47 @@ class DataExportHubController(
                 messageCount = exportedMessagesCount,
                 ragDocCount = exportedRagCount,
                 coreFactCount = exportedFactCount,
-                modelManifestCount = exportedModelsCount
+                modelManifestCount = exportedModelsCount,
+                modelWeightFileCount = exportedWeightFilesCount,
+                modelMmprojFileCount = exportedMmprojFilesCount,
+                skippedActiveWeightFiles = skippedActiveTransfers
             )
+        }
+
+        fun computeFileCrc32AndSize(
+            file: File,
+            chunkSizeBytes: Int = DEFAULT_BINARY_CHUNK_BYTES,
+            minNotifyIntervalMs: Long = PROGRESS_THROTTLE_MS,
+            cancelCheck: () -> Boolean = { false },
+            clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+            onProgress: (readBytes: Long, totalBytes: Long) -> Unit = { _, _ -> }
+        ): Pair<Long, Long> {
+            val safeChunk = chunkSizeBytes.coerceAtLeast(4096)
+            val totalBytes = file.length().coerceAtLeast(0L)
+            val buf = ByteArray(safeChunk)
+            val crc = CRC32()
+            var totalRead = 0L
+            var lastNotifyMs = clockMs()
+
+            FileInputStream(file).use { fis ->
+                while (true) {
+                    if (cancelCheck()) throw CancellationException("Export canceled")
+                    val r = fis.read(buf)
+                    if (r < 0) break
+                    if (r == 0) continue
+                    if (cancelCheck()) throw CancellationException("Export canceled")
+                    crc.update(buf, 0, r)
+                    totalRead += r.toLong()
+                    val nowMs = clockMs()
+                    if (nowMs - lastNotifyMs >= minNotifyIntervalMs) {
+                        lastNotifyMs = nowMs
+                        onProgress(totalRead, totalBytes)
+                    }
+                }
+            }
+            if (cancelCheck()) throw CancellationException("Export canceled")
+            onProgress(totalRead, totalBytes)
+            return crc.value to totalRead
         }
 
         private fun computeFileSha256(file: File): String? = runCatching {

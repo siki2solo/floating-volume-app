@@ -9,11 +9,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.StringWriter
 import java.io.Writer
+import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.CRC32
+import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
@@ -352,6 +356,10 @@ class DataExportHubTest {
         assertTrue(paths.contains(md1))
         assertTrue(paths.contains(md2))
 
+        // Default export excludes opt-in model weights binaries
+        assertFalse(defaultOptions.includeModelWeights)
+        assertFalse(paths.any { it.startsWith("models/weights/") })
+
         // Guard #4: Private logs strictly excluded & no private payload leaked
         assertFalse(paths.any { it.startsWith("private/") })
         assertFalse(byPath.values.any { it.contains("SECRET_CLIPBOARD_NOTE") })
@@ -382,7 +390,7 @@ class DataExportHubTest {
         assertEquals(1, ragJson.getInt("documentCount"))
         assertEquals("abc123sha", ragJson.getJSONArray("documents").getJSONObject(0).getString("contentSha256"))
 
-        // Verify manifest.json exact byte counts, SHA-256 digests, and {"included": false} for unchecked private categories
+        // Verify manifest.json exact byte counts, SHA-256 digests, and {"included": false} for unchecked opt-ins
         val manifest = JSONObject(byPath.getValue("manifest.json"))
         assertTrue(manifest.getBoolean("redactionApplied"))
         val cats = manifest.getJSONObject("categories")
@@ -390,6 +398,8 @@ class DataExportHubTest {
         assertFalse(cats.getJSONObject("clipboardVault").has("clipCount"))
         assertFalse(cats.getJSONObject("volumeHistory").getBoolean("included"))
         assertFalse(cats.getJSONObject("volumeHistory").has("eventCount"))
+        assertFalse(cats.getJSONObject("modelWeights").getBoolean("included"))
+        assertFalse(cats.getJSONObject("modelWeights").has("weightFileCount"))
 
         val manifestEntries = manifest.getJSONArray("entries")
         assertEquals(entries.size - 1, manifestEntries.length())
@@ -563,5 +573,130 @@ class DataExportHubTest {
             threwCancel = true
         }
         assertTrue(threwCancel)
+    }
+
+    @Test
+    fun optInModelWeights_streamsAllModelsAndMmprojAsStoredEntriesWithChecksums() {
+        val tempDir = Files.createTempDirectory("ferrite_weights_export_test").toFile()
+        try {
+            val ggufBytes = ByteArray(18_432) { idx -> (idx * 17 and 0xFF).toByte() }
+            val litertBytes = ByteArray(12_288) { idx -> (idx * 29 and 0xFF).toByte() }
+            val mmprojBytes = ByteArray(6_144) { idx -> (idx * 13 and 0xFF).toByte() }
+            val activeBytes = ByteArray(4_096) { 0x5A.toByte() }
+
+            val ggufFile = File(tempDir, "Qwen3.5-0.8B-Q4_K_M.gguf").apply { writeBytes(ggufBytes) }
+            val litertFile = File(tempDir, "gemma-4-E2B-it.litertlm").apply { writeBytes(litertBytes) }
+            val mmprojFile = File(tempDir, "mmproj-Qwen3.5-0.8B-F16.gguf").apply { writeBytes(mmprojBytes) }
+            val activeFile = File(tempDir, "downloading-model.gguf").apply { writeBytes(activeBytes) }
+            val partFile = File(tempDir, "incomplete.gguf.part").apply { writeBytes(activeBytes) }
+
+            val baseSource = buildFakeDataSource()
+            val weightsSource = object : DataExportHubController.BundleDataSource by baseSource {
+                override fun listModelWeightFilesForExport(): List<DataExportHubController.ModelWeightExportItem> = listOf(
+                    DataExportHubController.ModelWeightExportItem(file = ggufFile, isMmproj = false),
+                    DataExportHubController.ModelWeightExportItem(file = litertFile, isMmproj = false),
+                    DataExportHubController.ModelWeightExportItem(file = mmprojFile, isMmproj = true),
+                    // Duplicate shared mmproj entry must be deduplicated cleanly without ZipException
+                    DataExportHubController.ModelWeightExportItem(file = mmprojFile, isMmproj = true),
+                    // Active transfer and .part must be skipped
+                    DataExportHubController.ModelWeightExportItem(file = activeFile, isMmproj = false, skippedBecauseActiveTransfer = true),
+                    DataExportHubController.ModelWeightExportItem(file = partFile, isMmproj = false)
+                )
+            }
+
+            val opts = DataExportHubController.ExportOptions(
+                includeSettings = false,
+                includeChats = false,
+                includeMemory = false,
+                includeSkillPacksAndSlime = false,
+                includeModelsManifest = true,
+                includeReports = false,
+                includeClipboardVault = false,
+                includeVolumeHistory = false,
+                includeModelWeights = true
+            )
+            assertTrue(opts.anyCategorySelected())
+
+            val baos = ByteArrayOutputStream()
+            val summary = ZipOutputStream(baos).use { zos ->
+                DataExportHubController.writeBundleToZip(
+                    zos = zos,
+                    options = opts,
+                    dataSource = weightsSource,
+                    jsonSinkFactory = { w -> JvmStreamingJsonSink(w) }
+                )
+            }
+
+            assertEquals(2, summary.modelWeightFileCount)
+            assertEquals(1, summary.modelMmprojFileCount)
+            assertEquals(listOf("downloading-model.gguf"), summary.skippedActiveWeightFiles)
+
+            val methodsByPath = mutableMapOf<String, Int>()
+            val crcsByPath = mutableMapOf<String, Long>()
+            val contentsByPath = mutableMapOf<String, ByteArray>()
+            val orderedPaths = mutableListOf<String>()
+
+            ZipInputStream(ByteArrayInputStream(baos.toByteArray())).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    orderedPaths.add(entry.name)
+                    methodsByPath[entry.name] = entry.method
+                    crcsByPath[entry.name] = entry.crc
+                    contentsByPath[entry.name] = zis.readBytes()
+                    zis.closeEntry()
+                    entry = zis.nextEntry
+                }
+            }
+
+            assertEquals("manifest.json", orderedPaths.last())
+            assertFalse(contentsByPath.containsKey("models/weights/downloading-model.gguf"))
+            assertFalse(contentsByPath.containsKey("models/weights/incomplete.gguf.part"))
+
+            val expectedFiles = mapOf(
+                "models/weights/Qwen3.5-0.8B-Q4_K_M.gguf" to ggufBytes,
+                "models/weights/gemma-4-E2B-it.litertlm" to litertBytes,
+                "models/weights/mmproj-Qwen3.5-0.8B-F16.gguf" to mmprojBytes
+            )
+            for ((path, expectedBytes) in expectedFiles) {
+                assertEquals(ZipEntry.STORED, methodsByPath[path])
+                assertTrue(expectedBytes.contentEquals(contentsByPath.getValue(path)))
+                val expectedCrc = CRC32().apply { update(expectedBytes) }.value
+                assertEquals(expectedCrc, crcsByPath[path])
+            }
+
+            val manifest = JSONObject(contentsByPath.getValue("manifest.json").toString(Charsets.UTF_8))
+            val weightsCat = manifest.getJSONObject("categories").getJSONObject("modelWeights")
+            assertTrue(weightsCat.getBoolean("included"))
+            assertEquals("STORED", weightsCat.getString("packagingMode"))
+            assertEquals(2, weightsCat.getInt("weightFileCount"))
+            assertEquals(1, weightsCat.getInt("pairedMmprojCount"))
+            assertEquals("downloading-model.gguf", weightsCat.getJSONArray("skippedActiveTransfers").getString(0))
+            assertTrue(manifest.getJSONObject("categories").getJSONObject("modelsManifest").getBoolean("weightsBinariesIncluded"))
+
+            val manifestEntries = manifest.getJSONArray("entries")
+            for (i in 0 until manifestEntries.length()) {
+                val rec = manifestEntries.getJSONObject(i)
+                val p = rec.getString("path")
+                val raw = contentsByPath.getValue(p)
+                assertEquals(raw.size.toLong(), rec.getLong("bytes"))
+                assertEquals(sha256Hex(raw), rec.getString("sha256"))
+            }
+
+            // Cooperative cancellation during Pass 1 CRC-32 calculation
+            val checks = AtomicInteger(0)
+            var crcCanceled = false
+            try {
+                DataExportHubController.computeFileCrc32AndSize(
+                    file = ggufFile,
+                    chunkSizeBytes = 4096,
+                    cancelCheck = { checks.incrementAndGet() > 2 }
+                )
+            } catch (_: CancellationException) {
+                crcCanceled = true
+            }
+            assertTrue(crcCanceled)
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 }
