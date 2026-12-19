@@ -887,10 +887,12 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         loadSavedSettingsIntoViews()
         setupListeners()
         attachV57Controllers()
-        val orchListener = AsmModelOrchestrator.StateListener { snap ->
-            uiHandler.post {
-                if (!isFinishing && !isDestroyed) {
-                    refreshHeaderTelemetry(snap)
+        val orchListener = object : AsmModelOrchestrator.StateListener {
+            override fun onRuntimeStateChanged(snapshot: AsmRuntimeSnapshot) {
+                uiHandler.post {
+                    if (!isFinishing && !isDestroyed) {
+                        refreshHeaderTelemetry(snapshot)
+                    }
                 }
             }
         }
@@ -1520,7 +1522,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         if (currentSlideIndex == 2 && ::layoutStorageSubTabs.isInitialized && isPointInsideView(layoutStorageSubTabs, rawX, rawY)) {
             return true
         }
-        if (currentSlideIndex == 2 && storageSubTabIndex == 1 && systemToolsController?.isPointInsideInteractiveHorizontal(rawX, rawY) == true) {
+        if (currentSlideIndex == 2 && storageSubTabIndex == 1 && systemToolsController?.isPointInsideInteractiveHorizontal(rawX.toFloat(), rawY.toFloat()) == true) {
             return true
         }
         if (currentSlideIndex == 2 && storageSubTabIndex == 2 && zArchiverController?.isPointInsideInteractiveHorizontal(rawX, rawY) == true) {

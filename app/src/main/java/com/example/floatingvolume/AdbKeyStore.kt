@@ -177,7 +177,7 @@ object AdbKeyStore {
         val r32 = BigInteger.ONE.shiftLeft(32)
         val n0 = n.mod(r32)
         val n0inv = n0.modInverse(r32).negate().mod(r32)
-        val r = BigInteger.ONE.shiftLeft(RSA_MODULUS_BITS)
+        val r = BigInteger.ONE.shiftLeft(RSA_KEY_SIZE_BITS)
         val rr = r.multiply(r).mod(n)
 
         val out = ByteArray(MINCRYPT_PUBLIC_KEY_BYTES)

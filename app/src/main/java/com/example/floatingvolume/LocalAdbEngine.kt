@@ -120,6 +120,21 @@ class LocalAdbEngine(
         val errorMessage: String? = null
     )
 
+    data class RemoteStatEntry(
+        val name: String,
+        val fullPath: String,
+        val isDirectory: Boolean,
+        val isSymlink: Boolean,
+        val sizeBytes: Long,
+        val lastModifiedMs: Long
+    )
+
+    data class ValidatedObbTarget(
+        val packageName: String,
+        val fileName: String,
+        val remotePath: String
+    )
+
     /** 6-byte AOSP PairingPacketHeader: version (1B), type (1B), payloadLength (4B big-endian). */
     data class PairingPacketHeader(
         val version: Int,
@@ -947,21 +962,6 @@ class LocalAdbEngine(
         const val ANDROID_OBB_ROOT = "/storage/emulated/0/Android/obb"
 
         private val OBB_FILENAME_REGEX = Regex("^[A-Za-z0-9._-]+$")
-
-        data class RemoteStatEntry(
-            val name: String,
-            val fullPath: String,
-            val isDirectory: Boolean,
-            val isSymlink: Boolean,
-            val sizeBytes: Long,
-            val lastModifiedMs: Long
-        )
-
-        data class ValidatedObbTarget(
-            val packageName: String,
-            val fileName: String,
-            val remotePath: String
-        )
 
         /**
          * Builds the fixed 8192-byte AOSP PeerInfo struct:
