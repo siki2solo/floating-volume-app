@@ -6,4 +6,10 @@
     <external-path
         name="external_pictures"
         path="Pictures/" />
+    <files-path
+        name="zarchive_workspace"
+        path="zarchive_workspace/" />
+    <cache-path
+        name="zarchive_share"
+        path="zarchive_share/" />
 </paths>

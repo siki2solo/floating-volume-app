@@ -97,8 +97,18 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var slideViewport: FrameLayout
     private lateinit var slideHome: ScrollView
     private lateinit var slideChat: LinearLayout
-    private lateinit var slideModels: ScrollView
+    private lateinit var slideModels: LinearLayout
+    private lateinit var layoutStorageSubTabs: LinearLayout
+    private lateinit var btnStorageModels: Button
+    private lateinit var btnStorageSystemTools: Button
+    private lateinit var btnStorageZArchiver: Button
+    private lateinit var scrollStorageModels: ScrollView
+    private lateinit var scrollStorageSystemTools: ScrollView
+    private lateinit var scrollStorageZArchiver: ScrollView
     private lateinit var modelsHostContainer: LinearLayout
+    private lateinit var systemToolsHostContainer: LinearLayout
+    private lateinit var zArchiverHostContainer: LinearLayout
+    private var storageSubTabIndex: Int = 0
     private lateinit var slideCustomize: LinearLayout
     private lateinit var btnCustomizeHandle: Button
     private lateinit var btnCustomizeOrbs: Button
@@ -115,6 +125,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private var moreSubTabIndex: Int = 0
     private var asmPanelController: AsmChatPanelController? = null
     private var appStorageManagerController: AppStorageManagerController? = null
+    private var systemToolsController: SystemToolsController? = null
+    private var zArchiverController: ZArchiverController? = null
     private var homeDashboardController: HomeDashboardController? = null
     private var guidedSetupController: GuidedSetupSheetController? = null
     private var customizeTabController: CustomizeTabController? = null
@@ -731,6 +743,37 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
     }
 
+    private val pickInstallPackageLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            systemToolsController?.handlePackageDocumentUri(uri)
+        }
+    }
+
+    private val pickZArchiveTreeLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            zArchiverController?.handleTreeUriSelected(treeUri)
+        }
+    }
+
+    private val pickZArchiveDocumentLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            zArchiverController?.handleSingleFileUriSelected(uri)
+        }
+    }
+
+    private val createZArchiveOutputLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val uri = if (result.resultCode == RESULT_OK) result.data?.data else null
+        zArchiverController?.handleCreateArchiveUriResult(uri)
+    }
+
     private val pickByomGgufLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -817,6 +860,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         touchSlopPx = ViewConfiguration.get(this).scaledTouchSlop
 
         val restoredSlide = savedInstanceState?.getInt(STATE_SLIDE_INDEX, 0) ?: 0
+        storageSubTabIndex = (
+            savedInstanceState?.getInt(STATE_STORAGE_SUB_TAB, -1)?.takeIf { it in 0..2 }
+                ?: prefs.getInt(KEY_STORAGE_SUB_TAB, 0)
+            ).coerceIn(0, 2)
         customizeSubTabIndex = savedInstanceState?.getInt(STATE_CUSTOMIZE_SUB_TAB, 0) ?: 0
         moreSubTabIndex = savedInstanceState?.getInt(STATE_MORE_SUB_TAB, 0) ?: 0
         presetEditorExpanded = savedInstanceState?.getBoolean(STATE_EDITOR_EXPANDED, false) ?: false
@@ -989,6 +1036,41 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 dataExportSafLauncher.launch(safIntent)
             }
         ).also { it.attach() }
+
+        systemToolsController = SystemToolsController(
+            activity = this,
+            hostContainer = systemToolsHostContainer,
+            isDarkThemeProvider = { isDarkModeActive() },
+            onPickPackageDocument = {
+                pickInstallPackageLauncher.launch(arrayOf("*/*"))
+            }
+        ).also { it.attach() }
+
+        zArchiverController = ZArchiverController(
+            activity = this,
+            prefs = prefs,
+            hostContainer = zArchiverHostContainer,
+            isDarkThemeProvider = { isDarkModeActive() },
+            canonicalModelsDirProvider = { runCatching { exportModelManager.getModelsDir() }.getOrNull() },
+            onPickTreeUri = {
+                runCatching { pickZArchiveTreeLauncher.launch(null) }
+            },
+            onPickSingleFileUri = {
+                runCatching { pickZArchiveDocumentLauncher.launch(arrayOf("*/*")) }
+            },
+            onPickCreateArchiveUri = { mimeType, suggestedName ->
+                val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = mimeType
+                    putExtra(Intent.EXTRA_TITLE, suggestedName)
+                }
+                runCatching { createZArchiveOutputLauncher.launch(intent) }
+            },
+            onInstallPackageUri = { uri, displayName ->
+                selectStorageSubTab(1)
+                systemToolsController?.openInstallFromUri(uri, displayName)
+            }
+        ).also { it.attach() }
     }
 
     private fun notifyServiceRefreshAppearance() {
@@ -1010,6 +1092,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         moreTabController?.refresh()
         androidToolboxController?.refresh()
         dataExportHubController?.refresh()
+        systemToolsController?.refresh()
+        zArchiverController?.refresh()
         notifyServiceRefreshAppearance()
         FloatingVolumeWidgetProvider.requestRefresh(this)
         FloatingSleepTimerWidgetProvider.requestRefresh(this)
@@ -1095,6 +1179,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putInt(STATE_SLIDE_INDEX, currentSlideIndex)
+        outState.putInt(STATE_STORAGE_SUB_TAB, storageSubTabIndex)
         outState.putInt(STATE_CUSTOMIZE_SUB_TAB, customizeSubTabIndex)
         outState.putInt(STATE_MORE_SUB_TAB, moreSubTabIndex)
         outState.putBoolean(STATE_EDITOR_EXPANDED, presetEditorExpanded)
@@ -1139,6 +1224,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         androidToolboxController?.refresh()
         dataExportHubController?.refresh()
         appStorageManagerController?.refresh()
+        systemToolsController?.refresh()
+        zArchiverController?.refresh()
         guidedSetupController?.refreshIfShowing()
     }
 
@@ -1409,6 +1496,12 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             }
             return false
         }
+        if (currentSlideIndex == 2 && ::layoutStorageSubTabs.isInitialized && isPointInsideView(layoutStorageSubTabs, rawX, rawY)) {
+            return true
+        }
+        if (currentSlideIndex == 2 && storageSubTabIndex == 2 && zArchiverController?.isPointInsideInteractiveHorizontal(rawX, rawY) == true) {
+            return true
+        }
         return checkView(slideViewForIndex(currentSlideIndex))
     }
 
@@ -1456,7 +1549,16 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         slideHome = findViewById(R.id.slideHome)
         slideChat = findViewById(R.id.slideChat)
         slideModels = findViewById(R.id.slideModels)
+        layoutStorageSubTabs = findViewById(R.id.layoutStorageSubTabs)
+        btnStorageModels = findViewById(R.id.btnStorageModels)
+        btnStorageSystemTools = findViewById(R.id.btnStorageSystemTools)
+        btnStorageZArchiver = findViewById(R.id.btnStorageZArchiver)
+        scrollStorageModels = findViewById(R.id.scrollStorageModels)
+        scrollStorageSystemTools = findViewById(R.id.scrollStorageSystemTools)
+        scrollStorageZArchiver = findViewById(R.id.scrollStorageZArchiver)
         modelsHostContainer = findViewById(R.id.modelsHostContainer)
+        systemToolsHostContainer = findViewById(R.id.systemToolsHostContainer)
+        zArchiverHostContainer = findViewById(R.id.zArchiverHostContainer)
         slideCustomize = findViewById(R.id.slideCustomize)
         btnCustomizeHandle = findViewById(R.id.btnCustomizeHandle)
         btnCustomizeOrbs = findViewById(R.id.btnCustomizeOrbs)
@@ -1844,7 +1946,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
     @SuppressLint("UseSwitchCompatOrMaterialCode")
     private fun skinViewTree(root: View, dark: Boolean) {
-        if (root === slideChat || root === modelsHostContainer) return
+        if (root === slideChat || root === modelsHostContainer || root === systemToolsHostContainer || root === zArchiverHostContainer) return
 
         when (root.tag) {
             "amoled_card" -> {
@@ -2497,6 +2599,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         moreTabController?.applyTheme(dark)
         androidToolboxController?.applyTheme(dark)
         dataExportHubController?.applyTheme(dark)
+        systemToolsController?.applyTheme(dark)
+        zArchiverController?.applyTheme(dark)
 
         val btnText = Color.parseColor(if (dark) "#E2E8F0" else "#0F172A")
         btnThemeToggle.text = if (dark) "AMOLED" else "Light"
@@ -2633,12 +2737,46 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             shape = GradientDrawable.OVAL
             setColor(Color.parseColor("#F59E0B"))
         }
+        selectStorageSubTab(storageSubTabIndex)
         selectCustomizeSubTab(customizeSubTabIndex)
         selectMoreSubTab(moreSubTabIndex)
         refreshAllSegmentedPills()
         renderBtDeviceRules()
         updateEqSummaryUi()
         refreshDrillDownScents()
+    }
+
+    private fun selectStorageSubTab(subIndex: Int) {
+        storageSubTabIndex = subIndex.coerceIn(0, 2)
+        prefs.edit().putInt(KEY_STORAGE_SUB_TAB, storageSubTabIndex).apply()
+        scrollStorageModels.visibility = if (storageSubTabIndex == 0) View.VISIBLE else View.GONE
+        scrollStorageSystemTools.visibility = if (storageSubTabIndex == 1) View.VISIBLE else View.GONE
+        scrollStorageZArchiver.visibility = if (storageSubTabIndex == 2) View.VISIBLE else View.GONE
+        val dark = isDarkModeActive()
+        val tabs = listOf(btnStorageModels, btnStorageSystemTools, btnStorageZArchiver)
+        tabs.forEachIndexed { idx, btn ->
+            val selected = idx == storageSubTabIndex
+            btn.background = if (selected) {
+                makePillDrawable(
+                    fillHex = "#2563EB",
+                    strokeHex = "#3B82F6",
+                    radiusDp = 10f
+                )
+            } else {
+                ColorDrawable(Color.TRANSPARENT)
+            }
+            btn.setTextColor(
+                if (selected) Color.WHITE
+                else Color.parseColor(if (dark) "#94A3B8" else "#64748B")
+            )
+        }
+        if (storageSubTabIndex == 0) {
+            appStorageManagerController?.refresh()
+        } else if (storageSubTabIndex == 1) {
+            systemToolsController?.refresh()
+        } else if (storageSubTabIndex == 2) {
+            zArchiverController?.refresh()
+        }
     }
 
     private fun selectCustomizeSubTab(subIndex: Int) {
@@ -2722,7 +2860,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         if (currentSlideIndex == 0) {
             homeDashboardController?.refresh()
         } else if (currentSlideIndex == 2) {
+            selectStorageSubTab(storageSubTabIndex)
             appStorageManagerController?.refresh()
+            systemToolsController?.refresh()
+            zArchiverController?.refresh()
         } else if (currentSlideIndex == 3) {
             selectCustomizeSubTab(customizeSubTabIndex)
             customizeTabController?.refresh()
@@ -4684,6 +4825,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         tabModels.setOnClickListener { selectSlide(2) }
         tabCustomize.setOnClickListener { selectSlide(3) }
         tabMore.setOnClickListener { selectSlide(4) }
+        btnStorageModels.setOnClickListener { selectStorageSubTab(0) }
+        btnStorageSystemTools.setOnClickListener { selectStorageSubTab(1) }
+        btnStorageZArchiver.setOnClickListener { selectStorageSubTab(2) }
         btnCustomizeHandle.setOnClickListener { selectCustomizeSubTab(0) }
         btnCustomizeOrbs.setOnClickListener { selectCustomizeSubTab(1) }
         btnCustomizePanel.setOnClickListener { selectCustomizeSubTab(2) }
@@ -7511,6 +7655,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         androidToolboxController = null
         dataExportHubController?.detach()
         dataExportHubController = null
+        systemToolsController?.detach()
+        systemToolsController = null
+        zArchiverController?.detach()
+        zArchiverController = null
         asmPanelController?.detach()
         asmPanelController = null
         appStorageManagerController?.detach()
@@ -7520,7 +7668,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
     companion object {
         private const val KEY_ACTIVE_PRESET_ID = "active_preset_id"
+        private const val KEY_STORAGE_SUB_TAB = "storage_hub_sub_tab_idx"
         private const val STATE_SLIDE_INDEX = "state_slide_index"
+        private const val STATE_STORAGE_SUB_TAB = "state_storage_sub_tab"
         private const val STATE_CUSTOMIZE_SUB_TAB = "state_customize_sub_tab"
         private const val STATE_MORE_SUB_TAB = "state_more_sub_tab"
         private const val STATE_EDITOR_EXPANDED = "state_editor_expanded"

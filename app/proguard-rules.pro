@@ -66,6 +66,13 @@
 -keep class com.example.floatingvolume.AndroidToolboxController$* { *; }
 -keep class com.example.floatingvolume.DataExportHubController { *; }
 -keep class com.example.floatingvolume.DataExportHubController$* { *; }
+-keep class com.example.floatingvolume.SystemToolsController { *; }
+-keep class com.example.floatingvolume.SystemToolsController$* { *; }
+-keep class com.example.floatingvolume.PackageInstallStatusReceiver { *; }
+-keep class com.example.floatingvolume.PureArchiveEngine { *; }
+-keep class com.example.floatingvolume.PureArchiveEngine$* { *; }
+-keep class com.example.floatingvolume.ZArchiverController { *; }
+-keep class com.example.floatingvolume.ZArchiverController$* { *; }
 
 # Keep LiteRT-LM, MediaPipe UniversalEmbedder, and ML Kit Text Recognition reflection/native bindings
 -keep class com.google.ai.edge.litertlm.** { *; }

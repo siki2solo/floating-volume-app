@@ -89,6 +89,8 @@ object SettingsBackupManager {
         assistiveActions: List<String>,
         activePresetKey: String
     ): JSONObject {
+        // Device-local keys intentionally excluded from backups:
+        // - zarchive_saf_bookmarks_json (SAF tree URI grants are device-local and non-portable)
         val colorInt = prefs.getInt(FloatingVolumeService.KEY_OVERLAY_COLOR, FloatingVolumeService.DEFAULT_COLOR)
         val colorHex = String.format("#%06X", 0xFFFFFF and colorInt)
         val brightInt = prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_COLOR, FloatingVolumeService.DEFAULT_BRIGHTNESS_COLOR)

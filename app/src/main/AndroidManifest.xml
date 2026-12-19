@@ -48,6 +48,9 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
+    <!-- Optional: Native Android PackageInstaller APK & split-APK installer (user-confirmed only) -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
@@ -238,6 +241,10 @@
                 <action android:name="com.example.floatingvolume.ACTION_TASKER_TOGGLE_EXTRA_DIM" />
             </intent-filter>
         </receiver>
+
+        <receiver
+            android:name=".PackageInstallStatusReceiver"
+            android:exported="false" />
 
     </application>
 </manifest>
