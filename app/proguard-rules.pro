@@ -73,6 +73,14 @@
 -keep class com.example.floatingvolume.PureArchiveEngine$* { *; }
 -keep class com.example.floatingvolume.ZArchiverController { *; }
 -keep class com.example.floatingvolume.ZArchiverController$* { *; }
+-keep class com.example.floatingvolume.AdbKeyStore { *; }
+-keep class com.example.floatingvolume.AdbKeyStore$* { *; }
+-keep class com.example.floatingvolume.Spake2Ed25519 { *; }
+-keep class com.example.floatingvolume.Spake2Ed25519$* { *; }
+-keep class com.example.floatingvolume.LocalAdbEngine { *; }
+-keep class com.example.floatingvolume.LocalAdbEngine$* { *; }
+-keep class com.example.floatingvolume.AdbPairingService { *; }
+-keep class com.example.floatingvolume.AdbPairingService$* { *; }
 
 # Keep LiteRT-LM, MediaPipe UniversalEmbedder, and ML Kit Text Recognition reflection/native bindings
 -keep class com.google.ai.edge.litertlm.** { *; }

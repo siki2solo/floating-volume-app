@@ -177,6 +177,7 @@ class MoreTabController(
     private var rowMoreVolumeHistory: View? = null
     private var tvMoreScentVolumeHistory: TextView? = null
     private var rowMoreTaskerIntents: View? = null
+    private var rowMoreOpenSourceLicenses: View? = null
     private var btnMoreCopyDiagnostics: TextView? = null
     private var cardMoreMaintenance: View? = null
 
@@ -236,6 +237,7 @@ class MoreTabController(
         rowMoreVolumeHistory = activity.findViewById(R.id.rowMoreVolumeHistory)
         tvMoreScentVolumeHistory = activity.findViewById(R.id.tvMoreScentVolumeHistory)
         rowMoreTaskerIntents = activity.findViewById(R.id.rowMoreTaskerIntents)
+        rowMoreOpenSourceLicenses = activity.findViewById(R.id.rowMoreOpenSourceLicenses)
         btnMoreCopyDiagnostics = activity.findViewById(R.id.btnMoreCopyDiagnostics)
         cardMoreMaintenance = activity.findViewById(R.id.cardMoreMaintenance)
 
@@ -312,6 +314,7 @@ class MoreTabController(
                 rowMoreHeadphoneGuard?.let { r -> SearchableRow(r, "headphone safety guard ceiling limit volume listening reminder break") },
                 rowMoreVolumeHistory?.let { r -> SearchableRow(r, "volume history timeline privacy clear log audit changes triggers") },
                 rowMoreTaskerIntents?.let { r -> SearchableRow(r, "tasker macrodroid automate intent broadcast automation preset sleep timer") },
+                rowMoreOpenSourceLicenses?.let { r -> SearchableRow(r, "open source licenses attribution apache 2.0 aosp boringssl mincrypt spake25519 credits") },
                 btnMoreCopyDiagnostics?.let { r -> SearchableRow(r, "copy diagnostics debug report ram thermal log") }
             )
             searchableCards.add(
@@ -476,7 +479,124 @@ class MoreTabController(
         rowMoreTaskerIntents?.setOnClickListener {
             trackExternalDialog(AutomationActionReceiver.showTaskerReferenceDialog(activity, isDarkTheme))
         }
+        rowMoreOpenSourceLicenses?.setOnClickListener {
+            showOpenSourceLicensesDialog()
+        }
         btnMoreCopyDiagnostics?.setOnClickListener { copyDiagnosticsAsync() }
+    }
+
+    private fun showOpenSourceLicensesDialog() {
+        val dialog = Dialog(activity)
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        val bg = Color.parseColor(if (isDarkTheme) "#0E0E12" else "#FFFFFF")
+        val stroke = Color.parseColor(if (isDarkTheme) "#1E1E26" else "#E2E8F0")
+        val subBg = Color.parseColor(if (isDarkTheme) "#16161D" else "#F1F5F9")
+        val textPrimary = Color.parseColor(if (isDarkTheme) "#F2F2F5" else "#0F172A")
+        val textMuted = Color.parseColor(if (isDarkTheme) "#A1A1AA" else "#475569")
+        val accent = Color.parseColor(if (isDarkTheme) "#00E5FF" else "#0284C7")
+
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(18), dp(18), dp(18))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(18).toFloat()
+                setColor(bg)
+                setStroke(dp(1), stroke)
+            }
+        }
+        root.addView(TextView(activity).apply {
+            text = "Open Source Licenses"
+            setTextColor(textPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, 0, 0, dp(8))
+        })
+
+        val scroll = android.widget.ScrollView(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(320))
+        }
+        val body = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+
+        fun addCreditBlock(name: String, license: String, detail: String) {
+            val block = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(12).toFloat()
+                    setColor(subBg)
+                    setStroke(dp(1), stroke)
+                }
+            }
+            block.addView(TextView(activity).apply {
+                text = name
+                setTextColor(textPrimary)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                setTypeface(null, Typeface.BOLD)
+            })
+            block.addView(TextView(activity).apply {
+                text = license
+                setTextColor(accent)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                typeface = Typeface.MONOSPACE
+                setPadding(0, dp(2), 0, dp(4))
+            })
+            block.addView(TextView(activity).apply {
+                text = detail
+                setTextColor(textMuted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            })
+            body.addView(block, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            })
+        }
+
+        addCreditBlock(
+            name = "Android Open Source Project (AOSP)",
+            license = "Apache License, Version 2.0",
+            detail = "Protocol constants and wire-format specifications for the libmincrypt 524-byte RSA-2048 public key format and ADB Wireless Debugging pairing_auth framing."
+        )
+        addCreditBlock(
+            name = "BoringSSL (spake25519)",
+            license = "Apache License, Version 2.0",
+            detail = "Reference protocol design, Ed25519 curve parameters, and SHA-512 transcript ordering constants used in Ferrite's pure-Kotlin SPAKE2 implementation. Zero native BoringSSL binaries are bundled."
+        )
+        body.addView(TextView(activity).apply {
+            text = "Licensed under the Apache License, Version 2.0. You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0."
+            setTextColor(textMuted)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(0, dp(4), 0, 0)
+        })
+
+        scroll.addView(body)
+        root.addView(scroll)
+
+        val btnClose = TextView(activity).apply {
+            text = "Close"
+            gravity = Gravity.CENTER
+            minHeight = dp(48)
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(null, Typeface.BOLD)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                setColor(Color.parseColor("#2563EB"))
+            }
+            setOnClickListener { dialog.dismiss() }
+        }
+        root.addView(btnClose, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(12)
+        })
+
+        dialog.setContentView(root)
+        dialog.window?.apply {
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            setLayout((activity.resources.displayMetrics.widthPixels * 0.92f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        trackExternalDialog(dialog)
+        runCatching { dialog.show() }
     }
 
     fun refresh() {

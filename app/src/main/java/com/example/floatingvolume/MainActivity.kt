@@ -2,6 +2,7 @@ package com.example.floatingvolume
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.ActivityManager
 import android.app.AppOpsManager
 import android.app.Dialog
 import android.app.TimePickerDialog
@@ -59,6 +60,7 @@ import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -78,6 +80,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -92,7 +95,11 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var layoutActivityHeader: LinearLayout
     private lateinit var layoutHeaderInfo: LinearLayout
     private lateinit var tvHeaderStatus: TextView
-    private lateinit var btnThemeToggle: Button
+    private lateinit var layoutHeaderEnginePill: LinearLayout
+    private lateinit var tvHeaderEnginePill: TextView
+    private lateinit var btnThemeToggle: ImageButton
+    private lateinit var headerHairlineDivider: View
+    private var headerOrchestratorListener: AsmModelOrchestrator.StateListener? = null
 
     private lateinit var slideViewport: FrameLayout
     private lateinit var slideHome: ScrollView
@@ -880,6 +887,16 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         loadSavedSettingsIntoViews()
         setupListeners()
         attachV57Controllers()
+        val orchListener = AsmModelOrchestrator.StateListener { snap ->
+            uiHandler.post {
+                if (!isFinishing && !isDestroyed) {
+                    refreshHeaderTelemetry(snap)
+                }
+            }
+        }
+        headerOrchestratorListener = orchListener
+        AsmModelOrchestrator.getInstance(this).addListener(orchListener)
+        refreshHeaderTelemetry()
         selectSlide(restoredSlide, animate = false)
         updatePermissionUi()
         updateServiceButtonsUi()
@@ -1043,7 +1060,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             isDarkThemeProvider = { isDarkModeActive() },
             onPickPackageDocument = {
                 pickInstallPackageLauncher.launch(arrayOf("*/*"))
-            }
+            },
+            prefs = prefs
         ).also { it.attach() }
 
         zArchiverController = ZArchiverController(
@@ -1069,7 +1087,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             onInstallPackageUri = { uri, displayName ->
                 selectStorageSubTab(1)
                 systemToolsController?.openInstallFromUri(uri, displayName)
-            }
+            },
+            localAdbEngineProvider = { systemToolsController?.getLocalAdbEngine() },
+            onOpenAdbTab = { selectStorageSubTab(1) }
         ).also { it.attach() }
     }
 
@@ -1144,8 +1164,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 if (imeVisible) bottomInset else 0
             )
             val isLand = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-            val headerTopBase = if (isLand) dpI(8) else initHeaderT
-            val headerBotBase = if (isLand) dpI(8) else initHeaderB
+            val headerTopBase = if (isLand) dpI(4) else initHeaderT
+            val headerBotBase = if (isLand) dpI(4) else initHeaderB
             layoutActivityHeader.setPadding(
                 initHeaderL,
                 headerTopBase + topBars.top,
@@ -1227,6 +1247,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         systemToolsController?.refresh()
         zArchiverController?.refresh()
         guidedSetupController?.refreshIfShowing()
+        refreshHeaderTelemetry()
     }
 
     override fun onPause() {
@@ -1499,6 +1520,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         if (currentSlideIndex == 2 && ::layoutStorageSubTabs.isInitialized && isPointInsideView(layoutStorageSubTabs, rawX, rawY)) {
             return true
         }
+        if (currentSlideIndex == 2 && storageSubTabIndex == 1 && systemToolsController?.isPointInsideInteractiveHorizontal(rawX, rawY) == true) {
+            return true
+        }
         if (currentSlideIndex == 2 && storageSubTabIndex == 2 && zArchiverController?.isPointInsideInteractiveHorizontal(rawX, rawY) == true) {
             return true
         }
@@ -1543,7 +1567,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         layoutActivityHeader = findViewById(R.id.layoutActivityHeader)
         layoutHeaderInfo = findViewById(R.id.layoutHeaderInfo)
         tvHeaderStatus = findViewById(R.id.tvHeaderStatus)
+        layoutHeaderEnginePill = findViewById(R.id.layoutHeaderEnginePill)
+        tvHeaderEnginePill = findViewById(R.id.tvHeaderEnginePill)
         btnThemeToggle = findViewById(R.id.btnThemeToggle)
+        headerHairlineDivider = findViewById(R.id.headerHairlineDivider)
 
         slideViewport = findViewById(R.id.slideViewport)
         slideHome = findViewById(R.id.slideHome)
@@ -1604,6 +1631,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             orchestrator = sharedOrchestrator,
             onModelsInventoryChanged = {
                 asmPanelController?.onExternalModelsInventoryChanged()
+                refreshHeaderTelemetry()
             },
             onExportModelBinary = { sourceFile, pairedMmproj, displayName, roleLabel ->
                 dataExportHubController?.startModelBinarySafExport(
@@ -2602,14 +2630,32 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         systemToolsController?.applyTheme(dark)
         zArchiverController?.applyTheme(dark)
 
-        val btnText = Color.parseColor(if (dark) "#E2E8F0" else "#0F172A")
-        btnThemeToggle.text = if (dark) "AMOLED" else "Light"
-        btnThemeToggle.background = makePillDrawable(
-            fillHex = if (dark) "#131620" else "#FFFFFF",
-            strokeHex = if (dark) "#262D40" else "#CBD5E1",
-            radiusDp = 10f
+        layoutActivityHeader.setBackgroundColor(
+            Color.parseColor(if (dark) "#000000" else "#FFFFFF")
         )
-        btnThemeToggle.setTextColor(btnText)
+        headerHairlineDivider.setBackgroundColor(
+            Color.parseColor(if (dark) "#1E1E26" else "#E2E8F0")
+        )
+        btnThemeToggle.setImageResource(
+            if (dark) R.drawable.ic_theme_sun else R.drawable.ic_theme_moon
+        )
+        btnThemeToggle.imageTintList = ColorStateList.valueOf(
+            Color.parseColor(if (dark) "#F2F2F5" else "#0F172A")
+        )
+        btnThemeToggle.contentDescription = if (dark) {
+            "Switch to Light Mode"
+        } else {
+            "Switch to AMOLED Dark Mode"
+        }
+        btnThemeToggle.background = makePillDrawable(
+            fillHex = if (dark) "#0E0E12" else "#F1F5F9",
+            strokeHex = if (dark) "#1E1E26" else "#CBD5E1",
+            strokeWidthDp = 1,
+            radiusDp = 12f
+        )
+        refreshHeaderTelemetry()
+
+        val btnText = Color.parseColor(if (dark) "#E2E8F0" else "#0F172A")
 
         btnEditPresets.background = makePillDrawable(
             fillHex = if (presetEditorExpanded) "#2563EB" else if (dark) "#131620" else "#F1F5F9",
@@ -4834,6 +4880,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         btnMoreSettings.setOnClickListener { selectMoreSubTab(0) }
         btnMorePermissions.setOnClickListener { selectMoreSubTab(1) }
         layoutHeaderInfo.setOnClickListener { openMorePermissions() }
+        layoutHeaderEnginePill.setOnClickListener {
+            selectSlide(2)
+            selectStorageSubTab(0)
+        }
 
         // Progressive Disclosure: Thumb-Zone Bottom Sheets (All 7 Secondary Sections)
         rowSheetBtRules.setOnClickListener {
@@ -7051,6 +7101,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
         )
         tvHeaderStatus.text = ssb
+        refreshHeaderTelemetry()
 
         tvPermissionStatus.text = if (overlayOk) {
             "Overlay permission: Granted"
@@ -7328,6 +7379,97 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         tvAiActiveModelStatus.setTextColor(
             Color.parseColor(if (loadedName != null) "#10B981" else if (hasFile) "#38BDF8" else "#94A3B8")
         )
+        refreshHeaderTelemetry(snap)
+    }
+
+    private fun queryFreeOsRamLabel(): String {
+        return try {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val info = ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(info)
+            val availMb = (info.availMem / (1024L * 1024L)).toInt().coerceAtLeast(0)
+            if (availMb >= 1024) {
+                String.format(Locale.US, "%.1f GB", availMb / 1024f)
+            } else {
+                "${availMb} MB"
+            }
+        } catch (_: Throwable) {
+            "--"
+        }
+    }
+
+    private fun abbreviateHeaderModelName(raw: String): String {
+        val cleaned = raw
+            .replace(Regex("\\s*\\([^)]*\\)"), "")
+            .replace(Regex("-(GGUF|litertlm|Q\\d.*)$", RegexOption.IGNORE_CASE), "")
+            .trim()
+        return if (cleaned.length <= 10) cleaned else cleaned.take(10).trimEnd()
+    }
+
+    private fun refreshHeaderTelemetry(snapshotArg: AsmRuntimeSnapshot? = null) {
+        if (!::tvHeaderEnginePill.isInitialized) return
+        val dark = isDarkModeActive()
+        val freeLabel = queryFreeOsRamLabel()
+
+        if (!BuildConfig.IS_FULL_EDITION) {
+            tvHeaderEnginePill.text = "Core · $freeLabel"
+            tvHeaderEnginePill.background = makePillDrawable(
+                fillHex = if (dark) "#0E0E12" else "#F1F5F9",
+                strokeHex = if (dark) "#1E1E26" else "#CBD5E1",
+                strokeWidthDp = 1,
+                radiusDp = 12f
+            )
+            tvHeaderEnginePill.setTextColor(
+                Color.parseColor(if (dark) "#10B981" else "#059669")
+            )
+            return
+        }
+
+        val snap = snapshotArg ?: AsmModelOrchestrator.getInstance(this).getSnapshot()
+        val isActive = (snap.status == AsmRuntimeStatus.READY || snap.status == AsmRuntimeStatus.GENERATING) &&
+            !snap.activeModelName.isNullOrBlank()
+        val isLoading = snap.status == AsmRuntimeStatus.LOADING
+
+        val pillText: String
+        val strokeHex: String
+        val textHex: String
+
+        when {
+            isActive -> {
+                val shortModel = abbreviateHeaderModelName(snap.activeModelName ?: "Model")
+                val footLabel = if (snap.ramUsedMb >= 1024) {
+                    String.format(Locale.US, "%.1f GB", snap.ramUsedMb / 1024f)
+                } else {
+                    "${snap.ramUsedMb} MB"
+                }
+                pillText = "$shortModel · $footLabel"
+                strokeHex = if (snap.status == AsmRuntimeStatus.GENERATING) {
+                    if (dark) "#00E5FF" else "#0891B2"
+                } else {
+                    if (dark) "#10B981" else "#059669"
+                }
+                textHex = strokeHex
+            }
+            isLoading -> {
+                pillText = "Loading · $freeLabel"
+                strokeHex = if (dark) "#F59E0B" else "#D97706"
+                textHex = strokeHex
+            }
+            else -> {
+                pillText = "Standby · $freeLabel"
+                strokeHex = if (dark) "#1E1E26" else "#CBD5E1"
+                textHex = if (dark) "#00E5FF" else "#0891B2"
+            }
+        }
+
+        tvHeaderEnginePill.text = pillText
+        tvHeaderEnginePill.background = makePillDrawable(
+            fillHex = if (dark) "#0E0E12" else "#F1F5F9",
+            strokeHex = strokeHex,
+            strokeWidthDp = 1,
+            radiusDp = 12f
+        )
+        tvHeaderEnginePill.setTextColor(Color.parseColor(textHex))
     }
 
     override fun onTrimMemory(level: Int) {
@@ -7659,6 +7801,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         systemToolsController = null
         zArchiverController?.detach()
         zArchiverController = null
+        headerOrchestratorListener?.let { listener ->
+            runCatching { AsmModelOrchestrator.getInstance(this).removeListener(listener) }
+        }
+        headerOrchestratorListener = null
         asmPanelController?.detach()
         asmPanelController = null
         appStorageManagerController?.detach()

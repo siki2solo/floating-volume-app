@@ -11,6 +11,7 @@ import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.StatFs
@@ -35,6 +36,9 @@ import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.text.SimpleDateFormat
@@ -45,9 +49,10 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Zero-dependency ZArchiver controller for Storage Hub sub-tab 2.
- * Uses Android's built-in DocumentsContract (zero androidx.documentfile dependency)
- * and PureArchiveEngine (java.util.zip.* + pure Kotlin).
+ * Zero-dependency Files & Archive Manager controller for Storage Hub sub-tab 2.
+ * Uses Android's built-in DocumentsContract (zero androidx.documentfile dependency),
+ * PureArchiveEngine (java.util.zip.* + pure Kotlin), and LocalAdbEngine (UID 2000)
+ * for binary-safe access to /storage/emulated/0/Android/data and /Android/obb.
  */
 class ZArchiverController(
     private val activity: Activity,
@@ -58,12 +63,16 @@ class ZArchiverController(
     private val onPickTreeUri: () -> Unit,
     private val onPickSingleFileUri: () -> Unit,
     private val onPickCreateArchiveUri: (mimeType: String, suggestedName: String) -> Unit,
-    private val onInstallPackageUri: (uri: Uri, displayName: String) -> Unit
+    private val onInstallPackageUri: (uri: Uri, displayName: String) -> Unit,
+    private val localAdbEngineProvider: () -> LocalAdbEngine? = { null },
+    private val onOpenAdbTab: () -> Unit = {}
 ) {
 
     enum class SourceMode {
         APP_STORAGE,
-        SAF_TREE
+        SAF_TREE,
+        ADB_DATA,
+        ADB_OBB
     }
 
     enum class SortField {
@@ -86,6 +95,8 @@ class ZArchiverController(
         val mimeType: String,
         val localFile: File? = null,
         val documentUri: Uri? = null,
+        val adbPath: String? = null,
+        val isSymlink: Boolean = false,
         val isReadOnlyHeader: Boolean = false
     )
 
@@ -94,7 +105,8 @@ class ZArchiverController(
         val label: String,
         val localDir: File? = null,
         val treeUri: Uri? = null,
-        val documentId: String? = null
+        val documentId: String? = null,
+        val adbPath: String? = null
     )
 
     private data class PendingCompressRequest(
@@ -104,7 +116,7 @@ class ZArchiverController(
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "FerriteZArchiverIo").apply { isDaemon = true }
+        Thread(r, "FerriteFilesIo").apply { isDaemon = true }
     }
     private val activeDialogs = CopyOnWriteArrayList<Dialog>()
     private val isDetached = AtomicBoolean(false)
@@ -123,6 +135,9 @@ class ZArchiverController(
     private var lastLoadedStatus: String = "Ready"
     private var pendingCompress: PendingCompressRequest? = null
     private var pendingSafExtractArchive: BrowserItem? = null
+    private var pendingSafCopyOutItem: BrowserItem? = null
+    private var pendingAdbImportDestDir: String? = null
+    private var lastAdbGateMessage: String? = null
 
     // UI references
     private val themedCards = mutableListOf<View>()
@@ -134,6 +149,8 @@ class ZArchiverController(
     private lateinit var rootPillScrollView: HorizontalScrollView
     private lateinit var sortPillScrollView: HorizontalScrollView
     private lateinit var btnSourceAppStorage: Button
+    private lateinit var btnSourceAdbData: Button
+    private lateinit var btnSourceAdbObb: Button
     private lateinit var btnSourceSafAdd: Button
     private lateinit var btnSourceOpenFile: Button
     private lateinit var safBookmarksRow: LinearLayout
@@ -148,6 +165,7 @@ class ZArchiverController(
     private lateinit var btnCancelProgress: Button
     private lateinit var btnNavUp: Button
     private lateinit var btnNewFolder: Button
+    private lateinit var btnCopyInAdb: Button
     private lateinit var btnSelectAll: Button
     private lateinit var btnCompressSelected: Button
     private lateinit var btnDeleteSelected: Button
@@ -171,7 +189,11 @@ class ZArchiverController(
     fun refresh() {
         if (!uiBuilt || isDetached.get()) return
         renderSafBookmarkChips()
-        updateActionStates()
+        if (isCurrentAdbMode()) {
+            refreshCurrentDirectory()
+        } else {
+            updateActionStates()
+        }
     }
 
     fun applyTheme(dark: Boolean) {
@@ -207,7 +229,9 @@ class ZArchiverController(
         }
 
         stylePillButton(btnSourceAppStorage, sourceMode == SourceMode.APP_STORAGE)
-        stylePillButton(btnSourceSafAdd, false, accentHex = "#0891B2")
+        stylePillButton(btnSourceAdbData, sourceMode == SourceMode.ADB_DATA, accentHex = "#0D9488")
+        stylePillButton(btnSourceAdbObb, sourceMode == SourceMode.ADB_OBB, accentHex = "#0D9488")
+        stylePillButton(btnSourceSafAdd, sourceMode == SourceMode.SAF_TREE, accentHex = "#0891B2")
         stylePillButton(btnSourceOpenFile, false, accentHex = "#4F46E5")
 
         stylePillButton(btnSortName, sortField == SortField.NAME)
@@ -251,7 +275,6 @@ class ZArchiverController(
 
     fun handleTreeUriSelected(treeUri: Uri) {
         if (isDetached.get()) return
-        // Some OEM SAF providers decline persistable grants; never crash.
         try {
             val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             activity.contentResolver.takePersistableUriPermission(treeUri, flags)
@@ -260,6 +283,16 @@ class ZArchiverController(
                 activity.contentResolver.takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
             } catch (_: Throwable) {
                 Toast.makeText(activity, "Folder opened for this session (provider declined persistent access)", Toast.LENGTH_LONG).show()
+            }
+        }
+
+        val pendingCopyOut = pendingSafCopyOutItem
+        if (pendingCopyOut != null) {
+            pendingSafCopyOutItem = null
+            val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+            if (rootDocId != null) {
+                startCopyOutAdbToSaf(pendingCopyOut, treeUri, rootDocId)
+                return
             }
         }
 
@@ -282,6 +315,21 @@ class ZArchiverController(
     fun handleSingleFileUriSelected(uri: Uri) {
         if (isDetached.get()) return
         val info = querySingleDocumentMeta(uri)
+        val pendingAdbDir = pendingAdbImportDestDir
+        if (pendingAdbDir != null) {
+            pendingAdbImportDestDir = null
+            if (!PureArchiveEngine.validatePathSegment(info.first)) {
+                Toast.makeText(activity, "Invalid filename for ADB copy-in", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val destPath = "$pendingAdbDir/${info.first}"
+            startCopyInStreamToAdb(info.first, info.second, destPath) {
+                activity.contentResolver.openInputStream(uri)
+                    ?: throw IOException("Could not open selected document URI")
+            }
+            return
+        }
+
         val item = BrowserItem(
             id = "doc:${uri}",
             name = info.first,
@@ -306,7 +354,7 @@ class ZArchiverController(
             setStatus("Compression canceled.")
             return
         }
-        runCompressOperation(req.items, req.format, outputUri = uri)
+        runCompressOperation(req.items, req.format, outputUri = uri, outputFile = null)
     }
 
     fun detach() {
@@ -314,9 +362,12 @@ class ZArchiverController(
         cancelOpFlag.set(true)
         pendingCompress = null
         pendingSafExtractArchive = null
+        pendingSafCopyOutItem = null
+        pendingAdbImportDestDir = null
         clearKeepScreenOn()
         activeDialogs.forEach { d -> runCatching { if (d.isShowing) d.dismiss() } }
         activeDialogs.clear()
+        cleanupAdbStageDir()
         runCatching { ioExecutor.shutdownNow() }
     }
 
@@ -333,7 +384,7 @@ class ZArchiverController(
         hostContainer.addView(headerCard)
 
         val title = TextView(activity).apply {
-            text = "ZArchiver (Zero-Dependency)"
+            text = "Files & Archive Manager"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             setTypeface(null, Typeface.BOLD)
         }
@@ -341,7 +392,7 @@ class ZArchiverController(
         headerCard.addView(title)
 
         val sub = TextView(activity).apply {
-            text = "Pure Kotlin + DocumentsContract. Native ZIP, GZIP, TAR & TAR.GZ with Zip-Slip, symlink & encryption guards. External fallback for 7Z/RAR/BZ2/XZ."
+            text = "Pure Kotlin + DocumentsContract + Wireless ADB UID 2000 for Android/data & Android/obb. Native ZIP, GZIP, TAR & TAR.GZ with Zip-Slip, symlink & encryption guards."
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(0, dp(4), 0, dp(10))
         }
@@ -358,13 +409,21 @@ class ZArchiverController(
             gravity = Gravity.CENTER_VERTICAL
         }
         btnSourceAppStorage = createPillButton("App Storage") { openAppStorageRoot() }
-        btnSourceSafAdd = createPillButton("SAF Folders (+ Add)") {
+        btnSourceAdbData = createPillButton("Android/data") { openAdbRoot(SourceMode.ADB_DATA) }
+        btnSourceAdbObb = createPillButton("Android/obb") { openAdbRoot(SourceMode.ADB_OBB) }
+        btnSourceSafAdd = createPillButton("SAF (+ Add)") {
             pendingSafExtractArchive = null
+            pendingSafCopyOutItem = null
             onPickTreeUri()
         }
-        btnSourceOpenFile = createPillButton("Open Archive / APK File…") { onPickSingleFileUri() }
+        btnSourceOpenFile = createPillButton("Open File…") {
+            pendingAdbImportDestDir = null
+            onPickSingleFileUri()
+        }
 
         rootPillRow.addView(btnSourceAppStorage, wrapWithEnd(dp(6)))
+        rootPillRow.addView(btnSourceAdbData, wrapWithEnd(dp(6)))
+        rootPillRow.addView(btnSourceAdbObb, wrapWithEnd(dp(6)))
         rootPillRow.addView(btnSourceSafAdd, wrapWithEnd(dp(6)))
         rootPillRow.addView(btnSourceOpenFile, wrapWithEnd(0))
         rootPillScrollView.addView(rootPillRow)
@@ -385,7 +444,7 @@ class ZArchiverController(
         themedMutedTexts.add(tvStatusBanner)
         headerCard.addView(tvStatusBanner)
 
-        // Progress card (shown during active archive I/O)
+        // Progress card (shown during active file/archive I/O)
         progressContainer = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -455,11 +514,14 @@ class ZArchiverController(
         btnSortDate = createPillButton("Date") { toggleSort(SortField.DATE) }
         btnNavUp = createSecondaryButton("Up") { navigateUp() }
         btnNewFolder = createSecondaryButton("+ Folder") { promptNewFolder() }
+        btnCopyInAdb = createSecondaryButton("+ Copy In") { promptCopyInToCurrentAdbDir() }
+        btnCopyInAdb.visibility = View.GONE
         sortRow.addView(btnSortName, wrapWithEnd(dp(6)))
         sortRow.addView(btnSortSize, wrapWithEnd(dp(6)))
         sortRow.addView(btnSortDate, wrapWithEnd(dp(8)))
         sortRow.addView(btnNavUp, wrapWithEnd(dp(6)))
-        sortRow.addView(btnNewFolder, wrapWithEnd(0))
+        sortRow.addView(btnNewFolder, wrapWithEnd(dp(6)))
+        sortRow.addView(btnCopyInAdb, wrapWithEnd(0))
         sortPillScrollView.addView(sortRow)
         browserCard.addView(sortPillScrollView, matchWrap(bottom = dp(8)))
 
@@ -498,6 +560,7 @@ class ZArchiverController(
 
     private fun openAppStorageRoot() {
         sourceMode = SourceMode.APP_STORAGE
+        lastAdbGateMessage = null
         backStack.clear()
         selectedIds.clear()
         val workspace = getWorkspaceDir()
@@ -507,7 +570,7 @@ class ZArchiverController(
         entries.add(
             BrowserItem(
                 id = "root:workspace",
-                name = "Workspace (zarchive_workspace)",
+                name = "Workspace",
                 isDirectory = true,
                 sizeBytes = 0L,
                 lastModifiedMs = workspace.lastModified(),
@@ -535,6 +598,20 @@ class ZArchiverController(
         updateActionStates()
     }
 
+    private fun openAdbRoot(mode: SourceMode) {
+        val rootPath = if (mode == SourceMode.ADB_DATA) {
+            LocalAdbEngine.ANDROID_DATA_ROOT
+        } else {
+            LocalAdbEngine.ANDROID_OBB_ROOT
+        }
+        val label = if (mode == SourceMode.ADB_DATA) "Android/data" else "Android/obb"
+        sourceMode = mode
+        backStack.clear()
+        selectedIds.clear()
+        currentFrame = NavFrame(mode = mode, label = label, adbPath = rootPath)
+        refreshCurrentDirectory()
+    }
+
     private fun openSafTreeRoot(treeUri: Uri, label: String) {
         val docId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
         if (docId == null) {
@@ -542,6 +619,7 @@ class ZArchiverController(
             return
         }
         sourceMode = SourceMode.SAF_TREE
+        lastAdbGateMessage = null
         backStack.clear()
         selectedIds.clear()
         currentFrame = NavFrame(mode = SourceMode.SAF_TREE, label = label, treeUri = treeUri, documentId = docId)
@@ -550,17 +628,35 @@ class ZArchiverController(
 
     private fun navigateInto(item: BrowserItem) {
         val frame = currentFrame ?: return
-        if (frame.mode == SourceMode.APP_STORAGE && item.localFile != null && item.isDirectory) {
-            backStack.add(frame)
-            selectedIds.clear()
-            currentFrame = NavFrame(mode = SourceMode.APP_STORAGE, label = item.localFile.name, localDir = item.localFile)
-            refreshCurrentDirectory()
-        } else if (frame.mode == SourceMode.SAF_TREE && frame.treeUri != null && item.documentUri != null && item.isDirectory) {
-            val childDocId = runCatching { DocumentsContract.getDocumentId(item.documentUri) }.getOrNull() ?: return
-            backStack.add(frame)
-            selectedIds.clear()
-            currentFrame = NavFrame(mode = SourceMode.SAF_TREE, label = item.name, treeUri = frame.treeUri, documentId = childDocId)
-            refreshCurrentDirectory()
+        if (item.isSymlink) {
+            Toast.makeText(activity, "Symlink blocked for confinement safety", Toast.LENGTH_SHORT).show()
+            return
+        }
+        when {
+            frame.mode == SourceMode.APP_STORAGE && item.localFile != null && item.isDirectory -> {
+                backStack.add(frame)
+                selectedIds.clear()
+                currentFrame = NavFrame(mode = SourceMode.APP_STORAGE, label = item.localFile.name, localDir = item.localFile)
+                refreshCurrentDirectory()
+            }
+            frame.mode == SourceMode.SAF_TREE && frame.treeUri != null && item.documentUri != null && item.isDirectory -> {
+                val childDocId = runCatching { DocumentsContract.getDocumentId(item.documentUri) }.getOrNull() ?: return
+                backStack.add(frame)
+                selectedIds.clear()
+                currentFrame = NavFrame(mode = SourceMode.SAF_TREE, label = item.name, treeUri = frame.treeUri, documentId = childDocId)
+                refreshCurrentDirectory()
+            }
+            isCurrentAdbMode() && item.adbPath != null && item.isDirectory -> {
+                val confined = LocalAdbEngine.confineAndroidDataOrObbPath(item.adbPath)
+                if (confined == null) {
+                    Toast.makeText(activity, "Blocked unsafe path outside Android/data or Android/obb", Toast.LENGTH_SHORT).show()
+                    return
+                }
+                backStack.add(frame)
+                selectedIds.clear()
+                currentFrame = NavFrame(mode = frame.mode, label = item.name, adbPath = confined)
+                refreshCurrentDirectory()
+            }
         }
     }
 
@@ -572,6 +668,7 @@ class ZArchiverController(
         val prev = backStack.removeAt(backStack.lastIndex)
         selectedIds.clear()
         currentFrame = prev
+        sourceMode = prev.mode
         if (prev.mode == SourceMode.APP_STORAGE && prev.localDir == null) {
             openAppStorageRoot()
         } else {
@@ -585,11 +682,34 @@ class ZArchiverController(
             openAppStorageRoot()
             return
         }
+        if (frame.mode == SourceMode.ADB_DATA || frame.mode == SourceMode.ADB_OBB) {
+            val gate = getAdbUnavailableReason()
+            if (gate != null) {
+                currentItems = emptyList()
+                selectedIds.clear()
+                lastAdbGateMessage = gate
+                tvBreadcrumb.text = buildBreadcrumbText()
+                setStatus("UID 2000 Wireless ADB required")
+                applyTheme(isDark)
+                updateActionStates()
+                return
+            }
+            lastAdbGateMessage = null
+        } else {
+            lastAdbGateMessage = null
+        }
+
         setStatus("Loading folder…")
         ioExecutor.execute {
+            var errorNote: String? = null
             val loaded = when (frame.mode) {
                 SourceMode.APP_STORAGE -> loadLocalChildren(frame.localDir!!)
                 SourceMode.SAF_TREE -> loadSafChildren(frame.treeUri!!, frame.documentId!!)
+                SourceMode.ADB_DATA, SourceMode.ADB_OBB -> {
+                    val res = loadAdbChildren(frame.adbPath!!)
+                    errorNote = res.second
+                    res.first
+                }
             }
             if (isDetached.get()) return@execute
             mainHandler.post {
@@ -597,11 +717,62 @@ class ZArchiverController(
                 currentItems = sortItems(loaded)
                 selectedIds.retainAll(currentItems.map { it.id }.toSet())
                 tvBreadcrumb.text = buildBreadcrumbText()
-                setStatus("${currentItems.size} item(s) • free ${formatBytes(queryAvailableBytes())}")
-                renderFileRows()
+                if (errorNote != null) {
+                    setStatus(errorNote!!)
+                } else {
+                    val suffix = if (isCurrentAdbMode()) "UID 2000" else "free ${formatBytes(queryAvailableBytes())}"
+                    setStatus("${currentItems.size} item(s) • $suffix")
+                }
+                applyTheme(isDark)
                 updateActionStates()
             }
         }
+    }
+
+    private fun getAdbUnavailableReason(): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            return "Android 12+ (API 31+) is required for Wireless ADB UID 2000 access to Android/data and Android/obb."
+        }
+        val engine = localAdbEngineProvider()
+        if (engine == null || !engine.isConnected()) {
+            return "UID 2000 Wireless ADB is disconnected. Pair and connect in the ADB tab to browse, copy, extract, and compress files inside Android/data and Android/obb."
+        }
+        return null
+    }
+
+    private fun isCurrentAdbMode(): Boolean =
+        sourceMode == SourceMode.ADB_DATA || sourceMode == SourceMode.ADB_OBB
+
+    private fun loadAdbChildren(rawDir: String): Pair<List<BrowserItem>, String?> {
+        val engine = localAdbEngineProvider() ?: return emptyList<BrowserItem>() to "Local ADB engine unavailable"
+        if (!engine.isConnected()) return emptyList<BrowserItem>() to "Local ADB disconnected"
+        val safeDir = LocalAdbEngine.confineAndroidDataOrObbPath(rawDir)
+            ?: return emptyList<BrowserItem>() to "Blocked path outside Android/data or Android/obb"
+        val cmd = LocalAdbEngine.buildToyboxListCommand(safeDir)
+        val res = engine.executeShellV2(cmd, timeoutMs = 20_000L)
+        if (res.errorMessage != null) {
+            return emptyList<BrowserItem>() to "ADB error: ${res.errorMessage}"
+        }
+        if (res.timedOut) {
+            return emptyList<BrowserItem>() to "ADB directory listing timed out"
+        }
+        val entries = LocalAdbEngine.parseToyboxStatListing(res.stdout, safeDir)
+        val items = entries.map { entry ->
+            BrowserItem(
+                id = "adb:${entry.fullPath}",
+                name = entry.name,
+                isDirectory = entry.isDirectory,
+                sizeBytes = entry.sizeBytes,
+                lastModifiedMs = entry.lastModifiedMs,
+                mimeType = if (entry.isDirectory) "inode/directory" else guessMimeType(entry.name, null),
+                adbPath = entry.fullPath,
+                isSymlink = entry.isSymlink
+            )
+        }
+        val err = if (res.exitCode != 0 && items.isEmpty() && res.stderr.isNotBlank()) {
+            "Shell note: ${res.stderr.trim().take(120)}"
+        } else null
+        return items to err
     }
 
     private fun loadLocalChildren(dir: File): List<BrowserItem> {
@@ -710,11 +881,73 @@ class ZArchiverController(
         }
     }
 
+    private fun renderAdbGateCard(message: String) {
+        val gateCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = makeRoundedBg(
+                if (isDark) "#141821" else "#EFF6FF",
+                if (isDark) "#1E3A5F" else "#93C5FD",
+                12f
+            )
+        }
+        val heading = TextView(activity).apply {
+            text = "Wireless ADB Required (UID 2000)"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor(if (isDark) "#F2F2F5" else "#0F172A"))
+        }
+        val body = TextView(activity).apply {
+            text = message
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(Color.parseColor(if (isDark) "#B4B9C7" else "#334155"))
+            setPadding(0, dp(6), 0, dp(10))
+        }
+        val btnRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val btnOpenAdb = Button(activity).apply {
+            isAllCaps = false
+            text = "Open ADB Tab"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            background = makeRoundedBg("#0D9488", "#14B8A6", 10f)
+            setTextColor(Color.WHITE)
+            setOnClickListener { onOpenAdbTab() }
+        }
+        val btnRetry = Button(activity).apply {
+            isAllCaps = false
+            text = "Retry"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            background = makeRoundedBg(if (isDark) "#1E222E" else "#E2E8F0", if (isDark) "#334155" else "#CBD5E1", 10f)
+            setTextColor(Color.parseColor(if (isDark) "#E2E8F0" else "#0F172A"))
+            setOnClickListener { refreshCurrentDirectory() }
+        }
+        btnRow.addView(btnOpenAdb, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f).apply { marginEnd = dp(8) })
+        btnRow.addView(btnRetry, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.8f))
+        gateCard.addView(heading)
+        gateCard.addView(body)
+        gateCard.addView(btnRow, matchWrap())
+        listContainer.addView(gateCard, matchWrap())
+    }
+
     private fun renderFileRows() {
         listContainer.removeAllViews()
+        val gateMsg = lastAdbGateMessage
+        if (isCurrentAdbMode() && gateMsg != null) {
+            renderAdbGateCard(gateMsg)
+            return
+        }
         if (currentItems.isEmpty()) {
             val empty = TextView(activity).apply {
-                text = "Empty folder. Tap + Folder or extract/open an archive."
+                text = if (isCurrentAdbMode()) {
+                    "Empty folder. Tap + Folder or + Copy In to add files."
+                } else {
+                    "Empty folder. Tap + Folder or extract/open an archive."
+                }
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 setTextColor(Color.parseColor(if (isDark) "#8A8A98" else "#475569"))
                 setPadding(dp(8), dp(16), dp(8), dp(16))
@@ -739,7 +972,7 @@ class ZArchiverController(
                 setPadding(dp(8), dp(6), dp(10), dp(6))
                 background = makeRoundedBg(subBg, if (selected) selStroke else subStroke, 12f)
             }
-            if (canSelectHere) {
+            if (canSelectHere && !item.isSymlink) {
                 val cb = CheckBox(activity).apply {
                     isChecked = selected
                     minWidth = dp(48)
@@ -754,6 +987,7 @@ class ZArchiverController(
             }
 
             val badge = when {
+                item.isSymlink -> "[LINK]"
                 item.isDirectory -> "[DIR]"
                 PureArchiveEngine.isInstallablePackageName(item.name) -> "[APK]"
                 PureArchiveEngine.isArchiveExtension(item.name) -> "[ARC]"
@@ -763,7 +997,8 @@ class ZArchiverController(
                 formatShortDate(item.lastModifiedMs)
             } else {
                 val sz = if (item.sizeBytes >= 0L) formatBytes(item.sizeBytes) else "size?"
-                "$sz • ${formatShortDate(item.lastModifiedMs)}"
+                val symTag = if (item.isSymlink) " • symlink (locked)" else ""
+                "$sz • ${formatShortDate(item.lastModifiedMs)}$symTag"
             }
             val textCol = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -798,12 +1033,27 @@ class ZArchiverController(
     }
 
     private fun onItemTapped(item: BrowserItem) {
+        if (item.isSymlink) {
+            Toast.makeText(activity, "Symlinks are read-only and cannot be traversed or modified", Toast.LENGTH_SHORT).show()
+            return
+        }
         if (item.isDirectory) {
             navigateInto(item)
             return
         }
-        // Guard #3: 1-tap handoff for .apk, .apks, .xapk, .apkm directly to Sub-Tab 1!
         if (PureArchiveEngine.isInstallablePackageName(item.name)) {
+            if (item.adbPath != null) {
+                stageAdbFileAndRun(item, "Preparing ${item.name}…") { stagedFile ->
+                    val authority = "${activity.packageName}.fileprovider"
+                    val uri = runCatching { FileProvider.getUriForFile(activity, authority, stagedFile) }.getOrNull()
+                    if (uri != null) {
+                        onInstallPackageUri(uri, item.name)
+                    } else {
+                        Toast.makeText(activity, "Could not prepare package URI", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                return
+            }
             val uri = resolveReadableUri(item)
             if (uri != null) {
                 onInstallPackageUri(uri, item.name)
@@ -816,17 +1066,35 @@ class ZArchiverController(
     private fun showItemActionsDialog(item: BrowserItem) {
         val options = mutableListOf<String>()
         val isArchiveLike = PureArchiveEngine.isArchiveExtension(item.name)
+        val isAdbItem = item.adbPath != null
+        val isRootMenu = sourceMode == SourceMode.APP_STORAGE && currentFrame?.localDir == null
+        val canMutate = !isRootMenu && !item.isSymlink &&
+            (!isAdbItem || LocalAdbEngine.canDeleteOrRenameAndroidDataOrObbPath(item.adbPath!!))
+
         if (isArchiveLike) {
             options.add("Inspect Contents")
             options.add("Test Integrity")
             options.add("Extract to App Workspace")
             options.add("Extract to SAF Folder…")
+            if (isAdbConnected()) {
+                options.add("Extract to ADB Folder…")
+            }
+        }
+        if (isAdbItem && !item.isDirectory) {
+            options.add("Copy to App Workspace")
+            options.add("Copy to SAF Folder…")
+        } else if (!isAdbItem && !item.isDirectory && isAdbConnected()) {
+            options.add("Copy to ADB Folder…")
         }
         options.add("Compress To…")
-        options.add("Open with External App")
-        if (!(sourceMode == SourceMode.APP_STORAGE && currentFrame?.localDir == null)) {
+        if (!item.isDirectory) {
+            options.add("Open with External App")
+        }
+        if (canMutate) {
+            options.add("Rename")
             options.add("Delete")
         }
+
         val dialog = AlertDialog.Builder(activity)
             .setTitle(item.name)
             .setItems(options.toTypedArray()) { _, which ->
@@ -836,10 +1104,20 @@ class ZArchiverController(
                     "Extract to App Workspace" -> extractArchiveToWorkspace(item)
                     "Extract to SAF Folder…" -> {
                         pendingSafExtractArchive = item
+                        pendingSafCopyOutItem = null
                         onPickTreeUri()
                     }
+                    "Extract to ADB Folder…" -> promptExtractToAdbFolder(item)
+                    "Copy to App Workspace" -> copyOutAdbToWorkspace(item)
+                    "Copy to SAF Folder…" -> {
+                        pendingSafCopyOutItem = item
+                        pendingSafExtractArchive = null
+                        onPickTreeUri()
+                    }
+                    "Copy to ADB Folder…" -> promptCopyItemToAdbFolder(item)
                     "Compress To…" -> openCompressDialog(singleOverride = listOf(item))
                     "Open with External App" -> openWithExternalApp(item)
+                    "Rename" -> promptRenameItem(item)
                     "Delete" -> confirmDeleteItems(listOf(item))
                 }
             }
@@ -851,12 +1129,15 @@ class ZArchiverController(
     private fun inspectArchive(item: BrowserItem) {
         if (!startBusy("Inspecting ${item.name}…")) return
         ioExecutor.execute {
-            val result = PureArchiveEngine.listEntries(
-                streamProvider = { openItemInputStream(item) },
-                fileName = item.name,
-                maxEntries = 1000
-            )
+            val result = withArchiveSourceFile(item) { streamProvider ->
+                PureArchiveEngine.listEntries(
+                    streamProvider = streamProvider,
+                    fileName = item.name,
+                    maxEntries = 1000
+                )
+            }
             finishBusyOnMain {
+                if (result == null) return@finishBusyOnMain
                 if (result.isEncrypted) {
                     showExternalFallbackDialog(
                         title = "Encrypted ZIP",
@@ -894,14 +1175,13 @@ class ZArchiverController(
                 if (result.entries.size > 80) {
                     lines.append("… and ${result.entries.size - 80} more entries")
                 }
-                val dialog = AlertDialog.Builder(activity)
+                val builder = AlertDialog.Builder(activity)
                     .setTitle(item.name)
                     .setMessage(lines.toString())
                     .setPositiveButton("Extract Workspace") { _, _ -> extractArchiveToWorkspace(item) }
                     .setNeutralButton("Test Integrity") { _, _ -> testArchiveIntegrity(item) }
                     .setNegativeButton("Close", null)
-                    .create()
-                trackAndShowDialog(dialog)
+                trackAndShowDialog(builder.create())
             }
         }
     }
@@ -910,20 +1190,22 @@ class ZArchiverController(
         if (!startBusy("Testing ${item.name}…")) return
         var lastTick = 0L
         ioExecutor.execute {
-            val res = PureArchiveEngine.testIntegrity(
-                streamProvider = { openItemInputStream(item) },
-                fileName = item.name,
-                cancelFlag = cancelOpFlag,
-                onProgress = { count, bytes, name ->
-                    val now = System.currentTimeMillis()
-                    if (now - lastTick >= PROGRESS_THROTTLE_MS) {
-                        lastTick = now
-                        postProgress("Testing #$count • ${formatBytes(bytes)} • $name")
+            val res = withArchiveSourceFile(item) { streamProvider ->
+                PureArchiveEngine.testIntegrity(
+                    streamProvider = streamProvider,
+                    fileName = item.name,
+                    cancelFlag = cancelOpFlag,
+                    onProgress = { count, bytes, name ->
+                        val now = System.currentTimeMillis()
+                        if (now - lastTick >= PROGRESS_THROTTLE_MS) {
+                            lastTick = now
+                            postProgress("Testing #$count • ${formatBytes(bytes)} • $name")
+                        }
                     }
-                }
-            )
+                )
+            }
             finishBusyOnMain {
-                handleOperationResult(res, item)
+                if (res != null) handleOperationResult(res, item)
             }
         }
     }
@@ -935,26 +1217,30 @@ class ZArchiverController(
         var lastTick = 0L
         ioExecutor.execute {
             val avail = queryAvailableBytes()
-            val res = PureArchiveEngine.extractToDirectory(
-                streamProvider = { openItemInputStream(item) },
-                fileName = item.name,
-                destDir = destDir,
-                availableSpaceBytes = avail,
-                cancelFlag = cancelOpFlag,
-                onProgress = { count, bytes, name ->
-                    val now = System.currentTimeMillis()
-                    if (now - lastTick >= PROGRESS_THROTTLE_MS) {
-                        lastTick = now
-                        postProgress("Extracting #$count • ${formatBytes(bytes)} • $name")
+            val res = withArchiveSourceFile(item) { streamProvider ->
+                PureArchiveEngine.extractToDirectory(
+                    streamProvider = streamProvider,
+                    fileName = item.name,
+                    destDir = destDir,
+                    availableSpaceBytes = avail,
+                    cancelFlag = cancelOpFlag,
+                    onProgress = { count, bytes, name ->
+                        val now = System.currentTimeMillis()
+                        if (now - lastTick >= PROGRESS_THROTTLE_MS) {
+                            lastTick = now
+                            postProgress("Extracting #$count • ${formatBytes(bytes)} • $name")
+                        }
                     }
-                }
-            )
+                )
+            }
             finishBusyOnMain {
-                handleOperationResult(res, item)
-                if (res.success) {
-                    setStatus("${res.message} → Workspace/${destDir.name}")
-                    if (sourceMode == SourceMode.APP_STORAGE && currentFrame?.localDir == getWorkspaceDir()) {
-                        refreshCurrentDirectory()
+                if (res != null) {
+                    handleOperationResult(res, item)
+                    if (res.success) {
+                        setStatus("${res.message} → Workspace/${destDir.name}")
+                        if (sourceMode == SourceMode.APP_STORAGE && currentFrame?.localDir == getWorkspaceDir()) {
+                            refreshCurrentDirectory()
+                        }
                     }
                 }
             }
@@ -987,24 +1273,485 @@ class ZArchiverController(
                 }
             }
 
-            val res = PureArchiveEngine.extractToSink(
-                streamProvider = { openItemInputStream(item) },
-                fileName = item.name,
-                sink = sink,
-                availableSpaceBytes = -1L,
-                cancelFlag = cancelOpFlag,
-                onProgress = { count, bytes, name ->
-                    val now = System.currentTimeMillis()
-                    if (now - lastTick >= PROGRESS_THROTTLE_MS) {
-                        lastTick = now
-                        postProgress("SAF extract #$count • ${formatBytes(bytes)} • $name")
+            val res = withArchiveSourceFile(item) { streamProvider ->
+                PureArchiveEngine.extractToSink(
+                    streamProvider = streamProvider,
+                    fileName = item.name,
+                    sink = sink,
+                    availableSpaceBytes = -1L,
+                    cancelFlag = cancelOpFlag,
+                    onProgress = { count, bytes, name ->
+                        val now = System.currentTimeMillis()
+                        if (now - lastTick >= PROGRESS_THROTTLE_MS) {
+                            lastTick = now
+                            postProgress("SAF extract #$count • ${formatBytes(bytes)} • $name")
+                        }
+                    }
+                )
+            }
+            finishBusyOnMain {
+                if (res != null) {
+                    handleOperationResult(res, item)
+                    if (res.success && sourceMode == SourceMode.SAF_TREE) {
+                        refreshCurrentDirectory()
                     }
                 }
-            )
+            }
+        }
+    }
+
+    private fun promptExtractToAdbFolder(item: BrowserItem) {
+        val defaultDest = if (isCurrentAdbMode() && currentFrame?.adbPath != null) {
+            currentFrame!!.adbPath!!
+        } else {
+            LocalAdbEngine.ANDROID_DATA_ROOT
+        }
+        val input = EditText(activity).apply {
+            setText(defaultDest)
+            hint = "/storage/emulated/0/Android/data/<pkg>/files"
+            minHeight = dp(48)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            typeface = Typeface.MONOSPACE
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        }
+        val dialog = AlertDialog.Builder(activity)
+            .setTitle("Extract to ADB Folder")
+            .setMessage("Enter a target path strictly inside Android/data/ or Android/obb/.")
+            .setView(input)
+            .setPositiveButton("Extract") { _, _ ->
+                val raw = input.text?.toString()?.trim().orEmpty()
+                val confined = LocalAdbEngine.confineAndroidDataOrObbPath(raw)
+                if (confined == null) {
+                    Toast.makeText(activity, "Path must stay inside Android/data or Android/obb", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+                startExtractToAdbFolder(item, confined)
+            }
+            .setNegativeButton("Cancel", null)
+            .create()
+        trackAndShowDialog(dialog)
+    }
+
+    private fun startExtractToAdbFolder(item: BrowserItem, targetRootRaw: String) {
+        val engine = localAdbEngineProvider()
+        if (engine == null || !engine.isConnected()) {
+            Toast.makeText(activity, "Connect Local ADB first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val safeRoot = LocalAdbEngine.confineAndroidDataOrObbPath(targetRootRaw) ?: return
+        if (!startBusy("Extracting to ADB folder…")) return
+        var lastTick = 0L
+        val stageDir = getAdbStageDir()
+        ioExecutor.execute {
+            val ensuredDirs = HashSet<String>()
+            val sink = object : PureArchiveEngine.ExtractionSink {
+                override fun ensureDirectory(relativeSegments: List<String>) {
+                    val destDir = buildConfinedChildPath(safeRoot, relativeSegments)
+                    if (ensuredDirs.add(destDir)) {
+                        val mk = engine.executeShellV2("mkdir -p ${LocalAdbEngine.shellSingleQuote(destDir)}", timeoutMs = 15_000L, cancelledFlag = cancelOpFlag)
+                        if (mk.exitCode != 0 && !mk.cancelled) {
+                            throw IOException("mkdir -p failed for $destDir")
+                        }
+                    }
+                }
+
+                override fun openFileOutput(relativeSegments: List<String>, displayName: String): OutputStream {
+                    if (!PureArchiveEngine.validatePathSegment(displayName)) {
+                        throw PureArchiveEngine.ArchiveSecurityException("Invalid filename: $displayName")
+                    }
+                    val destFile = buildConfinedChildPath(safeRoot, relativeSegments + displayName)
+                    if (LocalAdbEngine.isAndroidDataOrObbRoot(destFile)) {
+                        throw PureArchiveEngine.ArchiveSecurityException("Cannot overwrite Android/data or Android/obb root")
+                    }
+                    val tempFile = File(stageDir, "ext_${System.nanoTime()}.bin")
+                    val fos = FileOutputStream(tempFile)
+                    val closed = AtomicBoolean(false)
+                    return object : OutputStream() {
+                        override fun write(b: Int) { fos.write(b) }
+                        override fun write(b: ByteArray, off: Int, len: Int) { fos.write(b, off, len) }
+                        override fun flush() { fos.flush() }
+                        override fun close() {
+                            if (!closed.compareAndSet(false, true)) return
+                            try {
+                                runCatching { fos.flush() }
+                                runCatching { fos.close() }
+                                if (cancelOpFlag.get() || isDetached.get()) return
+                                val exactSize = tempFile.length()
+                                FileInputStream(tempFile).use { fis ->
+                                    val copyErr = copyStreamToAdbFile(engine, fis, destFile, exactSize, displayName)
+                                    if (copyErr != null) {
+                                        throw IOException(copyErr)
+                                    }
+                                }
+                            } finally {
+                                runCatching { if (tempFile.exists()) tempFile.delete() }
+                            }
+                        }
+                    }
+                }
+            }
+
+            val res = withArchiveSourceFile(item) { streamProvider ->
+                PureArchiveEngine.extractToSink(
+                    streamProvider = streamProvider,
+                    fileName = item.name,
+                    sink = sink,
+                    availableSpaceBytes = -1L,
+                    cancelFlag = cancelOpFlag,
+                    onProgress = { count, bytes, name ->
+                        val now = System.currentTimeMillis()
+                        if (now - lastTick >= PROGRESS_THROTTLE_MS) {
+                            lastTick = now
+                            postProgress("ADB extract #$count • ${formatBytes(bytes)} • $name")
+                        }
+                    }
+                )
+            }
+            cleanupAdbStageDir()
             finishBusyOnMain {
-                handleOperationResult(res, item)
-                if (res.success && sourceMode == SourceMode.SAF_TREE) {
-                    refreshCurrentDirectory()
+                if (res != null) {
+                    handleOperationResult(res, item)
+                    if (res.success && isCurrentAdbMode()) refreshCurrentDirectory()
+                }
+            }
+        }
+    }
+
+    private fun copyOutAdbToWorkspace(item: BrowserItem) {
+        val engine = localAdbEngineProvider()
+        if (engine == null || !engine.isConnected()) {
+            Toast.makeText(activity, "Connect Local ADB first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val srcPath = item.adbPath?.let { LocalAdbEngine.confineAndroidDataOrObbPath(it) } ?: return
+        val safeName = item.name.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "adb_file" }
+        val destFile = File(getWorkspaceDir(), safeName)
+        if (!startBusy("Copying ${item.name} → Workspace…")) return
+        ioExecutor.execute {
+            val err = FileOutputStream(destFile).use { out ->
+                streamAdbFileToOutput(engine, srcPath, item.sizeBytes, out, item.name)
+            }
+            if (err != null) {
+                runCatching { if (destFile.exists()) destFile.delete() }
+            }
+            finishBusyOnMain {
+                if (err == null) {
+                    setStatus("Copied ${item.name} → Workspace/$safeName")
+                    Toast.makeText(activity, "Copied to Workspace/$safeName", Toast.LENGTH_SHORT).show()
+                } else {
+                    setStatus(err)
+                    Toast.makeText(activity, err, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun startCopyOutAdbToSaf(item: BrowserItem, treeUri: Uri, rootDocId: String) {
+        val engine = localAdbEngineProvider()
+        if (engine == null || !engine.isConnected()) {
+            Toast.makeText(activity, "Connect Local ADB first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val srcPath = item.adbPath?.let { LocalAdbEngine.confineAndroidDataOrObbPath(it) } ?: return
+        if (!PureArchiveEngine.validatePathSegment(item.name)) {
+            Toast.makeText(activity, "Unsafe filename rejected", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!startBusy("Copying ${item.name} → SAF…")) return
+        ioExecutor.execute {
+            var createdDoc: Uri? = null
+            val err = try {
+                val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+                val mime = guessMimeType(item.name, "application/octet-stream")
+                createdDoc = DocumentsContract.createDocument(activity.contentResolver, parentUri, mime, item.name)
+                    ?: throw IOException("SAF provider failed to create ${item.name}")
+                val out = activity.contentResolver.openOutputStream(createdDoc)
+                    ?: throw IOException("Could not open SAF output stream")
+                out.use { streamAdbFileToOutput(engine, srcPath, item.sizeBytes, it, item.name) }
+            } catch (t: Throwable) {
+                "Copy out failed: ${t.message ?: t.javaClass.simpleName}"
+            }
+            if (err != null && createdDoc != null) {
+                runCatching { DocumentsContract.deleteDocument(activity.contentResolver, createdDoc) }
+            }
+            finishBusyOnMain {
+                if (err == null) {
+                    setStatus("Copied ${item.name} to SAF folder")
+                    Toast.makeText(activity, "Copied to SAF folder", Toast.LENGTH_SHORT).show()
+                } else {
+                    setStatus(err)
+                    Toast.makeText(activity, err, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun promptCopyInToCurrentAdbDir() {
+        val frame = currentFrame ?: return
+        val destDir = frame.adbPath?.let { LocalAdbEngine.confineAndroidDataOrObbPath(it) } ?: return
+        val options = arrayOf("Pick File via SAF…", "Pick from App Workspace…")
+        val dialog = AlertDialog.Builder(activity)
+            .setTitle("Copy In to ${frame.label}")
+            .setItems(options) { _, idx ->
+                if (idx == 0) {
+                    pendingAdbImportDestDir = destDir
+                    onPickSingleFileUri()
+                } else {
+                    promptPickWorkspaceFileForAdbCopy(destDir)
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .create()
+        trackAndShowDialog(dialog)
+    }
+
+    private fun promptPickWorkspaceFileForAdbCopy(destDir: String) {
+        val wsFiles = getWorkspaceDir().listFiles()?.filter { it.isFile }?.sortedBy { it.name.lowercase(Locale.ROOT) }.orEmpty()
+        if (wsFiles.isEmpty()) {
+            Toast.makeText(activity, "App Workspace has no files yet", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val labels = wsFiles.map { "${it.name} (${formatBytes(it.length())})" }.toTypedArray()
+        val dialog = AlertDialog.Builder(activity)
+            .setTitle("Copy from Workspace")
+            .setItems(labels) { _, which ->
+                val f = wsFiles[which]
+                if (!PureArchiveEngine.validatePathSegment(f.name)) return@setItems
+                val destPath = "$destDir/${f.name}"
+                startCopyInStreamToAdb(f.name, f.length(), destPath) { f.inputStream() }
+            }
+            .setNegativeButton("Cancel", null)
+            .create()
+        trackAndShowDialog(dialog)
+    }
+
+    private fun promptCopyItemToAdbFolder(item: BrowserItem) {
+        val input = EditText(activity).apply {
+            setText(LocalAdbEngine.ANDROID_DATA_ROOT + "/")
+            hint = "/storage/emulated/0/Android/data/<pkg>/files"
+            minHeight = dp(48)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            typeface = Typeface.MONOSPACE
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        }
+        val dialog = AlertDialog.Builder(activity)
+            .setTitle("Copy ${item.name} to ADB")
+            .setMessage("Enter target folder inside Android/data/ or Android/obb/.")
+            .setView(input)
+            .setPositiveButton("Copy") { _, _ ->
+                val dirRaw = input.text?.toString()?.trim()?.trimEnd('/').orEmpty()
+                if (!PureArchiveEngine.validatePathSegment(item.name)) {
+                    Toast.makeText(activity, "Invalid filename", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val destPath = LocalAdbEngine.confineAndroidDataOrObbPath("$dirRaw/${item.name}")
+                if (destPath == null || LocalAdbEngine.isAndroidDataOrObbRoot(destPath)) {
+                    Toast.makeText(activity, "Destination must be inside Android/data/ or Android/obb/", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+                startCopyInStreamToAdb(item.name, item.sizeBytes, destPath) { openItemInputStream(item) }
+            }
+            .setNegativeButton("Cancel", null)
+            .create()
+        trackAndShowDialog(dialog)
+    }
+
+    private fun startCopyInStreamToAdb(
+        label: String,
+        totalBytes: Long,
+        destPath: String,
+        streamProvider: () -> InputStream
+    ) {
+        val engine = localAdbEngineProvider()
+        if (engine == null || !engine.isConnected()) {
+            Toast.makeText(activity, "Connect Local ADB first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val safeDest = LocalAdbEngine.confineAndroidDataOrObbPath(destPath) ?: return
+        if (LocalAdbEngine.isAndroidDataOrObbRoot(safeDest)) return
+        if (!startBusy("Copying $label → ADB…")) return
+        ioExecutor.execute {
+            val err = try {
+                streamProvider().use { inp ->
+                    copyStreamToAdbFile(engine, inp, safeDest, totalBytes, label)
+                }
+            } catch (t: Throwable) {
+                runCatching { engine.executeShellV2("rm -f ${LocalAdbEngine.shellSingleQuote(safeDest)}", timeoutMs = 8_000L) }
+                "Copy in failed: ${t.message ?: t.javaClass.simpleName}"
+            }
+            finishBusyOnMain {
+                if (err == null) {
+                    setStatus("Copied $label to $safeDest")
+                    Toast.makeText(activity, "Copied $label", Toast.LENGTH_SHORT).show()
+                    if (isCurrentAdbMode()) refreshCurrentDirectory()
+                } else {
+                    setStatus(err)
+                    Toast.makeText(activity, err, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun streamAdbFileToOutput(
+        engine: LocalAdbEngine,
+        safeSrcPath: String,
+        totalBytes: Long,
+        out: OutputStream,
+        label: String
+    ): String? {
+        var transferred = 0L
+        var lastTick = 0L
+        var writeFailure: Throwable? = null
+        val errBuf = StringBuilder()
+        val cmd = "cat ${LocalAdbEngine.shellSingleQuote(safeSrcPath)}"
+        val res = engine.executeShellV2Raw(
+            command = cmd,
+            stdinStream = null,
+            closeStdinWhenDone = true,
+            onStdout = { chunk ->
+                if (writeFailure == null && !cancelOpFlag.get()) {
+                    try {
+                        out.write(chunk)
+                        transferred += chunk.size
+                        val now = System.currentTimeMillis()
+                        if (now - lastTick >= PROGRESS_THROTTLE_MS) {
+                            lastTick = now
+                            val totalStr = if (totalBytes > 0L) " / ${formatBytes(totalBytes)}" else ""
+                            postProgress("$label • ${formatBytes(transferred)}$totalStr")
+                        }
+                    } catch (t: Throwable) {
+                        writeFailure = t
+                        cancelOpFlag.set(true)
+                    }
+                }
+            },
+            onStderr = { bytes ->
+                if (errBuf.length < 300) errBuf.append(String(bytes, Charsets.UTF_8))
+            },
+            timeoutMs = 300_000L,
+            cancelledFlag = cancelOpFlag
+        )
+        runCatching { out.flush() }
+        return when {
+            writeFailure != null -> "Write failed: ${writeFailure?.message ?: "I/O error"}"
+            res.cancelled || cancelOpFlag.get() -> "Transfer canceled."
+            res.timedOut -> "Transfer timed out."
+            res.errorMessage != null -> "ADB error: ${res.errorMessage}"
+            res.exitCode != 0 -> "Read failed: ${errBuf.toString().trim().ifBlank { "exit ${res.exitCode}" }}"
+            else -> null
+        }
+    }
+
+    private fun copyStreamToAdbFile(
+        engine: LocalAdbEngine,
+        srcStream: InputStream,
+        safeDestPath: String,
+        totalBytes: Long,
+        label: String
+    ): String? {
+        val parentDir = safeDestPath.substringBeforeLast('/')
+        if (parentDir.isEmpty() || LocalAdbEngine.confineAndroidDataOrObbPath(parentDir) == null) {
+            return "Invalid destination parent directory"
+        }
+        val mkRes = engine.executeShellV2(
+            command = "mkdir -p ${LocalAdbEngine.shellSingleQuote(parentDir)}",
+            timeoutMs = 15_000L,
+            cancelledFlag = cancelOpFlag
+        )
+        if (mkRes.exitCode != 0) {
+            return "mkdir -p failed: ${mkRes.stderr.ifBlank { mkRes.stdout }.take(120)}"
+        }
+        var lastTick = 0L
+        val errBuf = StringBuilder()
+        val quotedDest = LocalAdbEngine.shellSingleQuote(safeDestPath)
+        val res = engine.executeShellV2Raw(
+            command = "cat > $quotedDest",
+            stdinStream = srcStream,
+            closeStdinWhenDone = true,
+            onStderr = { bytes ->
+                if (errBuf.length < 300) errBuf.append(String(bytes, Charsets.UTF_8))
+            },
+            onStdinProgressBytes = { sent ->
+                val now = System.currentTimeMillis()
+                if (now - lastTick >= PROGRESS_THROTTLE_MS) {
+                    lastTick = now
+                    val totalStr = if (totalBytes > 0L) " / ${formatBytes(totalBytes)}" else ""
+                    postProgress("$label • ${formatBytes(sent)}$totalStr")
+                }
+            },
+            timeoutMs = 300_000L,
+            cancelledFlag = cancelOpFlag
+        )
+        val failed = res.cancelled || cancelOpFlag.get() || res.timedOut || res.errorMessage != null || res.exitCode != 0
+        if (failed) {
+            runCatching { engine.executeShellV2("rm -f $quotedDest", timeoutMs = 8_000L) }
+            return when {
+                res.cancelled || cancelOpFlag.get() -> "Copy canceled (partial file removed)."
+                res.timedOut -> "Copy timed out (partial file removed)."
+                res.errorMessage != null -> "ADB error: ${res.errorMessage} (partial file removed)."
+                else -> "Write failed: ${errBuf.toString().trim().ifBlank { "exit ${res.exitCode}" }} (partial file removed)."
+            }
+        }
+        return null
+    }
+
+    /**
+     * Stages an ADB archive into cacheDir/zarchive_adb_stage/ before running PureArchiveEngine,
+     * and ALWAYS deletes the temp file in finally so sensitive/large files never linger.
+     */
+    private fun <T> withArchiveSourceFile(item: BrowserItem, block: (streamProvider: () -> InputStream) -> T): T? {
+        if (item.adbPath == null) {
+            return block { openItemInputStream(item) }
+        }
+        val engine = localAdbEngineProvider()
+        if (engine == null || !engine.isConnected()) {
+            finishBusyOnMain { Toast.makeText(activity, "Connect Local ADB first", Toast.LENGTH_SHORT).show() }
+            return null
+        }
+        val safeSrc = LocalAdbEngine.confineAndroidDataOrObbPath(item.adbPath) ?: return null
+        val stageFile = File(getAdbStageDir(), "arc_${System.nanoTime()}.bin")
+        return try {
+            val err = FileOutputStream(stageFile).use { out ->
+                streamAdbFileToOutput(engine, safeSrc, item.sizeBytes, out, item.name)
+            }
+            if (err != null) {
+                mainHandler.post {
+                    if (!isDetached.get()) {
+                        setStatus(err)
+                        Toast.makeText(activity, err, Toast.LENGTH_LONG).show()
+                    }
+                }
+                return null
+            }
+            block { stageFile.inputStream() }
+        } finally {
+            runCatching { if (stageFile.exists()) stageFile.delete() }
+        }
+    }
+
+    private fun stageAdbFileAndRun(item: BrowserItem, busyLabel: String, onReady: (File) -> Unit) {
+        val engine = localAdbEngineProvider()
+        if (engine == null || !engine.isConnected()) {
+            Toast.makeText(activity, "Connect Local ADB first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val safeSrc = item.adbPath?.let { LocalAdbEngine.confineAndroidDataOrObbPath(it) } ?: return
+        if (!startBusy(busyLabel)) return
+        val safeName = item.name.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "adb_item" }
+        val stageFile = File(getAdbStageDir(), safeName)
+        ioExecutor.execute {
+            val err = FileOutputStream(stageFile).use { out ->
+                streamAdbFileToOutput(engine, safeSrc, item.sizeBytes, out, item.name)
+            }
+            if (err != null) {
+                runCatching { if (stageFile.exists()) stageFile.delete() }
+            }
+            finishBusyOnMain {
+                if (err == null) {
+                    onReady(stageFile)
+                } else {
+                    setStatus(err)
+                    Toast.makeText(activity, err, Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -1066,9 +1813,9 @@ class ZArchiverController(
     }
 
     private fun openCompressDialog(singleOverride: List<BrowserItem>? = null) {
-        val targets = singleOverride ?: currentItems.filter { selectedIds.contains(it.id) }
+        val targets = (singleOverride ?: currentItems.filter { selectedIds.contains(it.id) }).filterNot { it.isSymlink }
         if (targets.isEmpty()) {
-            Toast.makeText(activity, "Select one or more items first", Toast.LENGTH_SHORT).show()
+            Toast.makeText(activity, "Select one or more non-symlink items first", Toast.LENGTH_SHORT).show()
             return
         }
         val allowGzip = targets.size == 1 && !targets[0].isDirectory
@@ -1086,7 +1833,7 @@ class ZArchiverController(
             .setTitle("Compress ${targets.size} item(s) to…")
             .setItems(options.toTypedArray()) { _, idx ->
                 val fmt = formats[idx]
-                val base = if (targets.size == 1) targets[0].name else "ferrite_archive"
+                val base = (if (targets.size == 1) targets[0].name else "ferrite_archive").replace(Regex("[^A-Za-z0-9._-]"), "_")
                 val suggested = when (fmt) {
                     PureArchiveEngine.CreateFormat.ZIP -> "${base}.zip"
                     PureArchiveEngine.CreateFormat.TAR -> "${base}.tar"
@@ -1098,8 +1845,20 @@ class ZArchiverController(
                     PureArchiveEngine.CreateFormat.TAR -> "application/x-tar"
                     PureArchiveEngine.CreateFormat.TAR_GZ, PureArchiveEngine.CreateFormat.GZIP -> "application/gzip"
                 }
-                pendingCompress = PendingCompressRequest(fmt, targets)
-                onPickCreateArchiveUri(mime, suggested)
+                val destDialog = AlertDialog.Builder(activity)
+                    .setTitle("Save $suggested")
+                    .setItems(arrayOf("Choose SAF Location…", "Save to App Workspace")) { _, destIdx ->
+                        if (destIdx == 0) {
+                            pendingCompress = PendingCompressRequest(fmt, targets)
+                            onPickCreateArchiveUri(mime, suggested)
+                        } else {
+                            val outFile = File(getWorkspaceDir(), suggested)
+                            runCompressOperation(targets, fmt, outputUri = null, outputFile = outFile)
+                        }
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .create()
+                trackAndShowDialog(destDialog)
             }
             .setNegativeButton("Cancel", null)
             .create()
@@ -1109,14 +1868,17 @@ class ZArchiverController(
     private fun runCompressOperation(
         items: List<BrowserItem>,
         format: PureArchiveEngine.CreateFormat,
-        outputUri: Uri
+        outputUri: Uri?,
+        outputFile: File?
     ) {
         if (!startBusy("Compressing ${items.size} item(s)…")) return
         var lastTick = 0L
+        val stagedFiles = mutableListOf<File>()
         ioExecutor.execute {
             val sources = mutableListOf<PureArchiveEngine.ArchiveSourceItem>()
-            items.forEach { item -> collectArchiveSources(item, "", sources) }
-            val res = activity.contentResolver.openOutputStream(outputUri)?.use { out ->
+            val stageDir = getAdbStageDir()
+            try {
+                items.forEach { item -> collectArchiveSources(item, "", sources, stageDir, stagedFiles) }
                 val progress: (Int, Long, String) -> Unit = { count, bytes, name ->
                     val now = System.currentTimeMillis()
                     if (now - lastTick >= PROGRESS_THROTTLE_MS) {
@@ -1124,21 +1886,49 @@ class ZArchiverController(
                         postProgress("Packing #$count • ${formatBytes(bytes)} • $name")
                     }
                 }
-                when (format) {
-                    PureArchiveEngine.CreateFormat.ZIP -> PureArchiveEngine.createZip(sources, out, cancelOpFlag, progress)
-                    PureArchiveEngine.CreateFormat.TAR -> PureArchiveEngine.createTar(sources, out, cancelOpFlag, progress)
-                    PureArchiveEngine.CreateFormat.TAR_GZ -> PureArchiveEngine.createTarGz(sources, out, cancelOpFlag, progress)
-                    PureArchiveEngine.CreateFormat.GZIP -> PureArchiveEngine.createGzip(sources.first(), out, cancelOpFlag, progress)
+                val outStream: OutputStream? = when {
+                    outputUri != null -> activity.contentResolver.openOutputStream(outputUri)
+                    outputFile != null -> FileOutputStream(outputFile)
+                    else -> null
                 }
-            } ?: PureArchiveEngine.ArchiveOperationResult(
-                success = false,
-                format = PureArchiveEngine.ArchiveFormat.ZIP,
-                errorCode = PureArchiveEngine.ErrorCode.IO_ERROR,
-                message = "Could not open output document URI"
-            )
-            finishBusyOnMain {
-                setStatus(res.message)
-                Toast.makeText(activity, res.message, if (res.success) Toast.LENGTH_SHORT else Toast.LENGTH_LONG).show()
+                val res = outStream?.use { out ->
+                    when (format) {
+                        PureArchiveEngine.CreateFormat.ZIP -> PureArchiveEngine.createZip(sources, out, cancelOpFlag, progress)
+                        PureArchiveEngine.CreateFormat.TAR -> PureArchiveEngine.createTar(sources, out, cancelOpFlag, progress)
+                        PureArchiveEngine.CreateFormat.TAR_GZ -> PureArchiveEngine.createTarGz(sources, out, cancelOpFlag, progress)
+                        PureArchiveEngine.CreateFormat.GZIP -> {
+                            val firstFile = sources.firstOrNull { !it.isDirectory }
+                                ?: throw IOException("No file selected for GZIP")
+                            PureArchiveEngine.createGzip(firstFile, out, cancelOpFlag, progress)
+                        }
+                    }
+                } ?: PureArchiveEngine.ArchiveOperationResult(
+                    success = false,
+                    format = PureArchiveEngine.ArchiveFormat.ZIP,
+                    errorCode = PureArchiveEngine.ErrorCode.IO_ERROR,
+                    message = "Could not open output destination"
+                )
+                if (!res.success && outputFile != null && outputFile.exists()) {
+                    runCatching { outputFile.delete() }
+                }
+                finishBusyOnMain {
+                    val destNote = if (res.success && outputFile != null) " → Workspace/${outputFile.name}" else ""
+                    setStatus(res.message + destNote)
+                    Toast.makeText(activity, res.message + destNote, if (res.success) Toast.LENGTH_SHORT else Toast.LENGTH_LONG).show()
+                    if (res.success && sourceMode == SourceMode.APP_STORAGE && currentFrame?.localDir == getWorkspaceDir()) {
+                        refreshCurrentDirectory()
+                    }
+                }
+            } catch (t: Throwable) {
+                if (outputFile != null && outputFile.exists()) runCatching { outputFile.delete() }
+                finishBusyOnMain {
+                    val msg = "Compression error: ${t.message ?: t.javaClass.simpleName}"
+                    setStatus(msg)
+                    Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                stagedFiles.forEach { f -> runCatching { if (f.exists()) f.delete() } }
+                cleanupAdbStageDir()
             }
         }
     }
@@ -1146,8 +1936,11 @@ class ZArchiverController(
     private fun collectArchiveSources(
         item: BrowserItem,
         parentPrefix: String,
-        out: MutableList<PureArchiveEngine.ArchiveSourceItem>
+        out: MutableList<PureArchiveEngine.ArchiveSourceItem>,
+        stageDir: File,
+        stagedFiles: MutableList<File>
     ) {
+        if (item.isSymlink || cancelOpFlag.get()) return
         val cleanPath = if (parentPrefix.isEmpty()) item.name else "$parentPrefix/${item.name}"
         if (item.localFile != null) {
             val f = item.localFile
@@ -1163,7 +1956,7 @@ class ZArchiverController(
                         mimeType = "",
                         localFile = child
                     )
-                    collectArchiveSources(childItem, cleanPath, out)
+                    collectArchiveSources(childItem, cleanPath, out, stageDir, stagedFiles)
                 }
             } else {
                 out.add(PureArchiveEngine.ArchiveSourceItem(cleanPath, false, f.length(), f.lastModified()) { f.inputStream() })
@@ -1174,7 +1967,7 @@ class ZArchiverController(
                 val tree = currentFrame?.treeUri ?: return
                 val childDocId = runCatching { DocumentsContract.getDocumentId(item.documentUri) }.getOrNull() ?: return
                 loadSafChildren(tree, childDocId).forEach { child ->
-                    collectArchiveSources(child, cleanPath, out)
+                    collectArchiveSources(child, cleanPath, out, stageDir, stagedFiles)
                 }
             } else {
                 val uri = item.documentUri
@@ -1183,15 +1976,49 @@ class ZArchiverController(
                         ?: throw IllegalStateException("Could not open ${item.name}")
                 })
             }
+        } else if (item.adbPath != null) {
+            val safePath = LocalAdbEngine.confineAndroidDataOrObbPath(item.adbPath) ?: return
+            if (item.isDirectory) {
+                out.add(PureArchiveEngine.ArchiveSourceItem(cleanPath, true, 0L, item.lastModifiedMs))
+                val (children, _) = loadAdbChildren(safePath)
+                children.filterNot { it.isSymlink }.forEach { child ->
+                    collectArchiveSources(child, cleanPath, out, stageDir, stagedFiles)
+                }
+            } else {
+                val engine = localAdbEngineProvider() ?: throw IOException("Local ADB disconnected")
+                val staged = File(stageDir, "cmp_${System.nanoTime()}.bin")
+                stagedFiles.add(staged)
+                val err = FileOutputStream(staged).use { fos ->
+                    streamAdbFileToOutput(engine, safePath, item.sizeBytes, fos, item.name)
+                }
+                if (err != null) throw IOException(err)
+                out.add(PureArchiveEngine.ArchiveSourceItem(cleanPath, false, staged.length(), item.lastModifiedMs) {
+                    staged.inputStream()
+                })
+            }
         }
     }
 
     private fun openWithExternalApp(item: BrowserItem) {
+        if (item.adbPath != null) {
+            stageAdbFileAndRun(item, "Preparing ${item.name}…") { staged ->
+                val authority = "${activity.packageName}.fileprovider"
+                val uri = runCatching { FileProvider.getUriForFile(activity, authority, staged) }.getOrNull()
+                if (uri != null) launchExternalViewer(uri, item) else {
+                    Toast.makeText(activity, "Could not prepare shareable URI", Toast.LENGTH_SHORT).show()
+                }
+            }
+            return
+        }
         val uri = resolveReadableUri(item)
         if (uri == null) {
             Toast.makeText(activity, "Could not prepare shareable URI for this file", Toast.LENGTH_SHORT).show()
             return
         }
+        launchExternalViewer(uri, item)
+    }
+
+    private fun launchExternalViewer(uri: Uri, item: BrowserItem) {
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, item.mimeType.ifBlank { "*/*" })
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -1215,7 +2042,6 @@ class ZArchiverController(
         if (canonical.path.startsWith(wsDir.path + File.separator) || canonical.path == wsDir.path) {
             return runCatching { FileProvider.getUriForFile(activity, authority, canonical) }.getOrNull()
         }
-        // Copy outside files (e.g., models dir) into cacheDir/zarchive_share safely
         val shareDir = File(activity.cacheDir, "zarchive_share").apply { mkdirs() }
         val safeName = file.name.replace(Regex("[^A-Za-z0-9._-]"), "_")
         val copyTarget = File(shareDir, safeName)
@@ -1265,6 +2091,10 @@ class ZArchiverController(
             Toast.makeText(activity, "Open Workspace or a SAF folder first", Toast.LENGTH_SHORT).show()
             return
         }
+        if (isCurrentAdbMode() && getAdbUnavailableReason() != null) {
+            Toast.makeText(activity, "Connect Local ADB first", Toast.LENGTH_SHORT).show()
+            return
+        }
         val input = EditText(activity).apply {
             hint = "Folder name"
             minHeight = dp(48)
@@ -1287,11 +2117,71 @@ class ZArchiverController(
                                 val parentUri = DocumentsContract.buildDocumentUriUsingTree(frame.treeUri!!, frame.documentId!!)
                                 DocumentsContract.createDocument(activity.contentResolver, parentUri, DocumentsContract.Document.MIME_TYPE_DIR, name) != null
                             }
+                            SourceMode.ADB_DATA, SourceMode.ADB_OBB -> {
+                                val engine = localAdbEngineProvider() ?: return@runCatching false
+                                val parent = frame.adbPath ?: return@runCatching false
+                                val newPath = LocalAdbEngine.confineAndroidDataOrObbPath("$parent/$name") ?: return@runCatching false
+                                if (LocalAdbEngine.isAndroidDataOrObbRoot(newPath)) return@runCatching false
+                                val res = engine.executeShellV2("mkdir -p ${LocalAdbEngine.shellSingleQuote(newPath)}", timeoutMs = 15_000L)
+                                res.exitCode == 0
+                            }
                         }
                     }.getOrDefault(false)
                     mainHandler.post {
                         if (!isDetached.get()) {
                             Toast.makeText(activity, if (ok) "Folder created" else "Could not create folder", Toast.LENGTH_SHORT).show()
+                            refreshCurrentDirectory()
+                        }
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .create()
+        trackAndShowDialog(dialog)
+    }
+
+    private fun promptRenameItem(item: BrowserItem) {
+        if (item.adbPath != null && !LocalAdbEngine.canDeleteOrRenameAndroidDataOrObbPath(item.adbPath)) {
+            Toast.makeText(activity, "Cannot rename Android/data or Android/obb root folder", Toast.LENGTH_LONG).show()
+            return
+        }
+        val input = EditText(activity).apply {
+            setText(item.name)
+            minHeight = dp(48)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+        val dialog = AlertDialog.Builder(activity)
+            .setTitle("Rename")
+            .setView(input)
+            .setPositiveButton("Rename") { _, _ ->
+                val newName = input.text?.toString()?.trim().orEmpty()
+                if (!PureArchiveEngine.validatePathSegment(newName)) {
+                    Toast.makeText(activity, "Invalid name", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                ioExecutor.execute {
+                    val ok = runCatching {
+                        when {
+                            item.localFile != null -> item.localFile.renameTo(File(item.localFile.parentFile, newName))
+                            item.documentUri != null -> DocumentsContract.renameDocument(activity.contentResolver, item.documentUri, newName) != null
+                            item.adbPath != null -> {
+                                val engine = localAdbEngineProvider() ?: return@runCatching false
+                                if (!LocalAdbEngine.canDeleteOrRenameAndroidDataOrObbPath(item.adbPath)) return@runCatching false
+                                val parent = item.adbPath.substringBeforeLast('/')
+                                val dest = LocalAdbEngine.confineAndroidDataOrObbPath("$parent/$newName") ?: return@runCatching false
+                                if (!LocalAdbEngine.canDeleteOrRenameAndroidDataOrObbPath(dest)) return@runCatching false
+                                val res = engine.executeShellV2(
+                                    "mv ${LocalAdbEngine.shellSingleQuote(item.adbPath)} ${LocalAdbEngine.shellSingleQuote(dest)}",
+                                    timeoutMs = 15_000L
+                                )
+                                res.exitCode == 0
+                            }
+                            else -> false
+                        }
+                    }.getOrDefault(false)
+                    mainHandler.post {
+                        if (!isDetached.get()) {
+                            Toast.makeText(activity, if (ok) "Renamed" else "Rename failed", Toast.LENGTH_SHORT).show()
                             refreshCurrentDirectory()
                         }
                     }
@@ -1309,17 +2199,37 @@ class ZArchiverController(
     }
 
     private fun confirmDeleteItems(targets: List<BrowserItem>) {
+        // Guard #1: hard-block deleting Android/data or Android/obb roots themselves.
+        val blockedRoot = targets.any { it.adbPath != null && !LocalAdbEngine.canDeleteOrRenameAndroidDataOrObbPath(it.adbPath) }
+        if (blockedRoot) {
+            Toast.makeText(activity, "Blocked: cannot delete Android/data or Android/obb root folder", Toast.LENGTH_LONG).show()
+            return
+        }
+        val safeTargets = targets.filterNot { it.isSymlink }
+        if (safeTargets.isEmpty()) {
+            Toast.makeText(activity, "No deletable items selected", Toast.LENGTH_SHORT).show()
+            return
+        }
         val dialog = AlertDialog.Builder(activity)
-            .setTitle("Delete ${targets.size} item(s)?")
+            .setTitle("Delete ${safeTargets.size} item(s)?")
             .setMessage("This action cannot be undone.")
             .setPositiveButton("Delete") { _, _ ->
                 ioExecutor.execute {
                     var deleted = 0
-                    targets.forEach { item ->
+                    safeTargets.forEach { item ->
                         val ok = runCatching {
                             when {
                                 item.localFile != null -> item.localFile.deleteRecursively()
                                 item.documentUri != null -> DocumentsContract.deleteDocument(activity.contentResolver, item.documentUri)
+                                item.adbPath != null -> {
+                                    val engine = localAdbEngineProvider() ?: return@runCatching false
+                                    if (!LocalAdbEngine.canDeleteOrRenameAndroidDataOrObbPath(item.adbPath)) return@runCatching false
+                                    val res = engine.executeShellV2(
+                                        "rm -rf ${LocalAdbEngine.shellSingleQuote(item.adbPath)}",
+                                        timeoutMs = 30_000L
+                                    )
+                                    res.exitCode == 0
+                                }
                                 else -> false
                             }
                         }.getOrDefault(false)
@@ -1328,7 +2238,7 @@ class ZArchiverController(
                     mainHandler.post {
                         if (!isDetached.get()) {
                             selectedIds.clear()
-                            Toast.makeText(activity, "Deleted $deleted/${targets.size} item(s)", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(activity, "Deleted $deleted/${safeTargets.size} item(s)", Toast.LENGTH_SHORT).show()
                             refreshCurrentDirectory()
                         }
                     }
@@ -1340,11 +2250,12 @@ class ZArchiverController(
     }
 
     private fun toggleSelectAll() {
-        if (selectedIds.size == currentItems.size && currentItems.isNotEmpty()) {
+        val selectable = currentItems.filterNot { it.isSymlink }
+        if (selectedIds.size == selectable.size && selectable.isNotEmpty()) {
             selectedIds.clear()
         } else {
             selectedIds.clear()
-            selectedIds.addAll(currentItems.map { it.id })
+            selectedIds.addAll(selectable.map { it.id })
         }
         renderFileRows()
         updateActionStates()
@@ -1381,7 +2292,7 @@ class ZArchiverController(
 
     private fun startBusy(status: String): Boolean {
         if (!isBusy.compareAndSet(false, true)) {
-            Toast.makeText(activity, "Wait for current archive operation to finish", Toast.LENGTH_SHORT).show()
+            Toast.makeText(activity, "Wait for current file operation to finish", Toast.LENGTH_SHORT).show()
             return false
         }
         cancelOpFlag.set(false)
@@ -1421,12 +2332,43 @@ class ZArchiverController(
     private fun updateActionStates() {
         val busy = isBusy.get()
         val atRootMenu = sourceMode == SourceMode.APP_STORAGE && currentFrame?.localDir == null
+        val adbBlocked = isCurrentAdbMode() && lastAdbGateMessage != null
         btnNavUp.isEnabled = !busy && backStack.isNotEmpty()
-        btnNewFolder.isEnabled = !busy && !atRootMenu
-        btnSelectAll.isEnabled = !busy && !atRootMenu && currentItems.isNotEmpty()
-        btnSelectAll.text = if (selectedIds.size == currentItems.size && currentItems.isNotEmpty()) "Clear" else "Select All"
+        btnNewFolder.isEnabled = !busy && !atRootMenu && !adbBlocked
+        btnCopyInAdb.visibility = if (isCurrentAdbMode()) View.VISIBLE else View.GONE
+        btnCopyInAdb.isEnabled = !busy && isCurrentAdbMode() && !adbBlocked
+        btnSelectAll.isEnabled = !busy && !atRootMenu && !adbBlocked && currentItems.any { !it.isSymlink }
+        val selectableCount = currentItems.count { !it.isSymlink }
+        btnSelectAll.text = if (selectedIds.size == selectableCount && selectableCount > 0) "Clear" else "Select All"
         btnCompressSelected.isEnabled = !busy && selectedIds.isNotEmpty()
         btnDeleteSelected.isEnabled = !busy && selectedIds.isNotEmpty()
+    }
+
+    private fun buildConfinedChildPath(root: String, segments: List<String>): String {
+        if (segments.isEmpty()) return LocalAdbEngine.confineAndroidDataOrObbPath(root)
+            ?: throw PureArchiveEngine.ArchiveSecurityException("Unsafe ADB root: $root")
+        segments.forEach { seg ->
+            if (!PureArchiveEngine.validatePathSegment(seg)) {
+                throw PureArchiveEngine.ArchiveSecurityException("Invalid path segment: $seg")
+            }
+        }
+        val joined = root.trimEnd('/') + "/" + segments.joinToString("/")
+        return LocalAdbEngine.confineAndroidDataOrObbPath(joined)
+            ?: throw PureArchiveEngine.ArchiveSecurityException("Escaped Android/data or Android/obb confinement: $joined")
+    }
+
+    private fun isAdbConnected(): Boolean = localAdbEngineProvider()?.isConnected() == true
+
+    private fun getAdbStageDir(): File =
+        File(activity.cacheDir, "zarchive_adb_stage").apply { if (!exists()) mkdirs() }
+
+    private fun cleanupAdbStageDir() {
+        runCatching {
+            val dir = File(activity.cacheDir, "zarchive_adb_stage")
+            if (dir.exists()) {
+                dir.listFiles()?.forEach { f -> runCatching { f.deleteRecursively() } }
+            }
+        }
     }
 
     private fun loadSafBookmarks(): List<SafBookmark> {
@@ -1513,6 +2455,7 @@ class ZArchiverController(
             "rar" -> "application/vnd.rar"
             "bz2" -> "application/x-bzip2"
             "xz" -> "application/x-xz"
+            "obb" -> "application/octet-stream"
             else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
         }
     }

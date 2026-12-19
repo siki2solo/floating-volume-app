@@ -11,12 +11,13 @@
         android:id="@+id/layoutActivityHeader"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
+        android:background="@color/bg_screen"
         android:orientation="horizontal"
         android:gravity="center_vertical"
-        android:paddingStart="16dp"
-        android:paddingEnd="16dp"
-        android:paddingTop="12dp"
-        android:paddingBottom="12dp">
+        android:paddingStart="14dp"
+        android:paddingEnd="14dp"
+        android:paddingTop="6dp"
+        android:paddingBottom="6dp">
 
         <LinearLayout
             android:id="@+id/layoutHeaderInfo"
@@ -24,6 +25,7 @@
             android:layout_height="wrap_content"
             android:layout_weight="1"
             android:minHeight="48dp"
+            android:paddingEnd="8dp"
             android:gravity="center_vertical"
             android:orientation="vertical"
             android:clickable="true"
@@ -31,43 +33,73 @@
 
             <TextView
                 android:id="@+id/tvTitle"
-                android:layout_width="wrap_content"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
+                android:maxLines="1"
+                android:singleLine="true"
+                android:ellipsize="end"
                 android:text="@string/app_name"
                 android:textColor="@color/text_primary"
-                android:textSize="18sp"
+                android:textSize="16sp"
                 android:textStyle="bold" />
 
             <TextView
                 android:id="@+id/tvHeaderStatus"
-                android:layout_width="wrap_content"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="2dp"
+                android:layout_marginTop="1dp"
+                android:maxLines="1"
                 android:singleLine="true"
                 android:ellipsize="end"
                 android:text="Overlay Needed · Autostart Tip"
                 android:textColor="@color/text_secondary"
-                android:textSize="12sp" />
+                android:textSize="11sp" />
         </LinearLayout>
 
-        <Button
-            android:id="@+id/btnThemeToggle"
-            style="?android:attr/borderlessButtonStyle"
+        <LinearLayout
+            android:id="@+id/layoutHeaderEnginePill"
             android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
+            android:layout_height="48dp"
             android:minWidth="48dp"
-            android:minHeight="48dp"
-            android:paddingStart="16dp"
-            android:paddingEnd="16dp"
+            android:gravity="center"
+            android:paddingEnd="6dp"
+            android:clickable="true"
+            android:focusable="true"
+            android:contentDescription="Open Storage Models and live RAM status">
+
+            <TextView
+                android:id="@+id/tvHeaderEnginePill"
+                android:layout_width="wrap_content"
+                android:layout_height="32dp"
+                android:maxWidth="148dp"
+                android:gravity="center"
+                android:paddingStart="10dp"
+                android:paddingEnd="10dp"
+                android:maxLines="1"
+                android:singleLine="true"
+                android:ellipsize="end"
+                android:fontFamily="monospace"
+                android:fontFeatureSettings="tnum"
+                android:background="@drawable/bg_pill_inactive"
+                android:text="Standby"
+                android:textColor="@color/text_secondary"
+                android:textSize="11sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <ImageButton
+            android:id="@+id/btnThemeToggle"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:padding="13dp"
+            android:scaleType="centerInside"
             android:background="@drawable/bg_pill_inactive"
-            android:text="AMOLED"
-            android:textAllCaps="false"
-            android:textSize="12sp"
-            android:textStyle="bold"
-            android:textColor="@color/text_primary" />
+            android:src="@drawable/ic_theme_sun"
+            android:contentDescription="Switch to Light Mode" />
     </LinearLayout>
 
     <View
+        android:id="@+id/headerHairlineDivider"
         android:layout_width="match_parent"
         android:layout_height="1dp"
         android:background="@color/divider_line" />
@@ -94,7 +126,7 @@
             android:paddingBottom="12dp"
             android:visibility="gone" />
 
-        <!-- SLIDE 2: STORAGE HUB (3 Segmented Sub-Tabs: Models | Installer & Shell | ZArchiver) -->
+        <!-- SLIDE 2: STORAGE HUB (3 Segmented Sub-Tabs: Models | ADB | Files) -->
         <LinearLayout
             android:id="@+id/slideModels"
             android:layout_width="match_parent"
@@ -136,13 +168,13 @@
                     style="?android:attr/borderlessButtonStyle"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
-                    android:layout_weight="1.25"
+                    android:layout_weight="1"
                     android:layout_marginEnd="6dp"
                     android:minWidth="0dp"
                     android:minHeight="48dp"
                     android:maxLines="1"
                     android:ellipsize="end"
-                    android:text="Installer &amp; Shell"
+                    android:text="ADB"
                     android:textAllCaps="false"
                     android:textSize="12sp"
                     android:textStyle="bold" />
@@ -157,7 +189,7 @@
                     android:minHeight="48dp"
                     android:maxLines="1"
                     android:ellipsize="end"
-                    android:text="ZArchiver"
+                    android:text="Files"
                     android:textAllCaps="false"
                     android:textSize="12sp"
                     android:textStyle="bold" />

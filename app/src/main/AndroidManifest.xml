@@ -85,6 +85,8 @@
     <application
         android:name=".FerriteApplication"
         android:allowBackup="true"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:largeHeap="true"
         android:networkSecurityConfig="@xml/network_security_config"
         android:icon="@mipmap/ic_launcher"
@@ -142,6 +144,16 @@
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="User-controlled floating overlay for adjusting media volume, shape screenshots, and utility tools across apps" />
+        </service>
+
+        <service
+            android:name=".AdbPairingService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-initiated Wireless Debugging pairing notification allowing direct entry of the 6-digit pairing code" />
         </service>
 
         <service
