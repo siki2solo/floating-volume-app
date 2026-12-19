@@ -85,8 +85,10 @@ class LocalAdbProtocolTest {
         val wrongPw = ("654321".toByteArray(Charsets.UTF_8)) + ByteArray(64) { (it * 3).toByte() }
         val c2 = Spake2Ed25519(Spake2Ed25519.Role.CLIENT, pw)
         val sWrong = Spake2Ed25519(Spake2Ed25519.Role.SERVER, wrongPw)
-        val c2Key = c2.processMessageAndDeriveKey(sWrong.generateMessage())
-        val sWrongKey = sWrong.processMessageAndDeriveKey(c2.generateMessage())
+        val c2Msg = c2.generateMessage()
+        val sWrongMsg = sWrong.generateMessage()
+        val c2Key = c2.processMessageAndDeriveKey(sWrongMsg)
+        val sWrongKey = sWrong.processMessageAndDeriveKey(c2Msg)
         assertFalse(c2Key.contentEquals(sWrongKey))
     }
 
@@ -183,7 +185,7 @@ class LocalAdbProtocolTest {
         assertFalse(LocalAdbEngine.validatePackageName("invalid"))
         assertFalse(LocalAdbEngine.validatePackageName("123.bad"))
 
-        assertEquals("'hello '\''world'\'''", LocalAdbEngine.shellSingleQuote("hello 'world'"))
+        assertEquals("'hello '\\''world'\\'''", LocalAdbEngine.shellSingleQuote("hello 'world'"))
         try {
             LocalAdbEngine.shellSingleQuote("bad\u0000arg")
             fail("Expected IllegalArgumentException for NUL byte")
