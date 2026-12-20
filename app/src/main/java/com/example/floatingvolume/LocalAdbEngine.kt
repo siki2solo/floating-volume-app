@@ -1164,6 +1164,21 @@ class LocalAdbEngine(
             return parseToyboxStatListingInternal(stdout, safeParent, strictDataObbOnly = false)
         }
 
+        private fun collapsePathNoAlias(rawPath: String): String? {
+            if (rawPath.isBlank() || rawPath.contains('\u0000')) return null
+            val slashNormalized = rawPath.replace('\\', '/').trim()
+            if (!slashNormalized.startsWith("/")) return null
+            val resolved = ArrayDeque<String>()
+            for (part in slashNormalized.split('/')) {
+                when {
+                    part.isEmpty() || part == "." -> continue
+                    part == ".." -> return null
+                    else -> resolved.addLast(part)
+                }
+            }
+            return if (resolved.isEmpty()) "/" else "/" + resolved.joinToString("/")
+        }
+
         private fun parseToyboxStatListingInternal(
             stdout: String,
             safeParent: String,
@@ -1185,7 +1200,7 @@ class LocalAdbEngine(
                 val confined = if (strictDataObbOnly) {
                     confineAndroidDataOrObbPath(fullPathRaw)
                 } else {
-                    normalizeStoragePath(fullPathRaw)
+                    collapsePathNoAlias(fullPathRaw)
                 } ?: continue
                 if (!confined.startsWith(prefix) || confined == safeParent) continue
                 val name = confined.removePrefix(prefix)
