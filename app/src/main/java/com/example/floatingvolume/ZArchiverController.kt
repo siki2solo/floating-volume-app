@@ -1549,6 +1549,8 @@ class ZArchiverController(
                 }.getOrElse { t ->
                     PureArchiveEngine.ArchiveInspectionResult(
                         format = PureArchiveEngine.ArchiveFormat.ZIP,
+                        entries = emptyList(),
+                        totalDeclaredBytes = 0L,
                         unsupportedReason = "Could not read ZIP directory: ${t.message ?: t.javaClass.simpleName}"
                     )
                 }

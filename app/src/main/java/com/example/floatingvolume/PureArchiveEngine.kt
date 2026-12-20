@@ -2239,7 +2239,7 @@ object PureArchiveEngine {
                 val written = writePreparedEntry(
                     out = trackingOut,
                     src = src,
-                    prepared = prepareZipEntryBytes(src, plan.encryptPassword)
+                    p = prepareZipEntryBytes(src, plan.encryptPassword)
                 )
                 newCdEntries.add(written)
                 totalBytes += written.compressedSize

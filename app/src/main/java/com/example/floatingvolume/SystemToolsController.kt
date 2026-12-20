@@ -2905,7 +2905,7 @@ class SystemToolsController(
             if (portHint in 1..65535) {
                 engine.connectManual(LocalAdbEngine.LOOPBACK_HOST, portHint, cb)
             } else {
-                engine.connect(cb)
+                engine.connect(onResult = cb)
             }
         }
     }
@@ -4506,7 +4506,7 @@ class SystemToolsController(
 
         /**
          * Parses multi-line "pm path <pkg>" output and strictly accepts only validated
-         * absolute "package:/.../*.apk" paths with no traversal or NUL bytes.
+         * absolute "package:/path/to/app.apk" paths with no traversal or NUL bytes.
          */
         fun parsePmPathOutput(output: String): List<String> {
             if (output.isBlank()) return emptyList()

@@ -403,7 +403,15 @@ class DaemonTransportClient(
             )
         }
         val adb = localAdbEngineProvider()
-            ?: return LocalAdbEngine.ShellResult(exitCode = -1, errorMessage = "UID 2000 transport unavailable")
+            ?: return LocalAdbEngine.ShellResult(
+                exitCode = -1,
+                stdout = "",
+                stderr = "",
+                truncated = false,
+                cancelled = false,
+                timedOut = false,
+                errorMessage = "UID 2000 transport unavailable"
+            )
         return adb.executeShellV2(command, stdinStream, closeStdinWhenDone, timeoutMs, cancelledFlag, maxOutputBytes)
     }
 
@@ -454,7 +462,14 @@ class DaemonTransportClient(
             return rr
         }
         val adb = localAdbEngineProvider()
-            ?: return LocalAdbEngine.RawStreamResult(exitCode = -1, errorMessage = "UID 2000 transport unavailable")
+            ?: return LocalAdbEngine.RawStreamResult(
+                exitCode = -1,
+                stdoutBytes = 0L,
+                stderrBytes = 0L,
+                cancelled = false,
+                timedOut = false,
+                errorMessage = "UID 2000 transport unavailable"
+            )
         return adb.executeShellV2Raw(
             command, stdinStream, closeStdinWhenDone, onStdout, onStderr, onStdinProgressBytes, timeoutMs, cancelledFlag
         )
@@ -484,7 +499,14 @@ class DaemonTransportClient(
             }
         } catch (_: Throwable) {
             synchronized(sessionLock) { daemonAlive = false }
-            return false to LocalAdbEngine.RawStreamResult(exitCode = -1, errorMessage = "Detached daemon disconnected")
+            return false to LocalAdbEngine.RawStreamResult(
+                exitCode = -1,
+                stdoutBytes = 0L,
+                stderrBytes = 0L,
+                cancelled = false,
+                timedOut = false,
+                errorMessage = "Detached daemon disconnected"
+            )
         }
 
         val timedOut = AtomicBoolean(false)
@@ -503,7 +525,14 @@ class DaemonTransportClient(
                 if (auth == null || auth.type != FerriteShellDaemon.FRAME_AUTH_OK) {
                     synchronized(sessionLock) { daemonAlive = false }
                     clearSessionFile()
-                    return false to LocalAdbEngine.RawStreamResult(exitCode = -1, errorMessage = "Daemon authentication rejected")
+                    return false to LocalAdbEngine.RawStreamResult(
+                        exitCode = -1,
+                        stdoutBytes = 0L,
+                        stderrBytes = 0L,
+                        cancelled = false,
+                        timedOut = false,
+                        errorMessage = "Daemon authentication rejected"
+                    )
                 }
                 s.soTimeout = 0
                 synchronized(writeLock) {
@@ -551,6 +580,8 @@ class DaemonTransportClient(
                 }, "FerriteDaemonStdin").apply { isDaemon = true; start() }
 
                 var exitCode = -1
+                var stdoutBytes = 0L
+                var stderrBytes = 0L
                 while (true) {
                     if (cancelledFlag.get()) {
                         synchronized(writeLock) {
@@ -559,8 +590,14 @@ class DaemonTransportClient(
                     }
                     val frame = FerriteShellDaemon.readFrame(inp) ?: break
                     when (frame.type) {
-                        FerriteShellDaemon.FRAME_STDOUT_CHUNK -> onStdout?.invoke(frame.payload)
-                        FerriteShellDaemon.FRAME_STDERR_CHUNK -> onStderr?.invoke(frame.payload)
+                        FerriteShellDaemon.FRAME_STDOUT_CHUNK -> {
+                            stdoutBytes += frame.payload.size
+                            onStdout?.invoke(frame.payload)
+                        }
+                        FerriteShellDaemon.FRAME_STDERR_CHUNK -> {
+                            stderrBytes += frame.payload.size
+                            onStderr?.invoke(frame.payload)
+                        }
                         FerriteShellDaemon.FRAME_EXEC_EXIT -> {
                             exitCode = FerriteShellDaemon.decodeExitCode(frame.payload)
                             break
@@ -571,6 +608,8 @@ class DaemonTransportClient(
                 runCatching { stdinPump.join(300L) }
                 true to LocalAdbEngine.RawStreamResult(
                     exitCode = exitCode,
+                    stdoutBytes = stdoutBytes,
+                    stderrBytes = stderrBytes,
                     cancelled = cancelledFlag.get(),
                     timedOut = timedOut.get(),
                     errorMessage = if (timedOut.get()) "Command timed out" else null
@@ -580,6 +619,8 @@ class DaemonTransportClient(
             finished.set(true)
             true to LocalAdbEngine.RawStreamResult(
                 exitCode = -1,
+                stdoutBytes = 0L,
+                stderrBytes = 0L,
                 cancelled = cancelledFlag.get(),
                 timedOut = timedOut.get(),
                 errorMessage = if (timedOut.get()) "Command timed out" else t.message ?: t.javaClass.simpleName

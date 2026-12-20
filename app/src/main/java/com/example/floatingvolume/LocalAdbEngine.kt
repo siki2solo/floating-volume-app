@@ -84,6 +84,13 @@ class LocalAdbEngine(
         UNSUPPORTED_API
     }
 
+    enum class PathTier {
+        DIRECT_WRITABLE,
+        ADB_WRITABLE,
+        ROOT_READ_ONLY,
+        BLOCKED
+    }
+
     data class DiscoveredService(
         val serviceName: String,
         val serviceType: String,
@@ -976,13 +983,6 @@ class LocalAdbEngine(
             ANDROID_DATA_ROOT,
             ANDROID_OBB_ROOT
         )
-
-        enum class PathTier {
-            DIRECT_WRITABLE,
-            ADB_WRITABLE,
-            ROOT_READ_ONLY,
-            BLOCKED
-        }
 
         private val OBB_FILENAME_REGEX = Regex("^[A-Za-z0-9._-]+$")
 
