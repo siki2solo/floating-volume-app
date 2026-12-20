@@ -2371,14 +2371,16 @@ class DataExportHubController(
             if (SAFE_STATUS_KEYS.contains(key)) return false
             val lower = key.lowercase(Locale.US)
             if (lower == "local_adb_last_host" || lower == "local_adb_last_port" ||
-                lower.contains("adb_identity") || lower.contains("adb_rsa")
+                lower.contains("adb_identity") || lower.contains("adb_rsa") ||
+                lower.contains("broker_registry") || lower.contains("termux_bridge_token") ||
+                lower.contains("authorized_apps")
             ) return true
             return SENSITIVE_KEY_TOKENS.any { lower.contains(it) }
         }
 
         fun redactSecretsFromText(text: String): String {
             var res = text
-            res = res.replace(Regex("""(mcp_bearer_token|asm_hf_bearer_token|adb_rsa_priv|local_adb_last_host|local_adb_last_port)\s*[:=]\s*[^\s,;]+""", RegexOption.IGNORE_CASE), "$1=[REDACTED]")
+            res = res.replace(Regex("""(mcp_bearer_token|asm_hf_bearer_token|termux_bridge_token|adb_rsa_priv|local_adb_last_host|local_adb_last_port)\s*[:=]\s*[^\s,;]+""", RegexOption.IGNORE_CASE), "$1=[REDACTED]")
             res = res.replace(Regex("""Bearer\s+[A-Za-z0-9._~+/=-]{6,}""", RegexOption.IGNORE_CASE), "Bearer [REDACTED]")
             return res
         }

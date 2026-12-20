@@ -1555,7 +1555,7 @@ class LocalAiAgentController(
         onRequestHideAllOverlays(true)
         handler.postDelayed({
             ForegroundContextResolver.collectFilteredScreenTextAsync(context.packageName, 16, 120) { uiNodes ->
-                screenshotController.captureScreenForAgent { bmp ->
+                captureScreenWithTurboFallback { bmp ->
                     handler.post {
                         onRequestHideAllOverlays(false)
                         if (bmp == null || bmp.isRecycled) {
@@ -3742,9 +3742,9 @@ class LocalAiAgentController(
         cardRoot?.visibility = View.GONE
         onRequestHideAllOverlays(true)
         handler.postDelayed({
-            val fgPkg = FloatingAccessibilityService.getForegroundPackageName()
+            val fgPkg = resolveForegroundPkgWithTurbo()
             ForegroundContextResolver.collectFilteredScreenTextAsync(context.packageName, 16, 120) { uiNodes ->
-                screenshotController.captureScreenForAgent { bmp ->
+                captureScreenWithTurboFallback { bmp ->
                     handler.post {
                         onRequestHideAllOverlays(false)
                         cardRoot?.visibility = View.VISIBLE
@@ -3962,7 +3962,7 @@ class LocalAiAgentController(
         updateSendButtonState()
 
         val fgPkg = attachedForegroundPkg.ifBlank {
-            FloatingAccessibilityService.getForegroundPackageName(context.packageName)
+            resolveForegroundPkgWithTurbo()
         }
         val nodes = attachedUiNodes
         val sessionId = ensureSharedOrbSession(cleanPrompt)
@@ -4588,6 +4588,48 @@ class LocalAiAgentController(
         pokeBubbleParams = null
     }
 
+    private fun isAgentTurboEnabled(): Boolean =
+        prefs.getBoolean(AgentTurboBackend.KEY_AGENT_TURBO_ENABLED, false)
+
+    private fun resolveForegroundPkgWithTurbo(): String {
+        val a11yPkg = FloatingAccessibilityService.getForegroundPackageName(context.packageName)
+        if (!isAgentTurboEnabled() || Looper.myLooper() == Looper.getMainLooper()) {
+            return a11yPkg
+        }
+        val client = DaemonTransportClient(context.applicationContext, prefs) { null }
+        return try {
+            client.probeSessionBlocking()
+            if (client.isDaemonAlive()) {
+                AgentTurboBackend.getForegroundPackage(client).ifBlank { a11yPkg }
+            } else {
+                a11yPkg
+            }
+        } finally {
+            client.detach()
+        }
+    }
+
+    private fun captureScreenWithTurboFallback(onResult: (Bitmap?) -> Unit) {
+        if (!isAgentTurboEnabled()) {
+            screenshotController.captureScreenForAgent(onResult)
+            return
+        }
+        Thread({
+            val client = DaemonTransportClient(context.applicationContext, prefs) { null }
+            val turboBmp = try {
+                client.probeSessionBlocking()
+                if (client.isDaemonAlive()) AgentTurboBackend.captureScreenshotBitmap(client) else null
+            } finally {
+                client.detach()
+            }
+            if (turboBmp != null && !turboBmp.isRecycled) {
+                onResult(turboBmp)
+            } else {
+                handler.post { screenshotController.captureScreenForAgent(onResult) }
+            }
+        }, "FerriteAgentTurboCap").apply { isDaemon = true }.start()
+    }
+
     companion object {
         const val KEY_AI_ORB_ENABLED = "ai_agent_orb_enabled"
         const val KEY_AI_ORB_SIZE_DP = "ai_agent_orb_size_dp"
@@ -4610,6 +4652,7 @@ class LocalAiAgentController(
         const val KEY_CIRCLE_TO_SEARCH_DEFAULT = "ai_agent_circle_to_search_default"
         const val KEY_SEARCH_PROVIDER = "ai_agent_search_provider"
         const val KEY_AUTO_SPEAK_SUMMARY = "ai_agent_auto_speak_summary"
+        const val KEY_AGENT_TURBO_ENABLED = AgentTurboBackend.KEY_AGENT_TURBO_ENABLED
 
         const val SKIN_CLASSIC = "classic"
         const val SKIN_SLIME = "slime"

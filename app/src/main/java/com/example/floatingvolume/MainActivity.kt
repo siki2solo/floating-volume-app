@@ -1091,7 +1091,12 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 systemToolsController?.openInstallFromUri(uri, displayName)
             },
             localAdbEngineProvider = { systemToolsController?.getLocalAdbEngine() },
-            onOpenAdbTab = { selectStorageSubTab(1) }
+            transportClientProvider = { systemToolsController?.getTransportClient() },
+            onOpenAdbTab = { selectStorageSubTab(1) },
+            onOpenCacheCleaner = {
+                selectStorageSubTab(1)
+                systemToolsController?.openCacheCleanerSheet()
+            }
         ).also { it.attach() }
     }
 

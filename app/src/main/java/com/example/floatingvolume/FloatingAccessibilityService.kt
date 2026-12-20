@@ -17,6 +17,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import java.util.ArrayDeque
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 class FloatingAccessibilityService : AccessibilityService() {
 
@@ -51,6 +52,7 @@ class FloatingAccessibilityService : AccessibilityService() {
     override fun onInterrupt() = Unit
 
     override fun onUnbind(intent: Intent?): Boolean {
+        cacheCleanerModeActive.set(false)
         if (instance === this) {
             instance = null
         }
@@ -58,6 +60,7 @@ class FloatingAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        cacheCleanerModeActive.set(false)
         if (instance === this) {
             instance = null
         }
@@ -96,6 +99,130 @@ class FloatingAccessibilityService : AccessibilityService() {
         fun isConnected(): Boolean = instance != null
 
         fun isRunning(): Boolean = instance != null
+
+        private val cacheCleanerModeActive = AtomicBoolean(false)
+
+        fun tryAcquireCacheCleanerMode(): Boolean = cacheCleanerModeActive.compareAndSet(false, true)
+
+        fun releaseCacheCleanerMode() {
+            cacheCleanerModeActive.set(false)
+        }
+
+        fun isCacheCleanerModeActive(): Boolean = cacheCleanerModeActive.get()
+
+        private fun isSettingsLikePackage(pkg: String?): Boolean {
+            val p = pkg?.trim()?.lowercase(Locale.ROOT).orEmpty()
+            return p.contains("settings") || p == "com.miui.securitycenter" || p == "com.oplus.safecenter" || p == "com.samsung.android.lool"
+        }
+
+        /**
+         * Safe Accessibility step helper for CacheCleanerController.
+         * Strictly delegates node matching and hard denylist enforcement to CacheCleanerController.
+         */
+        fun stepCacheCleanerUi(stage: Int): Int {
+            val svc = instance ?: return CacheCleanerController.STEP_UNAVAILABLE
+            if (!cacheCleanerModeActive.get()) return CacheCleanerController.STEP_UNAVAILABLE
+            val root = try { svc.rootInActiveWindow } catch (_: Exception) { null } ?: return CacheCleanerController.STEP_WAIT
+            val activePkg = root.packageName?.toString()
+            if (!isSettingsLikePackage(activePkg)) return CacheCleanerController.STEP_WAIT
+
+            val nodes = ArrayList<AccessibilityNodeInfo>(96)
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            queue.add(root)
+            var visited = 0
+            while (queue.isNotEmpty() && visited < 280) {
+                val n = queue.removeFirst()
+                visited++
+                nodes.add(n)
+                val count = runCatching { n.childCount }.getOrDefault(0)
+                for (i in 0 until count) {
+                    val child = runCatching { n.getChild(i) }.getOrNull() ?: continue
+                    queue.add(child)
+                }
+            }
+
+            fun clickNodeOrParent(node: AccessibilityNodeInfo): Boolean {
+                var cur: AccessibilityNodeInfo? = node
+                var hops = 0
+                while (cur != null && hops < 4) {
+                    if (CacheCleanerController.isDeniedNode(cur.text?.toString(), cur.contentDescription?.toString(), cur.viewIdResourceName)) {
+                        return false
+                    }
+                    if (cur.isClickable && cur.isEnabled) {
+                        val ok = runCatching { cur.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
+                        if (ok) return true
+                    }
+                    cur = runCatching { cur.parent }.getOrNull()
+                    hops++
+                }
+                return false
+            }
+
+            when (stage) {
+                CacheCleanerController.STAGE_NEED_STORAGE -> {
+                    for (n in nodes) {
+                        if (!n.isVisibleToUser) continue
+                        val t = n.text?.toString()
+                        val d = n.contentDescription?.toString()
+                        val id = n.viewIdResourceName
+                        if (CacheCleanerController.isStorageEntryNode(t, d, id)) {
+                            if (clickNodeOrParent(n)) return CacheCleanerController.STEP_OPENED_STORAGE
+                        }
+                    }
+                    // Scroll down once on App Info to reveal Storage & cache row
+                    for (n in nodes) {
+                        if (n.isScrollable) {
+                            val scrolled = runCatching { n.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) }.getOrDefault(false)
+                            if (scrolled) return CacheCleanerController.STEP_SCROLLED
+                        }
+                    }
+                    return CacheCleanerController.STEP_WAIT
+                }
+                CacheCleanerController.STAGE_NEED_CLEAR_CACHE -> {
+                    for (n in nodes) {
+                        if (!n.isVisibleToUser) continue
+                        val decision = CacheCleanerController.classifyClearCacheCandidate(
+                            text = n.text?.toString(),
+                            contentDescription = n.contentDescription?.toString(),
+                            viewIdResourceName = n.viewIdResourceName,
+                            isEnabled = n.isEnabled
+                        )
+                        when (decision) {
+                            CacheCleanerController.CacheNodeDecision.MATCH_SKIP_DISABLED -> {
+                                return CacheCleanerController.STEP_SKIPPED_DISABLED
+                            }
+                            CacheCleanerController.CacheNodeDecision.MATCH_CLICK -> {
+                                if (clickNodeOrParent(n)) return CacheCleanerController.STEP_CLICKED_CACHE
+                            }
+                            else -> Unit
+                        }
+                    }
+                    return CacheCleanerController.STEP_WAIT
+                }
+                CacheCleanerController.STAGE_NEED_CONFIRM -> {
+                    val dialogText = nodes.mapNotNull { n ->
+                        if (!n.isVisibleToUser) null else n.text?.toString()?.takeIf { it.isNotBlank() }
+                    }.joinToString(" ")
+                    if (!CacheCleanerController.isCacheConfirmDialogSafe(dialogText)) {
+                        return CacheCleanerController.STEP_WAIT
+                    }
+                    for (n in nodes) {
+                        if (!n.isVisibleToUser || !n.isEnabled) continue
+                        if (CacheCleanerController.isSafeConfirmButton(
+                                buttonText = n.text?.toString(),
+                                contentDescription = n.contentDescription?.toString(),
+                                viewIdResourceName = n.viewIdResourceName,
+                                dialogText = dialogText
+                            )
+                        ) {
+                            if (clickNodeOrParent(n)) return CacheCleanerController.STEP_CONFIRMED_DIALOG
+                        }
+                    }
+                    return CacheCleanerController.STEP_WAIT
+                }
+                else -> return CacheCleanerController.STEP_WAIT
+            }
+        }
 
         /**
          * Resolves the topmost real TYPE_APPLICATION foreground package, explicitly ignoring
@@ -332,6 +459,7 @@ class FloatingAccessibilityService : AccessibilityService() {
          * IndexedUiNode metadata and falls back to dispatchGesture coordinates cleanly.
          */
         fun tapIndexedNodeFresh(target: IndexedUiNode): Boolean {
+            if (cacheCleanerModeActive.get()) return false
             val fresh = resolveFreshNodeForMetadata(target)
             if (fresh != null) {
                 var clickable: AccessibilityNodeInfo? = fresh
@@ -359,6 +487,7 @@ class FloatingAccessibilityService : AccessibilityService() {
          * Wave 2 Guard #1: Re-resolves a fresh editable AccessibilityNodeInfo at execution time.
          */
         fun typeIntoIndexedNodeFresh(target: IndexedUiNode, text: String): Boolean {
+            if (cacheCleanerModeActive.get()) return false
             val fresh = resolveFreshNodeForMetadata(target)
             if (fresh != null && fresh.isEditable) {
                 runCatching { fresh.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
@@ -418,6 +547,7 @@ class FloatingAccessibilityService : AccessibilityService() {
         }
 
         fun tapNodeByText(query: String): Boolean {
+            if (cacheCleanerModeActive.get()) return false
             val svc = instance ?: return false
             val root = try { svc.rootInActiveWindow } catch (_: Exception) { null } ?: return false
             val target = query.trim().lowercase(Locale.US)
@@ -488,6 +618,7 @@ class FloatingAccessibilityService : AccessibilityService() {
         }
 
         fun scrollScreen(direction: String): Boolean {
+            if (cacheCleanerModeActive.get()) return false
             val svc = instance ?: return false
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
             return try {

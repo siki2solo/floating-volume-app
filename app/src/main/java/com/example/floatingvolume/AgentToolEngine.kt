@@ -303,6 +303,16 @@ class AgentToolEngine(
 
     fun isCancelled(): Boolean = cancelled.get()
 
+    private fun tryActiveTurboClient(): DaemonTransportClient? {
+        if (!prefs.getBoolean(AgentTurboBackend.KEY_AGENT_TURBO_ENABLED, false)) return null
+        val client = DaemonTransportClient(context.applicationContext, prefs) { null }
+        client.probeSessionBlocking()
+        return if (client.isDaemonAlive()) client else {
+            client.detach()
+            null
+        }
+    }
+
     /**
      * Executes a single parsed AgentToolCall.
      * For UI automation (ui_tap / ui_type / ui_scroll), temporarily hides the floating card (~150ms)
@@ -441,7 +451,19 @@ class AgentToolEngine(
                     AgentToolResult(false, call.name, "UI index #$idx not found. Run ui_inspect first.")
                 } else {
                     val ok = hideOverlayBeforeGesture {
-                        FloatingAccessibilityService.tapIndexedNodeFresh(target)
+                        val a11yOk = FloatingAccessibilityService.tapIndexedNodeFresh(target)
+                        if (a11yOk) true else {
+                            val turbo = tryActiveTurboClient()
+                            if (turbo != null) {
+                                try {
+                                    val cx = (target.left + target.right) / 2
+                                    val cy = (target.top + target.bottom) / 2
+                                    AgentTurboBackend.tap(turbo, cx, cy)
+                                } finally {
+                                    turbo.detach()
+                                }
+                            } else false
+                        }
                     }
                     AgentToolResult(ok, call.name, if (ok) "Tapped [${target.index}] '${target.label}'." else "Failed to tap [${target.index}].", isMutating = true)
                 }
@@ -457,7 +479,20 @@ class AgentToolEngine(
                     AgentToolResult(false, call.name, "UI index #$idx not found. Run ui_inspect first.")
                 } else {
                     val ok = hideOverlayBeforeGesture {
-                        FloatingAccessibilityService.typeIntoIndexedNodeFresh(target, text)
+                        val plan = AgentTurboBackend.classifyInputText(text)
+                        val turbo = if (plan.useShellInput) tryActiveTurboClient() else null
+                        if (turbo != null) {
+                            val tapped = try {
+                                val cx = (target.left + target.right) / 2
+                                val cy = (target.top + target.bottom) / 2
+                                AgentTurboBackend.tap(turbo, cx, cy) && AgentTurboBackend.typeSimpleAscii(turbo, text)
+                            } finally {
+                                turbo.detach()
+                            }
+                            if (tapped) true else FloatingAccessibilityService.typeIntoIndexedNodeFresh(target, text)
+                        } else {
+                            FloatingAccessibilityService.typeIntoIndexedNodeFresh(target, text)
+                        }
                     }
                     AgentToolResult(ok, call.name, if (ok) "Entered text into [${target.index}] '${target.label}'." else "Could not type into [${target.index}].", isMutating = true)
                 }

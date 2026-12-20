@@ -315,7 +315,7 @@ class MoreTabController(
                 rowMoreHeadphoneGuard?.let { r -> SearchableRow(r, "headphone safety guard ceiling limit volume listening reminder break") },
                 rowMoreVolumeHistory?.let { r -> SearchableRow(r, "volume history timeline privacy clear log audit changes triggers") },
                 rowMoreTaskerIntents?.let { r -> SearchableRow(r, "tasker macrodroid automate intent broadcast automation preset sleep timer") },
-                rowMoreOpenSourceLicenses?.let { r -> SearchableRow(r, "open source licenses attribution apache 2.0 aosp boringssl mincrypt spake25519 credits") },
+                rowMoreOpenSourceLicenses?.let { r -> SearchableRow(r, "open source licenses attribution apache 2.0 mit aosp boringssl mincrypt spake25519 gogibeta cache cleaner credits") },
                 btnMoreCopyDiagnostics?.let { r -> SearchableRow(r, "copy diagnostics debug report ram thermal log") }
             )
             searchableCards.add(
@@ -563,8 +563,13 @@ class MoreTabController(
             license = "Apache License, Version 2.0",
             detail = "Reference protocol design, Ed25519 curve parameters, and SHA-512 transcript ordering constants used in Ferrite's pure-Kotlin SPAKE2 implementation. Zero native BoringSSL binaries are bundled."
         )
+        addCreditBlock(
+            name = "Cache Cleaner (gogibeta/cache-cleaner-public v1.8)",
+            license = "MIT License",
+            detail = "Accessibility automation workflow inspiration for safe per-app cache clearing across AOSP and OEM Settings layouts, re-implemented in pure Kotlin with a strict safety denylist."
+        )
         body.addView(TextView(activity).apply {
-            text = "Licensed under the Apache License, Version 2.0. You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0."
+            text = "Apache-licensed components are provided under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0). Cache Cleaner reference workflow is credited under the MIT License."
             setTextColor(textMuted)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setPadding(0, dp(4), 0, 0)

@@ -77,7 +77,13 @@ object AdbKeyStore {
             normalized == IDENTITY_DIR_NAME ||
             normalized.contains("adb_rsa_priv") ||
             normalized.contains("adb_rsa_pub") ||
-            normalized.contains("adb_rsa_cert")
+            normalized.contains("adb_rsa_cert") ||
+            normalized.contains("daemon_session") ||
+            normalized.contains("/broker_registry/") ||
+            normalized.endsWith("/broker_registry") ||
+            normalized == "broker_registry" ||
+            normalized.contains("termux_bridge_token") ||
+            normalized.contains("authorized_apps.json")
     }
 
     fun getIdentityDir(context: Context): File {

@@ -2,4 +2,7 @@
 <full-backup-content>
     <exclude domain="file" path="adb_identity/" />
     <exclude domain="root" path="no_backup/adb_identity/" />
+    <exclude domain="file" path="broker_registry/" />
+    <exclude domain="root" path="no_backup/broker_registry/" />
+    <exclude domain="root" path="no_backup/broker_registry/termux_bridge_token" />
 </full-backup-content>

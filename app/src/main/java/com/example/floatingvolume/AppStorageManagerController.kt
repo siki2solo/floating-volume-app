@@ -1206,12 +1206,12 @@ class AppStorageManagerController(
     }
 
     private fun sumDirSize(dir: File?): Long {
-        if (dir == null || !dir.exists() || AdbKeyStore.isExcludedPath(dir.path)) return 0L
+        if (dir == null || !dir.exists() || AdbKeyStore.isExcludedPath(dir.path) || BrokerAuthRegistry.isExcludedPath(dir.path)) return 0L
         if (dir.isFile) return dir.length().coerceAtLeast(0L)
         var total = 0L
         val children = dir.listFiles() ?: return 0L
         for (child in children) {
-            if (child.name == "no_backup" || AdbKeyStore.isExcludedPath(child.path)) continue
+            if (child.name == "no_backup" || AdbKeyStore.isExcludedPath(child.path) || BrokerAuthRegistry.isExcludedPath(child.path)) continue
             total += if (child.isDirectory) sumDirSize(child) else child.length().coerceAtLeast(0L)
         }
         return total
@@ -1222,10 +1222,10 @@ class AppStorageManagerController(
         freedOut: (Long) -> Unit,
         failedOut: MutableList<String>
     ) {
-        if (dir == null || !dir.exists() || !dir.isDirectory || AdbKeyStore.isExcludedPath(dir.path)) return
+        if (dir == null || !dir.exists() || !dir.isDirectory || AdbKeyStore.isExcludedPath(dir.path) || BrokerAuthRegistry.isExcludedPath(dir.path)) return
         val children = dir.listFiles() ?: return
         for (child in children) {
-            if (child.name == "no_backup" || AdbKeyStore.isExcludedPath(child.path)) continue
+            if (child.name == "no_backup" || AdbKeyStore.isExcludedPath(child.path) || BrokerAuthRegistry.isExcludedPath(child.path)) continue
             if (child.isDirectory) {
                 clearDirChildrenSafe(child, freedOut, failedOut)
                 runCatching { child.delete() }

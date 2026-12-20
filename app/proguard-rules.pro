@@ -73,6 +73,10 @@
 -keep class com.example.floatingvolume.PureArchiveEngine$* { *; }
 -keep class com.example.floatingvolume.ZArchiverController { *; }
 -keep class com.example.floatingvolume.ZArchiverController$* { *; }
+-keep class com.example.floatingvolume.TextLogEditorSheet { *; }
+-keep class com.example.floatingvolume.TextLogEditorSheet$* { *; }
+-keep class com.example.floatingvolume.StorageSpaceAnalyzer { *; }
+-keep class com.example.floatingvolume.StorageSpaceAnalyzer$* { *; }
 -keep class com.example.floatingvolume.AdbKeyStore { *; }
 -keep class com.example.floatingvolume.AdbKeyStore$* { *; }
 -keep class com.example.floatingvolume.Spake2Ed25519 { *; }
@@ -81,6 +85,23 @@
 -keep class com.example.floatingvolume.LocalAdbEngine$* { *; }
 -keep class com.example.floatingvolume.AdbPairingService { *; }
 -keep class com.example.floatingvolume.AdbPairingService$* { *; }
+-keepclasseswithmembers class com.example.floatingvolume.FerriteShellDaemon {
+    public static void main(java.lang.String[]);
+}
+-keep class com.example.floatingvolume.FerriteShellDaemon { *; }
+-keep class com.example.floatingvolume.FerriteShellDaemon$* { *; }
+-keep class com.example.floatingvolume.DaemonTransportClient { *; }
+-keep class com.example.floatingvolume.DaemonTransportClient$* { *; }
+-keep class com.example.floatingvolume.CacheCleanerController { *; }
+-keep class com.example.floatingvolume.CacheCleanerController$* { *; }
+-keep class com.example.floatingvolume.BrokerAuthRegistry { *; }
+-keep class com.example.floatingvolume.BrokerAuthRegistry$* { *; }
+-keep class com.example.floatingvolume.FerriteBrokerProvider { *; }
+-keep class com.example.floatingvolume.FerriteBrokerProvider$* { *; }
+-keep class com.example.floatingvolume.TermuxHttpBridge { *; }
+-keep class com.example.floatingvolume.TermuxHttpBridge$* { *; }
+-keep class com.example.floatingvolume.AgentTurboBackend { *; }
+-keep class com.example.floatingvolume.AgentTurboBackend$* { *; }
 
 # Keep LiteRT-LM, MediaPipe UniversalEmbedder, and ML Kit Text Recognition reflection/native bindings
 -keep class com.google.ai.edge.litertlm.** { *; }

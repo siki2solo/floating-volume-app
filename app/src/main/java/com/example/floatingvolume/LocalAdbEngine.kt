@@ -939,8 +939,8 @@ class LocalAdbEngine(
         private const val PAIRING_SO_TIMEOUT_MS = 15_000
         private const val HANDSHAKE_SO_TIMEOUT_MS = 10_000
         private const val MDNS_FALLBACK_TIMEOUT_MS = 4_000L
-        private const val DEFAULT_SHELL_TIMEOUT_MS = 30_000L
-        private const val DEFAULT_RAW_STREAM_TIMEOUT_MS = 180_000L
+        const val DEFAULT_SHELL_TIMEOUT_MS = 30_000L
+        const val DEFAULT_RAW_STREAM_TIMEOUT_MS = 180_000L
 
         /** Builds the AOSP ADB service string for shell,v2 (PTY) or shell,v2,raw (binary-safe pipe). */
         fun buildShellV2ServiceTarget(command: String, rawMode: Boolean): String =
@@ -958,8 +958,31 @@ class LocalAdbEngine(
             "com.android.providers.settings"
         )
 
+        const val INTERNAL_STORAGE_ROOT = "/storage/emulated/0"
+        const val DOWNLOADS_ROOT = "/storage/emulated/0/Download"
         const val ANDROID_DATA_ROOT = "/storage/emulated/0/Android/data"
         const val ANDROID_OBB_ROOT = "/storage/emulated/0/Android/obb"
+        const val DATA_LOCAL_TMP_ROOT = "/data/local/tmp"
+        const val DEVICE_ROOT = "/"
+        const val SELINUX_DENIED_MESSAGE = "Blocked by Android SELinux (requires root)"
+
+        val PROTECTED_CRITICAL_ROOTS: Set<String> = setOf(
+            "/",
+            "/system",
+            "/vendor",
+            "/product",
+            "/data",
+            INTERNAL_STORAGE_ROOT,
+            ANDROID_DATA_ROOT,
+            ANDROID_OBB_ROOT
+        )
+
+        enum class PathTier {
+            DIRECT_WRITABLE,
+            ADB_WRITABLE,
+            ROOT_READ_ONLY,
+            BLOCKED
+        }
 
         private val OBB_FILENAME_REGEX = Regex("^[A-Za-z0-9._-]+$")
 
@@ -1000,14 +1023,15 @@ class LocalAdbEngine(
         }
 
         /**
-         * Pure-JVM canonical path confinement restricting privileged file access strictly to
-         * /storage/emulated/0/Android/data/ and /storage/emulated/0/Android/obb/.
+         * Canonicalizes absolute paths and normalizes /sdcard and /storage/self/primary symlink
+         * aliases to /storage/emulated/0 BEFORE any tier, handoff, or root-delete check.
+         * Rejects blank strings, NUL bytes, relative paths, and any '..' traversal segments.
          */
-        fun confineAndroidDataOrObbPath(rawPath: String): String? {
+        fun normalizeStoragePath(rawPath: String): String? {
             if (rawPath.isBlank() || rawPath.contains('\u0000')) return null
-            val normalized = rawPath.replace('\\', '/')
-            if (!normalized.startsWith("/")) return null
-            val rawParts = normalized.split('/')
+            val slashNormalized = rawPath.replace('\\', '/').trim()
+            if (!slashNormalized.startsWith("/")) return null
+            val rawParts = slashNormalized.split('/')
             val resolved = ArrayDeque<String>()
             for (part in rawParts) {
                 when {
@@ -1016,7 +1040,72 @@ class LocalAdbEngine(
                     else -> resolved.addLast(part)
                 }
             }
-            val canonical = "/" + resolved.joinToString("/")
+            val canonical = if (resolved.isEmpty()) "/" else "/" + resolved.joinToString("/")
+            return when {
+                canonical == "/sdcard" -> INTERNAL_STORAGE_ROOT
+                canonical.startsWith("/sdcard/") -> INTERNAL_STORAGE_ROOT + canonical.removePrefix("/sdcard")
+                canonical == "/storage/self/primary" -> INTERNAL_STORAGE_ROOT
+                canonical.startsWith("/storage/self/primary/") ->
+                    INTERNAL_STORAGE_ROOT + canonical.removePrefix("/storage/self/primary")
+                else -> canonical
+            }
+        }
+
+        /**
+         * Classifies any device path using the v6.6 3-tier safety policy after symlink normalization.
+         */
+        fun classifyPathTier(rawPath: String): PathTier {
+            val canonical = normalizeStoragePath(rawPath) ?: return PathTier.BLOCKED
+            return when {
+                canonical == ANDROID_DATA_ROOT || canonical.startsWith("$ANDROID_DATA_ROOT/") -> PathTier.ADB_WRITABLE
+                canonical == ANDROID_OBB_ROOT || canonical.startsWith("$ANDROID_OBB_ROOT/") -> PathTier.ADB_WRITABLE
+                canonical == DATA_LOCAL_TMP_ROOT || canonical.startsWith("$DATA_LOCAL_TMP_ROOT/") -> PathTier.ADB_WRITABLE
+                canonical == INTERNAL_STORAGE_ROOT || canonical.startsWith("$INTERNAL_STORAGE_ROOT/") -> PathTier.DIRECT_WRITABLE
+                else -> PathTier.ROOT_READ_ONLY
+            }
+        }
+
+        /** Returns true when normalized path must transparently hand off from FUSE File API to UID 2000 ADB. */
+        fun shouldHandoffToAdb(rawPath: String): Boolean {
+            return classifyPathTier(rawPath) == PathTier.ADB_WRITABLE
+        }
+
+        /** Returns true when normalized path matches one of the 8 critical protected roots. */
+        fun isProtectedCriticalRoot(rawPath: String): Boolean {
+            val canonical = normalizeStoragePath(rawPath) ?: return false
+            return PROTECTED_CRITICAL_ROOTS.contains(canonical)
+        }
+
+        /**
+         * Allows delete/rename ONLY on strict non-root children inside DIRECT_WRITABLE or ADB_WRITABLE.
+         * Hard-blocks all 8 critical roots, ROOT_READ_ONLY paths, and BLOCKED/traversal paths.
+         */
+        fun canDeleteOrRenameTieredPath(rawPath: String): Boolean {
+            val canonical = normalizeStoragePath(rawPath) ?: return false
+            if (PROTECTED_CRITICAL_ROOTS.contains(canonical)) return false
+            val tier = classifyPathTier(canonical)
+            return tier == PathTier.DIRECT_WRITABLE || tier == PathTier.ADB_WRITABLE
+        }
+
+        /** Classifies kernel/SELinux permission denials from Toybox/shell output. */
+        fun isSelinuxPermissionDenied(stderr: String, stdout: String = "", exitCode: Int = 0): Boolean {
+            val combined = "$stderr\n$stdout".lowercase(Locale.ROOT)
+            if (combined.contains("permission denied") ||
+                combined.contains("eacces") ||
+                combined.contains("operation not permitted") ||
+                combined.contains("selinux")
+            ) {
+                return true
+            }
+            return exitCode == 13
+        }
+
+        /**
+         * Pure-JVM canonical path confinement restricting privileged file access strictly to
+         * /storage/emulated/0/Android/data/ and /storage/emulated/0/Android/obb/ (normalizing /sdcard first).
+         */
+        fun confineAndroidDataOrObbPath(rawPath: String): String? {
+            val canonical = normalizeStoragePath(rawPath) ?: return null
             val allowed = canonical == ANDROID_DATA_ROOT ||
                 canonical.startsWith("$ANDROID_DATA_ROOT/") ||
                 canonical == ANDROID_OBB_ROOT ||
@@ -1040,7 +1129,7 @@ class LocalAdbEngine(
         }
 
         /**
-         * Builds a Toybox-safe directory listing command avoiding fragile ls -la parsing and shell glob *.
+         * Builds a Toybox-safe directory listing command strictly for Android/data or Android/obb.
          */
         fun buildToyboxListCommand(rawDir: String): String {
             val safeDir = confineAndroidDataOrObbPath(rawDir)
@@ -1050,15 +1139,39 @@ class LocalAdbEngine(
         }
 
         /**
-         * Parses Toybox stat output ('%F	%s	%Y	%n') strictly confined under parentDir.
-         * Preserves spaces in filenames, flags symlinks without marking them as traversable directories,
-         * handles empty output cleanly, and rejects traversal/outside paths.
+         * Builds a Toybox-safe directory listing command for any valid normalized path (including '/').
+         */
+        fun buildToyboxListCommandTiered(rawDir: String): String {
+            val safeDir = normalizeStoragePath(rawDir)
+                ?: throw SecurityException("Invalid or unsafe directory path: $rawDir")
+            val quoted = shellSingleQuote(safeDir)
+            return "find $quoted -mindepth 1 -maxdepth 1 -exec stat -c '%F\\t%s\\t%Y\\t%n' {} +"
+        }
+
+        /**
+         * Parses Toybox stat output ('%F\t%s\t%Y\t%n') strictly confined under Android/data or Android/obb.
          */
         fun parseToyboxStatListing(stdout: String, parentDir: String): List<RemoteStatEntry> {
             val safeParent = confineAndroidDataOrObbPath(parentDir) ?: return emptyList()
+            return parseToyboxStatListingInternal(stdout, safeParent, strictDataObbOnly = true)
+        }
+
+        /**
+         * Parses Toybox stat output ('%F\t%s\t%Y\t%n') for whole-device tiered browsing (including '/').
+         */
+        fun parseToyboxStatListingTiered(stdout: String, parentDir: String): List<RemoteStatEntry> {
+            val safeParent = normalizeStoragePath(parentDir) ?: return emptyList()
+            return parseToyboxStatListingInternal(stdout, safeParent, strictDataObbOnly = false)
+        }
+
+        private fun parseToyboxStatListingInternal(
+            stdout: String,
+            safeParent: String,
+            strictDataObbOnly: Boolean
+        ): List<RemoteStatEntry> {
             if (stdout.isBlank()) return emptyList()
             val results = mutableListOf<RemoteStatEntry>()
-            val prefix = "$safeParent/"
+            val prefix = if (safeParent == "/") "/" else "$safeParent/"
             val lines = stdout.split('\n')
             for (rawLine in lines) {
                 val line = rawLine.trimEnd('\r')
@@ -1069,8 +1182,12 @@ class LocalAdbEngine(
                 val sizeBytes = parts[1].trim().toLongOrNull()?.coerceAtLeast(0L) ?: 0L
                 val epochSec = parts[2].trim().toLongOrNull()?.coerceAtLeast(0L) ?: 0L
                 val fullPathRaw = parts[3]
-                val confined = confineAndroidDataOrObbPath(fullPathRaw) ?: continue
-                if (!confined.startsWith(prefix)) continue
+                val confined = if (strictDataObbOnly) {
+                    confineAndroidDataOrObbPath(fullPathRaw)
+                } else {
+                    normalizeStoragePath(fullPathRaw)
+                } ?: continue
+                if (!confined.startsWith(prefix) || confined == safeParent) continue
                 val name = confined.removePrefix(prefix)
                 if (name.isEmpty() || name == "." || name == ".." || name.contains('/')) continue
                 val isSymlink = typeRaw.contains("symbolic link") || typeRaw == "symlink" || typeRaw == "link"

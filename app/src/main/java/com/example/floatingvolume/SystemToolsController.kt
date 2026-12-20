@@ -15,11 +15,14 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.StatFs
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.text.Editable
@@ -38,6 +41,7 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
@@ -239,7 +243,20 @@ class SystemToolsController(
     private val activeDialogs = CopyOnWriteArrayList<Dialog>()
 
     private var localAdbEngine: LocalAdbEngine? = null
+    private var transportClient: DaemonTransportClient? = null
+    private var cacheCleanerController: CacheCleanerController? = null
+    private var termuxBridge: TermuxHttpBridge? = null
     private var pairingStatusReceiver: BroadcastReceiver? = null
+    private var daemonAutoStartInFlight = AtomicBoolean(false)
+    private var discoveredConnectPort: Int = 0
+    private var lastUptimeTickRunnable: Runnable? = null
+
+    private val dpiRevertPending = AtomicBoolean(false)
+    private var dpiPriorOverride: Int? = null
+    private var dpiRevertRunnable: Runnable? = null
+    private var dpiCountdownDialog: Dialog? = null
+    private val isExtractingApk = AtomicBoolean(false)
+    private var activeAnimScale: String = "1"
 
     private val isDetached = AtomicBoolean(false)
     private val isInspecting = AtomicBoolean(false)
@@ -283,20 +300,64 @@ class SystemToolsController(
     private val appFilterButtons = mutableListOf<Button>()
     private var uiBuilt = false
 
-    // ADB Status Header UI
+    // ADB Status Hero UI
     private lateinit var tvAdbStatusBadge: TextView
     private lateinit var tvAdbStatusSub: TextView
+    private lateinit var tvHeroPid: TextView
+    private lateinit var tvHeroUptime: TextView
+    private lateinit var tvHeroPort: TextView
+    private lateinit var switchDetachedMode: Switch
+    private lateinit var btnDaemonStart: Button
+    private lateinit var btnDaemonRestart: Button
+    private lateinit var btnDaemonStop: Button
+    private lateinit var rebootCard: LinearLayout
+    private lateinit var tvRebootHint: TextView
+    private lateinit var btnRebootStep1: Button
+    private lateinit var btnRebootStep2: Button
     private lateinit var btnAdbPair: Button
     private lateinit var btnAdbManualPair: Button
     private lateinit var btnAdbConnectToggle: Button
     private lateinit var btnAdbManualConnect: Button
     private lateinit var btnAdbUnpair: Button
+    private lateinit var btnHeroCacheCleaner: Button
 
     // Mode Switcher UI
     private lateinit var modeSwitcherScroll: HorizontalScrollView
     private lateinit var appsCardContainer: LinearLayout
     private lateinit var installerCardContainer: LinearLayout
     private lateinit var shellCardContainer: LinearLayout
+    private lateinit var tweaksCardContainer: LinearLayout
+    private lateinit var brokerCardContainer: LinearLayout
+
+    // Broker / Termux / Audit UI
+    private lateinit var tvBrokerAuthority: TextView
+    private lateinit var btnRefreshAuthorized: Button
+    private lateinit var btnRevokeAllClients: Button
+    private lateinit var authorizedAppsContainer: LinearLayout
+    private lateinit var switchTermuxBridge: Switch
+    private lateinit var tvTermuxStatus: TextView
+    private lateinit var btnCopyTermuxScript: Button
+    private lateinit var btnSaveTermuxScript: Button
+    private lateinit var btnRotateTermuxToken: Button
+    private lateinit var btnStopTermuxBridge: Button
+    private lateinit var btnRefreshAudit: Button
+    private lateinit var btnClearAudit: Button
+    private lateinit var auditLogContainer: LinearLayout
+
+    // Power Tweaks UI
+    private lateinit var btnTweaksCacheCleaner: Button
+    private lateinit var tvPhantomStatus: TextView
+    private lateinit var btnPhantomDisable: Button
+    private lateinit var btnPhantomRestore: Button
+    private lateinit var tvExtractStatus: TextView
+    private lateinit var btnExtractApk: Button
+    private lateinit var animScaleScroll: HorizontalScrollView
+    private val animScaleButtons = mutableListOf<Button>()
+    private lateinit var tvAnimStatus: TextView
+    private lateinit var etDpiInput: EditText
+    private lateinit var btnApplyDpi: Button
+    private lateinit var btnResetDpi: Button
+    private lateinit var tvDpiStatus: TextView
 
     // Apps Manager UI
     private lateinit var appFilterScroll: HorizontalScrollView
@@ -338,6 +399,9 @@ class SystemToolsController(
         if (localAdbEngine == null) {
             localAdbEngine = LocalAdbEngine(activity.applicationContext, prefs)
         }
+        if (transportClient == null) {
+            transportClient = DaemonTransportClient(activity.applicationContext, prefs) { localAdbEngine }
+        }
         registerPairingStatusReceiver()
         isDark = isDarkThemeProvider()
         if (!uiBuilt) {
@@ -346,6 +410,8 @@ class SystemToolsController(
         }
         applyTheme(isDark)
         refresh()
+        probeDetachedDaemonState()
+        startUptimeTicker()
     }
 
     fun refresh() {
@@ -359,9 +425,28 @@ class SystemToolsController(
         applyTheme(isDark)
     }
 
+    fun openCacheCleanerSheet() {
+        if (isDetached.get() || activity.isFinishing || activity.isDestroyed) return
+        if (localAdbEngine == null) {
+            localAdbEngine = LocalAdbEngine(activity.applicationContext, prefs)
+        }
+        if (transportClient == null) {
+            transportClient = DaemonTransportClient(activity.applicationContext, prefs) { localAdbEngine }
+        }
+        val cleaner = cacheCleanerController ?: CacheCleanerController(
+            activity = activity,
+            prefs = prefs,
+            isDarkThemeProvider = isDarkThemeProvider,
+            transportClientProvider = { transportClient },
+            registerDialog = { d -> activeDialogs.add(d) },
+            unregisterDialog = { d -> activeDialogs.remove(d) }
+        ).also { cacheCleanerController = it }
+        cleaner.showSheet()
+    }
+
     fun isPointInsideInteractiveHorizontal(rawX: Float, rawY: Float): Boolean {
         if (!uiBuilt) return false
-        val candidates = listOf<View>(modeSwitcherScroll, appFilterScroll, presetScrollView)
+        val candidates = listOf<View>(modeSwitcherScroll, appFilterScroll, presetScrollView, animScaleScroll)
         return candidates.any { v -> v.visibility == View.VISIBLE && isPointInsideView(v, rawX, rawY) }
     }
 
@@ -438,12 +523,37 @@ class SystemToolsController(
             btn.setTextColor(if (active) Color.WHITE else textMuted)
         }
 
+        val daemonActive = transportClient?.isDaemonAlive() == true
+        btnDaemonStart.background = makeRoundedBg(
+            if (!daemonActive && isAdbSupported() && isAdbPaired()) "#059669" else if (dark) "#1A2220" else "#E2E8F0",
+            if (!daemonActive && isAdbSupported() && isAdbPaired()) "#10B981" else if (dark) "#263330" else "#CBD5E1",
+            10f
+        )
+        btnDaemonStart.setTextColor(if (!daemonActive && isAdbSupported() && isAdbPaired()) Color.WHITE else textMuted)
+        btnDaemonRestart.background = makeRoundedBg(
+            if (connected) "#2563EB" else if (dark) "#16161D" else "#F1F5F9",
+            if (connected) "#3B82F6" else if (dark) "#262D40" else "#CBD5E1",
+            10f
+        )
+        btnDaemonRestart.setTextColor(if (connected) Color.WHITE else textMuted)
+        btnDaemonStop.background = makeRoundedBg(
+            if (connected) "#991B1B" else if (dark) "#1E1618" else "#FEE2E2",
+            if (connected) "#EF4444" else if (dark) "#3A2226" else "#FCA5A5",
+            10f
+        )
+        btnDaemonStop.setTextColor(if (connected) Color.WHITE else Color.parseColor(if (dark) "#FCA5A5" else "#991B1B"))
+
+        btnRebootStep1.background = makeRoundedBg("#D97706", "#F59E0B", 10f)
+        btnRebootStep1.setTextColor(Color.WHITE)
+        btnRebootStep2.background = makeRoundedBg("#059669", "#10B981", 10f)
+        btnRebootStep2.setTextColor(Color.WHITE)
+
         btnAdbPair.background = makeRoundedBg("#2563EB", "#3B82F6", 10f)
         btnAdbPair.setTextColor(Color.WHITE)
 
         btnAdbConnectToggle.background = makeRoundedBg(
-            if (connected) "#991B1B" else "#059669",
-            if (connected) "#EF4444" else "#10B981",
+            if (localAdbEngine?.isConnected() == true) "#991B1B" else "#059669",
+            if (localAdbEngine?.isConnected() == true) "#EF4444" else "#10B981",
             10f
         )
         btnAdbConnectToggle.setTextColor(Color.WHITE)
@@ -526,9 +636,57 @@ class SystemToolsController(
         tvObbWarning.setTextColor(Color.parseColor(if (dark) "#FCD34D" else "#92400E"))
 
         tvShellOutput.setTextColor(Color.parseColor(if (dark) "#C7F9CC" else "#0F172A"))
+
+        btnHeroCacheCleaner.background = makeRoundedBg(
+            if (dark) "#132229" else "#E0F2FE",
+            "#0284C7",
+            10f
+        )
+        btnHeroCacheCleaner.setTextColor(Color.parseColor(if (dark) "#38BDF8" else "#0369A1"))
+
+        btnTweaksCacheCleaner.background = makeRoundedBg("#2563EB", "#3B82F6", 10f)
+        btnTweaksCacheCleaner.setTextColor(Color.WHITE)
+
+        btnPhantomDisable.background = makeRoundedBg(
+            if (connected) "#059669" else if (dark) "#1A2220" else "#E2E8F0",
+            if (connected) "#10B981" else if (dark) "#263330" else "#CBD5E1",
+            10f
+        )
+        btnPhantomDisable.setTextColor(if (connected) Color.WHITE else textMuted)
+
+        btnExtractApk.background = makeRoundedBg(
+            if (connected) "#2563EB" else if (dark) "#16161D" else "#F1F5F9",
+            if (connected) "#3B82F6" else if (dark) "#262D40" else "#CBD5E1",
+            10f
+        )
+        btnExtractApk.setTextColor(if (connected) Color.WHITE else textMuted)
+
+        animScaleButtons.forEach { btn ->
+            val scaleVal = btn.tag as? String ?: ""
+            val active = scaleVal == activeAnimScale
+            btn.background = makeRoundedBg(
+                if (active) "#2563EB" else if (dark) "#121217" else "#F8FAFC",
+                if (active) "#3B82F6" else if (dark) "#262D40" else "#CBD5E1",
+                10f
+            )
+            btn.setTextColor(if (active) Color.WHITE else textMuted)
+        }
+
+        etDpiInput.background = makeRoundedBg(inputBg, inputStroke, 10f)
+        etDpiInput.setTextColor(textPrimary)
+        etDpiInput.setHintTextColor(textMuted)
+
+        btnApplyDpi.background = makeRoundedBg(
+            if (connected) "#D97706" else if (dark) "#231B12" else "#FEF3C7",
+            "#F59E0B",
+            10f
+        )
+        btnApplyDpi.setTextColor(if (connected) Color.WHITE else Color.parseColor(if (dark) "#FCD34D" else "#92400E"))
+
         applyInstallStatusTone(lastInstallTone)
         updateAdbStatusBadgeColor()
         updateInstallPermissionUi()
+        refreshBrokerSection()
     }
 
     fun handlePackageDocumentUri(uri: Uri) {
@@ -617,13 +775,22 @@ class SystemToolsController(
         val pendingAdbSid = activeAdbInstallSessionId.getAndSet(-1)
         if (pendingAdbSid > 0) {
             runCatching {
-                localAdbEngine?.executeShellV2("pm install-abandon $pendingAdbSid", timeoutMs = 4_000L)
+                transportClient?.executeShellV2("pm install-abandon $pendingAdbSid", timeoutMs = 4_000L)
             }
         }
 
+        stopUptimeTicker()
+        cancelAndRevertPendingDpiIfNeeded()
+        runCatching { termuxBridge?.shutdown() }
+        termuxBridge = null
+        runCatching { cacheCleanerController?.detach() }
+        cacheCleanerController = null
         activeDialogs.forEach { d -> runCatching { if (d.isShowing) d.dismiss() } }
         activeDialogs.clear()
         runCatching { activeWatchdog?.cancel(true) }
+        // Intentionally do NOT stop an active detached daemon on Activity destroy — only Stop kills it.
+        runCatching { transportClient?.detach() }
+        transportClient = null
         runCatching { localAdbEngine?.shutdown() }
         localAdbEngine = null
         runCatching { ioExecutor.shutdownNow() }
@@ -633,30 +800,87 @@ class SystemToolsController(
     }
 
     fun getLocalAdbEngine(): LocalAdbEngine? = localAdbEngine
+    fun getTransportClient(): DaemonTransportClient? = transportClient
 
-    private fun isAdbConnected(): Boolean = localAdbEngine?.isConnected() == true
+    private fun isAdbConnected(): Boolean =
+        transportClient?.isConnected() == true || localAdbEngine?.isConnected() == true
     private fun isAdbSupported(): Boolean = localAdbEngine?.isPlatformSupported() == true
     private fun isAdbPaired(): Boolean = localAdbEngine?.hasPairedIdentity() == true
+
+    private fun probeDetachedDaemonState() {
+        val client = transportClient ?: return
+        client.probeSessionOnStartup { status ->
+            mainHandler.post {
+                if (isDetached.get()) return@post
+                if (status.mode == DaemonTransportClient.TransportMode.DETACHED_DAEMON) {
+                    lastAdbNotice = "Re-attached to Detached Daemon (PID ${status.daemonPid})."
+                    if (activeMode == MODE_APPS && loadedApps.isEmpty() && !isAppsLoading) {
+                        loadInstalledApps()
+                    }
+                } else if (status.versionMismatchRestartPending && localAdbEngine?.isConnected() == true) {
+                    onDaemonStartOrRestartClicked(isRestart = true)
+                }
+                refresh()
+            }
+        }
+    }
+
+    private fun startUptimeTicker() {
+        stopUptimeTicker()
+        val r = object : Runnable {
+            override fun run() {
+                if (isDetached.get() || !uiBuilt) return
+                if (transportClient?.isDaemonAlive() == true) {
+                    updateHeroTelemetryOnly()
+                }
+                mainHandler.postDelayed(this, 5_000L)
+            }
+        }
+        lastUptimeTickRunnable = r
+        mainHandler.postDelayed(r, 5_000L)
+    }
+
+    private fun stopUptimeTicker() {
+        lastUptimeTickRunnable?.let { mainHandler.removeCallbacks(it) }
+        lastUptimeTickRunnable = null
+    }
 
     private fun registerPairingStatusReceiver() {
         if (pairingStatusReceiver != null) return
         val rx = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 if (isDetached.get()) return
-                val msg = intent.getStringExtra(AdbPairingService.EXTRA_STATUS_MESSAGE).orEmpty()
-                if (msg.isNotBlank()) {
-                    lastAdbNotice = msg
-                    mainHandler.post {
-                        if (!isDetached.get()) {
-                            updateAdbHeaderUi()
-                            applyTheme(isDark)
+                when (intent.action) {
+                    AdbPairingService.ACTION_CONNECT_PORT_FOUND -> {
+                        val port = intent.getIntExtra(AdbPairingService.EXTRA_PORT, 0)
+                        if (port in 1..65535) {
+                            discoveredConnectPort = port
+                            lastAdbNotice = "mDNS discovered connect port $port."
+                            mainHandler.post {
+                                if (!isDetached.get()) refresh()
+                            }
+                        }
+                    }
+                    else -> {
+                        val msg = intent.getStringExtra(AdbPairingService.EXTRA_STATUS_MESSAGE).orEmpty()
+                        if (msg.isNotBlank()) {
+                            lastAdbNotice = msg
+                            mainHandler.post {
+                                if (!isDetached.get()) {
+                                    updateAdbHeaderUi()
+                                    applyTheme(isDark)
+                                }
+                            }
                         }
                     }
                 }
             }
         }
         pairingStatusReceiver = rx
-        val filter = IntentFilter(AdbPairingService.ACTION_PAIRING_STATUS)
+        val filter = IntentFilter().apply {
+            addAction(AdbPairingService.ACTION_PAIRING_STATUS)
+            addAction(AdbPairingService.ACTION_CONNECT_PORT_FOUND)
+        }
         runCatching {
             ContextCompat.registerReceiver(activity, rx, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         }
@@ -680,7 +904,7 @@ class SystemToolsController(
         modeButtons.clear()
         appFilterButtons.clear()
 
-        // CARD 0: Local Wireless ADB Status Header
+        // CARD 0: UID 2000 Status Hero (Detached Daemon + Local Wireless ADB)
         val adbCard = createCard()
         hostContainer.addView(adbCard)
 
@@ -689,7 +913,7 @@ class SystemToolsController(
             gravity = Gravity.CENTER_VERTICAL
         }
         val adbTitle = TextView(activity).apply {
-            text = "Local Wireless ADB"
+            text = "UID 2000 Engine"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             setTypeface(null, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -698,8 +922,8 @@ class SystemToolsController(
         adbTitleRow.addView(adbTitle)
 
         tvAdbStatusBadge = TextView(activity).apply {
-            text = "Not Paired"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            text = "Stopped"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             fontFeatureSettings = "tnum"
             setPadding(dp(10), dp(4), dp(10), dp(4))
@@ -708,20 +932,105 @@ class SystemToolsController(
         adbCard.addView(adbTitleRow)
 
         tvAdbStatusSub = TextView(activity).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.MONOSPACE
             fontFeatureSettings = "tnum"
-            setPadding(0, dp(6), 0, dp(10))
+            setPadding(0, dp(6), 0, dp(8))
         }
         themedMutedTexts.add(tvAdbStatusSub)
         adbCard.addView(tvAdbStatusSub)
+
+        // Compact tnum telemetry strip: PID | Uptime | Port
+        val heroMetrics = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+        }
+        themedSubCards.add(heroMetrics)
+        fun makeHeroStat(initial: String): TextView = TextView(activity).apply {
+            text = initial
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            fontFeatureSettings = "tnum"
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        tvHeroPid = makeHeroStat("PID —")
+        tvHeroUptime = makeHeroStat("UP —")
+        tvHeroPort = makeHeroStat("PORT —")
+        themedPrimaryTexts.add(tvHeroPid)
+        themedPrimaryTexts.add(tvHeroUptime)
+        themedPrimaryTexts.add(tvHeroPort)
+        heroMetrics.addView(tvHeroPid)
+        heroMetrics.addView(tvHeroUptime)
+        heroMetrics.addView(tvHeroPort)
+        adbCard.addView(heroMetrics, matchWrap(bottom = dp(8)))
+
+        // Detached Daemon Toggle row
+        val toggleRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(48)
+        }
+        val toggleLabel = TextView(activity).apply {
+            text = "Detached Daemon (survives Wireless Debugging off)"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        themedMutedTexts.add(toggleLabel)
+        switchDetachedMode = Switch(activity).apply {
+            isChecked = transportClient?.isDetachedModeEnabled() ?: true
+            minHeight = dp(48)
+            setOnCheckedChangeListener { _, checked ->
+                transportClient?.setDetachedModeEnabled(checked)
+                lastAdbNotice = if (checked) {
+                    "Detached Daemon enabled — UID 2000 persists after Wireless Debugging closes."
+                } else {
+                    "Detached Daemon disabled — uses direct Wireless ADB only."
+                }
+                updateAdbHeaderUi()
+            }
+        }
+        toggleRow.addView(toggleLabel)
+        toggleRow.addView(switchDetachedMode)
+        adbCard.addView(toggleRow, matchWrap(bottom = dp(6)))
+
+        // Primary Daemon controls: Start | Restart | Stop
+        val daemonRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        btnDaemonStart = Button(activity).apply {
+            isAllCaps = false
+            text = "Start"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener { onDaemonStartOrRestartClicked(isRestart = false) }
+        }
+        btnDaemonRestart = Button(activity).apply {
+            isAllCaps = false
+            text = "Restart"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener { onDaemonStartOrRestartClicked(isRestart = true) }
+        }
+        btnDaemonStop = Button(activity).apply {
+            isAllCaps = false
+            text = "Stop"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener { onDaemonStopClicked() }
+        }
+        daemonRow.addView(btnDaemonStart, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        daemonRow.addView(btnDaemonRestart, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        daemonRow.addView(btnDaemonStop, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        adbCard.addView(daemonRow, matchWrap(bottom = dp(8)))
 
         val pairRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
         btnAdbPair = Button(activity).apply {
             isAllCaps = false
             text = "Pair"
             minHeight = dp(48)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setTypeface(null, Typeface.BOLD)
             setOnClickListener { startNotificationPairingFlow() }
         }
@@ -743,7 +1052,7 @@ class SystemToolsController(
             isAllCaps = false
             text = "Connect"
             minHeight = dp(48)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setTypeface(null, Typeface.BOLD)
             setOnClickListener { onConnectToggleClicked() }
         }
@@ -771,6 +1080,59 @@ class SystemToolsController(
         connRow.addView(btnAdbUnpair, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         adbCard.addView(connRow, matchWrap())
 
+        btnHeroCacheCleaner = Button(activity).apply {
+            isAllCaps = false
+            text = "Dual-Mode Cache Cleaner (UID 2000 / Accessibility)"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener { openCacheCleanerSheet() }
+        }
+        adbCard.addView(btnHeroCacheCleaner, matchWrap(top = dp(8)))
+
+        // 2-Tap Post-Reboot Re-Wake Card (shown only when reboot detected)
+        rebootCard = createCard(topMargin = dp(8)).apply { visibility = View.GONE }
+        val rebootTitle = TextView(activity).apply {
+            text = "Post-Reboot Re-Wake (2 Taps)"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTypeface(null, Typeface.BOLD)
+        }
+        themedPrimaryTexts.add(rebootTitle)
+        rebootCard.addView(rebootTitle)
+        tvRebootHint = TextView(activity).apply {
+            text = "Android cleared the previous UID 2000 process on reboot. Toggle Wireless Debugging on while mDNS listens, then tap Start Daemon."
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(0, dp(4), 0, dp(8))
+        }
+        themedMutedTexts.add(tvRebootHint)
+        rebootCard.addView(tvRebootHint)
+        val rebootBtns = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        btnRebootStep1 = Button(activity).apply {
+            isAllCaps = false
+            text = "1. Wireless Debug"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener {
+                runCatching { AdbPairingService.startConnectDiscovery(activity) }
+                lastAdbNotice = "Listening for _adb-tls-connect._tcp via mDNS…"
+                openDeveloperOptionsSafe()
+                refresh()
+            }
+        }
+        btnRebootStep2 = Button(activity).apply {
+            isAllCaps = false
+            text = "2. Start Daemon"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener { onDaemonStartOrRestartClicked(isRestart = false) }
+        }
+        rebootBtns.addView(btnRebootStep1, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        rebootBtns.addView(btnRebootStep2, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        rebootCard.addView(rebootBtns, matchWrap())
+        hostContainer.addView(rebootCard)
+
         // MODE SWITCHER: Apps | Installer | Shell
         modeSwitcherScroll = HorizontalScrollView(activity).apply {
             isHorizontalScrollBarEnabled = false
@@ -782,21 +1144,24 @@ class SystemToolsController(
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(10), 0, dp(2))
         }
-        val modeLabels = listOf("Apps", "Installer", "Shell")
+        val modeLabels = listOf("Apps", "Installer", "Shell", "Tweaks", "Broker")
         modeLabels.forEachIndexed { idx, label ->
             val btn = Button(activity).apply {
                 isAllCaps = false
                 text = label
-                minWidth = dp(102)
+                minWidth = dp(86)
                 minHeight = dp(48)
-                setPadding(dp(14), dp(6), dp(14), dp(6))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                 setTypeface(null, Typeface.BOLD)
                 setOnClickListener {
                     activeMode = idx
                     updateModeVisibility()
                     if (idx == MODE_APPS && isAdbConnected() && loadedApps.isEmpty() && !isAppsLoading) {
                         loadInstalledApps()
+                    }
+                    if (idx == MODE_BROKER) {
+                        refreshBrokerSection()
                     }
                     rebuildShellPresets()
                     applyTheme(isDark)
@@ -824,6 +1189,16 @@ class SystemToolsController(
         shellCardContainer = createCard(topMargin = dp(6))
         hostContainer.addView(shellCardContainer)
         buildShellCard(shellCardContainer)
+
+        // CARD 4: Power Tweaks (UID 2000) & Cache Cleaner
+        tweaksCardContainer = createCard(topMargin = dp(6))
+        hostContainer.addView(tweaksCardContainer)
+        buildTweaksCard(tweaksCardContainer)
+
+        // CARD 5: Authorized Apps, Termux Loopback Bridge & Audit Log
+        brokerCardContainer = createCard(topMargin = dp(6))
+        hostContainer.addView(brokerCardContainer)
+        buildBrokerCard(brokerCardContainer)
     }
 
     private fun buildAppsCard(card: LinearLayout) {
@@ -1194,15 +1569,40 @@ class SystemToolsController(
         shellCard.addView(outputBox, matchWrap())
     }
 
+    private fun updateHeroTelemetryOnly() {
+        val status = transportClient?.getCurrentStatus() ?: return
+        val portVal = if (discoveredConnectPort in 1..65535) discoveredConnectPort else status.activePort
+        tvHeroPid.text = if (status.daemonPid > 0) "PID ${status.daemonPid}" else "PID —"
+        tvHeroUptime.text = if (status.startedAtElapsedMs > 0L) {
+            val secs = ((SystemClock.elapsedRealtime() - status.startedAtElapsedMs) / 1000L).coerceAtLeast(0L)
+            val m = secs / 60L
+            val h = m / 60L
+            if (h > 0L) "UP ${h}h${m % 60L}m" else "UP ${m}m${secs % 60L}s"
+        } else "UP —"
+        tvHeroPort.text = if (portVal in 1..65535) "PORT $portVal" else "PORT —"
+    }
+
     private fun updateAdbHeaderUi() {
         val supported = isAdbSupported()
-        val connected = isAdbConnected()
+        val status = transportClient?.getCurrentStatus()
+        val mode = status?.mode ?: DaemonTransportClient.TransportMode.STOPPED
+        val connected = mode != DaemonTransportClient.TransportMode.STOPPED
+        val adbDirect = localAdbEngine?.isConnected() == true
         val paired = isAdbPaired()
         val rememberedPort = localAdbEngine?.getRememberedPort() ?: 0
+
+        updateHeroTelemetryOnly()
+        rebootCard.visibility = if (supported && paired && status?.rebootDetected == true && !connected) View.VISIBLE else View.GONE
+        if (discoveredConnectPort in 1..65535) {
+            tvRebootHint.text = "mDNS found Wireless Debugging port $discoveredConnectPort. Tap 2. Start Daemon to resume UID 2000."
+        }
 
         if (!supported) {
             tvAdbStatusBadge.text = "API 31+ Required"
             tvAdbStatusSub.text = "Android 12+ (API 31+) required for TLS 1.3 Wireless Debugging. Native Installer & Sandbox Shell remain active."
+            btnDaemonStart.isEnabled = false
+            btnDaemonRestart.isEnabled = false
+            btnDaemonStop.isEnabled = false
             btnAdbPair.isEnabled = false
             btnAdbManualPair.isEnabled = false
             btnAdbConnectToggle.isEnabled = false
@@ -1214,59 +1614,66 @@ class SystemToolsController(
             return
         }
 
-        btnAdbPair.isEnabled = !connected
-        btnAdbManualPair.isEnabled = !connected
-        btnAdbConnectToggle.isEnabled = paired || connected
-        btnAdbConnectToggle.text = if (connected) "Disconnect" else "Connect"
-        btnAdbManualConnect.isEnabled = paired && !connected
+        btnDaemonStart.isEnabled = paired && mode != DaemonTransportClient.TransportMode.DETACHED_DAEMON
+        btnDaemonRestart.isEnabled = paired && connected
+        btnDaemonStop.isEnabled = connected
+        btnAdbPair.isEnabled = !adbDirect
+        btnAdbManualPair.isEnabled = !adbDirect
+        btnAdbConnectToggle.isEnabled = paired || adbDirect
+        btnAdbConnectToggle.text = if (adbDirect) "Disconnect ADB" else "Connect ADB"
+        btnAdbManualConnect.isEnabled = paired && !adbDirect
         btnAdbUnpair.isEnabled = paired
 
-        when {
-            connected -> {
-                tvAdbStatusBadge.text = "Connected · UID 2000"
-                val ep = localAdbEngine?.connectedEndpoint.orEmpty().ifBlank { "127.0.0.1" }
-                tvAdbStatusSub.text = lastAdbNotice.ifBlank { "Active session on $ep · Raw streaming & App Manager unlocked." }
+        when (mode) {
+            DaemonTransportClient.TransportMode.DETACHED_DAEMON -> {
+                tvAdbStatusBadge.text = "Detached Daemon · UID 2000"
+                tvAdbStatusSub.text = lastAdbNotice.ifBlank { status?.detail ?: "Running detached UID 2000 process." }
+                tvInstallModeBadge.text = "UID 2000 Silent Installer (Detached Daemon)"
+                tvShellModeBadge.text = "Privileged UID 2000 Shell (Detached)"
+                tvSandboxNotice.text = "Connected via Detached Daemon (UID 2000). Persists after closing Wireless Debugging and survives app UI restarts."
+            }
+            DaemonTransportClient.TransportMode.WIRELESS_ADB -> {
+                tvAdbStatusBadge.text = "Wireless ADB · UID 2000"
+                tvAdbStatusSub.text = lastAdbNotice.ifBlank { status?.detail ?: "Direct Wireless ADB active." }
                 tvInstallModeBadge.text = "UID 2000 Silent Installer (shell,v2,raw)"
                 tvShellModeBadge.text = "Privileged UID 2000 Shell"
-                tvSandboxNotice.text = "Connected to Wireless Debugging (UID 2000). Commands run with shell privileges (pm, dumpsys, wm, settings, logcat, id) and 256 KB tail-safe cap."
+                tvSandboxNotice.text = "Connected to Wireless Debugging (UID 2000). Tap Start to spawn the persistent Detached Daemon."
             }
-            paired -> {
-                tvAdbStatusBadge.text = "Paired"
-                val portNote = if (rememberedPort in 1..65535) "Remembered port: $rememberedPort (mDNS fallback enabled)." else "Tap Connect to discover active Wireless Debugging port."
-                tvAdbStatusSub.text = lastAdbNotice.ifBlank { portNote }
+            DaemonTransportClient.TransportMode.STOPPED -> {
+                tvAdbStatusBadge.text = if (paired) "Stopped" else "Not Paired"
+                val portNote = if (rememberedPort in 1..65535) "Remembered port: $rememberedPort (mDNS fallback enabled)." else "Tap Start or Connect ADB to discover active port."
+                tvAdbStatusSub.text = lastAdbNotice.ifBlank {
+                    if (paired) portNote else "Tap Pair to enter the 6-digit Wireless Debugging code from Android Settings."
+                }
                 tvInstallModeBadge.text = "Sandbox mode · Native PackageInstaller"
                 tvShellModeBadge.text = "Sandbox sh runner"
-                tvSandboxNotice.text = "Disconnected: Falling back to unprivileged sandbox sh inside filesDir. Connect Wireless ADB above to unlock pm, dumpsys, wm, settings, and App Manager."
-            }
-            else -> {
-                tvAdbStatusBadge.text = "Not Paired"
-                tvAdbStatusSub.text = lastAdbNotice.ifBlank { "Tap Pair to enter the 6-digit Wireless Debugging code from Android Settings." }
-                tvInstallModeBadge.text = "Sandbox mode · Native PackageInstaller"
-                tvShellModeBadge.text = "Sandbox sh runner"
-                tvSandboxNotice.text = "Sandbox notice: Runs inside app files directory as an unprivileged app process. Pair & connect Wireless ADB above for UID 2000 privileges."
+                tvSandboxNotice.text = "Stopped: Falling back to unprivileged sandbox sh inside filesDir. Pair & start UID 2000 above for full system controls."
             }
         }
     }
 
     private fun updateAdbStatusBadgeColor() {
-        val connected = isAdbConnected()
+        val mode = transportClient?.getCurrentStatus()?.mode ?: DaemonTransportClient.TransportMode.STOPPED
         val paired = isAdbPaired()
         val supported = isAdbSupported()
         val bgHex = when {
             !supported -> if (isDark) "#231B12" else "#FEF3C7"
-            connected -> if (isDark) "#0F2922" else "#DCFCE7"
+            mode == DaemonTransportClient.TransportMode.DETACHED_DAEMON -> if (isDark) "#0B2926" else "#CCFBF1"
+            mode == DaemonTransportClient.TransportMode.WIRELESS_ADB -> if (isDark) "#0F2922" else "#DCFCE7"
             paired -> if (isDark) "#132229" else "#E0F2FE"
             else -> if (isDark) "#16161D" else "#F1F5F9"
         }
         val strokeHex = when {
             !supported -> "#F59E0B"
-            connected -> "#10B981"
+            mode == DaemonTransportClient.TransportMode.DETACHED_DAEMON -> "#14B8A6"
+            mode == DaemonTransportClient.TransportMode.WIRELESS_ADB -> "#10B981"
             paired -> "#0284C7"
             else -> if (isDark) "#262D40" else "#CBD5E1"
         }
         val txtHex = when {
             !supported -> if (isDark) "#FCD34D" else "#92400E"
-            connected -> if (isDark) "#6EE7B7" else "#065F46"
+            mode == DaemonTransportClient.TransportMode.DETACHED_DAEMON -> if (isDark) "#5EEAD4" else "#0F766E"
+            mode == DaemonTransportClient.TransportMode.WIRELESS_ADB -> if (isDark) "#6EE7B7" else "#065F46"
             paired -> if (isDark) "#38BDF8" else "#0369A1"
             else -> if (isDark) "#8A8A98" else "#475569"
         }
@@ -1278,6 +1685,1044 @@ class SystemToolsController(
         appsCardContainer.visibility = if (activeMode == MODE_APPS) View.VISIBLE else View.GONE
         installerCardContainer.visibility = if (activeMode == MODE_INSTALLER) View.VISIBLE else View.GONE
         shellCardContainer.visibility = if (activeMode == MODE_SHELL) View.VISIBLE else View.GONE
+        tweaksCardContainer.visibility = if (activeMode == MODE_TWEAKS) View.VISIBLE else View.GONE
+        brokerCardContainer.visibility = if (activeMode == MODE_BROKER) View.VISIBLE else View.GONE
+    }
+
+    private fun ensureTermuxBridge(): TermuxHttpBridge {
+        return termuxBridge ?: TermuxHttpBridge(activity.applicationContext) { transportClient }
+            .also { termuxBridge = it }
+    }
+
+    private fun buildBrokerCard(card: LinearLayout) {
+        val title = TextView(activity).apply {
+            text = "App Broker, Termux CLI & Audit"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTypeface(null, Typeface.BOLD)
+        }
+        themedPrimaryTexts.add(title)
+        card.addView(title)
+
+        tvBrokerAuthority = TextView(activity).apply {
+            text = "Authority: ${activity.packageName}.broker  •  UID + cert SHA-256 pinned"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            setPadding(0, dp(4), 0, dp(10))
+        }
+        themedMutedTexts.add(tvBrokerAuthority)
+        card.addView(tvBrokerAuthority)
+
+        // 1) Authorized Apps section
+        val authBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        themedSubCards.add(authBox)
+        authBox.addView(TextView(activity).apply {
+            text = "Authorized Apps"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTypeface(null, Typeface.BOLD)
+            themedPrimaryTexts.add(this)
+        })
+        authBox.addView(TextView(activity).apply {
+            text = "Unapproved callers return PENDING_APPROVAL without blocking Binder threads. UID or signing-cert changes auto-revoke."
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(0, dp(2), 0, dp(8))
+            themedMutedTexts.add(this)
+        })
+        val authActions = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        btnRefreshAuthorized = Button(activity).apply {
+            isAllCaps = false
+            text = "Refresh"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener { refreshBrokerSection() }
+        }
+        btnRevokeAllClients = Button(activity).apply {
+            isAllCaps = false
+            text = "Revoke All"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener {
+                showConfirmDialog(
+                    title = "Revoke All Clients?",
+                    message = "Removes every pinned client app approval from broker_registry/authorized_apps.json.",
+                    confirmLabel = "Revoke All",
+                    danger = true
+                ) {
+                    BrokerAuthRegistry.revokeAll(activity.applicationContext)
+                    refreshBrokerSection()
+                }
+            }
+        }
+        themedSecondaryButtons.add(btnRefreshAuthorized)
+        themedSecondaryButtons.add(btnRevokeAllClients)
+        authActions.addView(btnRefreshAuthorized, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        authActions.addView(btnRevokeAllClients, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        authBox.addView(authActions, matchWrap(bottom = dp(8)))
+        authorizedAppsContainer = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        authBox.addView(authorizedAppsContainer, matchWrap())
+        card.addView(authBox, matchWrap(bottom = dp(10)))
+
+        // 2) Termux Loopback HTTP Bridge (OFF by default)
+        val termuxBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        themedSubCards.add(termuxBox)
+        val tHeader = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        tHeader.addView(TextView(activity).apply {
+            text = "Termux Loopback Bridge (127.0.0.1)"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTypeface(null, Typeface.BOLD)
+            themedPrimaryTexts.add(this)
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        switchTermuxBridge = Switch(activity).apply {
+            isChecked = false
+            minHeight = dp(48)
+            minWidth = dp(48)
+            setOnCheckedChangeListener { _, enabled ->
+                if (enabled) {
+                    val port = runCatching { ensureTermuxBridge().start() }.getOrDefault(0)
+                    if (port > 0) {
+                        tvTermuxStatus.text = "Listening: http://127.0.0.1:$port/exec (Bearer required)"
+                    } else {
+                        isChecked = false
+                        tvTermuxStatus.text = "Failed to bind loopback socket."
+                    }
+                } else {
+                    termuxBridge?.stop()
+                    tvTermuxStatus.text = "OFF (loopback bridge stopped)"
+                }
+            }
+        }
+        tHeader.addView(switchTermuxBridge)
+        termuxBox.addView(tHeader)
+        tvTermuxStatus = TextView(activity).apply {
+            text = "OFF (opt-in only; binds strictly to 127.0.0.1 with Host + Bearer guards)"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            setPadding(0, dp(2), 0, dp(8))
+            themedMutedTexts.add(this)
+        }
+        termuxBox.addView(tvTermuxStatus)
+
+        val tRow1 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        btnCopyTermuxScript = Button(activity).apply {
+            isAllCaps = false
+            text = "Copy ferrite-adb"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener {
+                val port = termuxBridge?.activePort?.takeIf { it > 0 } ?: TermuxHttpBridge.DEFAULT_PORT
+                val token = BrokerAuthRegistry.getOrCreateTermuxToken(activity.applicationContext)
+                val script = TermuxHttpBridge.buildTermuxHelperScript(port, token)
+                val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("ferrite-adb", script))
+                Toast.makeText(activity, "Copied ferrite-adb script", Toast.LENGTH_SHORT).show()
+            }
+        }
+        btnSaveTermuxScript = Button(activity).apply {
+            isAllCaps = false
+            text = "Save ferrite-adb"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener { saveTermuxHelperScript() }
+        }
+        themedSecondaryButtons.add(btnCopyTermuxScript)
+        themedSecondaryButtons.add(btnSaveTermuxScript)
+        tRow1.addView(btnCopyTermuxScript, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        tRow1.addView(btnSaveTermuxScript, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        termuxBox.addView(tRow1, matchWrap(bottom = dp(6)))
+
+        val tRow2 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        btnRotateTermuxToken = Button(activity).apply {
+            isAllCaps = false
+            text = "Rotate Token"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener {
+                BrokerAuthRegistry.rotateTermuxToken(activity.applicationContext)
+                Toast.makeText(activity, "Rotated Bearer token — update ferrite-adb", Toast.LENGTH_SHORT).show()
+                refreshBrokerSection()
+            }
+        }
+        btnStopTermuxBridge = Button(activity).apply {
+            isAllCaps = false
+            text = "Stop Bridge"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener {
+                termuxBridge?.stop()
+                switchTermuxBridge.isChecked = false
+                tvTermuxStatus.text = "OFF (loopback bridge stopped)"
+            }
+        }
+        themedSecondaryButtons.add(btnRotateTermuxToken)
+        themedSecondaryButtons.add(btnStopTermuxBridge)
+        tRow2.addView(btnRotateTermuxToken, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        tRow2.addView(btnStopTermuxBridge, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        termuxBox.addView(tRow2, matchWrap())
+        card.addView(termuxBox, matchWrap(bottom = dp(10)))
+
+        // 3) Audit Log (100-entry redacted ring buffer)
+        val auditBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        themedSubCards.add(auditBox)
+        auditBox.addView(TextView(activity).apply {
+            text = "Audit Log (last 100 calls, redacted)"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTypeface(null, Typeface.BOLD)
+            themedPrimaryTexts.add(this)
+        })
+        val auditRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, dp(8))
+        }
+        btnRefreshAudit = Button(activity).apply {
+            isAllCaps = false
+            text = "Refresh"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener { refreshBrokerSection() }
+        }
+        btnClearAudit = Button(activity).apply {
+            isAllCaps = false
+            text = "Clear Log"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener {
+                BrokerAuthRegistry.clearAuditLog()
+                refreshBrokerSection()
+            }
+        }
+        themedSecondaryButtons.add(btnRefreshAudit)
+        themedSecondaryButtons.add(btnClearAudit)
+        auditRow.addView(btnRefreshAudit, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        auditRow.addView(btnClearAudit, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        auditBox.addView(auditRow, matchWrap())
+        auditLogContainer = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        auditBox.addView(auditLogContainer, matchWrap())
+        card.addView(auditBox)
+    }
+
+    private fun saveTermuxHelperScript() {
+        val port = termuxBridge?.activePort?.takeIf { it > 0 } ?: TermuxHttpBridge.DEFAULT_PORT
+        val token = BrokerAuthRegistry.getOrCreateTermuxToken(activity.applicationContext)
+        val script = TermuxHttpBridge.buildTermuxHelperScript(port, token)
+        ioExecutor.execute {
+            val hasAllFiles = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching { Environment.isExternalStorageManager() }.getOrDefault(false)
+            } else true
+            val dir = if (hasAllFiles) {
+                File(LocalAdbEngine.INTERNAL_STORAGE_ROOT, "Download/Ferrite_APKs")
+            } else {
+                File(activity.filesDir, "zarchive_workspace/Ferrite_APKs")
+            }.apply { mkdirs() }
+            val outFile = File(dir, "ferrite-adb")
+            val ok = runCatching {
+                outFile.writeText(script, Charsets.UTF_8)
+                outFile.setExecutable(true, false)
+                if (hasAllFiles) {
+                    MediaScannerConnection.scanFile(activity.applicationContext, arrayOf(outFile.absolutePath), null, null)
+                }
+            }.isSuccess
+            mainHandler.post {
+                if (!isDetached.get()) {
+                    tvTermuxStatus.text = if (ok) "Saved ${outFile.absolutePath}" else "Failed to save ferrite-adb script."
+                }
+            }
+        }
+    }
+
+    private fun refreshBrokerSection() {
+        if (!uiBuilt || isDetached.get()) return
+        val textPrimary = Color.parseColor(if (isDark) "#F2F2F5" else "#0F172A")
+        val textMuted = Color.parseColor(if (isDark) "#8A8A98" else "#475569")
+
+        val bridgePort = termuxBridge?.takeIf { it.isRunning() }?.activePort ?: 0
+        if (bridgePort > 0) {
+            tvTermuxStatus.text = "Listening: http://127.0.0.1:$bridgePort/exec (Bearer required)"
+        }
+
+        authorizedAppsContainer.removeAllViews()
+        val apps = BrokerAuthRegistry.getAuthorizedApps(activity.applicationContext)
+        if (apps.isEmpty()) {
+            authorizedAppsContainer.addView(TextView(activity).apply {
+                text = "No client apps have requested broker access yet."
+                setTextColor(textMuted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            })
+        } else {
+            apps.forEach { rec ->
+                val row = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                    background = makeRoundedBg(if (isDark) "#121217" else "#FFFFFF", if (rec.certMismatch) "#F59E0B" else if (isDark) "#23232E" else "#CBD5E1", 10f)
+                }
+                val badge = if (rec.certMismatch) "  •  CERT MISMATCH" else ""
+                row.addView(TextView(activity).apply {
+                    text = "${rec.packageName} [${rec.decision.name}]$badge"
+                    setTextColor(if (rec.certMismatch) Color.parseColor("#F59E0B") else textPrimary)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+                })
+                row.addView(TextView(activity).apply {
+                    text = "UID ${rec.uid}  •  SHA256 ${rec.signingCertSha256.take(12)}…"
+                    setTextColor(textMuted)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    typeface = Typeface.MONOSPACE
+                    fontFeatureSettings = "tnum"
+                    setPadding(0, dp(2), 0, dp(6))
+                })
+                val btns = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+                val bAllow = makeAppActionButton("Allow", enabled = true, danger = false) {
+                    BrokerAuthRegistry.setClientDecision(activity.applicationContext, rec.packageName, BrokerAuthRegistry.ClientDecision.ALLOW)
+                    refreshBrokerSection()
+                }
+                val bDeny = makeAppActionButton("Deny", enabled = true, danger = false) {
+                    BrokerAuthRegistry.setClientDecision(activity.applicationContext, rec.packageName, BrokerAuthRegistry.ClientDecision.DENY)
+                    refreshBrokerSection()
+                }
+                val bRevoke = makeAppActionButton("Revoke", enabled = true, danger = true) {
+                    BrokerAuthRegistry.revokeClient(activity.applicationContext, rec.packageName)
+                    refreshBrokerSection()
+                }
+                btns.addView(bAllow, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
+                btns.addView(bDeny, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
+                btns.addView(bRevoke, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                row.addView(btns)
+                authorizedAppsContainer.addView(row, matchWrap(bottom = dp(6)))
+            }
+        }
+
+        auditLogContainer.removeAllViews()
+        val entries = BrokerAuthRegistry.getAuditSnapshot()
+        if (entries.isEmpty()) {
+            auditLogContainer.addView(TextView(activity).apply {
+                text = "Audit log is empty."
+                setTextColor(textMuted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            })
+        } else {
+            val sdf = java.text.SimpleDateFormat("HH:mm:ss", Locale.US)
+            entries.take(40).forEach { e ->
+                auditLogContainer.addView(TextView(activity).apply {
+                    text = "${sdf.format(java.util.Date(e.timestampMs))}  [${e.status}/rc=${e.exitCode}]  ${e.caller}\n${e.commandSnippet}"
+                    setTextColor(textMuted)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                    typeface = Typeface.MONOSPACE
+                    fontFeatureSettings = "tnum"
+                    setPadding(0, dp(4), 0, dp(4))
+                })
+            }
+        }
+    }
+
+    private fun buildTweaksCard(card: LinearLayout) {
+        val title = TextView(activity).apply {
+            text = "Power Tweaks (UID 2000)"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTypeface(null, Typeface.BOLD)
+        }
+        themedPrimaryTexts.add(title)
+        card.addView(title)
+
+        val sub = TextView(activity).apply {
+            text = "One-tap shell tweaks over Detached Daemon or Wireless ADB. Display DPI includes a mandatory 10-second auto-revert countdown."
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(0, dp(4), 0, dp(10))
+        }
+        themedMutedTexts.add(sub)
+        card.addView(sub)
+
+        // 1) Dual-Mode Cache Cleaner shortcut
+        val cleanerBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        themedSubCards.add(cleanerBox)
+        cleanerBox.addView(TextView(activity).apply {
+            text = "Per-App Cache Cleaner"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTypeface(null, Typeface.BOLD)
+            themedPrimaryTexts.add(this)
+        })
+        cleanerBox.addView(TextView(activity).apply {
+            text = "UID 2000 Fast Mode (pm trim-caches + optional external cache) or zero-ADB Accessibility Auto-Clean with safety denylist."
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(0, dp(2), 0, dp(8))
+            themedMutedTexts.add(this)
+        })
+        btnTweaksCacheCleaner = Button(activity).apply {
+            isAllCaps = false
+            text = "Open Cache Cleaner"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener { openCacheCleanerSheet() }
+        }
+        cleanerBox.addView(btnTweaksCacheCleaner, matchWrap())
+        card.addView(cleanerBox, matchWrap(bottom = dp(10)))
+
+        // 2) Phantom Process Killer toggle
+        val phantomBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        themedSubCards.add(phantomBox)
+        phantomBox.addView(TextView(activity).apply {
+            text = "Phantom Process Killer"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTypeface(null, Typeface.BOLD)
+            themedPrimaryTexts.add(this)
+        })
+        tvPhantomStatus = TextView(activity).apply {
+            text = "Prevents Android 12+ from killing background child processes (useful for Termux/local tools)."
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(0, dp(2), 0, dp(8))
+            themedMutedTexts.add(this)
+        }
+        phantomBox.addView(tvPhantomStatus)
+        val phantomRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        btnPhantomDisable = Button(activity).apply {
+            isAllCaps = false
+            text = "Disable Killer"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener { applyPhantomProcessTweak(disableKiller = true) }
+        }
+        btnPhantomRestore = Button(activity).apply {
+            isAllCaps = false
+            text = "Restore Default"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener { applyPhantomProcessTweak(disableKiller = false) }
+        }
+        themedSecondaryButtons.add(btnPhantomRestore)
+        phantomRow.addView(btnPhantomDisable, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        phantomRow.addView(btnPhantomRestore, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        phantomBox.addView(phantomRow, matchWrap())
+        card.addView(phantomBox, matchWrap(bottom = dp(10)))
+
+        // 3) Installed APK Extractor (.apks)
+        val extractBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        themedSubCards.add(extractBox)
+        extractBox.addView(TextView(activity).apply {
+            text = "Installed APK Extractor (.apks)"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTypeface(null, Typeface.BOLD)
+            themedPrimaryTexts.add(this)
+        })
+        tvExtractStatus = TextView(activity).apply {
+            text = "Bundles base + split APKs via pm path into Download/Ferrite_APKs/ (app workspace fallback if storage access denied)."
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(0, dp(2), 0, dp(8))
+            themedMutedTexts.add(this)
+        }
+        extractBox.addView(tvExtractStatus)
+        btnExtractApk = Button(activity).apply {
+            isAllCaps = false
+            text = "Extract APK / Splits…"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener { showExtractApkPickerDialog() }
+        }
+        extractBox.addView(btnExtractApk, matchWrap())
+        card.addView(extractBox, matchWrap(bottom = dp(10)))
+
+        // 4) Animation Scales (0.5x | 1x | Off)
+        val animBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        themedSubCards.add(animBox)
+        animBox.addView(TextView(activity).apply {
+            text = "Animation Scales"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTypeface(null, Typeface.BOLD)
+            themedPrimaryTexts.add(this)
+        })
+        tvAnimStatus = TextView(activity).apply {
+            text = "Sets window, transition, and animator duration scales from strict allowlist {0, 0.5, 1}."
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(0, dp(2), 0, dp(8))
+            themedMutedTexts.add(this)
+        }
+        animBox.addView(tvAnimStatus)
+        animScaleScroll = HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
+            clipToPadding = false
+            tag = "storage_interactive_horizontal"
+        }
+        val animRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf("0.5x" to "0.5", "1x" to "1", "Off (0x)" to "0").forEachIndexed { idx, (label, scaleVal) ->
+            val btn = Button(activity).apply {
+                isAllCaps = false
+                text = label
+                tag = scaleVal
+                minWidth = dp(92)
+                minHeight = dp(48)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+                setOnClickListener { applyAnimationScaleTweak(scaleVal) }
+            }
+            animScaleButtons.add(btn)
+            animRow.addView(btn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                if (idx < 2) marginEnd = dp(8)
+            })
+        }
+        animScaleScroll.addView(animRow)
+        animBox.addView(animScaleScroll, matchWrap())
+        card.addView(animBox, matchWrap(bottom = dp(10)))
+
+        // 5) Display DPI Override with mandatory 10-second auto-revert
+        val dpiBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        themedSubCards.add(dpiBox)
+        dpiBox.addView(TextView(activity).apply {
+            text = "Display DPI Override (120–960)"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTypeface(null, Typeface.BOLD)
+            themedPrimaryTexts.add(this)
+        })
+        tvDpiStatus = TextView(activity).apply {
+            text = "Clamped strictly to 120..960 DPI. Auto-reverts after 10 seconds unless you tap Keep Changes."
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            setPadding(0, dp(2), 0, dp(8))
+            themedMutedTexts.add(this)
+        }
+        dpiBox.addView(tvDpiStatus)
+        val dpiRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        etDpiInput = EditText(activity).apply {
+            hint = "e.g. 411"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.MONOSPACE
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+        btnApplyDpi = Button(activity).apply {
+            isAllCaps = false
+            text = "Apply"
+            minWidth = dp(76)
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener { applyDisplayDpiWithCountdown() }
+        }
+        btnResetDpi = Button(activity).apply {
+            isAllCaps = false
+            text = "Reset"
+            minWidth = dp(72)
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener { resetDisplayDpi() }
+        }
+        themedSecondaryButtons.add(btnResetDpi)
+        dpiRow.addView(etDpiInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f).apply { marginEnd = dp(6) })
+        dpiRow.addView(btnApplyDpi, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) })
+        dpiRow.addView(btnResetDpi, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        dpiBox.addView(dpiRow, matchWrap())
+        card.addView(dpiBox, matchWrap(bottom = dp(10)))
+
+        // 6) Opt-in AI Agent UID 2000 Turbo toggle (default OFF)
+        val turboBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        themedSubCards.add(turboBox)
+        val turboTextCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        turboTextCol.addView(TextView(activity).apply {
+            text = "AI Agent UID 2000 Turbo"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTypeface(null, Typeface.BOLD)
+            themedPrimaryTexts.add(this)
+        })
+        turboTextCol.addView(TextView(activity).apply {
+            text = "Opt-in fast screencap, dumpsys top app & coordinate tap fallback. Falls back automatically when off."
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            themedMutedTexts.add(this)
+        })
+        turboBox.addView(turboTextCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+        val switchAgentTurbo = Switch(activity).apply {
+            isChecked = prefs.getBoolean(AgentTurboBackend.KEY_AGENT_TURBO_ENABLED, false)
+            minHeight = dp(48)
+            minWidth = dp(48)
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean(AgentTurboBackend.KEY_AGENT_TURBO_ENABLED, checked).apply()
+            }
+        }
+        turboBox.addView(switchAgentTurbo)
+        card.addView(turboBox)
+    }
+
+    private fun applyPhantomProcessTweak(disableKiller: Boolean) {
+        val engine = transportClient
+        if (engine == null || !engine.isConnected()) {
+            Toast.makeText(activity, "Connect UID 2000 engine first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val cmds = buildPhantomProcessCommands(disableKiller)
+        tvPhantomStatus.text = if (disableKiller) "Applying Phantom Process Killer bypass…" else "Restoring default Phantom Process Killer…"
+        ioExecutor.execute {
+            var lastErr = ""
+            var okCount = 0
+            for (cmd in cmds) {
+                val r = engine.executeShellV2(cmd, timeoutMs = 10_000L)
+                if (r.exitCode == 0) okCount++ else lastErr = r.stderr.ifBlank { r.errorMessage ?: "exit ${r.exitCode}" }
+            }
+            mainHandler.post {
+                if (isDetached.get()) return@post
+                tvPhantomStatus.text = if (okCount == cmds.size) {
+                    if (disableKiller) "Disabled: max_phantom_processes=2147483647, monitor=false."
+                    else "Restored Android default phantom process policy."
+                } else {
+                    "Partial result ($okCount/${cmds.size}): $lastErr"
+                }
+            }
+        }
+    }
+
+    private fun applyAnimationScaleTweak(scale: String) {
+        val cmds = buildAnimationScaleCommands(scale) ?: return
+        val engine = transportClient
+        if (engine == null || !engine.isConnected()) {
+            Toast.makeText(activity, "Connect UID 2000 engine first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        tvAnimStatus.text = "Applying animation scale ${scale}x…"
+        ioExecutor.execute {
+            var okCount = 0
+            var err = ""
+            for (cmd in cmds) {
+                val r = engine.executeShellV2(cmd, timeoutMs = 10_000L)
+                if (r.exitCode == 0) okCount++ else err = r.stderr.ifBlank { r.errorMessage ?: "exit ${r.exitCode}" }
+            }
+            mainHandler.post {
+                if (isDetached.get()) return@post
+                if (okCount == cmds.size) {
+                    activeAnimScale = scale
+                    tvAnimStatus.text = "Applied window, transition & animator scales = ${scale}x."
+                    applyTheme(isDark)
+                } else {
+                    tvAnimStatus.text = "Failed ($okCount/${cmds.size}): $err"
+                }
+            }
+        }
+    }
+
+    private fun applyDisplayDpiWithCountdown() {
+        val engine = transportClient
+        if (engine == null || !engine.isConnected()) {
+            Toast.makeText(activity, "Connect UID 2000 engine first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val rawText = etDpiInput.text?.toString()?.trim().orEmpty()
+        val parsedInput = rawText.toIntOrNull()
+        if (parsedInput == null) {
+            tvDpiStatus.text = "Enter a valid numeric DPI between 120 and 960."
+            return
+        }
+        val targetDpi = clampDpi(parsedInput)
+        etDpiInput.setText(targetDpi.toString())
+        tvDpiStatus.text = "Reading current wm density…"
+
+        ioExecutor.execute {
+            val curRes = engine.executeShellV2("wm density", timeoutMs = 8_000L)
+            val parsedDensity = parseWmDensityOutput(curRes.stdout)
+            val priorOverride = parsedDensity?.overrideDensity
+            val applyRes = engine.executeShellV2("wm density $targetDpi", timeoutMs = 8_000L)
+            mainHandler.post {
+                if (isDetached.get()) {
+                    if (applyRes.exitCode == 0) {
+                        val revertCmd = buildDpiRevertCommand(priorOverride)
+                        runCatching { engine.executeShellV2(revertCmd, timeoutMs = 5_000L) }
+                    }
+                    return@post
+                }
+                if (applyRes.exitCode != 0) {
+                    tvDpiStatus.text = "Failed: ${applyRes.stderr.ifBlank { applyRes.errorMessage ?: "exit ${applyRes.exitCode}" }}"
+                    return@post
+                }
+                dpiPriorOverride = priorOverride
+                dpiRevertPending.set(true)
+                showDpiRevertCountdownDialog(targetDpi, priorOverride)
+            }
+        }
+    }
+
+    private fun resetDisplayDpi() {
+        val engine = transportClient
+        if (engine == null || !engine.isConnected()) {
+            Toast.makeText(activity, "Connect UID 2000 engine first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        tvDpiStatus.text = "Resetting display density to physical default…"
+        ioExecutor.execute {
+            val r = engine.executeShellV2("wm density reset", timeoutMs = 8_000L)
+            mainHandler.post {
+                if (isDetached.get()) return@post
+                tvDpiStatus.text = if (r.exitCode == 0) "Display density reset to physical default."
+                else "Reset failed: ${r.stderr.ifBlank { r.errorMessage ?: "exit ${r.exitCode}" }}"
+            }
+        }
+    }
+
+    private fun showDpiRevertCountdownDialog(appliedDpi: Int, priorOverride: Int?) {
+        dpiCountdownDialog?.let { if (it.isShowing) runCatching { it.dismiss() } }
+        var remaining = DPI_REVERT_SECONDS
+        val dialog = Dialog(activity).apply {
+            requestWindowFeature(Window.FEATURE_NO_TITLE)
+            setCancelable(false)
+            setCanceledOnTouchOutside(false)
+        }
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(18), dp(18), dp(18))
+            background = makeRoundedBg(if (isDark) "#0E0E12" else "#FFFFFF", "#F59E0B", 16f)
+        }
+        root.addView(TextView(activity).apply {
+            text = "Keep Display DPI $appliedDpi?"
+            setTextColor(Color.parseColor(if (isDark) "#F2F2F5" else "#0F172A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTypeface(null, Typeface.BOLD)
+        })
+        val tvCount = TextView(activity).apply {
+            text = "Auto-reverting in ${remaining}s to protect screen usability."
+            setTextColor(Color.parseColor(if (isDark) "#FCD34D" else "#92400E"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            setPadding(0, dp(8), 0, dp(14))
+        }
+        root.addView(tvCount)
+
+        val btnRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        val btnRevert = makeDialogButton("Revert Now", primary = false, danger = true) {
+            triggerDpiRevertNow(priorOverride)
+            runCatching { dialog.dismiss() }
+        }
+        val btnKeep = makeDialogButton("Keep Changes", primary = true, danger = false) {
+            dpiRevertPending.set(false)
+            dpiRevertRunnable?.let { mainHandler.removeCallbacks(it) }
+            dpiRevertRunnable = null
+            tvDpiStatus.text = "Kept custom DPI: $appliedDpi (tap Reset anytime)."
+            runCatching { dialog.dismiss() }
+        }
+        btnRow.addView(btnRevert, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+        btnRow.addView(btnKeep, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(btnRow, matchWrap())
+
+        dialog.setContentView(root)
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setLayout((activity.resources.displayMetrics.widthPixels * 0.9f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        dialog.setOnDismissListener {
+            dpiRevertRunnable?.let { mainHandler.removeCallbacks(it) }
+            dpiRevertRunnable = null
+            if (dpiCountdownDialog === dialog) dpiCountdownDialog = null
+            activeDialogs.remove(dialog)
+            if (dpiRevertPending.getAndSet(false)) {
+                triggerDpiRevertNow(priorOverride)
+            }
+        }
+        dpiCountdownDialog = dialog
+        activeDialogs.add(dialog)
+
+        val tick = object : Runnable {
+            override fun run() {
+                if (!dpiRevertPending.get() || isDetached.get()) return
+                remaining--
+                if (remaining <= 0) {
+                    if (dpiRevertPending.getAndSet(false)) {
+                        triggerDpiRevertNow(priorOverride)
+                    }
+                    runCatching { if (dialog.isShowing) dialog.dismiss() }
+                } else {
+                    tvCount.text = "Auto-reverting in ${remaining}s to protect screen usability."
+                    mainHandler.postDelayed(this, 1000L)
+                }
+            }
+        }
+        dpiRevertRunnable = tick
+        runCatching { dialog.show() }
+        mainHandler.postDelayed(tick, 1000L)
+    }
+
+    private fun triggerDpiRevertNow(priorOverride: Int?) {
+        dpiRevertPending.set(false)
+        dpiRevertRunnable?.let { mainHandler.removeCallbacks(it) }
+        dpiRevertRunnable = null
+        val engine = transportClient ?: return
+        val cmd = buildDpiRevertCommand(priorOverride)
+        val exec = ioExecutor
+        if (exec.isShutdown) {
+            Thread { runCatching { engine.executeShellV2(cmd, timeoutMs = 5_000L) } }.start()
+            return
+        }
+        exec.execute {
+            val r = runCatching { engine.executeShellV2(cmd, timeoutMs = 8_000L) }.getOrNull()
+            mainHandler.post {
+                if (!isDetached.get()) {
+                    tvDpiStatus.text = if (r?.exitCode == 0) {
+                        if (priorOverride != null) "Reverted DPI to $priorOverride." else "Reverted DPI to physical default."
+                    } else {
+                        "Attempted DPI revert — verify display settings."
+                    }
+                }
+            }
+        }
+    }
+
+    private fun cancelAndRevertPendingDpiIfNeeded() {
+        dpiRevertRunnable?.let { mainHandler.removeCallbacks(it) }
+        dpiRevertRunnable = null
+        val shouldRevert = dpiRevertPending.getAndSet(false)
+        val prior = dpiPriorOverride
+        runCatching { if (dpiCountdownDialog?.isShowing == true) dpiCountdownDialog?.dismiss() }
+        dpiCountdownDialog = null
+        if (shouldRevert) {
+            val engine = transportClient ?: return
+            val cmd = buildDpiRevertCommand(prior)
+            Thread { runCatching { engine.executeShellV2(cmd, timeoutMs = 5_000L) } }.start()
+        }
+    }
+
+    private fun showExtractApkPickerDialog() {
+        val engine = transportClient
+        if (engine == null || !engine.isConnected()) {
+            Toast.makeText(activity, "Connect UID 2000 engine first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val pm = activity.packageManager
+        val launchIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val resolved = runCatching { pm.queryIntentActivities(launchIntent, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY) }.getOrDefault(emptyList())
+        val appMap = LinkedHashMap<String, Pair<String, String>>()
+        for (ri in resolved) {
+            val pkg = ri.activityInfo?.packageName?.trim().orEmpty()
+            if (pkg.isEmpty() || !LocalAdbEngine.validatePackageName(pkg) || appMap.containsKey(pkg)) continue
+            val label = runCatching { ri.loadLabel(pm).toString() }.getOrDefault(pkg).ifBlank { pkg }
+            val ver = runCatching { pm.getPackageInfo(pkg, 0).versionName ?: "1.0" }.getOrDefault("1.0")
+            appMap[pkg] = label to ver
+        }
+        // Include loaded ADB apps if available
+        loadedApps.forEach { entry ->
+            if (!appMap.containsKey(entry.packageName) && LocalAdbEngine.validatePackageName(entry.packageName)) {
+                val ver = runCatching { pm.getPackageInfo(entry.packageName, 0).versionName ?: "1.0" }.getOrDefault("1.0")
+                appMap[entry.packageName] = entry.label to ver
+            }
+        }
+        val apps = appMap.entries.map { Triple(it.key, it.value.first, it.value.second) }
+            .sortedBy { it.second.lowercase(Locale.ROOT) }
+        if (apps.isEmpty()) {
+            tvExtractStatus.text = "No apps found to extract."
+            return
+        }
+
+        val dialog = Dialog(activity).apply {
+            requestWindowFeature(Window.FEATURE_NO_TITLE)
+            setCancelable(true)
+        }
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            background = makeRoundedBg(if (isDark) "#0E0E12" else "#FFFFFF", if (isDark) "#23232E" else "#CBD5E1", 16f)
+        }
+        root.addView(TextView(activity).apply {
+            text = "Extract Installed App (.apks)"
+            setTextColor(Color.parseColor(if (isDark) "#F2F2F5" else "#0F172A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTypeface(null, Typeface.BOLD)
+        })
+        val etSearch = EditText(activity).apply {
+            hint = "Search app or package…"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(Color.parseColor(if (isDark) "#F2F2F5" else "#0F172A"))
+            setHintTextColor(Color.parseColor(if (isDark) "#8A8A98" else "#64748B"))
+            background = makeRoundedBg(if (isDark) "#121217" else "#F8FAFC", if (isDark) "#262D40" else "#CBD5E1", 10f)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+        root.addView(etSearch, matchWrap(top = dp(8), bottom = dp(8)))
+        val listBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(300))
+            addView(listBox)
+        }
+        root.addView(scroll)
+
+        fun render(q: String) {
+            listBox.removeAllViews()
+            val query = q.trim().lowercase(Locale.ROOT)
+            apps.filter { query.isEmpty() || it.second.lowercase(Locale.ROOT).contains(query) || it.first.lowercase(Locale.ROOT).contains(query) }
+                .take(80)
+                .forEach { (pkg, label, ver) ->
+                    val b = Button(activity).apply {
+                        isAllCaps = false
+                        gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                        text = "$label (v$ver)\n$pkg"
+                        minHeight = dp(48)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                        setTextColor(Color.parseColor(if (isDark) "#F2F2F5" else "#0F172A"))
+                        background = makeRoundedBg(if (isDark) "#16161D" else "#F1F5F9", if (isDark) "#262D40" else "#CBD5E1", 10f)
+                        setPadding(dp(12), dp(8), dp(12), dp(8))
+                        setOnClickListener {
+                            dialog.dismiss()
+                            extractInstalledAppApks(pkg, label, ver)
+                        }
+                    }
+                    listBox.addView(b, matchWrap(bottom = dp(6)))
+                }
+        }
+        render("")
+        etSearch.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) { render(s?.toString().orEmpty()) }
+        })
+        root.addView(makeDialogButton("Cancel", primary = false) { dialog.dismiss() }, matchWrap(top = dp(8)))
+        dialog.setContentView(root)
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setLayout((activity.resources.displayMetrics.widthPixels * 0.92f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        activeDialogs.add(dialog)
+        dialog.setOnDismissListener { activeDialogs.remove(dialog) }
+        runCatching { dialog.show() }
+    }
+
+    private fun extractInstalledAppApks(pkgName: String, label: String, versionName: String) {
+        val engine = transportClient ?: return
+        if (!LocalAdbEngine.validatePackageName(pkgName)) {
+            tvExtractStatus.text = "Invalid package name rejected."
+            return
+        }
+        if (!isExtractingApk.compareAndSet(false, true)) {
+            Toast.makeText(activity, "An extraction is already running", Toast.LENGTH_SHORT).show()
+            return
+        }
+        tvExtractStatus.text = "Querying pm path for $label…"
+        ioExecutor.execute {
+            val stageDir = File(activity.cacheDir, "ferrite_apks_stage_${System.nanoTime()}").apply { mkdirs() }
+            try {
+                val res = engine.executeShellV2("pm path ${LocalAdbEngine.shellSingleQuote(pkgName)}", timeoutMs = 15_000L)
+                val apkPaths = parsePmPathOutput(res.stdout)
+                if (apkPaths.isEmpty()) {
+                    mainHandler.post {
+                        if (!isDetached.get()) tvExtractStatus.text = "No APK paths returned for $pkgName."
+                    }
+                    return@execute
+                }
+                val hasAllFiles = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    runCatching { Environment.isExternalStorageManager() }.getOrDefault(false)
+                } else true
+                val targetDir = if (hasAllFiles) {
+                    File(LocalAdbEngine.INTERNAL_STORAGE_ROOT, "Download/Ferrite_APKs")
+                } else {
+                    File(activity.filesDir, "zarchive_workspace/Ferrite_APKs")
+                }.apply { mkdirs() }
+                val safeVer = versionName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "1" }
+                val outFile = File(targetDir, "${pkgName}_v${safeVer}.apks")
+
+                val sources = mutableListOf<PureArchiveEngine.ArchiveSourceItem>()
+                for (remotePath in apkPaths) {
+                    val fileName = remotePath.substringAfterLast('/')
+                    val staged = File(stageDir, fileName)
+                    val localFile = File(remotePath)
+                    if (localFile.exists() && localFile.canRead()) {
+                        FileInputStream(localFile).use { inp -> FileOutputStream(staged).use { out -> inp.copyTo(out, IO_BUFFER_BYTES) } }
+                    } else {
+                        var writeErr: Throwable? = null
+                        val streamRes = FileOutputStream(staged).use { fos ->
+                            engine.executeShellV2Raw(
+                                command = "cat ${LocalAdbEngine.shellSingleQuote(remotePath)}",
+                                stdinStream = null,
+                                closeStdinWhenDone = true,
+                                onStdout = { chunk ->
+                                    if (writeErr == null) {
+                                        try { fos.write(chunk) } catch (t: Throwable) { writeErr = t }
+                                    }
+                                },
+                                onStderr = null,
+                                timeoutMs = 120_000L
+                            )
+                        }
+                        if (writeErr != null || streamRes.exitCode != 0) {
+                            throw java.io.IOException("Failed reading $fileName (exit ${streamRes.exitCode})")
+                        }
+                    }
+                    sources.add(
+                        PureArchiveEngine.ArchiveSourceItem(
+                            archivePath = fileName,
+                            isDirectory = false,
+                            sizeBytes = staged.length(),
+                            lastModifiedMs = staged.lastModified(),
+                            openStream = { FileInputStream(staged) }
+                        )
+                    )
+                }
+
+                val zipRes = FileOutputStream(outFile).use { fos ->
+                    PureArchiveEngine.createZipEnhanced(
+                        sources = sources,
+                        outputStream = fos,
+                        password = null,
+                        useParallel = false,
+                        stageDir = stageDir
+                    )
+                }
+                if (!zipRes.success) {
+                    throw java.io.IOException(zipRes.message.ifBlank { "Archive packaging failed" })
+                }
+                if (hasAllFiles) {
+                    runCatching { MediaScannerConnection.scanFile(activity.applicationContext, arrayOf(outFile.absolutePath), null, null) }
+                }
+                mainHandler.post {
+                    if (!isDetached.get()) {
+                        tvExtractStatus.text = "Saved ${outFile.name} (${sources.size} APK part(s), ${formatBytes(outFile.length())}) to ${outFile.parentFile?.name}/"
+                    }
+                }
+            } catch (t: Throwable) {
+                mainHandler.post {
+                    if (!isDetached.get()) tvExtractStatus.text = "Extract failed: ${t.message ?: t.javaClass.simpleName}"
+                }
+            } finally {
+                runCatching { stageDir.deleteRecursively() }
+                isExtractingApk.set(false)
+            }
+        }
     }
 
     private fun rebuildShellPresets() {
@@ -1404,13 +2849,95 @@ class SystemToolsController(
         showTrackedDialog(dialog)
     }
 
+    private fun onDaemonStartOrRestartClicked(isRestart: Boolean) {
+        val engine = localAdbEngine ?: return
+        val client = transportClient ?: return
+        if (!daemonAutoStartInFlight.compareAndSet(false, true)) return
+        val launchDaemonNow: () -> Unit = {
+            if (client.isDetachedModeEnabled()) {
+                lastAdbNotice = if (isRestart) "Restarting Detached Daemon…" else "Starting Detached Daemon…"
+                updateAdbHeaderUi()
+                client.startOrRestartDaemon(engine) { result ->
+                    daemonAutoStartInFlight.set(false)
+                    mainHandler.post {
+                        if (isDetached.get()) return@post
+                        result.onSuccess { st ->
+                            lastAdbNotice = "Detached Daemon running (PID ${st.daemonPid})."
+                            runCatching { AdbPairingService.startKeepalive(activity, "Detached Daemon · UID 2000 · PID ${st.daemonPid}") }
+                            Toast.makeText(activity, "Detached Daemon · UID 2000", Toast.LENGTH_SHORT).show()
+                            refresh()
+                            if (activeMode == MODE_APPS) loadInstalledApps()
+                        }.onFailure { err ->
+                            lastAdbNotice = "Daemon launch failed: ${err.message ?: err.javaClass.simpleName} (Wireless ADB active)."
+                            refresh()
+                        }
+                    }
+                }
+            } else {
+                daemonAutoStartInFlight.set(false)
+                lastAdbNotice = "Wireless ADB · UID 2000 active."
+                refresh()
+                if (activeMode == MODE_APPS) loadInstalledApps()
+            }
+        }
+        if (engine.isConnected()) {
+            launchDaemonNow()
+        } else {
+            val portHint = discoveredConnectPort
+            lastAdbNotice = if (portHint in 1..65535) "Connecting to discovered port $portHint…" else "Connecting Wireless ADB…"
+            updateAdbHeaderUi()
+            val cb: (LocalAdbEngine.ConnectResult) -> Unit = { res ->
+                mainHandler.post {
+                    if (isDetached.get()) {
+                        daemonAutoStartInFlight.set(false)
+                        return@post
+                    }
+                    when (res) {
+                        is LocalAdbEngine.ConnectResult.Connected -> launchDaemonNow()
+                        is LocalAdbEngine.ConnectResult.Error -> {
+                            daemonAutoStartInFlight.set(false)
+                            lastAdbNotice = res.message
+                            refresh()
+                        }
+                    }
+                }
+            }
+            if (portHint in 1..65535) {
+                engine.connectManual(LocalAdbEngine.LOOPBACK_HOST, portHint, cb)
+            } else {
+                engine.connect(cb)
+            }
+        }
+    }
+
+    private fun onDaemonStopClicked() {
+        val client = transportClient ?: return
+        lastAdbNotice = "Stopping UID 2000 daemon…"
+        updateAdbHeaderUi()
+        client.stopDaemon(disconnectAdb = true) {
+            mainHandler.post {
+                if (isDetached.get()) return@post
+                loadedApps = emptyList()
+                renderAppsList()
+                lastAdbNotice = "Stopped UID 2000 daemon and disconnected Wireless ADB."
+                refresh()
+            }
+        }
+    }
+
     private fun onConnectToggleClicked() {
         val engine = localAdbEngine ?: return
         if (engine.isConnected()) {
             engine.disconnect()
-            loadedApps = emptyList()
-            renderAppsList()
-            lastAdbNotice = "Disconnected from Wireless Debugging."
+            if (transportClient?.isDaemonAlive() != true) {
+                loadedApps = emptyList()
+                renderAppsList()
+            }
+            lastAdbNotice = if (transportClient?.isDaemonAlive() == true) {
+                "Wireless ADB disconnected (Detached Daemon still running)."
+            } else {
+                "Disconnected from Wireless Debugging."
+            }
             refresh()
             return
         }
@@ -1496,6 +3023,7 @@ class SystemToolsController(
             confirmLabel = "Unpair & Delete",
             danger = true
         ) {
+            transportClient?.stopDaemonBlocking(disconnectAdb = true)
             localAdbEngine?.disconnect()
             AdbKeyStore.clearIdentity(activity.applicationContext)
             prefs.edit()
@@ -1512,9 +3040,9 @@ class SystemToolsController(
     // ---- UID 2000 App Manager + Permissions & AppOps ----
 
     private fun loadInstalledApps() {
-        val engine = localAdbEngine ?: return
+        val engine = transportClient ?: return
         if (!engine.isConnected()) {
-            tvAppsSummary.text = "Connect Wireless ADB above to manage installed apps."
+            tvAppsSummary.text = "Start UID 2000 above to manage installed apps."
             return
         }
         if (isAppsLoading) return
@@ -1705,9 +3233,9 @@ class SystemToolsController(
     }
 
     private fun runPrivilegedPackageAction(app: AppEntry, baseCmd: String, verb: String, reloadAfter: Boolean) {
-        val engine = localAdbEngine ?: return
+        val engine = transportClient ?: return
         if (!engine.isConnected()) {
-            Toast.makeText(activity, "Wireless ADB disconnected", Toast.LENGTH_SHORT).show()
+            Toast.makeText(activity, "UID 2000 engine stopped", Toast.LENGTH_SHORT).show()
             return
         }
         if (!LocalAdbEngine.validatePackageName(app.packageName) ||
@@ -1733,7 +3261,7 @@ class SystemToolsController(
     }
 
     private fun showPermissionsAndAppOpsDialog(app: AppEntry) {
-        val engine = localAdbEngine ?: return
+        val engine = transportClient ?: return
         if (!LocalAdbEngine.validatePackageName(app.packageName)) return
         val dialog = createThemedDialog("Permissions & AppOps · ${app.label}")
         val body = dialog.findViewById<LinearLayout>(DIALOG_BODY_ID)
@@ -2044,8 +3572,8 @@ class SystemToolsController(
      * to pm install-write, always deletes temp files in finally, and abandons on error/cancel.
      */
     private fun streamPackageViaAdbSilent(preview: PackagePreview) {
-        val engine = localAdbEngine ?: run {
-            finishAdbInstall(false, "Wireless ADB engine unavailable.")
+        val engine = transportClient ?: run {
+            finishAdbInstall(false, "UID 2000 transport unavailable.")
             return
         }
         var adbSessionId = -1
@@ -2203,7 +3731,7 @@ class SystemToolsController(
     }
 
     private fun writeSplitViaAdbRaw(
-        engine: LocalAdbEngine,
+        engine: DaemonTransportClient,
         sessionId: Int,
         splitName: String,
         exactBytes: Long,
@@ -2246,7 +3774,7 @@ class SystemToolsController(
      * Removes partial files via rm -f on cancel, timeout, or non-zero exit code.
      */
     private fun copyObbZipEntryViaAdbRaw(
-        engine: LocalAdbEngine,
+        engine: DaemonTransportClient,
         zis: ZipInputStream,
         target: LocalAdbEngine.ValidatedObbTarget
     ): Boolean {
@@ -2453,7 +3981,7 @@ class SystemToolsController(
         val adbSid = activeAdbInstallSessionId.getAndSet(-1)
         if (adbSid > 0) {
             shellExecutor.execute {
-                runCatching { localAdbEngine?.executeShellV2("pm install-abandon $adbSid", timeoutMs = 8_000L) }
+                runCatching { transportClient?.executeShellV2("pm install-abandon $adbSid", timeoutMs = 8_000L) }
             }
         }
         activeSessionId.set(-1)
@@ -2494,9 +4022,9 @@ class SystemToolsController(
             var launchError: String? = null
 
             if (useAdb) {
-                val engine = localAdbEngine
+                val engine = transportClient
                 if (engine == null || !engine.isConnected()) {
-                    launchError = "Wireless ADB disconnected."
+                    launchError = "UID 2000 transport disconnected."
                 } else {
                     val res = engine.executeShellV2(
                         command = command,
@@ -2906,6 +4434,8 @@ class SystemToolsController(
         private const val MODE_APPS = 0
         private const val MODE_INSTALLER = 1
         private const val MODE_SHELL = 2
+        private const val MODE_TWEAKS = 3
+        private const val MODE_BROKER = 4
 
         private const val FILTER_USER = 0
         private const val FILTER_SYSTEM = 1
@@ -2916,6 +4446,10 @@ class SystemToolsController(
         private const val MAX_STAGED_SPLIT_BYTES = 1024L * 1024L * 1024L
         internal const val MAX_SHELL_OUTPUT_BYTES = 256 * 1024
         private const val SHELL_TIMEOUT_MS = 20_000L
+        private const val DPI_REVERT_SECONDS = 10
+        const val MIN_DPI = 120
+        const val MAX_DPI = 960
+        val ANIMATION_SCALE_ALLOWLIST: Set<String> = setOf("0", "0.5", "1")
 
         private const val TONE_MUTED = 0
         private const val TONE_INFO = 1
@@ -2924,5 +4458,68 @@ class SystemToolsController(
 
         private val PERM_NAME_REGEX = Regex("^[a-zA-Z0-9._]+$")
         private val OP_NAME_REGEX = Regex("^[A-Z0-9_]+$")
+        private val PHYSICAL_DENSITY_REGEX = Regex("Physical density:\\s*(\\d+)", RegexOption.IGNORE_CASE)
+        private val OVERRIDE_DENSITY_REGEX = Regex("Override density:\\s*(\\d+)", RegexOption.IGNORE_CASE)
+
+        data class WmDensityInfo(
+            val physicalDensity: Int?,
+            val overrideDensity: Int?
+        )
+
+        fun isAllowedAnimationScale(scale: String?): Boolean =
+            scale != null && scale in ANIMATION_SCALE_ALLOWLIST
+
+        fun buildAnimationScaleCommands(scale: String): List<String>? {
+            if (!isAllowedAnimationScale(scale)) return null
+            return listOf(
+                "settings put global window_animation_scale $scale",
+                "settings put global transition_animation_scale $scale",
+                "settings put global animator_duration_scale $scale"
+            )
+        }
+
+        fun buildPhantomProcessCommands(disableKiller: Boolean): List<String> = if (disableKiller) {
+            listOf(
+                "device_config set_sync_disabled_for_tests persistent",
+                "device_config put activity_manager max_phantom_processes 2147483647",
+                "settings put global settings_enable_monitor_phantom_procs false"
+            )
+        } else {
+            listOf(
+                "device_config set_sync_disabled_for_tests none",
+                "device_config delete activity_manager max_phantom_processes",
+                "settings delete global settings_enable_monitor_phantom_procs"
+            )
+        }
+
+        fun clampDpi(raw: Int): Int = raw.coerceIn(MIN_DPI, MAX_DPI)
+
+        fun parseWmDensityOutput(output: String): WmDensityInfo? {
+            if (output.isBlank()) return null
+            val physical = PHYSICAL_DENSITY_REGEX.find(output)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            val override = OVERRIDE_DENSITY_REGEX.find(output)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            return if (physical == null && override == null) null else WmDensityInfo(physical, override)
+        }
+
+        fun buildDpiRevertCommand(priorOverrideDpi: Int?): String =
+            if (priorOverrideDpi != null) "wm density ${clampDpi(priorOverrideDpi)}" else "wm density reset"
+
+        /**
+         * Parses multi-line "pm path <pkg>" output and strictly accepts only validated
+         * absolute "package:/.../*.apk" paths with no traversal or NUL bytes.
+         */
+        fun parsePmPathOutput(output: String): List<String> {
+            if (output.isBlank()) return emptyList()
+            val results = LinkedHashSet<String>()
+            for (line in output.lineSequence()) {
+                val trimmed = line.trim()
+                if (!trimmed.startsWith("package:")) continue
+                val path = trimmed.removePrefix("package:").trim()
+                if (!path.startsWith("/") || !path.lowercase(Locale.ROOT).endsWith(".apk")) continue
+                if (path.contains("..") || path.contains('\u0000') || path.contains('\n') || path.contains('\r')) continue
+                results.add(path)
+            }
+            return results.toList()
+        }
     }
 }

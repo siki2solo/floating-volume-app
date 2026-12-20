@@ -302,6 +302,86 @@ class LocalAdbProtocolTest {
         assertNull(LocalAdbEngine.validateXapkObbEntryPath("Android/data/com.example.game/main.obb"))
     }
 
+    @Test
+    fun v66_symlinkNormalizationTierClassificationAndProtectedRoots() {
+        // /sdcard and /storage/self/primary MUST normalize before tier/handoff/delete checks
+        assertEquals(
+            "/storage/emulated/0/Android/data/com.example.app/files",
+            LocalAdbEngine.normalizeStoragePath("/sdcard/Android/data/com.example.app/files")
+        )
+        assertEquals(
+            "/storage/emulated/0/Android/obb/com.example.game",
+            LocalAdbEngine.normalizeStoragePath("/storage/self/primary/Android/obb/com.example.game/")
+        )
+        assertEquals(
+            "/storage/emulated/0/Download",
+            LocalAdbEngine.normalizeStoragePath("/sdcard/Download")
+        )
+        assertEquals("/", LocalAdbEngine.normalizeStoragePath("/"))
+        assertEquals("/", LocalAdbEngine.normalizeStoragePath("///"))
+
+        // Traversal and NUL rejection
+        assertNull(LocalAdbEngine.normalizeStoragePath("/sdcard/../data"))
+        assertNull(LocalAdbEngine.normalizeStoragePath("/storage/emulated/0/Android/data/ok\u0000bad"))
+        assertNull(LocalAdbEngine.normalizeStoragePath("relative/path"))
+
+        // 3-tier classification after symlink normalization
+        assertEquals(LocalAdbEngine.PathTier.DIRECT_WRITABLE, LocalAdbEngine.classifyPathTier("/sdcard/Download/a.zip"))
+        assertEquals(LocalAdbEngine.PathTier.ADB_WRITABLE, LocalAdbEngine.classifyPathTier("/sdcard/Android/data/com.a"))
+        assertEquals(LocalAdbEngine.PathTier.ADB_WRITABLE, LocalAdbEngine.classifyPathTier("/storage/self/primary/Android/obb/com.b"))
+        assertEquals(LocalAdbEngine.PathTier.ADB_WRITABLE, LocalAdbEngine.classifyPathTier("/data/local/tmp/ferrite.bin"))
+        assertEquals(LocalAdbEngine.PathTier.ROOT_READ_ONLY, LocalAdbEngine.classifyPathTier("/system/build.prop"))
+        assertEquals(LocalAdbEngine.PathTier.ROOT_READ_ONLY, LocalAdbEngine.classifyPathTier("/"))
+        assertEquals(LocalAdbEngine.PathTier.BLOCKED, LocalAdbEngine.classifyPathTier("/sdcard/../system"))
+
+        // Seamless FUSE -> UID 2000 ADB handoff
+        assertTrue(LocalAdbEngine.shouldHandoffToAdb("/sdcard/Android/data"))
+        assertTrue(LocalAdbEngine.shouldHandoffToAdb("/storage/self/primary/Android/obb/com.game"))
+        assertFalse(LocalAdbEngine.shouldHandoffToAdb("/sdcard/Download"))
+
+        // All 8 critical protected roots locked against delete/rename
+        val eightRoots = listOf(
+            "/",
+            "/system",
+            "/vendor",
+            "/product",
+            "/data",
+            "/storage/emulated/0",
+            "/sdcard",
+            "/storage/self/primary",
+            "/storage/emulated/0/Android/data",
+            "/sdcard/Android/data/",
+            "/storage/emulated/0/Android/obb",
+            "/storage/self/primary/Android/obb/"
+        )
+        eightRoots.forEach { root ->
+            assertTrue("Expected protected root: $root", LocalAdbEngine.isProtectedCriticalRoot(root))
+            assertFalse("Expected delete/rename blocked: $root", LocalAdbEngine.canDeleteOrRenameTieredPath(root))
+        }
+        assertFalse(LocalAdbEngine.canDeleteOrRenameTieredPath("/system/build.prop"))
+        assertTrue(LocalAdbEngine.canDeleteOrRenameTieredPath("/sdcard/Download/report.log"))
+        assertTrue(LocalAdbEngine.canDeleteOrRenameTieredPath("/sdcard/Android/data/com.example.app/cache"))
+
+        // SELinux denial classification
+        assertTrue(LocalAdbEngine.isSelinuxPermissionDenied("find: /data/user: Permission denied", "", 1))
+        assertTrue(LocalAdbEngine.isSelinuxPermissionDenied("", "EACCES", 0))
+        assertTrue(LocalAdbEngine.isSelinuxPermissionDenied("", "", 13))
+        assertFalse(LocalAdbEngine.isSelinuxPermissionDenied("", "ok", 0))
+
+        // Tiered Toybox parser on '/' must produce single-slash paths (no '//')
+        val rootListing = listOf(
+            "directory\t4096\t1700000000\t/system",
+            "directory\t4096\t1700000000\t/data",
+            "symbolic link\t11\t1700000000\t/sdcard"
+        ).joinToString("\n")
+        val rootParsed = LocalAdbEngine.parseToyboxStatListingTiered(rootListing, "/")
+        assertEquals(3, rootParsed.size)
+        assertEquals("/system", rootParsed[0].fullPath)
+        assertEquals("system", rootParsed[0].name)
+        assertTrue(rootParsed[0].isDirectory)
+        assertTrue(rootParsed[2].isSymlink)
+    }
+
     private fun ByteArray.indexOf(value: Byte, startIndex: Int): Int {
         for (i in startIndex until size) if (this[i] == value) return i
         return -1
