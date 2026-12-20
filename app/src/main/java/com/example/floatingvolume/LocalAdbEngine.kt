@@ -337,7 +337,8 @@ class LocalAdbEngine(
         if (port !in 1..65535) {
             return PairingResult.Error("Invalid pairing port: $port")
         }
-        if (!PAIRING_CODE_REGEX.matches(pairingCode)) {
+        val cleanCode = pairingCode.trim()
+        if (!PAIRING_CODE_REGEX.matches(cleanCode)) {
             return PairingResult.Error("Pairing code must be exactly 6 digits.")
         }
 
@@ -361,7 +362,7 @@ class LocalAdbEngine(
             val ekm64 = exportAdbKeyingMaterial(tlsSocket)
                 ?: return PairingResult.Error("Failed to export TLS 1.3 keying material on this device.")
 
-            val pwBytes = pairingCode.toByteArray(Charsets.UTF_8)
+            val pwBytes = cleanCode.toByteArray(Charsets.UTF_8)
             val combinedPassword = ByteArray(pwBytes.size + ekm64.size)
             System.arraycopy(pwBytes, 0, combinedPassword, 0, pwBytes.size)
             System.arraycopy(ekm64, 0, combinedPassword, pwBytes.size, ekm64.size)
@@ -397,6 +398,12 @@ class LocalAdbEngine(
 
             connectionState = ConnectionState.DISCONNECTED
             PairingResult.Success(endpoint = "$host:$port", keyFingerprint = identity.fingerprintHex)
+        } catch (_: javax.crypto.AEADBadTagException) {
+            connectionState = ConnectionState.DISCONNECTED
+            PairingResult.Error("Pairing key mismatch (wrong 6-digit code or expired dialog). Open 'Pair device with pairing code' again and retry.")
+        } catch (_: javax.crypto.AEADBadTagException) {
+            connectionState = ConnectionState.DISCONNECTED
+            PairingResult.Error("Pairing key mismatch (wrong 6-digit code or expired dialog). Open 'Pair device with pairing code' again and retry.")
         } catch (se: SecurityException) {
             connectionState = ConnectionState.DISCONNECTED
             PairingResult.Error("Pairing authentication failed: ${se.message ?: "wrong code or invalid share"}")

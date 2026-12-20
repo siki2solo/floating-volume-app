@@ -58,16 +58,35 @@ class LocalAdbProtocolTest {
 
     @Test
     fun spake2Ed25519_generatorsValidAndClientServerDeriveSameKey() {
+        val expectedM = "5ada7e4bf6ddd9adb6626d32131c6b5c51a1e347a3478f53cfcf441b88eed12e"
+        val expectedN = "10e3df0ae37d8e7a99b5fe74b44672103dbddcbd06af680d71329a11693bc778"
+        assertEquals(expectedM, Spake2Ed25519.M_COMPRESSED.joinToString("") { "%02x".format(it) })
+        assertEquals(expectedN, Spake2Ed25519.N_COMPRESSED.joinToString("") { "%02x".format(it) })
+
+        // AOSP pairing_auth.cpp passes sizeof(kClientName) / sizeof(kServerName) (16 B incl. trailing NUL)
+        assertEquals(16, Spake2Ed25519.CLIENT_NAME.size)
+        assertEquals(16, Spake2Ed25519.SERVER_NAME.size)
+        assertEquals(0.toByte(), Spake2Ed25519.CLIENT_NAME.last())
+        assertEquals(0.toByte(), Spake2Ed25519.SERVER_NAME.last())
+        // AOSP aes_128_gcm.cpp passes sizeof(info) - 1 (32 B, NO trailing NUL)
+        assertEquals(32, Spake2Ed25519.HKDF_INFO.size)
+        assertEquals('y'.code.toByte(), Spake2Ed25519.HKDF_INFO.last())
+
         assertTrue(Spake2Ed25519.isValidNonSmallOrderPoint(Spake2Ed25519.M_COMPRESSED))
         assertTrue(Spake2Ed25519.isValidNonSmallOrderPoint(Spake2Ed25519.N_COMPRESSED))
         val mPt = Spake2Ed25519.decodePoint(Spake2Ed25519.M_COMPRESSED)!!
         val nPt = Spake2Ed25519.decodePoint(Spake2Ed25519.N_COMPRESSED)!!
         assertTrue(Spake2Ed25519.isOnCurve(mPt))
         assertTrue(Spake2Ed25519.isOnCurve(nPt))
-        assertTrue(Spake2Ed25519.isIdentity(Spake2Ed25519.scalarMul(mPt, Spake2Ed25519.L)))
-        assertTrue(Spake2Ed25519.isIdentity(Spake2Ed25519.scalarMul(nPt, Spake2Ed25519.L)))
 
-        val pw = ("123456".toByteArray(Charsets.UTF_8)) + ByteArray(64) { (it * 3).toByte() }
+        // BoringSSL M and N have order 8*L (NOT L); verify scalarMul preserves the 8-torsion component
+        val eightL = Spake2Ed25519.L.shiftLeft(3)
+        assertFalse(Spake2Ed25519.isIdentity(Spake2Ed25519.scalarMul(mPt, Spake2Ed25519.L)))
+        assertFalse(Spake2Ed25519.isIdentity(Spake2Ed25519.scalarMul(nPt, Spake2Ed25519.L)))
+        assertTrue(Spake2Ed25519.isIdentity(Spake2Ed25519.scalarMul(mPt, eightL)))
+        assertTrue(Spake2Ed25519.isIdentity(Spake2Ed25519.scalarMul(nPt, eightL)))
+
+        val pw = ("462482".toByteArray(Charsets.UTF_8)) + ByteArray(64) { (it * 3).toByte() }
         val client = Spake2Ed25519(Spake2Ed25519.Role.CLIENT, pw, secureRandom = SecureRandom(byteArrayOf(1, 2, 3)))
         val server = Spake2Ed25519(Spake2Ed25519.Role.SERVER, pw, secureRandom = SecureRandom(byteArrayOf(4, 5, 6)))
 

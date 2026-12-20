@@ -15,10 +15,9 @@ import javax.crypto.spec.SecretKeySpec
  * ZERO native C++/.so dependencies, ZERO external libraries.
  *
  * Protocol constants & attribution:
- * - Identities: "adb pair client" / "adb pair server" (AOSP pairing_auth.cpp, Apache 2.0)
- * - HKDF info: "adb pairing_auth aes-128-gcm key" (AOSP pairing_auth.cpp, Apache 2.0)
- * - Curve: Edwards25519 (RFC 8032 / BoringSSL spake25519, Apache 2.0)
- * - Generator points M and N: prime-order Edwards25519 points (RFC 9382 / BoringSSL, Apache 2.0)
+ * - Identities: "adb pair client\0" (16 B) / "adb pair server\0" (16 B) (AOSP pairing_auth.cpp sizeof(), Apache 2.0)
+ * - HKDF info: "adb pairing_auth aes-128-gcm key" (32 B) (AOSP aes_128_gcm.cpp sizeof(info) - 1, Apache 2.0)
+ * - Curve & generators: BoringSSL spake25519.cc kM/kN (order 8*l), Apache 2.0
  */
 class Spake2Ed25519(
     private val role: Role,
@@ -65,23 +64,27 @@ class Spake2Ed25519(
         fun currentDecryptSeq(): Long = decryptSeq
     }
 
-    private val privateScalar: BigInteger
+    private val privateKey: BigInteger
+    private val passwordHash: ByteArray
     private val passwordScalar: BigInteger
     private var localMsg: ByteArray? = null
     private var completed = false
 
     init {
         val raw = ByteArray(32).also { secureRandom.nextBytes(it) }
-        // Keep scalar in [1, l - 1]
-        privateScalar = fromLittleEndian(raw).mod(L.subtract(BigInteger.ONE)).add(BigInteger.ONE)
-        passwordScalar = hashPasswordToScalar(password)
+        // BoringSSL spake25519: private_key = left_shift_3(x) = 8 * x where x in [1, l - 1]
+        val baseScalar = fromLittleEndian(raw).mod(L.subtract(BigInteger.ONE)).add(BigInteger.ONE)
+        privateKey = baseScalar.shiftLeft(3)
+        // BoringSSL spake25519 keeps raw SHA-512(password) for the transcript and reduces mod l for blinding
+        passwordHash = MessageDigest.getInstance("SHA-512").digest(password)
+        passwordScalar = fromLittleEndian(passwordHash).mod(L)
     }
 
     /** Generates this peer's 32-byte compressed Ed25519 SPAKE2 public share. */
     fun generateMessage(): ByteArray {
         localMsg?.let { return it.copyOf() }
         val blindPoint = if (role == Role.CLIENT) M_POINT else N_POINT
-        val share = add(scalarMul(BASE_POINT, privateScalar), scalarMul(blindPoint, passwordScalar))
+        val share = add(scalarMul(BASE_POINT, privateKey), scalarMul(blindPoint, passwordScalar))
         val encoded = encodePoint(share)
         localMsg = encoded
         return encoded.copyOf()
@@ -108,15 +111,14 @@ class Spake2Ed25519(
             throw SecurityException("Rejected degenerate SPAKE2 shared element")
         }
 
-        // Multiply by cofactor 8 * privateScalar to clear any torsion component
-        val cofactorScalar = privateScalar.multiply(COFACTOR).mod(L)
-        val sharedPoint = scalarMul(unblinded, cofactorScalar)
+        // BoringSSL spake25519: K = (8 * x) * (peer - w * peerBlind); clears any 8-torsion component
+        val sharedPoint = scalarMul(unblinded, privateKey)
         if (isIdentity(sharedPoint)) {
             throw SecurityException("SPAKE2 shared secret collapsed to identity")
         }
         val kBytes = encodePoint(sharedPoint)
 
-        // BoringSSL SPAKE2 transcript ordering: always (clientName, serverName, clientMsg, serverMsg, K, pw)
+        // BoringSSL SPAKE2 transcript ordering: (clientName, serverName, clientMsg, serverMsg, K, SHA-512(pw))
         val (cName, sName) = if (role == Role.CLIENT) myName to peerName else peerName to myName
         val (cMsg, sMsg) = if (role == Role.CLIENT) myMsg to peerMsg else peerMsg to myMsg
 
@@ -126,7 +128,7 @@ class Spake2Ed25519(
         updateWithLen64LE(sha512, cMsg)
         updateWithLen64LE(sha512, sMsg)
         updateWithLen64LE(sha512, kBytes)
-        updateWithLen64LE(sha512, password)
+        updateWithLen64LE(sha512, passwordHash)
 
         completed = true
         return sha512.digest()
@@ -148,8 +150,10 @@ class Spake2Ed25519(
         const val GCM_TAG_BITS = 128
         const val GCM_NONCE_BYTES = 12
 
-        val CLIENT_NAME: ByteArray = "adb pair client".toByteArray(Charsets.UTF_8)
-        val SERVER_NAME: ByteArray = "adb pair server".toByteArray(Charsets.UTF_8)
+        // AOSP pairing_auth.cpp passes sizeof(kClientName) / sizeof(kServerName) (16 bytes incl. trailing NUL).
+        // AOSP aes_128_gcm.cpp passes sizeof(info) - 1 (32 bytes, NO trailing NUL).
+        val CLIENT_NAME: ByteArray = "adb pair client\u0000".toByteArray(Charsets.UTF_8)
+        val SERVER_NAME: ByteArray = "adb pair server\u0000".toByteArray(Charsets.UTF_8)
         val HKDF_INFO: ByteArray = "adb pairing_auth aes-128-gcm key".toByteArray(Charsets.UTF_8)
 
         // Ed25519 field prime p = 2^255 - 19
@@ -157,7 +161,6 @@ class Spake2Ed25519(
         // Prime-order subgroup order l = 2^252 + 27742317777372353535851937790883648493
         val L: BigInteger = BigInteger.ONE.shiftLeft(252)
             .add(BigInteger("27742317777372353535851937790883648493"))
-        private val COFACTOR: BigInteger = BigInteger.valueOf(8)
         private val TWO: BigInteger = BigInteger.valueOf(2)
         // d = -121665 / 121666 mod p
         private val D: BigInteger = BigInteger.valueOf(-121665)
@@ -175,12 +178,13 @@ class Spake2Ed25519(
             checkNotNull(decodePoint(enc)) { "Failed to decode Ed25519 base point" }
         }
 
-        // Prime-order Edwards25519 generator points M and N (RFC 9382 / BoringSSL Apache 2.0)
+        // BoringSSL spake25519.cc generator points M and N (order 8*l, Apache 2.0)
+        // NOTE: Do NOT substitute RFC 9382 points; Android adbd uses BoringSSL's kSpakeMSmallPrecomp/kSpakeNSmallPrecomp.
         internal val M_COMPRESSED: ByteArray = hexToBytes(
-            "d048032c6ea0b6d697ddc2e86bda85a33adac920f1bf18e1b0c6d166a5cecdaf"
+            "5ada7e4bf6ddd9adb6626d32131c6b5c51a1e347a3478f53cfcf441b88eed12e"
         )
         internal val N_COMPRESSED: ByteArray = hexToBytes(
-            "d3bfb518f44f3430f29d0c92af503865a1ed3281dc69b35dd868ba85f886c4ab"
+            "10e3df0ae37d8e7a99b5fe74b44672103dbddcbd06af680d71329a11693bc778"
         )
 
         private val M_POINT: Point by lazy {
@@ -280,14 +284,19 @@ class Spake2Ed25519(
             )
         }
 
+        /**
+         * Multiplies [base] by non-negative [scalar] WITHOUT reducing modulo [L].
+         * BoringSSL's SPAKE2 generator points M and N have order 8*l, and private_key = 8*x is up to 8*(l-1);
+         * reducing mod l inside scalarMul would corrupt their 8-torsion components.
+         */
         fun scalarMul(base: Point, scalar: BigInteger): Point {
-            val k = scalar.mod(L)
-            if (k == BigInteger.ZERO) return IDENTITY
+            require(scalar.signum() >= 0) { "Expected non-negative scalar" }
+            if (scalar.signum() == 0) return IDENTITY
             var result = IDENTITY
             var addend = base
-            val bits = k.bitLength()
+            val bits = scalar.bitLength()
             for (i in 0 until bits) {
-                if (k.testBit(i)) {
+                if (scalar.testBit(i)) {
                     result = add(result, addend)
                 }
                 addend = double(addend)
