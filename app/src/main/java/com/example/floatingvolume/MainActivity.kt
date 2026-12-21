@@ -70,6 +70,7 @@ import android.widget.Spinner
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -887,6 +888,16 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         loadSavedSettingsIntoViews()
         setupListeners()
         attachV57Controllers()
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (currentSlideIndex == 2 && storageSubTabIndex == 2 && zArchiverController?.handleBackPress() == true) {
+                    return
+                }
+                isEnabled = false
+                onBackPressedDispatcher.onBackPressed()
+                isEnabled = true
+            }
+        })
         val orchListener = object : AsmModelOrchestrator.StateListener {
             override fun onRuntimeStateChanged(snapshot: AsmRuntimeSnapshot) {
                 uiHandler.post {
@@ -1096,7 +1107,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             onOpenCacheCleaner = {
                 selectStorageSubTab(1)
                 systemToolsController?.openCacheCleanerSheet()
-            }
+            },
+            onExitToPrimaryTab = { selectSlide(0) }
         ).also { it.attach() }
     }
 

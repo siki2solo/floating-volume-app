@@ -69,6 +69,7 @@
 -keep class com.example.floatingvolume.SystemToolsController { *; }
 -keep class com.example.floatingvolume.SystemToolsController$* { *; }
 -keep class com.example.floatingvolume.PackageInstallStatusReceiver { *; }
+-keep class com.example.floatingvolume.PackageInstallStatusReceiver$* { *; }
 -keep class com.example.floatingvolume.PureArchiveEngine { *; }
 -keep class com.example.floatingvolume.PureArchiveEngine$* { *; }
 -keep class com.example.floatingvolume.ZArchiverController { *; }

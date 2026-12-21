@@ -276,7 +276,8 @@ class SystemToolsController(
     private var activeWatchdog: ScheduledFuture<*>? = null
     private val shellTailBuffer = TailByteBuffer(MAX_SHELL_OUTPUT_BYTES)
 
-    private var activeMode: Int = MODE_INSTALLER
+    private var activeMode: Int = SEC_SHELL
+    private val sectionExpanded = booleanArrayOf(true, false, false, false, false)
     private var activeAppFilter: Int = FILTER_USER
     private var isAppsLoading: Boolean = false
     private var loadedApps: List<AppEntry> = emptyList()
@@ -296,38 +297,55 @@ class SystemToolsController(
     private val themedMutedTexts = mutableListOf<TextView>()
     private val themedSecondaryButtons = mutableListOf<Button>()
     private val themedPresetButtons = mutableListOf<Button>()
-    private val modeButtons = mutableListOf<Button>()
+    private val accordionCards = mutableListOf<LinearLayout>()
+    private val accordionHeaders = mutableListOf<LinearLayout>()
+    private val accordionBodies = mutableListOf<LinearLayout>()
+    private val accordionChevrons = mutableListOf<TextView>()
+    private val accordionTitles = mutableListOf<TextView>()
+    private val accordionBadges = mutableListOf<TextView>()
+    private val accordionDividers = mutableListOf<View>()
     private val appFilterButtons = mutableListOf<Button>()
     private var uiBuilt = false
 
-    // ADB Status Hero UI
+    // Compact Live Status Hero UI
+    private lateinit var viewAdbStatusDot: View
+    private lateinit var tvAdbModeTitle: TextView
     private lateinit var tvAdbStatusBadge: TextView
     private lateinit var tvAdbStatusSub: TextView
-    private lateinit var tvHeroPid: TextView
-    private lateinit var tvHeroUptime: TextView
-    private lateinit var tvHeroPort: TextView
-    private lateinit var switchDetachedMode: Switch
     private lateinit var btnDaemonStart: Button
     private lateinit var btnDaemonRestart: Button
     private lateinit var btnDaemonStop: Button
+    private lateinit var btnAdbPair: Button
+
+    // Always-visible Top-Level Banners (never collapsed)
+    private lateinit var apiWarningCard: LinearLayout
+    private lateinit var tvApiWarningText: TextView
     private lateinit var rebootCard: LinearLayout
     private lateinit var tvRebootHint: TextView
     private lateinit var btnRebootStep1: Button
     private lateinit var btnRebootStep2: Button
-    private lateinit var btnAdbPair: Button
+
+    // Section 5: Connection & Detached Daemon Settings UI
+    private lateinit var tvHeroPid: TextView
+    private lateinit var tvHeroUptime: TextView
+    private lateinit var tvHeroPort: TextView
+    private lateinit var switchDetachedMode: Switch
+    private lateinit var btnAdbPairDetail: Button
     private lateinit var btnAdbManualPair: Button
     private lateinit var btnAdbConnectToggle: Button
     private lateinit var btnAdbManualConnect: Button
     private lateinit var btnAdbUnpair: Button
-    private lateinit var btnHeroCacheCleaner: Button
+    private lateinit var tvConnDiagSummary: TextView
 
-    // Mode Switcher UI
-    private lateinit var modeSwitcherScroll: HorizontalScrollView
+    // 5 Accordion Body Containers
+    private lateinit var shellCardContainer: LinearLayout
     private lateinit var appsCardContainer: LinearLayout
     private lateinit var installerCardContainer: LinearLayout
-    private lateinit var shellCardContainer: LinearLayout
     private lateinit var tweaksCardContainer: LinearLayout
     private lateinit var brokerCardContainer: LinearLayout
+    private lateinit var connectionCardContainer: LinearLayout
+    private lateinit var shellOutputHScroll: HorizontalScrollView
+    private lateinit var btnPreviewTermuxScript: Button
 
     // Broker / Termux / Audit UI
     private lateinit var tvBrokerAuthority: TextView
@@ -403,6 +421,7 @@ class SystemToolsController(
             transportClient = DaemonTransportClient(activity.applicationContext, prefs) { localAdbEngine }
         }
         registerPairingStatusReceiver()
+        loadAccordionPrefs()
         isDark = isDarkThemeProvider()
         if (!uiBuilt) {
             buildUi()
@@ -417,7 +436,8 @@ class SystemToolsController(
     fun refresh() {
         if (!uiBuilt || isDetached.get()) return
         updateAdbHeaderUi()
-        updateModeVisibility()
+        updateAccordionVisibility()
+        updateAccordionBadges()
         rebuildShellPresets()
         updateInstallPermissionUi()
         updateInstallActionStates()
@@ -433,6 +453,9 @@ class SystemToolsController(
         if (transportClient == null) {
             transportClient = DaemonTransportClient(activity.applicationContext, prefs) { localAdbEngine }
         }
+        if (uiBuilt) {
+            expandAndScrollToSection(SEC_TWEAKS)
+        }
         val cleaner = cacheCleanerController ?: CacheCleanerController(
             activity = activity,
             prefs = prefs,
@@ -446,8 +469,8 @@ class SystemToolsController(
 
     fun isPointInsideInteractiveHorizontal(rawX: Float, rawY: Float): Boolean {
         if (!uiBuilt) return false
-        val candidates = listOf<View>(modeSwitcherScroll, appFilterScroll, presetScrollView, animScaleScroll)
-        return candidates.any { v -> v.visibility == View.VISIBLE && isPointInsideView(v, rawX, rawY) }
+        val candidates = listOf<View>(appFilterScroll, presetScrollView, animScaleScroll, shellOutputHScroll)
+        return candidates.any { v -> v.isShown && isPointInsideView(v, rawX, rawY) }
     }
 
     private fun isPointInsideView(v: View, rawX: Float, rawY: Float): Boolean {
@@ -503,15 +526,7 @@ class SystemToolsController(
             b.setTextColor(accentText)
         }
 
-        modeButtons.forEachIndexed { idx, btn ->
-            val active = idx == activeMode
-            btn.background = makeRoundedBg(
-                if (active) "#2563EB" else if (dark) "#16161D" else "#F1F5F9",
-                if (active) "#3B82F6" else if (dark) "#262D40" else "#CBD5E1",
-                10f
-            )
-            btn.setTextColor(if (active) Color.WHITE else textMuted)
-        }
+        themedDividersApply(dark)
 
         appFilterButtons.forEachIndexed { idx, btn ->
             val active = idx == activeAppFilter
@@ -548,8 +563,26 @@ class SystemToolsController(
         btnRebootStep2.background = makeRoundedBg("#059669", "#10B981", 10f)
         btnRebootStep2.setTextColor(Color.WHITE)
 
-        btnAdbPair.background = makeRoundedBg("#2563EB", "#3B82F6", 10f)
-        btnAdbPair.setTextColor(Color.WHITE)
+        val apiWarnBg = if (dark) "#231B12" else "#FEF3C7"
+        val apiWarnStroke = "#F59E0B"
+        val apiWarnTxt = Color.parseColor(if (dark) "#FCD34D" else "#92400E")
+        run {
+            val pL = apiWarningCard.paddingLeft; val pT = apiWarningCard.paddingTop
+            val pR = apiWarningCard.paddingRight; val pB = apiWarningCard.paddingBottom
+            apiWarningCard.background = makeRoundedBg(apiWarnBg, apiWarnStroke, 14f)
+            apiWarningCard.setPadding(pL, pT, pR, pB)
+            tvApiWarningText.setTextColor(apiWarnTxt)
+        }
+
+        btnAdbPair.background = makeRoundedBg(
+            if (isAdbSupported() && localAdbEngine?.isConnected() != true) "#2563EB" else if (dark) "#16161D" else "#F1F5F9",
+            if (isAdbSupported() && localAdbEngine?.isConnected() != true) "#3B82F6" else if (dark) "#262D40" else "#CBD5E1",
+            10f
+        )
+        btnAdbPair.setTextColor(if (isAdbSupported() && localAdbEngine?.isConnected() != true) Color.WHITE else textMuted)
+
+        btnAdbPairDetail.background = makeRoundedBg("#2563EB", "#3B82F6", 10f)
+        btnAdbPairDetail.setTextColor(Color.WHITE)
 
         btnAdbConnectToggle.background = makeRoundedBg(
             if (localAdbEngine?.isConnected() == true) "#991B1B" else "#059669",
@@ -637,13 +670,6 @@ class SystemToolsController(
 
         tvShellOutput.setTextColor(Color.parseColor(if (dark) "#C7F9CC" else "#0F172A"))
 
-        btnHeroCacheCleaner.background = makeRoundedBg(
-            if (dark) "#132229" else "#E0F2FE",
-            "#0284C7",
-            10f
-        )
-        btnHeroCacheCleaner.setTextColor(Color.parseColor(if (dark) "#38BDF8" else "#0369A1"))
-
         btnTweaksCacheCleaner.background = makeRoundedBg("#2563EB", "#3B82F6", 10f)
         btnTweaksCacheCleaner.setTextColor(Color.WHITE)
 
@@ -683,10 +709,53 @@ class SystemToolsController(
         )
         btnApplyDpi.setTextColor(if (connected) Color.WHITE else Color.parseColor(if (dark) "#FCD34D" else "#92400E"))
 
+        applyAccordionThemes(dark, cardBg, cardStroke, textPrimary, textMuted, accentText)
         applyInstallStatusTone(lastInstallTone)
         updateAdbStatusBadgeColor()
         updateInstallPermissionUi()
         refreshBrokerSection()
+        updateAccordionBadges()
+    }
+
+    private fun themedDividersApply(dark: Boolean) {
+        val divColor = Color.parseColor(if (dark) "#1E1E26" else "#E2E8F0")
+        accordionDividers.forEach { it.setBackgroundColor(divColor) }
+    }
+
+    private fun applyAccordionThemes(
+        dark: Boolean,
+        cardBg: String,
+        cardStroke: String,
+        textPrimary: Int,
+        textMuted: Int,
+        accentText: Int
+    ) {
+        val badgeBg = if (dark) "#16161D" else "#F1F5F9"
+        val badgeStroke = if (dark) "#262D40" else "#CBD5E1"
+        accordionCards.forEachIndexed { idx, card ->
+            val pL = card.paddingLeft; val pT = card.paddingTop; val pR = card.paddingRight; val pB = card.paddingBottom
+            val expanded = sectionExpanded.getOrElse(idx) { false }
+            val stroke = if (expanded) (if (dark) "#2D3748" else "#94A3B8") else cardStroke
+            card.background = makeRoundedBg(cardBg, stroke, 14f)
+            card.setPadding(pL, pT, pR, pB)
+        }
+        accordionChevrons.forEach { it.setTextColor(accentText) }
+        accordionTitles.forEach { it.setTextColor(textPrimary) }
+        accordionBadges.forEachIndexed { idx, badge ->
+            val txt = badge.text?.toString().orEmpty()
+            val highlight = txt.contains("UID 2000") || txt.contains("ON") || txt == "Paired"
+            if (highlight) {
+                badge.background = makeRoundedBg(
+                    if (dark) "#0F2922" else "#DCFCE7",
+                    "#10B981",
+                    99f
+                )
+                badge.setTextColor(Color.parseColor(if (dark) "#6EE7B7" else "#065F46"))
+            } else {
+                badge.background = makeRoundedBg(badgeBg, badgeStroke, 99f)
+                badge.setTextColor(textMuted)
+            }
+        }
     }
 
     fun handlePackageDocumentUri(uri: Uri) {
@@ -699,8 +768,8 @@ class SystemToolsController(
             Toast.makeText(activity, "Finish or cancel the active installation first", Toast.LENGTH_SHORT).show()
             return
         }
-        activeMode = MODE_INSTALLER
-        updateModeVisibility()
+        activeMode = SEC_APPS
+        expandAndScrollToSection(SEC_APPS)
         isInspecting.set(true)
         currentPreview = null
         tvSelectedPkgName.text = displayNameHint?.takeIf { it.isNotBlank() }?.let { "Scanning $it…" } ?: "Scanning package…"
@@ -901,45 +970,255 @@ class SystemToolsController(
         themedMutedTexts.clear()
         themedSecondaryButtons.clear()
         themedPresetButtons.clear()
-        modeButtons.clear()
+        accordionCards.clear()
+        accordionHeaders.clear()
+        accordionBodies.clear()
+        accordionChevrons.clear()
+        accordionTitles.clear()
+        accordionBadges.clear()
+        accordionDividers.clear()
         appFilterButtons.clear()
+        animScaleButtons.clear()
 
-        // CARD 0: UID 2000 Status Hero (Detached Daemon + Local Wireless ADB)
-        val adbCard = createCard()
-        hostContainer.addView(adbCard)
+        // COMPACT LIVE STATUS HERO (always visible, 360dp-safe single action strip)
+        val heroCard = createCard()
+        hostContainer.addView(heroCard)
 
-        val adbTitleRow = LinearLayout(activity).apply {
+        val heroTopRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val adbTitle = TextView(activity).apply {
-            text = "UID 2000 Engine"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            setTypeface(null, Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        viewAdbStatusDot = View(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(10), dp(10)).apply { marginEnd = dp(8) }
         }
-        themedPrimaryTexts.add(adbTitle)
-        adbTitleRow.addView(adbTitle)
+        heroTopRow.addView(viewAdbStatusDot)
+
+        tvAdbModeTitle = TextView(activity).apply {
+            text = "Disconnected"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTypeface(null, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) }
+        }
+        themedPrimaryTexts.add(tvAdbModeTitle)
+        heroTopRow.addView(tvAdbModeTitle)
 
         tvAdbStatusBadge = TextView(activity).apply {
-            text = "Stopped"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            text = "UNPAIRED"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             fontFeatureSettings = "tnum"
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(8), dp(3), dp(8), dp(3))
         }
-        adbTitleRow.addView(tvAdbStatusBadge)
-        adbCard.addView(adbTitleRow)
+        heroTopRow.addView(tvAdbStatusBadge)
+        heroCard.addView(heroTopRow)
 
         tvAdbStatusSub = TextView(activity).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, dp(5), 0, dp(8))
+        }
+        themedMutedTexts.add(tvAdbStatusSub)
+        heroCard.addView(tvAdbStatusSub)
+
+        // 360dp-safe single-row action strip: Start | Restart | Stop | Pair
+        val actionStrip = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        fun makeHeroActionBtn(label: String, onClick: () -> Unit): Button = Button(activity).apply {
+            isAllCaps = false
+            text = label
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = dp(48)
+            minimumHeight = dp(48)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(2), 0, dp(2), 0)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener { onClick() }
+        }
+        btnDaemonStart = makeHeroActionBtn("Start") { onDaemonStartOrRestartClicked(isRestart = false) }
+        btnDaemonRestart = makeHeroActionBtn("Restart") { onDaemonStartOrRestartClicked(isRestart = true) }
+        btnDaemonStop = makeHeroActionBtn("Stop") { onDaemonStopClicked() }
+        btnAdbPair = makeHeroActionBtn("Pair") { startNotificationPairingFlow() }
+
+        actionStrip.addView(btnDaemonStart, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(4) })
+        actionStrip.addView(btnDaemonRestart, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(4) })
+        actionStrip.addView(btnDaemonStop, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(4) })
+        actionStrip.addView(btnAdbPair, LinearLayout.LayoutParams(0, dp(48), 1f))
+        heroCard.addView(actionStrip, matchWrap())
+
+        // TOP-LEVEL BANNER 1: API < 31 Notice (never hidden in accordion)
+        apiWarningCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            visibility = View.GONE
+        }
+        tvApiWarningText = TextView(activity).apply {
+            text = "Android 12+ (API 31+) is required for TLS 1.3 Wireless Debugging. Native APK Installer, Accessibility Auto-Cleaner & Sandbox Shell remain active."
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.MONOSPACE
             fontFeatureSettings = "tnum"
-            setPadding(0, dp(6), 0, dp(8))
         }
-        themedMutedTexts.add(tvAdbStatusSub)
-        adbCard.addView(tvAdbStatusSub)
+        apiWarningCard.addView(tvApiWarningText)
+        hostContainer.addView(apiWarningCard, matchWrap(top = dp(8)))
 
+        // TOP-LEVEL BANNER 2: 2-Tap Post-Reboot Re-Wake Card (never hidden in accordion)
+        rebootCard = createCard(topMargin = dp(8)).apply { visibility = View.GONE }
+        val rebootTitle = TextView(activity).apply {
+            text = "Post-Reboot Re-Wake (2 Taps)"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTypeface(null, Typeface.BOLD)
+        }
+        themedPrimaryTexts.add(rebootTitle)
+        rebootCard.addView(rebootTitle)
+        tvRebootHint = TextView(activity).apply {
+            text = "Android cleared the previous UID 2000 process on reboot. Toggle Wireless Debugging on while mDNS listens, then tap Start Daemon."
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(0, dp(4), 0, dp(8))
+        }
+        themedMutedTexts.add(tvRebootHint)
+        rebootCard.addView(tvRebootHint)
+        val rebootBtns = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        btnRebootStep1 = Button(activity).apply {
+            isAllCaps = false
+            text = "1. Wireless Debug"
+            minWidth = 0
+            minHeight = dp(48)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener {
+                runCatching { AdbPairingService.startConnectDiscovery(activity) }
+                lastAdbNotice = "Listening for _adb-tls-connect._tcp via mDNS…"
+                openDeveloperOptionsSafe()
+                refresh()
+            }
+        }
+        btnRebootStep2 = Button(activity).apply {
+            isAllCaps = false
+            text = "2. Start Daemon"
+            minWidth = 0
+            minHeight = dp(48)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener { onDaemonStartOrRestartClicked(isRestart = false) }
+        }
+        rebootBtns.addView(btnRebootStep1, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(6) })
+        rebootBtns.addView(btnRebootStep2, LinearLayout.LayoutParams(0, dp(48), 1f))
+        rebootCard.addView(rebootBtns, matchWrap())
+        hostContainer.addView(rebootCard)
+
+        // 5 COLLAPSIBLE ACCORDION SECTIONS (default: Quick Shell expanded, 4 collapsed)
+        shellCardContainer = createAccordionSection(SEC_SHELL, "Quick Shell", "Sandbox")
+        buildShellCard(shellCardContainer)
+
+        val appsInstallerBody = createAccordionSection(SEC_APPS, "Apps & APK Installer", "Native")
+        appsCardContainer = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        appsInstallerBody.addView(appsCardContainer, matchWrap())
+        buildAppsCard(appsCardContainer)
+
+        val innerDivider = View(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)).apply {
+                topMargin = dp(14)
+                bottomMargin = dp(14)
+            }
+        }
+        accordionDividers.add(innerDivider)
+        appsInstallerBody.addView(innerDivider)
+
+        installerCardContainer = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        appsInstallerBody.addView(installerCardContainer, matchWrap())
+        buildInstallerCard(installerCardContainer)
+
+        tweaksCardContainer = createAccordionSection(SEC_TWEAKS, "Power Tweaks & Cache Cleaner", "Dual")
+        buildTweaksCard(tweaksCardContainer)
+
+        brokerCardContainer = createAccordionSection(SEC_BROKER, "Authorized Apps, Termux & Audit", "Bridge OFF")
+        buildBrokerCard(brokerCardContainer)
+
+        connectionCardContainer = createAccordionSection(SEC_CONNECTION, "Connection & Daemon Settings", "Unpaired")
+        buildConnectionCard(connectionCardContainer)
+    }
+
+    private fun createAccordionSection(idx: Int, title: String, initialBadge: String): LinearLayout {
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val header = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(52)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { toggleAccordionSection(idx) }
+        }
+        val chevron = TextView(activity).apply {
+            text = if (sectionExpanded[idx]) "▾" else "▸"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(dp(20), ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(4) }
+        }
+        val tvTitle = TextView(activity).apply {
+            text = title
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTypeface(null, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) }
+        }
+        val badge = TextView(activity).apply {
+            text = initialBadge
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            fontFeatureSettings = "tnum"
+            maxLines = 1
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+        }
+        header.addView(chevron)
+        header.addView(tvTitle)
+        header.addView(badge)
+        card.addView(header, matchWrap())
+
+        val divider = View(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1))
+            visibility = if (sectionExpanded[idx]) View.VISIBLE else View.GONE
+        }
+        accordionDividers.add(divider)
+        card.addView(divider)
+
+        val body = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(12))
+            visibility = if (sectionExpanded[idx]) View.VISIBLE else View.GONE
+        }
+        card.addView(body, matchWrap())
+
+        accordionCards.add(card)
+        accordionHeaders.add(header)
+        accordionBodies.add(body)
+        accordionChevrons.add(chevron)
+        accordionTitles.add(tvTitle)
+        accordionBadges.add(badge)
+
+        hostContainer.addView(card, matchWrap(top = dp(8)))
+        return body
+    }
+
+    private fun buildConnectionCard(card: LinearLayout) {
         // Compact tnum telemetry strip: PID | Uptime | Port
         val heroMetrics = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -963,7 +1242,7 @@ class SystemToolsController(
         heroMetrics.addView(tvHeroPid)
         heroMetrics.addView(tvHeroUptime)
         heroMetrics.addView(tvHeroPort)
-        adbCard.addView(heroMetrics, matchWrap(bottom = dp(8)))
+        card.addView(heroMetrics, matchWrap(bottom = dp(8)))
 
         // Detached Daemon Toggle row
         val toggleRow = LinearLayout(activity).apply {
@@ -974,12 +1253,13 @@ class SystemToolsController(
         val toggleLabel = TextView(activity).apply {
             text = "Detached Daemon (survives Wireless Debugging off)"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) }
         }
         themedMutedTexts.add(toggleLabel)
         switchDetachedMode = Switch(activity).apply {
             isChecked = transportClient?.isDetachedModeEnabled() ?: true
             minHeight = dp(48)
+            minWidth = dp(48)
             setOnCheckedChangeListener { _, checked ->
                 transportClient?.setDetachedModeEnabled(checked)
                 lastAdbNotice = if (checked) {
@@ -992,75 +1272,56 @@ class SystemToolsController(
         }
         toggleRow.addView(toggleLabel)
         toggleRow.addView(switchDetachedMode)
-        adbCard.addView(toggleRow, matchWrap(bottom = dp(6)))
+        card.addView(toggleRow, matchWrap(bottom = dp(8)))
 
-        // Primary Daemon controls: Start | Restart | Stop
-        val daemonRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        btnDaemonStart = Button(activity).apply {
-            isAllCaps = false
-            text = "Start"
-            minHeight = dp(48)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setTypeface(null, Typeface.BOLD)
-            setOnClickListener { onDaemonStartOrRestartClicked(isRestart = false) }
-        }
-        btnDaemonRestart = Button(activity).apply {
-            isAllCaps = false
-            text = "Restart"
-            minHeight = dp(48)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setTypeface(null, Typeface.BOLD)
-            setOnClickListener { onDaemonStartOrRestartClicked(isRestart = true) }
-        }
-        btnDaemonStop = Button(activity).apply {
-            isAllCaps = false
-            text = "Stop"
-            minHeight = dp(48)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setTypeface(null, Typeface.BOLD)
-            setOnClickListener { onDaemonStopClicked() }
-        }
-        daemonRow.addView(btnDaemonStart, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
-        daemonRow.addView(btnDaemonRestart, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
-        daemonRow.addView(btnDaemonStop, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        adbCard.addView(daemonRow, matchWrap(bottom = dp(8)))
-
+        // Wireless Debugging pairing & manual Pair (Port + 6-digit code)
         val pairRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        btnAdbPair = Button(activity).apply {
+        btnAdbPairDetail = Button(activity).apply {
             isAllCaps = false
-            text = "Pair"
+            text = "Pair (Notify)"
+            minWidth = 0
             minHeight = dp(48)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTypeface(null, Typeface.BOLD)
             setOnClickListener { startNotificationPairingFlow() }
         }
         btnAdbManualPair = Button(activity).apply {
             isAllCaps = false
             text = "Manual Pair"
+            minWidth = 0
             minHeight = dp(48)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTypeface(null, Typeface.BOLD)
             setOnClickListener { showManualPairDialog() }
         }
         themedSecondaryButtons.add(btnAdbManualPair)
-        pairRow.addView(btnAdbPair, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
-        pairRow.addView(btnAdbManualPair, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        adbCard.addView(pairRow, matchWrap(bottom = dp(6)))
+        pairRow.addView(btnAdbPairDetail, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(6) })
+        pairRow.addView(btnAdbManualPair, LinearLayout.LayoutParams(0, dp(48), 1f))
+        card.addView(pairRow, matchWrap(bottom = dp(6)))
 
+        // Connect / Port (mDNS fallback) / Unpair
         val connRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
         btnAdbConnectToggle = Button(activity).apply {
             isAllCaps = false
-            text = "Connect"
+            text = "Connect ADB"
+            minWidth = 0
             minHeight = dp(48)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTypeface(null, Typeface.BOLD)
             setOnClickListener { onConnectToggleClicked() }
         }
         btnAdbManualConnect = Button(activity).apply {
             isAllCaps = false
             text = "Port…"
-            minWidth = dp(72)
+            minWidth = dp(64)
             minHeight = dp(48)
+            maxLines = 1
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTypeface(null, Typeface.BOLD)
             setOnClickListener { showManualConnectDialog() }
@@ -1068,137 +1329,41 @@ class SystemToolsController(
         btnAdbUnpair = Button(activity).apply {
             isAllCaps = false
             text = "Unpair"
-            minWidth = dp(76)
+            minWidth = dp(68)
             minHeight = dp(48)
+            maxLines = 1
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTypeface(null, Typeface.BOLD)
             setOnClickListener { confirmUnpairDialog() }
         }
         themedSecondaryButtons.add(btnAdbManualConnect)
-        connRow.addView(btnAdbConnectToggle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f).apply { marginEnd = dp(6) })
-        connRow.addView(btnAdbManualConnect, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) })
-        connRow.addView(btnAdbUnpair, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        adbCard.addView(connRow, matchWrap())
+        connRow.addView(btnAdbConnectToggle, LinearLayout.LayoutParams(0, dp(48), 1.3f).apply { marginEnd = dp(6) })
+        connRow.addView(btnAdbManualConnect, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)).apply { marginEnd = dp(6) })
+        connRow.addView(btnAdbUnpair, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)))
+        card.addView(connRow, matchWrap(bottom = dp(10)))
 
-        btnHeroCacheCleaner = Button(activity).apply {
-            isAllCaps = false
-            text = "Dual-Mode Cache Cleaner (UID 2000 / Accessibility)"
-            minHeight = dp(48)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setTypeface(null, Typeface.BOLD)
-            setOnClickListener { openCacheCleanerSheet() }
+        // Keepalive / battery optimization guidance & diagnostics box
+        val diagBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(8), dp(10), dp(8))
         }
-        adbCard.addView(btnHeroCacheCleaner, matchWrap(top = dp(8)))
-
-        // 2-Tap Post-Reboot Re-Wake Card (shown only when reboot detected)
-        rebootCard = createCard(topMargin = dp(8)).apply { visibility = View.GONE }
-        val rebootTitle = TextView(activity).apply {
-            text = "Post-Reboot Re-Wake (2 Taps)"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setTypeface(null, Typeface.BOLD)
-        }
-        themedPrimaryTexts.add(rebootTitle)
-        rebootCard.addView(rebootTitle)
-        tvRebootHint = TextView(activity).apply {
-            text = "Android cleared the previous UID 2000 process on reboot. Toggle Wireless Debugging on while mDNS listens, then tap Start Daemon."
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(0, dp(4), 0, dp(8))
-        }
-        themedMutedTexts.add(tvRebootHint)
-        rebootCard.addView(tvRebootHint)
-        val rebootBtns = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        btnRebootStep1 = Button(activity).apply {
-            isAllCaps = false
-            text = "1. Wireless Debug"
-            minHeight = dp(48)
+        themedSubCards.add(diagBox)
+        diagBox.addView(TextView(activity).apply {
+            text = "Keepalive & Diagnostics"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTypeface(null, Typeface.BOLD)
-            setOnClickListener {
-                runCatching { AdbPairingService.startConnectDiscovery(activity) }
-                lastAdbNotice = "Listening for _adb-tls-connect._tcp via mDNS…"
-                openDeveloperOptionsSafe()
-                refresh()
-            }
+            themedPrimaryTexts.add(this)
+        })
+        tvConnDiagSummary = TextView(activity).apply {
+            text = "If pairing or keepalive drops, disable battery restrictions for Ferrite, keep Developer Options enabled, and re-run Pair or Port… while Wireless Debugging is open."
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            setPadding(0, dp(4), 0, 0)
+            themedMutedTexts.add(this)
         }
-        btnRebootStep2 = Button(activity).apply {
-            isAllCaps = false
-            text = "2. Start Daemon"
-            minHeight = dp(48)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTypeface(null, Typeface.BOLD)
-            setOnClickListener { onDaemonStartOrRestartClicked(isRestart = false) }
-        }
-        rebootBtns.addView(btnRebootStep1, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
-        rebootBtns.addView(btnRebootStep2, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        rebootCard.addView(rebootBtns, matchWrap())
-        hostContainer.addView(rebootCard)
-
-        // MODE SWITCHER: Apps | Installer | Shell
-        modeSwitcherScroll = HorizontalScrollView(activity).apply {
-            isHorizontalScrollBarEnabled = false
-            clipToPadding = false
-            tag = "storage_interactive_horizontal"
-        }
-        val modeRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(10), 0, dp(2))
-        }
-        val modeLabels = listOf("Apps", "Installer", "Shell", "Tweaks", "Broker")
-        modeLabels.forEachIndexed { idx, label ->
-            val btn = Button(activity).apply {
-                isAllCaps = false
-                text = label
-                minWidth = dp(86)
-                minHeight = dp(48)
-                setPadding(dp(12), dp(6), dp(12), dp(6))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                setTypeface(null, Typeface.BOLD)
-                setOnClickListener {
-                    activeMode = idx
-                    updateModeVisibility()
-                    if (idx == MODE_APPS && isAdbConnected() && loadedApps.isEmpty() && !isAppsLoading) {
-                        loadInstalledApps()
-                    }
-                    if (idx == MODE_BROKER) {
-                        refreshBrokerSection()
-                    }
-                    rebuildShellPresets()
-                    applyTheme(isDark)
-                }
-            }
-            modeButtons.add(btn)
-            modeRow.addView(btn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                if (idx < modeLabels.lastIndex) marginEnd = dp(8)
-            })
-        }
-        modeSwitcherScroll.addView(modeRow)
-        hostContainer.addView(modeSwitcherScroll, matchWrap(bottom = dp(6)))
-
-        // CARD 1: Apps Manager (UID 2000)
-        appsCardContainer = createCard(topMargin = dp(6))
-        hostContainer.addView(appsCardContainer)
-        buildAppsCard(appsCardContainer)
-
-        // CARD 2: APK & Split-APK Installer (Silent UID 2000 or Native PackageInstaller fallback)
-        installerCardContainer = createCard(topMargin = dp(6))
-        hostContainer.addView(installerCardContainer)
-        buildInstallerCard(installerCardContainer)
-
-        // CARD 3: Shell Runner (UID 2000 or sandbox sh fallback)
-        shellCardContainer = createCard(topMargin = dp(6))
-        hostContainer.addView(shellCardContainer)
-        buildShellCard(shellCardContainer)
-
-        // CARD 4: Power Tweaks (UID 2000) & Cache Cleaner
-        tweaksCardContainer = createCard(topMargin = dp(6))
-        hostContainer.addView(tweaksCardContainer)
-        buildTweaksCard(tweaksCardContainer)
-
-        // CARD 5: Authorized Apps, Termux Loopback Bridge & Audit Log
-        brokerCardContainer = createCard(topMargin = dp(6))
-        hostContainer.addView(brokerCardContainer)
-        buildBrokerCard(brokerCardContainer)
+        diagBox.addView(tvConnDiagSummary)
+        card.addView(diagBox, matchWrap())
     }
 
     private fun buildAppsCard(card: LinearLayout) {
@@ -1557,6 +1722,11 @@ class SystemToolsController(
         scrollShellOutput = ScrollView(activity).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(220))
         }
+        shellOutputHScroll = HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = true
+            isFillViewport = true
+            tag = "storage_interactive_horizontal"
+        }
         tvShellOutput = TextView(activity).apply {
             text = "Output appears here."
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
@@ -1564,7 +1734,8 @@ class SystemToolsController(
             fontFeatureSettings = "tnum"
             setTextIsSelectable(true)
         }
-        scrollShellOutput.addView(tvShellOutput)
+        shellOutputHScroll.addView(tvShellOutput)
+        scrollShellOutput.addView(shellOutputHScroll)
         outputBox.addView(scrollShellOutput)
         shellCard.addView(outputBox, matchWrap())
     }
@@ -1590,20 +1761,24 @@ class SystemToolsController(
         val adbDirect = localAdbEngine?.isConnected() == true
         val paired = isAdbPaired()
         val rememberedPort = localAdbEngine?.getRememberedPort() ?: 0
+        val portVal = if (discoveredConnectPort in 1..65535) discoveredConnectPort else (status?.activePort ?: 0)
 
         updateHeroTelemetryOnly()
+        apiWarningCard.visibility = if (!supported) View.VISIBLE else View.GONE
         rebootCard.visibility = if (supported && paired && status?.rebootDetected == true && !connected) View.VISIBLE else View.GONE
         if (discoveredConnectPort in 1..65535) {
             tvRebootHint.text = "mDNS found Wireless Debugging port $discoveredConnectPort. Tap 2. Start Daemon to resume UID 2000."
         }
 
         if (!supported) {
-            tvAdbStatusBadge.text = "API 31+ Required"
-            tvAdbStatusSub.text = "Android 12+ (API 31+) required for TLS 1.3 Wireless Debugging. Native Installer & Sandbox Shell remain active."
+            tvAdbModeTitle.text = "API 31+ Required"
+            tvAdbStatusBadge.text = "API <31"
+            tvAdbStatusSub.text = "Native Installer, Accessibility Cleaner & Sandbox Shell active."
             btnDaemonStart.isEnabled = false
             btnDaemonRestart.isEnabled = false
             btnDaemonStop.isEnabled = false
             btnAdbPair.isEnabled = false
+            btnAdbPairDetail.isEnabled = false
             btnAdbManualPair.isEnabled = false
             btnAdbConnectToggle.isEnabled = false
             btnAdbManualConnect.isEnabled = false
@@ -1611,6 +1786,8 @@ class SystemToolsController(
             tvInstallModeBadge.text = "Sandbox mode · Native PackageInstaller"
             tvShellModeBadge.text = "Sandbox sh runner"
             tvSandboxNotice.text = "Sandbox notice: Runs as an unprivileged app process inside filesDir. Android 12+ is required for Wireless Debugging UID 2000."
+            tvConnDiagSummary.text = "Device is below API 31 (Android 12). Wireless Debugging pairing requires TLS 1.3 support on Android 12+."
+            updateAccordionBadges()
             return
         }
 
@@ -1618,44 +1795,71 @@ class SystemToolsController(
         btnDaemonRestart.isEnabled = paired && connected
         btnDaemonStop.isEnabled = connected
         btnAdbPair.isEnabled = !adbDirect
+        btnAdbPairDetail.isEnabled = !adbDirect
         btnAdbManualPair.isEnabled = !adbDirect
         btnAdbConnectToggle.isEnabled = paired || adbDirect
-        btnAdbConnectToggle.text = if (adbDirect) "Disconnect ADB" else "Connect ADB"
+        btnAdbConnectToggle.text = if (adbDirect) "Disconnect" else "Connect ADB"
         btnAdbManualConnect.isEnabled = paired && !adbDirect
         btnAdbUnpair.isEnabled = paired
 
         when (mode) {
             DaemonTransportClient.TransportMode.DETACHED_DAEMON -> {
-                tvAdbStatusBadge.text = "Detached Daemon · UID 2000"
+                tvAdbModeTitle.text = "Detached Daemon"
+                tvAdbStatusBadge.text = when {
+                    status != null && status.daemonPid > 0 && portVal in 1..65535 -> "PID ${status.daemonPid} · :$portVal"
+                    status != null && status.daemonPid > 0 -> "PID ${status.daemonPid}"
+                    else -> "UID 2000"
+                }
                 tvAdbStatusSub.text = lastAdbNotice.ifBlank { status?.detail ?: "Running detached UID 2000 process." }
                 tvInstallModeBadge.text = "UID 2000 Silent Installer (Detached Daemon)"
                 tvShellModeBadge.text = "Privileged UID 2000 Shell (Detached)"
                 tvSandboxNotice.text = "Connected via Detached Daemon (UID 2000). Persists after closing Wireless Debugging and survives app UI restarts."
+                tvConnDiagSummary.text = "Healthy • Detached Daemon PID ${status?.daemonPid ?: 0}. Disable battery restrictions so the OS keeps UID 2000 responsive."
             }
             DaemonTransportClient.TransportMode.WIRELESS_ADB -> {
-                tvAdbStatusBadge.text = "Wireless ADB · UID 2000"
+                tvAdbModeTitle.text = "Wireless ADB"
+                tvAdbStatusBadge.text = if (portVal in 1..65535) "UID 2000 · :$portVal" else "UID 2000"
                 tvAdbStatusSub.text = lastAdbNotice.ifBlank { status?.detail ?: "Direct Wireless ADB active." }
                 tvInstallModeBadge.text = "UID 2000 Silent Installer (shell,v2,raw)"
                 tvShellModeBadge.text = "Privileged UID 2000 Shell"
                 tvSandboxNotice.text = "Connected to Wireless Debugging (UID 2000). Tap Start to spawn the persistent Detached Daemon."
+                tvConnDiagSummary.text = "Direct Wireless ADB active. Tap Start in the hero bar to detach into a persistent UID 2000 daemon."
             }
             DaemonTransportClient.TransportMode.STOPPED -> {
-                tvAdbStatusBadge.text = if (paired) "Stopped" else "Not Paired"
+                tvAdbModeTitle.text = "Disconnected"
+                tvAdbStatusBadge.text = when {
+                    portVal in 1..65535 && paired -> "PORT $portVal"
+                    paired -> "PAIRED"
+                    else -> "UNPAIRED"
+                }
                 val portNote = if (rememberedPort in 1..65535) "Remembered port: $rememberedPort (mDNS fallback enabled)." else "Tap Start or Connect ADB to discover active port."
                 tvAdbStatusSub.text = lastAdbNotice.ifBlank {
-                    if (paired) portNote else "Tap Pair to enter the 6-digit Wireless Debugging code from Android Settings."
+                    if (paired) portNote else "Tap Pair to enter the 6-digit Wireless Debugging code."
                 }
                 tvInstallModeBadge.text = "Sandbox mode · Native PackageInstaller"
                 tvShellModeBadge.text = "Sandbox sh runner"
                 tvSandboxNotice.text = "Stopped: Falling back to unprivileged sandbox sh inside filesDir. Pair & start UID 2000 above for full system controls."
+                tvConnDiagSummary.text = "If pairing or keepalive drops, disable battery restrictions for Ferrite, keep Developer Options enabled, and re-run Pair or Port… while Wireless Debugging is open."
             }
         }
+        updateAccordionBadges()
     }
 
     private fun updateAdbStatusBadgeColor() {
         val mode = transportClient?.getCurrentStatus()?.mode ?: DaemonTransportClient.TransportMode.STOPPED
         val paired = isAdbPaired()
         val supported = isAdbSupported()
+        val dotHex = when {
+            !supported -> "#F59E0B"
+            mode == DaemonTransportClient.TransportMode.DETACHED_DAEMON -> "#14B8A6"
+            mode == DaemonTransportClient.TransportMode.WIRELESS_ADB -> "#10B981"
+            paired -> "#38BDF8"
+            else -> "#64748B"
+        }
+        viewAdbStatusDot.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.parseColor(dotHex))
+        }
         val bgHex = when {
             !supported -> if (isDark) "#231B12" else "#FEF3C7"
             mode == DaemonTransportClient.TransportMode.DETACHED_DAEMON -> if (isDark) "#0B2926" else "#CCFBF1"
@@ -1681,12 +1885,95 @@ class SystemToolsController(
         tvAdbStatusBadge.setTextColor(Color.parseColor(txtHex))
     }
 
-    private fun updateModeVisibility() {
-        appsCardContainer.visibility = if (activeMode == MODE_APPS) View.VISIBLE else View.GONE
-        installerCardContainer.visibility = if (activeMode == MODE_INSTALLER) View.VISIBLE else View.GONE
-        shellCardContainer.visibility = if (activeMode == MODE_SHELL) View.VISIBLE else View.GONE
-        tweaksCardContainer.visibility = if (activeMode == MODE_TWEAKS) View.VISIBLE else View.GONE
-        brokerCardContainer.visibility = if (activeMode == MODE_BROKER) View.VISIBLE else View.GONE
+    private fun loadAccordionPrefs() {
+        sectionExpanded[SEC_SHELL] = prefs.getBoolean(PREF_SEC_SHELL_OPEN, true)
+        sectionExpanded[SEC_APPS] = prefs.getBoolean(PREF_SEC_APPS_OPEN, false)
+        sectionExpanded[SEC_TWEAKS] = prefs.getBoolean(PREF_SEC_TWEAKS_OPEN, false)
+        sectionExpanded[SEC_BROKER] = prefs.getBoolean(PREF_SEC_BROKER_OPEN, false)
+        sectionExpanded[SEC_CONNECTION] = prefs.getBoolean(PREF_SEC_CONNECTION_OPEN, false)
+    }
+
+    private fun saveAccordionPrefs() {
+        prefs.edit()
+            .putBoolean(PREF_SEC_SHELL_OPEN, sectionExpanded[SEC_SHELL])
+            .putBoolean(PREF_SEC_APPS_OPEN, sectionExpanded[SEC_APPS])
+            .putBoolean(PREF_SEC_TWEAKS_OPEN, sectionExpanded[SEC_TWEAKS])
+            .putBoolean(PREF_SEC_BROKER_OPEN, sectionExpanded[SEC_BROKER])
+            .putBoolean(PREF_SEC_CONNECTION_OPEN, sectionExpanded[SEC_CONNECTION])
+            .apply()
+    }
+
+    private fun toggleAccordionSection(idx: Int) {
+        if (idx !in sectionExpanded.indices) return
+        val next = !sectionExpanded[idx]
+        sectionExpanded[idx] = next
+        if (next) activeMode = idx
+        saveAccordionPrefs()
+        updateAccordionVisibility()
+        if (next && idx == SEC_APPS && isAdbConnected() && loadedApps.isEmpty() && !isAppsLoading) {
+            loadInstalledApps()
+        }
+        if (next && idx == SEC_BROKER) {
+            refreshBrokerSection()
+        }
+        applyTheme(isDark)
+    }
+
+    private fun updateAccordionVisibility() {
+        if (!uiBuilt) return
+        accordionBodies.forEachIndexed { idx, body ->
+            val open = sectionExpanded.getOrElse(idx) { false }
+            body.visibility = if (open) View.VISIBLE else View.GONE
+            accordionChevrons.getOrNull(idx)?.text = if (open) "▾" else "▸"
+            // Divider index 0..N includes header dividers; match exact card child divider
+            val card = accordionCards.getOrNull(idx)
+            if (card != null && card.childCount > 1) {
+                card.getChildAt(1)?.visibility = if (open) View.VISIBLE else View.GONE
+            }
+        }
+    }
+
+    private fun updateAccordionBadges() {
+        if (!uiBuilt || accordionBadges.size < 5) return
+        val connected = isAdbConnected()
+        val bridgeOn = termuxBridge?.isRunning() == true
+        accordionBadges[SEC_SHELL].text = if (connected) "UID 2000" else "Sandbox"
+        accordionBadges[SEC_APPS].text = when {
+            loadedApps.isNotEmpty() -> "${loadedApps.size} apps"
+            connected -> "UID 2000"
+            else -> "Native"
+        }
+        accordionBadges[SEC_TWEAKS].text = if (connected) "UID 2000" else "Dual"
+        accordionBadges[SEC_BROKER].text = if (bridgeOn) "Bridge ON" else "Bridge OFF"
+        accordionBadges[SEC_CONNECTION].text = when {
+            !isAdbSupported() -> "API <31"
+            connected -> "UID 2000"
+            isAdbPaired() -> "Paired"
+            else -> "Unpaired"
+        }
+    }
+
+    private fun expandAndScrollToSection(sectionIdx: Int) {
+        if (!uiBuilt || sectionIdx !in sectionExpanded.indices) return
+        sectionExpanded[sectionIdx] = true
+        activeMode = sectionIdx
+        saveAccordionPrefs()
+        updateAccordionVisibility()
+        if (sectionIdx == SEC_APPS && isAdbConnected() && loadedApps.isEmpty() && !isAppsLoading) {
+            loadInstalledApps()
+        }
+        if (sectionIdx == SEC_BROKER) {
+            refreshBrokerSection()
+        }
+        applyTheme(isDark)
+        val targetCard = accordionCards.getOrNull(sectionIdx) ?: return
+        targetCard.post {
+            var p: View? = hostContainer.parent as? View
+            while (p != null && p !is ScrollView) {
+                p = p.parent as? View
+            }
+            (p as? ScrollView)?.smoothScrollTo(0, targetCard.top)
+        }
     }
 
     private fun ensureTermuxBridge(): TermuxHttpBridge {
@@ -1800,6 +2087,15 @@ class SystemToolsController(
                     termuxBridge?.stop()
                     tvTermuxStatus.text = "OFF (loopback bridge stopped)"
                 }
+                updateAccordionBadges()
+                applyAccordionThemes(
+                    isDark,
+                    if (isDark) "#0E0E12" else "#FFFFFF",
+                    if (isDark) "#1E1E26" else "#E2E8F0",
+                    Color.parseColor(if (isDark) "#F2F2F5" else "#0F172A"),
+                    Color.parseColor(if (isDark) "#8A8A98" else "#475569"),
+                    Color.parseColor(if (isDark) "#00E5FF" else "#0284C7")
+                )
             }
         }
         tHeader.addView(switchTermuxBridge)
@@ -1813,6 +2109,17 @@ class SystemToolsController(
             themedMutedTexts.add(this)
         }
         termuxBox.addView(tvTermuxStatus)
+
+        btnPreviewTermuxScript = Button(activity).apply {
+            isAllCaps = false
+            text = "Preview ferrite-adb Script"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener { showTermuxScriptPreviewDialog() }
+        }
+        themedSecondaryButtons.add(btnPreviewTermuxScript)
+        termuxBox.addView(btnPreviewTermuxScript, matchWrap(bottom = dp(6)))
 
         val tRow1 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
         btnCopyTermuxScript = Button(activity).apply {
@@ -1867,6 +2174,7 @@ class SystemToolsController(
                 termuxBridge?.stop()
                 switchTermuxBridge.isChecked = false
                 tvTermuxStatus.text = "OFF (loopback bridge stopped)"
+                updateAccordionBadges()
             }
         }
         themedSecondaryButtons.add(btnRotateTermuxToken)
@@ -1919,6 +2227,44 @@ class SystemToolsController(
         auditLogContainer = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         auditBox.addView(auditLogContainer, matchWrap())
         card.addView(auditBox)
+    }
+
+    private fun showTermuxScriptPreviewDialog() {
+        val port = termuxBridge?.activePort?.takeIf { it > 0 } ?: TermuxHttpBridge.DEFAULT_PORT
+        val token = BrokerAuthRegistry.getOrCreateTermuxToken(activity.applicationContext)
+        val script = TermuxHttpBridge.buildTermuxHelperScript(port, token)
+        val dialog = createThemedDialog("ferrite-adb Helper Script")
+        val body = dialog.findViewById<LinearLayout>(DIALOG_BODY_ID)
+        body.addView(
+            makeDialogMutedText("Loopback curl wrapper (127.0.0.1:$port). Keep the Bearer token private."),
+            matchWrap(bottom = dp(8))
+        )
+        val hScroll = HorizontalScrollView(activity).apply {
+            background = makeRoundedBg(if (isDark) "#121217" else "#F8FAFC", if (isDark) "#262D40" else "#CBD5E1", 10f)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+        }
+        val tv = TextView(activity).apply {
+            text = script
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextColor(Color.parseColor(if (isDark) "#C7F9CC" else "#0F172A"))
+            setTextIsSelectable(true)
+        }
+        hScroll.addView(tv)
+        body.addView(hScroll, matchWrap(bottom = dp(10)))
+        val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        val btnClose = makeDialogButton("Close", primary = false) { dialog.dismiss() }
+        val btnCopy = makeDialogButton("Copy", primary = true) {
+            val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("ferrite-adb", script))
+            Toast.makeText(activity, "Copied ferrite-adb script", Toast.LENGTH_SHORT).show()
+            dialog.dismiss()
+        }
+        row.addView(btnClose, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(6) })
+        row.addView(btnCopy, LinearLayout.LayoutParams(0, dp(48), 1f))
+        body.addView(row, matchWrap())
+        showTrackedDialog(dialog)
     }
 
     private fun saveTermuxHelperScript() {
@@ -2732,20 +3078,21 @@ class SystemToolsController(
         val presets = if (isAdbConnected()) {
             listOf(
                 "id" to "id",
-                "User Apps" to "pm list packages -3",
+                "pm list -3" to "pm list packages -3",
+                "df -h" to "df -h",
+                "getprop" to "getprop ro.build.version.release",
+                "ps ferrite" to "ps -A | grep ferrite",
                 "Battery" to "dumpsys battery",
-                "Display" to "wm size",
-                "ADB Wifi" to "settings get global adb_wifi_enabled",
                 "Logcat (50)" to "logcat -d -t 50"
             )
         } else {
             listOf(
-                "Android Ver" to "getprop ro.build.version.release",
-                "Disk (df -h)" to "df -h",
-                "Uptime" to "uptime",
-                "Kernel" to "uname -a",
-                "Memory" to "cat /proc/meminfo",
-                "Files (ls)" to "ls -la"
+                "id" to "id",
+                "pm list -3" to "pm list packages -3",
+                "df -h" to "df -h",
+                "getprop" to "getprop ro.build.version.release",
+                "ps ferrite" to "ps -A | grep ferrite",
+                "Kernel" to "uname -a"
             )
         }
         presets.forEachIndexed { idx, (label, command) ->
@@ -3086,6 +3433,15 @@ class SystemToolsController(
                 } else {
                     loadedApps = entries
                     renderAppsList()
+                    updateAccordionBadges()
+                    applyAccordionThemes(
+                        isDark,
+                        if (isDark) "#0E0E12" else "#FFFFFF",
+                        if (isDark) "#1E1E26" else "#E2E8F0",
+                        Color.parseColor(if (isDark) "#F2F2F5" else "#0F172A"),
+                        Color.parseColor(if (isDark) "#8A8A98" else "#475569"),
+                        Color.parseColor(if (isDark) "#00E5FF" else "#0284C7")
+                    )
                 }
             }
         }
@@ -4431,11 +4787,23 @@ class SystemToolsController(
 
     companion object {
         private const val DIALOG_BODY_ID = 0x5F01A2B3
-        private const val MODE_APPS = 0
-        private const val MODE_INSTALLER = 1
-        private const val MODE_SHELL = 2
-        private const val MODE_TWEAKS = 3
-        private const val MODE_BROKER = 4
+        private const val SEC_SHELL = 0
+        private const val SEC_APPS = 1
+        private const val SEC_TWEAKS = 2
+        private const val SEC_BROKER = 3
+        private const val SEC_CONNECTION = 4
+
+        private const val MODE_APPS = SEC_APPS
+        private const val MODE_INSTALLER = SEC_APPS
+        private const val MODE_SHELL = SEC_SHELL
+        private const val MODE_TWEAKS = SEC_TWEAKS
+        private const val MODE_BROKER = SEC_BROKER
+
+        private const val PREF_SEC_SHELL_OPEN = "adb_sec_shell_open"
+        private const val PREF_SEC_APPS_OPEN = "adb_sec_apps_open"
+        private const val PREF_SEC_TWEAKS_OPEN = "adb_sec_tweaks_open"
+        private const val PREF_SEC_BROKER_OPEN = "adb_sec_broker_open"
+        private const val PREF_SEC_CONNECTION_OPEN = "adb_sec_conn_open"
 
         private const val FILTER_USER = 0
         private const val FILTER_SYSTEM = 1

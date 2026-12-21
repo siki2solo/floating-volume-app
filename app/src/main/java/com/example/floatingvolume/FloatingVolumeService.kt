@@ -1872,7 +1872,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "Floating Volume Control",
+                "FERRITE Control",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
                 description = "Keeps the floating volume overlay active across apps"
@@ -2950,7 +2950,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 if (!ok) {
                     Toast.makeText(
                         this,
-                        "Enable Floating Volume Accessibility Service in Permissions tab",
+                        "Enable FERRITE Accessibility Service in Permissions tab",
                         Toast.LENGTH_LONG
                     ).show()
                 }

@@ -976,6 +976,7 @@ class LocalAdbEngine(
         const val DOWNLOADS_ROOT = "/storage/emulated/0/Download"
         const val ANDROID_DATA_ROOT = "/storage/emulated/0/Android/data"
         const val ANDROID_OBB_ROOT = "/storage/emulated/0/Android/obb"
+        const val ANDROID_MEDIA_ROOT = "/storage/emulated/0/Android/media"
         const val DATA_LOCAL_TMP_ROOT = "/data/local/tmp"
         const val DEVICE_ROOT = "/"
         const val SELINUX_DENIED_MESSAGE = "Blocked by Android SELinux (requires root)"
@@ -988,7 +989,8 @@ class LocalAdbEngine(
             "/data",
             INTERNAL_STORAGE_ROOT,
             ANDROID_DATA_ROOT,
-            ANDROID_OBB_ROOT
+            ANDROID_OBB_ROOT,
+            ANDROID_MEDIA_ROOT
         )
 
         private val OBB_FILENAME_REGEX = Regex("^[A-Za-z0-9._-]+$")
@@ -1060,12 +1062,17 @@ class LocalAdbEngine(
 
         /**
          * Classifies any device path using the v6.6 3-tier safety policy after symlink normalization.
+         * When hasAllFilesAccess is false, Android/media transparently routes via ADB_WRITABLE.
          */
-        fun classifyPathTier(rawPath: String): PathTier {
+        fun classifyPathTier(rawPath: String): PathTier = classifyPathTier(rawPath, hasAllFilesAccess = true)
+
+        fun classifyPathTier(rawPath: String, hasAllFilesAccess: Boolean): PathTier {
             val canonical = normalizeStoragePath(rawPath) ?: return PathTier.BLOCKED
             return when {
                 canonical == ANDROID_DATA_ROOT || canonical.startsWith("$ANDROID_DATA_ROOT/") -> PathTier.ADB_WRITABLE
                 canonical == ANDROID_OBB_ROOT || canonical.startsWith("$ANDROID_OBB_ROOT/") -> PathTier.ADB_WRITABLE
+                canonical == ANDROID_MEDIA_ROOT || canonical.startsWith("$ANDROID_MEDIA_ROOT/") ->
+                    if (hasAllFilesAccess) PathTier.DIRECT_WRITABLE else PathTier.ADB_WRITABLE
                 canonical == DATA_LOCAL_TMP_ROOT || canonical.startsWith("$DATA_LOCAL_TMP_ROOT/") -> PathTier.ADB_WRITABLE
                 canonical == INTERNAL_STORAGE_ROOT || canonical.startsWith("$INTERNAL_STORAGE_ROOT/") -> PathTier.DIRECT_WRITABLE
                 else -> PathTier.ROOT_READ_ONLY
@@ -1074,10 +1081,14 @@ class LocalAdbEngine(
 
         /** Returns true when normalized path must transparently hand off from FUSE File API to UID 2000 ADB. */
         fun shouldHandoffToAdb(rawPath: String): Boolean {
-            return classifyPathTier(rawPath) == PathTier.ADB_WRITABLE
+            return classifyPathTier(rawPath, hasAllFilesAccess = true) == PathTier.ADB_WRITABLE
         }
 
-        /** Returns true when normalized path matches one of the 8 critical protected roots. */
+        fun shouldHandoffToAdb(rawPath: String, hasAllFilesAccess: Boolean): Boolean {
+            return classifyPathTier(rawPath, hasAllFilesAccess = hasAllFilesAccess) == PathTier.ADB_WRITABLE
+        }
+
+        /** Returns true when normalized path matches one of the 9 critical protected roots. */
         fun isProtectedCriticalRoot(rawPath: String): Boolean {
             val canonical = normalizeStoragePath(rawPath) ?: return false
             return PROTECTED_CRITICAL_ROOTS.contains(canonical)
@@ -1085,12 +1096,12 @@ class LocalAdbEngine(
 
         /**
          * Allows delete/rename ONLY on strict non-root children inside DIRECT_WRITABLE or ADB_WRITABLE.
-         * Hard-blocks all 8 critical roots, ROOT_READ_ONLY paths, and BLOCKED/traversal paths.
+         * Hard-blocks all 9 critical roots, ROOT_READ_ONLY paths, and BLOCKED/traversal paths.
          */
         fun canDeleteOrRenameTieredPath(rawPath: String): Boolean {
             val canonical = normalizeStoragePath(rawPath) ?: return false
             if (PROTECTED_CRITICAL_ROOTS.contains(canonical)) return false
-            val tier = classifyPathTier(canonical)
+            val tier = classifyPathTier(canonical, hasAllFilesAccess = true)
             return tier == PathTier.DIRECT_WRITABLE || tier == PathTier.ADB_WRITABLE
         }
 
@@ -1147,12 +1158,70 @@ class LocalAdbEngine(
 
         /**
          * Builds a Toybox-safe directory listing command for any valid normalized path (including '/').
+         * Uses '|' delimiter so tabs, spaces, and '|' inside filenames parse cleanly via split('|', limit = 4).
          */
         fun buildToyboxListCommandTiered(rawDir: String): String {
             val safeDir = normalizeStoragePath(rawDir)
                 ?: throw SecurityException("Invalid or unsafe directory path: $rawDir")
             val quoted = shellSingleQuote(safeDir)
-            return "find $quoted -mindepth 1 -maxdepth 1 -exec stat -c '%F\\t%s\\t%Y\\t%n' {} +"
+            return "find $quoted -mindepth 1 -maxdepth 1 -exec stat -c '%F|%s|%Y|%n' {} +"
+        }
+
+        /**
+         * Builds a trailing-slash ls -la fallback command so directory symlinks (like /sdcard, /etc)
+         * list their target contents instead of printing the symlink line itself.
+         */
+        fun buildLsFallbackCommand(rawDir: String): String {
+            val safeDir = normalizeStoragePath(rawDir)
+                ?: throw SecurityException("Invalid or unsafe directory path: $rawDir")
+            val target = if (safeDir == "/") "/" else "$safeDir/"
+            return "ls -la ${shellSingleQuote(target)}"
+        }
+
+        /**
+         * Returns a lightweight 0711 directory traversal probe command for /storage/emulated or /data.
+         */
+        fun buildTraversalProbeCommand(rawDir: String): String? {
+            return when (normalizeStoragePath(rawDir)) {
+                "/storage/emulated" -> "[ -d /storage/emulated/0 ] && echo 0"
+                "/data" -> "[ -d /data/local/tmp ] && echo local"
+                else -> null
+            }
+        }
+
+        /**
+         * Synthesizes traversable directory entries for Android 0711 parent directories
+         * (/storage/emulated -> 0, /data -> local) when direct listing returns empty/denied.
+         */
+        fun synthesizeTraversableChildren(parentDir: String, probeStdout: String): List<RemoteStatEntry> {
+            val normParent = normalizeStoragePath(parentDir) ?: return emptyList()
+            val tokens = probeStdout.split('\n', '\r', ' ', '\t')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .toSet()
+            return when {
+                normParent == "/storage/emulated" && tokens.contains("0") -> listOf(
+                    RemoteStatEntry(
+                        name = "0",
+                        fullPath = INTERNAL_STORAGE_ROOT,
+                        isDirectory = true,
+                        isSymlink = false,
+                        sizeBytes = 0L,
+                        lastModifiedMs = 0L
+                    )
+                )
+                normParent == "/data" && tokens.contains("local") -> listOf(
+                    RemoteStatEntry(
+                        name = "local",
+                        fullPath = "/data/local",
+                        isDirectory = true,
+                        isSymlink = false,
+                        sizeBytes = 0L,
+                        lastModifiedMs = 0L
+                    )
+                )
+                else -> emptyList()
+            }
         }
 
         /**
@@ -1164,17 +1233,22 @@ class LocalAdbEngine(
         }
 
         /**
-         * Parses Toybox stat output ('%F\t%s\t%Y\t%n') for whole-device tiered browsing (including '/').
+         * Parses Toybox stat output ('%F|%s|%Y|%n', ASCII '\t', or literal '\\t') for whole-device tiered browsing.
          */
         fun parseToyboxStatListingTiered(stdout: String, parentDir: String): List<RemoteStatEntry> {
             val safeParent = normalizeStoragePath(parentDir) ?: return emptyList()
             return parseToyboxStatListingInternal(stdout, safeParent, strictDataObbOnly = false)
         }
 
+        private val PIPE_STAT_LINE_REGEX = Regex("^[A-Za-z][A-Za-z ]*\\|\\d+\\|\\d+\\|")
+
         private fun collapsePathNoAlias(rawPath: String): String? {
             if (rawPath.isBlank() || rawPath.contains('\u0000')) return null
-            val slashNormalized = rawPath.replace('\\', '/').trim()
+            var slashNormalized = rawPath.replace('\\', '/').trim()
             if (!slashNormalized.startsWith("/")) return null
+            while (slashNormalized.startsWith("//")) {
+                slashNormalized = slashNormalized.substring(1)
+            }
             val resolved = ArrayDeque<String>()
             for (part in slashNormalized.split('/')) {
                 when {
@@ -1198,12 +1272,20 @@ class LocalAdbEngine(
             for (rawLine in lines) {
                 val line = rawLine.trimEnd('\r')
                 if (line.isBlank()) continue
-                val parts = line.split('\t', limit = 4)
+                val parts = when {
+                    PIPE_STAT_LINE_REGEX.containsMatchIn(line) -> line.split('|', limit = 4)
+                    line.contains('\t') -> line.split('\t', limit = 4)
+                    line.contains("\\t") -> line.split("\\t", limit = 4)
+                    else -> continue
+                }
                 if (parts.size < 4) continue
                 val typeRaw = parts[0].trim().lowercase(Locale.ROOT)
                 val sizeBytes = parts[1].trim().toLongOrNull()?.coerceAtLeast(0L) ?: 0L
                 val epochSec = parts[2].trim().toLongOrNull()?.coerceAtLeast(0L) ?: 0L
-                val fullPathRaw = parts[3]
+                var fullPathRaw = parts[3]
+                if (safeParent == "/") {
+                    while (fullPathRaw.startsWith("//")) fullPathRaw = fullPathRaw.substring(1)
+                }
                 val confined = if (strictDataObbOnly) {
                     confineAndroidDataOrObbPath(fullPathRaw)
                 } else {
@@ -1222,6 +1304,105 @@ class LocalAdbEngine(
                         isSymlink = isSymlink,
                         sizeBytes = if (isDir) 0L else sizeBytes,
                         lastModifiedMs = if (epochSec > 0L) epochSec * 1000L else 0L
+                    )
+                )
+            }
+            return results
+        }
+
+        private val LS_DATE_ISO_REGEX = Regex("^\\d{4}-\\d{2}-\\d{2}$")
+        private val LS_MONTH_REGEX = Regex("^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)$")
+
+        /**
+         * Fallback ls -la parser handling Toybox/GNU formats, /dev major/minor comma columns,
+         * and 'name -> target' symlinks while skipping 'total ...', '.', and '..' lines.
+         */
+        fun parseLsLaListing(stdout: String, parentDir: String): List<RemoteStatEntry> {
+            val safeParent = normalizeStoragePath(parentDir) ?: return emptyList()
+            if (stdout.isBlank()) return emptyList()
+            val prefix = if (safeParent == "/") "/" else "$safeParent/"
+            val results = mutableListOf<RemoteStatEntry>()
+            val wsRegex = Regex("\\s+")
+            for (rawLine in stdout.split('\n')) {
+                val line = rawLine.trimEnd('\r')
+                if (line.isBlank()) continue
+                val trimmed = line.trimStart()
+                if (trimmed.startsWith("total ")) continue
+                val firstChar = trimmed[0]
+                if (firstChar != '-' && firstChar != 'd' && firstChar != 'l' &&
+                    firstChar != 'c' && firstChar != 'b' && firstChar != 'p' && firstChar != 's'
+                ) {
+                    continue
+                }
+                val tokens = wsRegex.split(trimmed)
+                if (tokens.size < 6) continue
+
+                var idx = 0
+                val permToken = tokens[idx++]
+                if (permToken.length < 10) continue
+                // links (optional numeric token)
+                if (idx < tokens.size && tokens[idx].all { it.isDigit() }) idx++
+                // owner & group
+                if (idx + 2 > tokens.size) continue
+                idx += 2
+
+                // Handle /dev major, minor (e.g. "10, 57" or "10,57") vs byte size
+                var sizeBytes = 0L
+                if (idx < tokens.size) {
+                    val tok = tokens[idx]
+                    if (tok.endsWith(",")) {
+                        idx++
+                        if (idx < tokens.size) idx++
+                    } else if (tok.contains(',') && tok.replace(",", "").all { it.isDigit() }) {
+                        idx++
+                    } else {
+                        sizeBytes = tok.toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+                        idx++
+                    }
+                }
+                if (idx >= tokens.size) continue
+
+                // Skip date + time columns and find exact start offset of filename inside 'trimmed'
+                var nameStartTokenIdx = -1
+                if (LS_DATE_ISO_REGEX.matches(tokens[idx]) && idx + 2 < tokens.size) {
+                    nameStartTokenIdx = idx + 2
+                } else if (LS_MONTH_REGEX.matches(tokens[idx]) && idx + 3 < tokens.size) {
+                    nameStartTokenIdx = idx + 3
+                } else {
+                    continue
+                }
+
+                // Locate the N-th whitespace-delimited token start in trimmed so internal spaces survive verbatim
+                var cursor = 0
+                var seen = 0
+                while (cursor < trimmed.length && seen < nameStartTokenIdx) {
+                    while (cursor < trimmed.length && !trimmed[cursor].isWhitespace()) cursor++
+                    while (cursor < trimmed.length && trimmed[cursor].isWhitespace()) cursor++
+                    seen++
+                }
+                if (cursor >= trimmed.length) continue
+                var rawName = trimmed.substring(cursor)
+                val isSymlink = firstChar == 'l'
+                if (isSymlink) {
+                    val arrowIdx = rawName.indexOf(" -> ")
+                    if (arrowIdx >= 0) {
+                        rawName = rawName.substring(0, arrowIdx)
+                    }
+                }
+                rawName = rawName.trimEnd()
+                if (rawName.isEmpty() || rawName == "." || rawName == ".." || rawName.contains('/')) continue
+
+                val fullPath = collapsePathNoAlias(prefix + rawName) ?: continue
+                if (fullPath == safeParent || !fullPath.startsWith(prefix)) continue
+                val isDir = !isSymlink && firstChar == 'd'
+                results.add(
+                    RemoteStatEntry(
+                        name = rawName,
+                        fullPath = fullPath,
+                        isDirectory = isDir,
+                        isSymlink = isSymlink,
+                        sizeBytes = if (isDir) 0L else sizeBytes,
+                        lastModifiedMs = 0L
                     )
                 )
             }

@@ -358,8 +358,8 @@ class LocalAdbProtocolTest {
         assertTrue(LocalAdbEngine.shouldHandoffToAdb("/storage/self/primary/Android/obb/com.game"))
         assertFalse(LocalAdbEngine.shouldHandoffToAdb("/sdcard/Download"))
 
-        // All 8 critical protected roots locked against delete/rename
-        val eightRoots = listOf(
+        // All 9 critical protected roots locked against delete/rename
+        val nineRoots = listOf(
             "/",
             "/system",
             "/vendor",
@@ -371,15 +371,29 @@ class LocalAdbProtocolTest {
             "/storage/emulated/0/Android/data",
             "/sdcard/Android/data/",
             "/storage/emulated/0/Android/obb",
-            "/storage/self/primary/Android/obb/"
+            "/storage/self/primary/Android/obb/",
+            "/storage/emulated/0/Android/media",
+            "/sdcard/Android/media/"
         )
-        eightRoots.forEach { root ->
+        nineRoots.forEach { root ->
             assertTrue("Expected protected root: $root", LocalAdbEngine.isProtectedCriticalRoot(root))
             assertFalse("Expected delete/rename blocked: $root", LocalAdbEngine.canDeleteOrRenameTieredPath(root))
         }
         assertFalse(LocalAdbEngine.canDeleteOrRenameTieredPath("/system/build.prop"))
         assertTrue(LocalAdbEngine.canDeleteOrRenameTieredPath("/sdcard/Download/report.log"))
         assertTrue(LocalAdbEngine.canDeleteOrRenameTieredPath("/sdcard/Android/data/com.example.app/cache"))
+
+        // ANDROID_MEDIA_ROOT tier switching based on hasAllFilesAccess
+        assertEquals(
+            LocalAdbEngine.PathTier.DIRECT_WRITABLE,
+            LocalAdbEngine.classifyPathTier("/storage/emulated/0/Android/media/com.whatsapp", hasAllFilesAccess = true)
+        )
+        assertEquals(
+            LocalAdbEngine.PathTier.ADB_WRITABLE,
+            LocalAdbEngine.classifyPathTier("/storage/emulated/0/Android/media/com.whatsapp", hasAllFilesAccess = false)
+        )
+        assertTrue(LocalAdbEngine.shouldHandoffToAdb("/storage/emulated/0/Android/media/com.whatsapp", hasAllFilesAccess = false))
+        assertFalse(LocalAdbEngine.shouldHandoffToAdb("/storage/emulated/0/Android/media/com.whatsapp", hasAllFilesAccess = true))
 
         // SELinux denial classification
         assertTrue(LocalAdbEngine.isSelinuxPermissionDenied("find: /data/user: Permission denied", "", 1))
@@ -399,6 +413,81 @@ class LocalAdbProtocolTest {
         assertEquals("system", rootParsed[0].name)
         assertTrue(rootParsed[0].isDirectory)
         assertTrue(rootParsed[2].isSymlink)
+    }
+
+    @Test
+    fun toyboxTieredPipeParser_handlesPipeAndTabsAndDoubleSlash() {
+        val cmd = LocalAdbEngine.buildToyboxListCommandTiered("/storage/emulated/0/Download")
+        assertTrue(cmd.contains("stat -c '%F|%s|%Y|%n'"))
+
+        val dlListing = listOf(
+            "regular file|1024|1700000001|/storage/emulated/0/Download/a | b\tfile.txt",
+            "directory|4096|1700000002|/storage/emulated/0/Download/My Folder",
+            "regular file\\t2048\\t1700000003\\t/storage/emulated/0/Download/literal_tab.log"
+        ).joinToString("\n")
+        val dlParsed = LocalAdbEngine.parseToyboxStatListingTiered(dlListing, "/storage/emulated/0/Download")
+        assertEquals(3, dlParsed.size)
+        assertEquals("a | b\tfile.txt", dlParsed[0].name)
+        assertEquals(1024L, dlParsed[0].sizeBytes)
+        assertTrue(dlParsed[1].isDirectory)
+        assertEquals("My Folder", dlParsed[1].name)
+        assertEquals("literal_tab.log", dlParsed[2].name)
+
+        // Root '//' cleanup guard
+        val slashSlashListing = "directory|4096|1700000000|//system\nsymbolic link|11|1700000000|//etc"
+        val slashParsed = LocalAdbEngine.parseToyboxStatListingTiered(slashSlashListing, "/")
+        assertEquals(2, slashParsed.size)
+        assertEquals("/system", slashParsed[0].fullPath)
+        assertEquals("system", slashParsed[0].name)
+        assertEquals("/etc", slashParsed[1].fullPath)
+        assertTrue(slashParsed[1].isSymlink)
+    }
+
+    @Test
+    fun lsFallbackParser_trailingSlashAndDevColumnsAndHeaderFiltering() {
+        assertEquals("ls -la '/storage/emulated/0/'", LocalAdbEngine.buildLsFallbackCommand("/sdcard"))
+        assertEquals("ls -la '/'", LocalAdbEngine.buildLsFallbackCommand("/"))
+
+        val lsOutput = listOf(
+            "total 64",
+            "drwxr-xr-x 22 root root 4096 2026-12-20 14:30 .",
+            "drwxr-xr-x 22 root root 4096 2026-12-20 14:30 ..",
+            "crw-rw-rw-  1 root root 10, 57 2026-12-20 14:30 ashmem",
+            "crw-------  1 root root 1,3 2026-12-20 14:30 null",
+            "lrw-r--r--  1 root root 11 Dec 20 2026 sdcard -> /storage/self/primary",
+            "-rw-r--r--  1 shell shell 2048 2026-12-20 14:30 my notes file.txt"
+        ).joinToString("\n")
+        val parsed = LocalAdbEngine.parseLsLaListing(lsOutput, "/")
+        assertEquals(4, parsed.size)
+        assertEquals("ashmem", parsed[0].name)
+        assertEquals(0L, parsed[0].sizeBytes)
+        assertEquals("null", parsed[1].name)
+        assertEquals("sdcard", parsed[2].name)
+        assertTrue(parsed[2].isSymlink)
+        assertEquals("my notes file.txt", parsed[3].name)
+        assertEquals(2048L, parsed[3].sizeBytes)
+    }
+
+    @Test
+    fun traversal0711Probe_synthesizesEmulatedZeroAndDataLocal() {
+        assertEquals("[ -d /storage/emulated/0 ] && echo 0", LocalAdbEngine.buildTraversalProbeCommand("/storage/emulated"))
+        assertEquals("[ -d /data/local/tmp ] && echo local", LocalAdbEngine.buildTraversalProbeCommand("/data"))
+        assertNull(LocalAdbEngine.buildTraversalProbeCommand("/sdcard/Download"))
+
+        val emu = LocalAdbEngine.synthesizeTraversableChildren("/storage/emulated", "0\n")
+        assertEquals(1, emu.size)
+        assertEquals("0", emu[0].name)
+        assertEquals(LocalAdbEngine.INTERNAL_STORAGE_ROOT, emu[0].fullPath)
+        assertTrue(emu[0].isDirectory)
+
+        val data = LocalAdbEngine.synthesizeTraversableChildren("/data", "local\n")
+        assertEquals(1, data.size)
+        assertEquals("local", data[0].name)
+        assertEquals("/data/local", data[0].fullPath)
+        assertTrue(data[0].isDirectory)
+
+        assertTrue(LocalAdbEngine.synthesizeTraversableChildren("/storage/emulated", "").isEmpty())
+        assertTrue(LocalAdbEngine.synthesizeTraversableChildren("/sdcard/Download", "0").isEmpty())
     }
 
     private fun ByteArray.indexOf(value: Byte, startIndex: Int): Int {

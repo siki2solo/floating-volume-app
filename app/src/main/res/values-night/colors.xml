@@ -8,5 +8,5 @@
     <color name="text_secondary">#9CA3AF</color>
     <color name="text_disabled">#64748B</color>
     <color name="divider_line">#1E1E26</color>
-    <color name="ic_launcher_bg">#2563EB</color>
+    <color name="ic_launcher_bg">#000000</color>
 </resources>

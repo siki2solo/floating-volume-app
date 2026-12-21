@@ -20,7 +20,7 @@ import javax.crypto.spec.SecretKeySpec
  * Pure JVM unit tests (ZERO Robolectric) for Ferrite v6.6 Wave 1A + 1B file & archive utilities:
  * - TextLogEditorSheet 2 MB cap, binary/NUL sniffing, atomic sibling temp path, match counter
  * - StorageSpaceAnalyzer size-first duplicate detection (0 hash calls on unique-sized files)
- * - Empty-folder cleanup skipping all 8 critical protected roots
+ * - Empty-folder cleanup skipping all 9 critical protected roots
  * - SHA-256 and MD5 known test vectors
  * - WinZip AES-256 (AE-1 & AE-2, 128-bit LE CTR counter starting at 1, HMAC-SHA1 tamper rejection)
  * - Legacy ZipCrypto decryption (CRC byte + GPB bit 3 DOS time byte + wrong password rejection)

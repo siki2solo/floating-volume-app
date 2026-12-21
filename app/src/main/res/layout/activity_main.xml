@@ -19,6 +19,15 @@
         android:paddingTop="6dp"
         android:paddingBottom="6dp">
 
+        <ImageView
+            android:id="@+id/ivHeaderLogo"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:layout_marginEnd="10dp"
+            android:scaleType="fitCenter"
+            android:src="@drawable/ic_ferrite_logo"
+            android:contentDescription="@string/app_name" />
+
         <LinearLayout
             android:id="@+id/layoutHeaderInfo"
             android:layout_width="0dp"
