@@ -61,7 +61,7 @@ data class AsmRuntimeSnapshot(
     val embedderHasVision: Boolean = false,
     val backendLabel: String = "Standby · Triple-Engine v6.0.1",
     val ramUsedMb: Int = 64,
-    val ramCeilingMb: Int = 1200,
+    val ramCeilingMb: Int = 3968,
     val freeOsRamMb: Int = 0,
     val totalOsRamMb: Int = 0,
     val effectiveContext: Int = 2048,
@@ -470,7 +470,7 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
             val isLfm3 = spec.isLfm3 || ModelProfileRegistry.isLfm3Model(modelFile.name)
             val supportsAudio = spec.supportsAudio || ModelProfileRegistry.supportsNativeAudio(modelFile.name)
             val requiredRamMb = 64 + spec.estimatedRamMb + if (resolvedMmproj != null) 140 else 0
-            val ceilingMb = maxOf(1200, requiredRamMb + 128)
+            val ceilingMb = maxOf(3968, requiredRamMb + 128)
             val (effectiveCtx, fitTag) = computeAutoFitContext(spec, availMb)
             val effectiveThreads = computeThermalThreads()
             lastAutoFitSummary = "${effectiveCtx} ctx ($fitTag, osFree=${availMb}MB)"
@@ -1071,7 +1071,7 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
                     embedderHasVision = embeddingEngine.supportsImageEmbedding,
                     backendLabel = "Standby · Triple-Engine v6.0.1",
                     ramUsedMb = 64,
-                    ramCeilingMb = 1200,
+                    ramCeilingMb = 3968,
                     freeOsRamMb = readAvailableRamMb(),
                     totalOsRamMb = readTotalRamMb(),
                     effectiveContext = configuredContext,

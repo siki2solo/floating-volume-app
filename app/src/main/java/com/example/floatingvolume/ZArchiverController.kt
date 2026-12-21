@@ -1606,7 +1606,7 @@ class ZArchiverController(
         if (items.isEmpty()) {
             val empty = TextView(activity).apply {
                 text = when {
-                    searchQuery.isNotBlank() -> "No matches for "$searchQuery"."
+                    searchQuery.isNotBlank() -> "No matches for \"$searchQuery\"."
                     isCurrentRootReadOnly() -> "Empty directory."
                     else -> "Empty folder. Tap + to create."
                 }
