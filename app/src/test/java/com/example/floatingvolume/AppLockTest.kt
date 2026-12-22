@@ -1,0 +1,306 @@
+package com.example.floatingvolume
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import java.nio.file.Files
+import java.util.Random
+
+class AppLockTest {
+
+    @Test
+    fun pbkdf2Derivation_usesUniqueSaltsAndConstantTimeVerify() {
+        val a = AppLockManager.deriveSecretRecord("2580", AppLockManager.LockAuthMode.PIN, iterations = 2_000)
+        val b = AppLockManager.deriveSecretRecord("2580", AppLockManager.LockAuthMode.PIN, iterations = 2_000)
+        assertNotEquals("Each secret record must get a fresh random salt", a.saltBase64, b.saltBase64)
+        assertNotEquals(a.hashBase64, b.hashBase64)
+        assertTrue(AppLockManager.verifySecretRecord("2580", a))
+        assertTrue(AppLockManager.verifySecretRecord("2580", b))
+        assertFalse(AppLockManager.verifySecretRecord("2581", a))
+    }
+
+    @Test
+    fun scrambledKeypad_containsEveryDigitExactlyOnce() {
+        val first = AppLockManager.buildScrambledKeypadDigits(Random(11L))
+        val second = AppLockManager.buildScrambledKeypadDigits(Random(99L))
+        assertEquals(10, first.size)
+        assertEquals((0..9).toSet(), first.toSet())
+        assertEquals((0..9).toSet(), second.toSet())
+        assertNotEquals(first, second)
+    }
+
+    @Test
+    fun patternNormalization_autoFillsMidpointsAndRejectsShortPaths() {
+        assertNull(AppLockManager.normalizeAndValidatePattern(listOf(0, 1, 2)))
+        assertNull(AppLockManager.normalizeAndValidatePattern(listOf(0, 9, 1, 2)))
+        val normalized = AppLockManager.normalizeAndValidatePattern(listOf(0, 2, 8))
+        assertNotNull(normalized)
+        assertEquals(listOf(0, 1, 2, 5, 8), normalized)
+        assertEquals("0,1,2,5,8", AppLockManager.encodePattern(normalized!!))
+    }
+
+    @Test
+    fun lockoutCurve_andRebootSafeMonotonicClamping() {
+        assertEquals(0L, AppLockManager.computeLockoutDurationMs(4))
+        assertEquals(30_000L, AppLockManager.computeLockoutDurationMs(5))
+        assertEquals(120_000L, AppLockManager.computeLockoutDurationMs(10))
+        assertEquals(300_000L, AppLockManager.computeLockoutDurationMs(15))
+        assertEquals(300_000L, AppLockManager.computeLockoutDurationMs(22))
+
+        // Normal countdown
+        assertEquals(20_000L, AppLockManager.computeRemainingLockoutMs(110_000L, 100_000L, 130_000L))
+        // Reboot occurred (elapsedRealtime jumped backward below lockoutSetElapsedMs) -> clears cleanly
+        assertEquals(0L, AppLockManager.computeRemainingLockoutMs(5_000L, 500_000L, 530_000L))
+        // Corrupt oversized duration -> clamped strictly to 5 min max
+        assertEquals(AppLockManager.MAX_LOCKOUT_MS, AppLockManager.computeRemainingLockoutMs(1_000L, 1_000L, 999_999_999L))
+        // Expired
+        assertEquals(0L, AppLockManager.computeRemainingLockoutMs(200_000L, 100_000L, 130_000L))
+    }
+
+    @Test
+    fun attemptLog_redactsSecretsAndCapsAtFiftyEntries() {
+        var log = emptyList<AppLockManager.AttemptLogEntry>()
+        for (i in 1..65) {
+            log = AppLockManager.appendRedactedLogEntry(
+                log,
+                AppLockManager.AttemptLogEntry(
+                    timestampMs = i.toLong(),
+                    scopePkg = "ferrite",
+                    methodLabel = "pin=123456 attempt $i",
+                    outcome = AppLockManager.LockOutcome.FAILED
+                )
+            )
+        }
+        assertEquals(50, log.size)
+        assertTrue(log.all { !it.methodLabel.contains("123456") })
+        assertTrue(log.last().timestampMs == 65L)
+    }
+
+    @Test
+    fun pathExclusion_andCriticalSystemBlocklist() {
+        assertTrue(AppLockManager.isExcludedPath("/data/user/0/dev.ferrite/no_backup/app_lock/secrets.json"))
+        assertTrue(AppLockManager.isExcludedPath("C:\\app\\no_backup\\app_lock\\config.json"))
+        assertTrue(AppLockManager.isExcludedPath("app_lock"))
+        assertFalse(AppLockManager.isExcludedPath("/data/user/0/dev.ferrite/files/models/gemma.gguf"))
+
+        assertTrue(AppLockManager.isCriticalSystemPackage("com.android.systemui", "dev.ferrite"))
+        assertTrue(AppLockManager.isCriticalSystemPackage("dev.ferrite", "dev.ferrite"))
+        assertTrue(AppLockManager.isCriticalSystemPackage("com.google.android.dialer", "dev.ferrite"))
+        assertFalse(AppLockManager.isCriticalSystemPackage("com.example.notes", "dev.ferrite"))
+    }
+
+    @Test
+    fun duressDecoyMode_isStrictlyNonDestructive() {
+        val tempDir: File = Files.createTempDirectory("ferrite_applock_test").toFile()
+        var nowElapsed = 10_000L
+        val mgr = AppLockManager(
+            storageDir = tempDir,
+            ownPackage = "dev.ferrite",
+            elapsedClock = { nowElapsed },
+            wallClock = { 1_700_000_000_000L }
+        )
+        try {
+            assertTrue(mgr.setMasterSecretSync("4826", AppLockManager.LockAuthMode.PIN))
+            assertTrue(mgr.setDuressSecretSync("1357", AppLockManager.LockAuthMode.PIN))
+            // Duress must reject matching Master secret
+            assertFalse(mgr.setDuressSecretSync("4826", AppLockManager.LockAuthMode.PIN))
+
+            val secretsBefore = File(tempDir, AppLockManager.FILE_SECRETS).readText()
+            val configBefore = File(tempDir, AppLockManager.FILE_CONFIG).readText()
+
+            mgr.lockNow()
+            assertTrue(mgr.isAppLocked)
+            val res = mgr.verifyMasterOrDuressSync("1357")
+            assertEquals(AppLockManager.VerifyStatus.MATCH_DURESS, res.status)
+            assertTrue(mgr.duressSessionActive)
+            assertTrue(mgr.getAttemptLog().isEmpty())
+
+            // Every mutating operation MUST fail cleanly without altering disk in Duress mode
+            assertFalse(mgr.updatePolicy { it.copy(scrambleKeypad = true) })
+            assertFalse(mgr.setMasterSecretSync("9999", AppLockManager.LockAuthMode.PIN))
+            assertFalse(mgr.setDuressSecretSync("7777", AppLockManager.LockAuthMode.PIN))
+            assertFalse(mgr.disableMasterLock())
+            assertFalse(mgr.removeDuressSecret())
+            assertFalse(mgr.clearAttemptLog())
+
+            assertEquals(secretsBefore, File(tempDir, AppLockManager.FILE_SECRETS).readText())
+            assertEquals(configBefore, File(tempDir, AppLockManager.FILE_CONFIG).readText())
+
+            // Exiting duress restores real lock and Master secret still verifies
+            mgr.exitDuressAndLock()
+            assertFalse(mgr.duressSessionActive)
+            assertTrue(mgr.isAppLocked)
+            assertEquals(AppLockManager.VerifyStatus.MATCH_MASTER, mgr.verifyMasterOrDuressSync("4826").status)
+            assertFalse(mgr.isAppLocked)
+
+            // Reboot-safe lockout check on live instance
+            for (i in 1..5) {
+                mgr.verifyMasterOrDuressSync("0000")
+            }
+            assertTrue(mgr.getRemainingLockoutMs() > 0L)
+            nowElapsed = 100L // simulate reboot resetting elapsedRealtime backward
+            assertEquals(0L, mgr.getRemainingLockoutMs())
+        } finally {
+            mgr.shutdownExecutorForTests()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun ignoredForegroundWindow_blocksImeSystemUiAndOwnPkg() {
+        val imes = setOf("com.google.android.inputmethod.latin", "com.samsung.android.honeyboard")
+        assertTrue(AppLockManager.isIgnoredForegroundWindow("com.example.chat", "dev.ferrite", windowTypeIsIme = true, imePackages = imes))
+        assertTrue(AppLockManager.isIgnoredForegroundWindow("com.google.android.inputmethod.latin", "dev.ferrite", windowTypeIsIme = false, imePackages = imes))
+        assertTrue(AppLockManager.isIgnoredForegroundWindow("com.android.systemui", "dev.ferrite", windowTypeIsIme = false, imePackages = imes))
+        assertTrue(AppLockManager.isIgnoredForegroundWindow("dev.ferrite", "dev.ferrite", windowTypeIsIme = false, imePackages = imes))
+        assertFalse(AppLockManager.isIgnoredForegroundWindow("com.example.gallery", "dev.ferrite", windowTypeIsIme = false, imePackages = imes))
+    }
+
+    @Test
+    fun antiTamperMatcherAndGrace_targetsOnlyFerriteSettingsScreens() {
+        assertTrue(AppLockManager.isTargetedAntiTamperScreen("com.android.settings", "App info FERRITE Force stop Uninstall", "dev.ferrite"))
+        assertTrue(AppLockManager.isTargetedAntiTamperScreen("com.android.settings", "Accessibility Use FERRITE turn off", "dev.ferrite"))
+        assertFalse(AppLockManager.isTargetedAntiTamperScreen("com.android.settings", "Wi-Fi Connected 5GHz", "dev.ferrite"))
+        assertFalse(AppLockManager.isTargetedAntiTamperScreen("com.android.settings", "Display Brightness Battery Saver", "dev.ferrite"))
+        assertFalse(AppLockManager.isTargetedAntiTamperScreen("com.example.notes", "App info FERRITE Force stop", "dev.ferrite"))
+
+        assertTrue(AppLockManager.isAntiTamperGraceActive(nowElapsedMs = 20_000L, setElapsedMs = 10_000L, untilElapsedMs = 70_000L))
+        assertFalse(AppLockManager.isAntiTamperGraceActive(nowElapsedMs = 75_000L, setElapsedMs = 10_000L, untilElapsedMs = 70_000L))
+        assertFalse(AppLockManager.isAntiTamperGraceActive(nowElapsedMs = 5_000L, setElapsedMs = 10_000L, untilElapsedMs = 70_000L))
+    }
+
+    @Test
+    fun audioGuardStateMachine_isIdempotentStreamMusicOnlyAndRoundTripsJson() {
+        val sm = AudioGuard.StateMachine()
+        val first = sm.engage(currentMuted = false, currentVolume = 9)
+        assertNotNull(first)
+        assertEquals(AudioGuard.Snapshot.STREAM_MUSIC_ID, first!!.streamType)
+        assertFalse(first.priorMuted)
+        assertEquals(9, first.priorVolume)
+        // Repeated engage while active must be a strict no-op
+        assertNull(sm.engage(currentMuted = true, currentVolume = 0))
+
+        val json = first.toJsonString()
+        val parsed = AudioGuard.Snapshot.fromJsonString(json)
+        assertNotNull(parsed)
+        assertEquals(first, parsed)
+
+        // Reject non-STREAM_MUSIC snapshots (e.g. STREAM_VOICE_CALL = 0, STREAM_ALARM = 4)
+        assertNull(AudioGuard.Snapshot.fromJsonString("""{"active":true,"priorMuted":false,"priorVolume":5,"streamType":0}"""))
+        assertNull(AudioGuard.Snapshot.fromJsonString("""{"active":true,"priorMuted":false,"priorVolume":5,"streamType":4}"""))
+
+        val restored = sm.release()
+        assertEquals(first, restored)
+        assertNull(sm.release())
+
+        // Already-muted phone stays flagged muted so release() never unmutes it
+        val mutedSnap = sm.engage(currentMuted = true, currentVolume = 0)
+        assertNotNull(mutedSnap)
+        assertTrue(mutedSnap!!.priorMuted)
+    }
+
+    @Test
+    fun temporaryStealthUnlock_honorsMonotonicExpiryRebootAndScreenOff() {
+        val timed = AppLockManager.AppRule(
+            packageName = "com.example.social",
+            appLabel = "Social",
+            enabled = true,
+            protectionMode = AppLockManager.ProtectionMode.STEALTH_CUSTOM_MESSAGE,
+            tempUnlockSetElapsedMs = 10_000L,
+            tempUnlockUntilElapsedMs = 310_000L
+        )
+        assertTrue(AppLockManager.isTemporaryStealthUnlockActive(timed, 100_000L))
+        assertFalse(AppLockManager.shouldInterceptAppRule(timed, 100_000L))
+        assertFalse(AppLockManager.isTemporaryStealthUnlockActive(timed, 310_001L))
+        assertTrue(AppLockManager.shouldInterceptAppRule(timed, 310_001L))
+        // Reboot jumps monotonic clock backward -> re-arms stealth shield
+        assertFalse(AppLockManager.isTemporaryStealthUnlockActive(timed, 2_000L))
+
+        val tempDir: File = Files.createTempDirectory("ferrite_stealth_test").toFile()
+        var nowElapsed = 50_000L
+        val mgr = AppLockManager(tempDir, "dev.ferrite", { nowElapsed }, { 1_700_000_000_000L })
+        try {
+            assertTrue(mgr.setMasterSecretSync("4826", AppLockManager.LockAuthMode.PIN))
+            assertTrue(mgr.upsertRule(timed.copy(tempUnlockSetElapsedMs = 0L, tempUnlockUntilElapsedMs = 0L)))
+            assertTrue(mgr.grantTemporaryStealthUnlock("com.example.social", durationMs = null, untilScreenOff = true))
+            assertNull(mgr.shouldInterceptPackage("com.example.social"))
+            mgr.handleDeviceScreenOff()
+            assertNotNull(mgr.shouldInterceptPackage("com.example.social"))
+        } finally {
+            mgr.shutdownExecutorForTests()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun stealthTextSanitizer_andSafeForceStopCommand() {
+        assertEquals("Android security issue", AppLockManager.DEFAULT_STEALTH_TITLE)
+        assertEquals(
+            AppLockManager.DEFAULT_STEALTH_TITLE,
+            AppLockManager.sanitizeStealthText("  \u0000\u0007  ", AppLockManager.DEFAULT_STEALTH_TITLE, 120)
+        )
+        assertEquals(
+            "Custom Notice",
+            AppLockManager.sanitizeStealthText("Custom\u0000 Notice", AppLockManager.DEFAULT_STEALTH_TITLE, 120)
+        )
+
+        val pkgRegex = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+$")
+        val validator: (String) -> Boolean = { pkgRegex.matches(it) }
+        val quoter: (String) -> String = { "'" + it.replace("'", "'\\''") + "'" }
+
+        assertTrue(AppLockManager.isValidForceStopTarget("com.example.game", "dev.ferrite", validator))
+        assertFalse(AppLockManager.isValidForceStopTarget("com.android.systemui", "dev.ferrite", validator))
+        assertFalse(AppLockManager.isValidForceStopTarget("dev.ferrite", "dev.ferrite", validator))
+        assertFalse(AppLockManager.isValidForceStopTarget("com.example.game; rm -rf /", "dev.ferrite", validator))
+        assertEquals(
+            "am force-stop 'com.example.game'",
+            AppLockManager.buildSafeForceStopCommand("com.example.game", "dev.ferrite", validator, quoter)
+        )
+        assertNull(AppLockManager.buildSafeForceStopCommand("com.example.game && id", "dev.ferrite", validator, quoter))
+    }
+
+    @Test
+    fun perAppSecrets_areIsolatedFromMaster_andDuressBlocksRuleWrites() {
+        val tempDir: File = Files.createTempDirectory("ferrite_perapp_test").toFile()
+        val mgr = AppLockManager(tempDir, "dev.ferrite", { 25_000L }, { 1_700_000_000_000L })
+        try {
+            assertTrue(mgr.setMasterSecretSync("4826", AppLockManager.LockAuthMode.PIN))
+            assertTrue(mgr.setDuressSecretSync("1357", AppLockManager.LockAuthMode.PIN))
+            val rule = AppLockManager.AppRule(
+                packageName = "com.example.bank",
+                appLabel = "Bank",
+                enabled = true,
+                protectionMode = AppLockManager.ProtectionMode.CUSTOM_PIN
+            )
+            assertTrue(mgr.upsertRule(rule))
+            assertTrue(mgr.setAppCustomSecretSync("com.example.bank", "7410", AppLockManager.LockAuthMode.PIN))
+            assertTrue(mgr.hasAppCustomSecret("com.example.bank"))
+
+            // Custom secret matches, Master secret does NOT match custom-secret app
+            assertEquals(AppLockManager.VerifyStatus.MATCH_MASTER, mgr.verifyAppSecretSync("com.example.bank", "7410").status)
+            assertEquals(AppLockManager.VerifyStatus.MISMATCH, mgr.verifyAppSecretSync("com.example.bank", "4826").status)
+            // Master secret still unlocks FERRITE itself
+            assertEquals(AppLockManager.VerifyStatus.MATCH_MASTER, mgr.verifyMasterOrDuressSync("4826").status)
+
+            // Duress session strictly blocks rule/secret mutations & hides real protected apps
+            val rulesBefore = File(tempDir, AppLockManager.FILE_RULES).readText()
+            val secretsBefore = File(tempDir, AppLockManager.FILE_SECRETS).readText()
+            mgr.lockNow()
+            assertEquals(AppLockManager.VerifyStatus.MATCH_DURESS, mgr.verifyMasterOrDuressSync("1357").status)
+            assertTrue(mgr.duressSessionActive)
+            assertFalse(mgr.upsertRule(rule.copy(appLabel = "Tampered")))
+            assertFalse(mgr.removeRule("com.example.bank"))
+            assertFalse(mgr.setAppCustomSecretSync("com.example.bank", "9999", AppLockManager.LockAuthMode.PIN))
+            assertEquals(rulesBefore, File(tempDir, AppLockManager.FILE_RULES).readText())
+            assertEquals(secretsBefore, File(tempDir, AppLockManager.FILE_SECRETS).readText())
+        } finally {
+            mgr.shutdownExecutorForTests()
+            tempDir.deleteRecursively()
+        }
+    }
+}

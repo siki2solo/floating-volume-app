@@ -103,6 +103,20 @@
 -keep class com.example.floatingvolume.TermuxHttpBridge$* { *; }
 -keep class com.example.floatingvolume.AgentTurboBackend { *; }
 -keep class com.example.floatingvolume.AgentTurboBackend$* { *; }
+-keep class com.example.floatingvolume.AppLockManager { *; }
+-keep class com.example.floatingvolume.AppLockManager$* { *; }
+-keep class com.example.floatingvolume.PatternLockView { *; }
+-keep class com.example.floatingvolume.PatternLockView$* { *; }
+-keep class com.example.floatingvolume.LockPromptViews { *; }
+-keep class com.example.floatingvolume.LockPromptViews$* { *; }
+-keep class com.example.floatingvolume.LockSettingsSheet { *; }
+-keep class com.example.floatingvolume.LockSettingsSheet$* { *; }
+-keep class com.example.floatingvolume.AudioGuard { *; }
+-keep class com.example.floatingvolume.AudioGuard$* { *; }
+-keep class com.example.floatingvolume.LockAuthActivity { *; }
+-keep class com.example.floatingvolume.LockAuthActivity$* { *; }
+-keep class com.example.floatingvolume.DeviceAppLockOverlay { *; }
+-keep class com.example.floatingvolume.DeviceAppLockOverlay$* { *; }
 
 # Keep LiteRT-LM, MediaPipe UniversalEmbedder, and ML Kit Text Recognition reflection/native bindings
 -keep class com.google.ai.edge.litertlm.** { *; }

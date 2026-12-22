@@ -94,6 +94,7 @@ object SettingsBackupManager {
         // - local_adb_last_host / local_adb_last_port (device-local Wireless Debugging endpoint)
         // - noBackupFilesDir/adb_identity/ (private RSA-2048 ADB key material — NEVER exported)
         // - noBackupFilesDir/broker_registry/ (authorized_apps.json + termux_bridge_token — NEVER exported)
+        // - noBackupFilesDir/app_lock/ (PBKDF2 hashes, salts, duress secret & attempt logs — NEVER exported)
         val colorInt = prefs.getInt(FloatingVolumeService.KEY_OVERLAY_COLOR, FloatingVolumeService.DEFAULT_COLOR)
         val colorHex = String.format("#%06X", 0xFFFFFF and colorInt)
         val brightInt = prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_COLOR, FloatingVolumeService.DEFAULT_BRIGHTNESS_COLOR)

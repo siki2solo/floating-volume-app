@@ -2,17 +2,24 @@ package com.example.floatingvolume
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.app.ActivityManager
 import android.app.AppOpsManager
 import android.app.Dialog
+import android.app.KeyguardManager
 import android.app.TimePickerDialog
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
+import android.os.CancellationSignal
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.Typeface
@@ -98,9 +105,34 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var tvHeaderStatus: TextView
     private lateinit var layoutHeaderEnginePill: LinearLayout
     private lateinit var tvHeaderEnginePill: TextView
+    private lateinit var layoutThemeToggleHit: FrameLayout
     private lateinit var btnThemeToggle: ImageButton
+    private lateinit var layoutAppLockHit: FrameLayout
+    private lateinit var btnAppLock: ImageButton
+    private lateinit var appLockOverlayContainer: FrameLayout
     private lateinit var headerHairlineDivider: View
     private var headerOrchestratorListener: AsmModelOrchestrator.StateListener? = null
+    private var appLockManager: AppLockManager? = null
+    private var lockSettingsSheet: LockSettingsSheet? = null
+    private var activeLockGateHandle: LockPromptViews.LockGateHandle? = null
+    private var pendingUnlockAction: (() -> Unit)? = null
+    private var duressDecoyOverlay: FrameLayout? = null
+    private var lockGatePurposeSettings: Boolean = false
+    private var screenOffReceiverRegistered: Boolean = false
+    private var biometricCancelSignal: CancellationSignal? = null
+    private val appLockScreenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                appLockManager?.handleScreenOff()
+                applyFlagSecurePolicy()
+                if (appLockManager?.isAppLocked == true) {
+                    showSelfLockGate(forSettings = false)
+                } else {
+                    applyDuressDecoyUiState()
+                }
+            }
+        }
+    }
 
     private lateinit var slideViewport: FrameLayout
     private lateinit var slideHome: ScrollView
@@ -853,6 +885,16 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         ).show()
     }
 
+    private val deviceCredentialLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            onBiometricUnlockSuccess()
+        } else {
+            activeLockGateHandle?.showError("Device verification cancelled")
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         prefs = FloatingVolumeService.openCanonicalPrefs(this)
         val useDark = prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true)
@@ -888,8 +930,30 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         loadSavedSettingsIntoViews()
         setupListeners()
         attachV57Controllers()
+        appLockManager = AppLockManager.getInstance(this)
+        lockSettingsSheet = LockSettingsSheet(
+            activity = this,
+            manager = appLockManager!!,
+            isDarkThemeProvider = { isDarkModeActive() },
+            onPolicyChanged = {
+                applyFlagSecurePolicy()
+                refreshAppLockBadge()
+                applyDuressDecoyUiState()
+            }
+        )
+        registerDynamicScreenOffReceiver()
+        applyFlagSecurePolicy()
+        refreshAppLockBadge()
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (appLockOverlayContainer.visibility == View.VISIBLE) {
+                    if (lockGatePurposeSettings) {
+                        dismissSelfLockGate()
+                    } else {
+                        moveTaskToBack(true)
+                    }
+                    return
+                }
                 if (currentSlideIndex == 2 && storageSubTabIndex == 2 && zArchiverController?.handleBackPress() == true) {
                     return
                 }
@@ -915,8 +979,13 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         updateServiceButtonsUi()
         updateAudioRouteBadge()
         handleShortcutIntent(intent)
+        if (appLockManager?.isAppLocked == true) {
+            showSelfLockGate(forSettings = false)
+        }
         uiHandler.post {
-            guidedSetupController?.maybeShowOnFirstRun()
+            if (appLockManager?.isAppLocked != true) {
+                guidedSetupController?.maybeShowOnFirstRun()
+            }
         }
     }
 
@@ -1267,10 +1336,21 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         zArchiverController?.refresh()
         guidedSetupController?.refreshIfShowing()
         refreshHeaderTelemetry()
+        appLockManager?.checkAutoRelockOnResume()
+        applyFlagSecurePolicy()
+        refreshAppLockBadge()
+        if (appLockManager?.isAppLocked == true) {
+            showSelfLockGate(forSettings = false)
+        } else {
+            applyDuressDecoyUiState()
+        }
     }
 
     override fun onPause() {
         super.onPause()
+        biometricCancelSignal?.cancel()
+        biometricCancelSignal = null
+        appLockManager?.markBackgrounded()
         homeDashboardController?.setHomeSlimeVisible(false)
         customizeTabController?.setOrbsPreviewVisible(false)
         notifyServiceHostAppForeground(false)
@@ -1588,7 +1668,11 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         tvHeaderStatus = findViewById(R.id.tvHeaderStatus)
         layoutHeaderEnginePill = findViewById(R.id.layoutHeaderEnginePill)
         tvHeaderEnginePill = findViewById(R.id.tvHeaderEnginePill)
+        layoutThemeToggleHit = findViewById(R.id.layoutThemeToggleHit)
         btnThemeToggle = findViewById(R.id.btnThemeToggle)
+        layoutAppLockHit = findViewById(R.id.layoutAppLockHit)
+        btnAppLock = findViewById(R.id.btnAppLock)
+        appLockOverlayContainer = findViewById(R.id.appLockOverlayContainer)
         headerHairlineDivider = findViewById(R.id.headerHairlineDivider)
 
         slideViewport = findViewById(R.id.slideViewport)
@@ -2661,17 +2745,23 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         btnThemeToggle.imageTintList = ColorStateList.valueOf(
             Color.parseColor(if (dark) "#F2F2F5" else "#0F172A")
         )
-        btnThemeToggle.contentDescription = if (dark) {
+        if (dark) {
+            btnThemeToggle.setPadding(dpI(5f), dpI(3f), dpI(24f), dpI(3f))
+        } else {
+            btnThemeToggle.setPadding(dpI(24f), dpI(3f), dpI(5f), dpI(3f))
+        }
+        layoutThemeToggleHit.contentDescription = if (dark) {
             "Switch to Light Mode"
         } else {
             "Switch to AMOLED Dark Mode"
         }
         btnThemeToggle.background = makePillDrawable(
-            fillHex = if (dark) "#0E0E12" else "#F1F5F9",
+            fillHex = if (dark) "#0E0E12" else "#E2E8F0",
             strokeHex = if (dark) "#1E1E26" else "#CBD5E1",
             strokeWidthDp = 1,
             radiusDp = 12f
         )
+        refreshAppLockBadge()
         refreshHeaderTelemetry()
 
         val btnText = Color.parseColor(if (dark) "#E2E8F0" else "#0F172A")
@@ -2956,6 +3046,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             labels[i].setTextColor(tint)
             labels[i].setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
         }
+        applyDuressDecoyUiState()
     }
 
     private fun updateAudioDeviceModeUi(mode: String) {
@@ -4975,7 +5066,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
         btnHomeEnableAccessibility.setOnClickListener { requestAccessibilityPermission() }
 
-        btnThemeToggle.setOnClickListener {
+        layoutThemeToggleHit.setOnClickListener {
             val nextDark = !isDarkModeActive()
             prefs.edit().putBoolean(FloatingVolumeService.KEY_DARK_THEME, nextDark).apply()
             notifyServiceRefreshAppearance()
@@ -4983,6 +5074,15 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 if (nextDark) AppCompatDelegate.MODE_NIGHT_YES
                 else AppCompatDelegate.MODE_NIGHT_NO
             )
+        }
+
+        layoutAppLockHit.setOnClickListener {
+            handleAppLockSingleTap()
+        }
+
+        layoutAppLockHit.setOnLongClickListener {
+            handleAppLockLongPress()
+            true
         }
 
         btnEditPresets.setOnClickListener {
@@ -7021,6 +7121,14 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
     private fun handleShortcutIntent(shortcutIntent: Intent?) {
         val safeIntent = shortcutIntent ?: return
+        if (appLockManager?.isAppLocked == true) {
+            val pendingCopy = Intent(safeIntent)
+            pendingUnlockAction = {
+                uiHandler.post { handleShortcutIntent(pendingCopy) }
+            }
+            showSelfLockGate(forSettings = false)
+            return
+        }
         if (safeIntent.getBooleanExtra(FloatingVolumeWidgetProvider.EXTRA_WIDGET_START_OVERLAY, false)) {
             safeIntent.removeExtra(FloatingVolumeWidgetProvider.EXTRA_WIDGET_START_OVERLAY)
             if (Settings.canDrawOverlays(this)) {
@@ -7799,7 +7907,332 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             .show()
     }
 
+    private fun registerDynamicScreenOffReceiver() {
+        if (screenOffReceiverRegistered) return
+        val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(appLockScreenOffReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(appLockScreenOffReceiver, filter)
+            }
+            screenOffReceiverRegistered = true
+        }
+    }
+
+    private fun applyFlagSecurePolicy() {
+        val secure = appLockManager?.shouldUseFlagSecure() == true
+        if (secure) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    private fun refreshAppLockBadge() {
+        val dark = isDarkModeActive()
+        val mgr = appLockManager
+        val lockedOrDuress = mgr?.isAppLocked == true
+        val configured = mgr?.isConfigured() == true
+        btnAppLock.setImageResource(
+            if (lockedOrDuress || configured) R.drawable.ic_app_lock else R.drawable.ic_app_lock_open
+        )
+        btnAppLock.imageTintList = ColorStateList.valueOf(
+            Color.parseColor(if (mgr?.duressSessionActive == true) "#94A3B8" else "#2563EB")
+        )
+        btnAppLock.background = makePillDrawable(
+            fillHex = if (dark) "#0E0E12" else "#EFF6FF",
+            strokeHex = if (configured && !lockedOrDuress && mgr?.duressSessionActive != true) "#1D4ED8" else if (dark) "#1E1E26" else "#BFDBFE",
+            strokeWidthDp = 1,
+            radiusDp = 10f
+        )
+    }
+
+    private fun handleAppLockSingleTap() {
+        val mgr = appLockManager ?: return
+        if (!mgr.isConfigured()) {
+            lockSettingsSheet?.show(forceSetupWizard = true)
+            return
+        }
+        if (mgr.duressSessionActive) {
+            mgr.exitDuressAndLock()
+            applyDuressDecoyUiState()
+            applyFlagSecurePolicy()
+            showSelfLockGate(forSettings = false)
+            return
+        }
+        // Single-tap locks FERRITE UI immediately while keeping ALL floating overlays & daemon running.
+        mgr.lockNow()
+        applyFlagSecurePolicy()
+        refreshAppLockBadge()
+        showSelfLockGate(forSettings = false)
+    }
+
+    private fun handleAppLockLongPress() {
+        val mgr = appLockManager ?: return
+        if (!mgr.isConfigured()) {
+            lockSettingsSheet?.show(forceSetupWizard = true)
+            return
+        }
+        if (mgr.duressSessionActive) {
+            // Strictly non-destructive unconfigured decoy view in Duress Mode.
+            lockSettingsSheet?.show(forceSetupWizard = false)
+            return
+        }
+        pendingUnlockAction = {
+            mgr.recordSettingsOpened()
+            lockSettingsSheet?.show(forceSetupWizard = false)
+        }
+        showSelfLockGate(forSettings = true)
+    }
+
+    private fun showSelfLockGate(forSettings: Boolean) {
+        val mgr = appLockManager ?: return
+        if (!mgr.isConfigured()) return
+        lockGatePurposeSettings = forSettings
+        activeLockGateHandle?.dispose()
+        activeLockGateHandle = null
+        appLockOverlayContainer.removeAllViews()
+        appLockOverlayContainer.visibility = View.VISIBLE
+        val dark = isDarkModeActive()
+        val cfg = mgr.getConfig()
+
+        if (!forSettings && cfg.fakeCrashEnabled) {
+            val crashView = LockPromptViews.buildFakeCrashGateView(
+                context = this,
+                title = "Unfortunately, FERRITE has stopped",
+                message = "FERRITE keeps stopping.",
+                buttonLabel = "Close app",
+                dark = dark,
+                allowOwnerBypass = true,
+                onCloseClicked = { moveTaskToBack(true) },
+                onOwnerBypass = { renderRealLockPrompt(forSettings = false) }
+            )
+            appLockOverlayContainer.addView(crashView)
+        } else {
+            renderRealLockPrompt(forSettings = forSettings)
+        }
+        applyFlagSecurePolicy()
+        refreshAppLockBadge()
+    }
+
+    private fun renderRealLockPrompt(forSettings: Boolean) {
+        val mgr = appLockManager ?: return
+        val cfg = mgr.getConfig()
+        val dark = isDarkModeActive()
+        activeLockGateHandle?.dispose()
+        appLockOverlayContainer.removeAllViews()
+
+        val handle = LockPromptViews.buildLockGateView(
+            context = this,
+            title = if (forSettings) "Verify for Lock Settings" else "FERRITE Locked",
+            subtitle = if (forSettings) "Enter your Master Lock" else "Overlays keep running while locked",
+            mode = mgr.getMasterMode(),
+            dark = dark,
+            scrambleKeypad = cfg.scrambleKeypad,
+            invisiblePattern = cfg.invisiblePattern,
+            showBiometricButton = cfg.biometricEnabled,
+            showCancelButton = forSettings,
+            initialLockoutMs = mgr.getRemainingLockoutMs(),
+            onSubmit = { candidate ->
+                mgr.verifyMasterOrDuressAsync(candidate, unlockAppOnMatch = !forSettings) { result ->
+                    uiHandler.post {
+                        if (isFinishing || isDestroyed) return@post
+                        when (result.status) {
+                            AppLockManager.VerifyStatus.MATCH_MASTER -> {
+                                val action = pendingUnlockAction
+                                pendingUnlockAction = null
+                                dismissSelfLockGate()
+                                action?.invoke()
+                            }
+                            AppLockManager.VerifyStatus.MATCH_DURESS -> {
+                                pendingUnlockAction = null
+                                dismissSelfLockGate()
+                                applyDuressDecoyUiState()
+                            }
+                            AppLockManager.VerifyStatus.LOCKED_OUT -> {
+                                activeLockGateHandle?.showLockout(result.remainingLockoutMs)
+                            }
+                            AppLockManager.VerifyStatus.BUSY -> Unit
+                            else -> {
+                                activeLockGateHandle?.showError("Incorrect code (${result.failedCount})")
+                            }
+                        }
+                    }
+                }
+            },
+            onRequestBiometric = { launchSelfLockBiometricOrKeyguard() },
+            onCancel = {
+                pendingUnlockAction = null
+                dismissSelfLockGate()
+            }
+        )
+        activeLockGateHandle = handle
+        appLockOverlayContainer.addView(handle.root)
+    }
+
+    private fun dismissSelfLockGate() {
+        biometricCancelSignal?.cancel()
+        biometricCancelSignal = null
+        activeLockGateHandle?.dispose()
+        activeLockGateHandle = null
+        lockGatePurposeSettings = false
+        appLockOverlayContainer.removeAllViews()
+        appLockOverlayContainer.visibility = View.GONE
+        applyFlagSecurePolicy()
+        refreshAppLockBadge()
+        applyDuressDecoyUiState()
+    }
+
+    private fun onBiometricUnlockSuccess() {
+        appLockManager?.completeBiometricUnlock()
+        val action = pendingUnlockAction
+        pendingUnlockAction = null
+        dismissSelfLockGate()
+        action?.invoke()
+    }
+
+    private fun launchSelfLockBiometricOrKeyguard() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching {
+                val cancel = CancellationSignal()
+                biometricCancelSignal?.cancel()
+                biometricCancelSignal = cancel
+                val builder = BiometricPrompt.Builder(this)
+                    .setTitle("Unlock FERRITE")
+                    .setSubtitle("Verify identity to continue")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    builder.setAllowedAuthenticators(
+                        BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                    )
+                } else if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
+                    @Suppress("DEPRECATION")
+                    builder.setDeviceCredentialAllowed(true)
+                } else {
+                    builder.setNegativeButton("Use Code", ContextCompat.getMainExecutor(this)) { _, _ -> }
+                }
+                builder.build().authenticate(
+                    cancel,
+                    ContextCompat.getMainExecutor(this),
+                    object : BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) {
+                            uiHandler.post { onBiometricUnlockSuccess() }
+                        }
+                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                            uiHandler.post {
+                                if (errorCode != BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED &&
+                                    errorCode != BiometricPrompt.BIOMETRIC_ERROR_CANCELED
+                                ) {
+                                    launchKeyguardCredentialFallback()
+                                }
+                            }
+                        }
+                        override fun onAuthenticationFailed() {
+                            uiHandler.post { activeLockGateHandle?.showError("Fingerprint not recognized") }
+                        }
+                    }
+                )
+            }.onFailure { launchKeyguardCredentialFallback() }
+        } else {
+            launchKeyguardCredentialFallback()
+        }
+    }
+
+    private fun launchKeyguardCredentialFallback() {
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager ?: return
+        if (!km.isKeyguardSecure) {
+            activeLockGateHandle?.showError("No screen lock configured — use Master code")
+            return
+        }
+        @Suppress("DEPRECATION")
+        val intent = km.createConfirmDeviceCredentialIntent("Unlock FERRITE", "Confirm your device screen lock")
+        if (intent != null) {
+            runCatching { deviceCredentialLauncher.launch(intent) }
+                .onFailure { activeLockGateHandle?.showError("Device lock unavailable — use Master code") }
+        } else {
+            activeLockGateHandle?.showError("Device lock unavailable — use Master code")
+        }
+    }
+
+    /**
+     * Believable, strictly non-destructive Duress Decoy Mode.
+     * Keeps all 5 bottom navigation tabs visible while displaying clean empty/disconnected decoy views.
+     */
+    private fun applyDuressDecoyUiState() {
+        val active = appLockManager?.duressSessionActive == true
+        if (!active) {
+            duressDecoyOverlay?.let { overlay ->
+                slideViewport.removeView(overlay)
+                duressDecoyOverlay = null
+            }
+            return
+        }
+        if (currentSlideIndex == 0) {
+            duressDecoyOverlay?.visibility = View.GONE
+            return
+        }
+        val dark = isDarkModeActive()
+        val overlay = duressDecoyOverlay ?: FrameLayout(this).apply {
+            isClickable = true
+            isFocusable = true
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            slideViewport.addView(this)
+            duressDecoyOverlay = this
+        }
+        overlay.visibility = View.VISIBLE
+        overlay.setBackgroundColor(Color.parseColor(if (dark) "#000000" else "#F8FAFC"))
+        overlay.removeAllViews()
+
+        val (heading, detail) = when (currentSlideIndex) {
+            1 -> "No Conversations" to "Start a new chat once a local model is installed."
+            2 -> "Storage & ADB Empty" to "Models: 0 installed · Local ADB: Disconnected · Files: Grant storage access to browse."
+            3 -> "Default Controls" to "Customize floating handle, orb, and panel preferences."
+            else -> "Settings" to "No extra profiles or exported backups found."
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dpI(28f), dpI(48f), dpI(28f), dpI(28f))
+        }
+        box.addView(TextView(this).apply {
+            text = heading
+            textSize = 17f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor(if (dark) "#F2F2F5" else "#0F172A"))
+            gravity = Gravity.CENTER
+        })
+        box.addView(TextView(this).apply {
+            text = detail
+            textSize = 13f
+            setTextColor(Color.parseColor(if (dark) "#9CA3AF" else "#64748B"))
+            gravity = Gravity.CENTER
+            setPadding(0, dpI(8f), 0, 0)
+        })
+        overlay.addView(
+            box,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        )
+    }
+
     override fun onDestroy() {
+        if (screenOffReceiverRegistered) {
+            runCatching { unregisterReceiver(appLockScreenOffReceiver) }
+            screenOffReceiverRegistered = false
+        }
+        biometricCancelSignal?.cancel()
+        biometricCancelSignal = null
+        activeLockGateHandle?.dispose()
+        activeLockGateHandle = null
+        lockSettingsSheet?.dismiss()
+        lockSettingsSheet = null
         dismissActiveBottomSheet()
         activeBackupDialogs.forEach { d -> runCatching { if (d.isShowing) d.dismiss() } }
         activeBackupDialogs.clear()

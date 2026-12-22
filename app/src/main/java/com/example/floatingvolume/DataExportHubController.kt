@@ -2373,14 +2373,16 @@ class DataExportHubController(
             if (lower == "local_adb_last_host" || lower == "local_adb_last_port" ||
                 lower.contains("adb_identity") || lower.contains("adb_rsa") ||
                 lower.contains("broker_registry") || lower.contains("termux_bridge_token") ||
-                lower.contains("authorized_apps")
+                lower.contains("authorized_apps") || lower.contains("app_lock") ||
+                lower.contains("applock") || lower.contains("duress_secret") ||
+                lower.contains("master_secret")
             ) return true
             return SENSITIVE_KEY_TOKENS.any { lower.contains(it) }
         }
 
         fun redactSecretsFromText(text: String): String {
             var res = text
-            res = res.replace(Regex("""(mcp_bearer_token|asm_hf_bearer_token|termux_bridge_token|adb_rsa_priv|local_adb_last_host|local_adb_last_port)\s*[:=]\s*[^\s,;]+""", RegexOption.IGNORE_CASE), "$1=[REDACTED]")
+            res = res.replace(Regex("""(mcp_bearer_token|asm_hf_bearer_token|termux_bridge_token|adb_rsa_priv|local_adb_last_host|local_adb_last_port|app_lock_secret|duress_secret)\s*[:=]\s*[^\s,;]+""", RegexOption.IGNORE_CASE), "$1=[REDACTED]")
             res = res.replace(Regex("""Bearer\s+[A-Za-z0-9._~+/=-]{6,}""", RegexOption.IGNORE_CASE), "Bearer [REDACTED]")
             return res
         }
@@ -2883,12 +2885,12 @@ class DataExportHubController(
         }.getOrNull()
 
         private fun sumDirBytes(dir: File?): Long {
-            if (dir == null || !dir.exists() || AdbKeyStore.isExcludedPath(dir.path)) return 0L
+            if (dir == null || !dir.exists() || AdbKeyStore.isExcludedPath(dir.path) || AppLockManager.isExcludedPath(dir.path)) return 0L
             if (dir.isFile) return dir.length().coerceAtLeast(0L)
             var total = 0L
             val children = dir.listFiles() ?: return 0L
             for (c in children) {
-                if (c.name == "no_backup" || AdbKeyStore.isExcludedPath(c.path)) continue
+                if (c.name == "no_backup" || AdbKeyStore.isExcludedPath(c.path) || AppLockManager.isExcludedPath(c.path)) continue
                 total += if (c.isDirectory) sumDirBytes(c) else c.length().coerceAtLeast(0L)
             }
             return total

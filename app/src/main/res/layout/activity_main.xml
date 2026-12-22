@@ -1,12 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/appRootFrame"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/bg_screen">
+
+<LinearLayout
     android:id="@+id/mainRootLayout"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
     android:background="@color/bg_screen">
 
-    <!-- Sticky Compact App Header -->
+    <!-- Sticky Compact App Header (<= 84dp height on 360dp screens) -->
     <LinearLayout
         android:id="@+id/layoutActivityHeader"
         android:layout_width="match_parent"
@@ -15,9 +21,9 @@
         android:orientation="horizontal"
         android:gravity="center_vertical"
         android:paddingStart="14dp"
-        android:paddingEnd="14dp"
-        android:paddingTop="6dp"
-        android:paddingBottom="6dp">
+        android:paddingEnd="10dp"
+        android:paddingTop="4dp"
+        android:paddingBottom="4dp">
 
         <ImageView
             android:id="@+id/ivHeaderLogo"
@@ -96,15 +102,64 @@
                 android:textStyle="bold" />
         </LinearLayout>
 
-        <ImageButton
-            android:id="@+id/btnThemeToggle"
-            android:layout_width="48dp"
-            android:layout_height="48dp"
-            android:padding="13dp"
-            android:scaleType="centerInside"
-            android:background="@drawable/bg_pill_inactive"
-            android:src="@drawable/ic_theme_sun"
-            android:contentDescription="Switch to Light Mode" />
+        <LinearLayout
+            android:id="@+id/layoutHeaderRightControls"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:gravity="center_horizontal">
+
+            <!-- 48dp-wide dedicated hit container wrapping the squeezed horizontal theme pill -->
+            <FrameLayout
+                android:id="@+id/layoutThemeToggleHit"
+                android:layout_width="48dp"
+                android:layout_height="30dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:contentDescription="Switch to Light Mode">
+
+                <ImageButton
+                    android:id="@+id/btnThemeToggle"
+                    android:layout_width="46dp"
+                    android:layout_height="22dp"
+                    android:layout_gravity="center"
+                    android:paddingStart="5dp"
+                    android:paddingEnd="24dp"
+                    android:paddingTop="3dp"
+                    android:paddingBottom="3dp"
+                    android:scaleType="fitCenter"
+                    android:clickable="false"
+                    android:focusable="false"
+                    android:importantForAccessibility="no"
+                    android:background="@drawable/bg_pill_inactive"
+                    android:src="@drawable/ic_theme_sun" />
+            </FrameLayout>
+
+            <!-- 48dp-wide dedicated hit container wrapping the compact blue padlock button -->
+            <FrameLayout
+                android:id="@+id/layoutAppLockHit"
+                android:layout_width="48dp"
+                android:layout_height="38dp"
+                android:layout_marginTop="4dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:longClickable="true"
+                android:contentDescription="App Lock: Tap to lock, long press for settings">
+
+                <ImageButton
+                    android:id="@+id/btnAppLock"
+                    android:layout_width="36dp"
+                    android:layout_height="34dp"
+                    android:layout_gravity="center"
+                    android:padding="7dp"
+                    android:scaleType="fitCenter"
+                    android:clickable="false"
+                    android:focusable="false"
+                    android:importantForAccessibility="no"
+                    android:background="@drawable/bg_pill_inactive"
+                    android:src="@drawable/ic_app_lock" />
+            </FrameLayout>
+        </LinearLayout>
     </LinearLayout>
 
     <View
@@ -554,3 +609,14 @@
         </LinearLayout>
     </LinearLayout>
 </LinearLayout>
+
+    <!-- Full-screen App Lock / Fake Crash overlay container (Wave 1 self-lock) -->
+    <FrameLayout
+        android:id="@+id/appLockOverlayContainer"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:elevation="32dp"
+        android:clickable="true"
+        android:focusable="true"
+        android:visibility="gone" />
+</FrameLayout>

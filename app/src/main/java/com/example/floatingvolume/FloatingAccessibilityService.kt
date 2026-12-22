@@ -2,37 +2,209 @@ package com.example.floatingvolume
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.BroadcastReceiver
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.util.DisplayMetrics
 import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import android.view.inputmethod.InputMethodManager
 import java.util.ArrayDeque
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 class FloatingAccessibilityService : AccessibilityService() {
 
+    private var appLockManager: AppLockManager? = null
+    private var audioGuard: AudioGuard? = null
+    private var deviceAppLockOverlay: DeviceAppLockOverlay? = null
+    private var screenOffReceiverRegistered: Boolean = false
+    private var cachedImePackages: Set<String> = emptySet()
+    private var lastImeRefreshMs: Long = 0L
+    private var lastSettingsNodeScanMs: Long = 0L
+
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                appLockManager?.handleDeviceScreenOff()
+                deviceAppLockOverlay?.dismissAndReleaseAudio()
+            }
+        }
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
         lastConnectedAtMs = System.currentTimeMillis()
         lastErrorCode = 0
+        initAppLockShield()
+    }
+
+    private fun initAppLockShield() {
+        runCatching {
+            val mgr = AppLockManager.getInstance(this)
+            val guard = AudioGuard(this, mgr.getAudioGuardSnapshotFile())
+            // Crash recovery: restore STREAM_MUSIC if prior service instance died while muted.
+            guard.recoverIfNeeded()
+            val overlay = DeviceAppLockOverlay(this, mgr, guard) {
+                performGlobalAction(GLOBAL_ACTION_HOME)
+            }
+            appLockManager = mgr
+            audioGuard = guard
+            deviceAppLockOverlay = overlay
+            registerScreenOffReceiverSafe()
+        }
+    }
+
+    private fun registerScreenOffReceiverSafe() {
+        if (screenOffReceiverRegistered) return
+        val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(screenOffReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(screenOffReceiver, filter)
+            }
+            screenOffReceiverRegistered = true
+        }
+    }
+
+    private fun unregisterScreenOffReceiverSafe() {
+        if (!screenOffReceiverRegistered) return
+        runCatching { unregisterReceiver(screenOffReceiver) }
+        screenOffReceiverRegistered = false
+    }
+
+    private fun getKnownImePackages(): Set<String> {
+        val now = System.currentTimeMillis()
+        if (cachedImePackages.isNotEmpty() && now - lastImeRefreshMs < 60_000L) {
+            return cachedImePackages
+        }
+        val pkgs = HashSet<String>()
+        runCatching {
+            val defaultIme = Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)
+            if (!defaultIme.isNullOrBlank()) {
+                ComponentName.unflattenFromString(defaultIme)?.packageName?.let { pkgs.add(it) }
+            }
+        }
+        runCatching {
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.enabledInputMethodList?.forEach { info ->
+                if (!info.packageName.isNullOrBlank()) {
+                    pkgs.add(info.packageName)
+                }
+            }
+        }
+        cachedImePackages = pkgs
+        lastImeRefreshMs = now
+        return pkgs
+    }
+
+    private fun isEventWindowIme(event: AccessibilityEvent?): Boolean {
+        val winId = event?.windowId ?: return false
+        return runCatching {
+            val list = windows ?: return false
+            list.any { it.id == winId && it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+        }.getOrDefault(false)
+    }
+
+    private fun collectBoundedWindowText(maxNodes: Int = 40): String {
+        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return ""
+        val sb = StringBuilder()
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        try {
+            while (queue.isNotEmpty() && visited < maxNodes) {
+                val node = queue.removeFirst()
+                visited++
+                node.text?.let { t ->
+                    if (t.isNotBlank()) {
+                        sb.append(t).append(' ')
+                    }
+                }
+                node.contentDescription?.let { d ->
+                    if (d.isNotBlank()) {
+                        sb.append(d).append(' ')
+                    }
+                }
+                val childCount = node.childCount
+                for (i in 0 until childCount) {
+                    if (queue.size + visited >= maxNodes) break
+                    node.getChild(i)?.let { queue.add(it) }
+                }
+                if (node !== root) {
+                    runCatching { node.recycle() }
+                }
+            }
+        } finally {
+            while (queue.isNotEmpty()) {
+                val leftover = queue.removeFirst()
+                if (leftover !== root) {
+                    runCatching { leftover.recycle() }
+                }
+            }
+            runCatching { root.recycle() }
+        }
+        return sb.toString()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val pkgName = event?.packageName?.toString()?.trim().orEmpty()
+        val eventType = event?.eventType ?: return
+
+        // Never treat LockAuthActivity trampoline or IME/SystemUI overlays as leaving a blocked app.
+        val isWindowIme = isEventWindowIme(event)
+        val ignoredForShield = DeviceAppLockOverlay.authActivityActive ||
+            AppLockManager.isIgnoredForegroundWindow(pkgName, packageName, isWindowIme, getKnownImePackages())
+
+        if (!ignoredForShield &&
+            (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
+        ) {
+            val mgr = appLockManager
+            val overlay = deviceAppLockOverlay
+            if (mgr != null && overlay != null) {
+                val isSettings = pkgName.equals("com.android.settings", ignoreCase = true)
+                if (!isSettings) {
+                    mgr.clearAntiTamperGrace()
+                } else if (mgr.getConfig().antiTamperEnabled) {
+                    val now = System.currentTimeMillis()
+                    if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || now - lastSettingsNodeScanMs >= 650L) {
+                        lastSettingsNodeScanMs = now
+                        val text = collectBoundedWindowText(40)
+                        if (mgr.shouldShowAntiTamperPrompt(pkgName, text)) {
+                            overlay.showAntiTamperGate(pkgName)
+                            return
+                        }
+                    }
+                }
+
+                if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                    val rule = mgr.shouldInterceptPackage(pkgName)
+                    if (rule != null) {
+                        overlay.showForRule(rule)
+                    } else if (overlay.isShowing() && pkgName != overlay.getBlockedPackage()) {
+                        overlay.dismissAndReleaseAudio()
+                    }
+                }
+            }
+        }
+
         if (pkgName.isNotBlank() && !ForegroundContextResolver.isIgnoredPackage(pkgName, packageName)) {
             lastForegroundPackage = pkgName
-            if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
                 val now = System.currentTimeMillis()
                 if (now - lastNonFerriteCacheAttemptMs >= 2_500L) {
                     lastNonFerriteCacheAttemptMs = now
@@ -52,19 +224,25 @@ class FloatingAccessibilityService : AccessibilityService() {
     override fun onInterrupt() = Unit
 
     override fun onUnbind(intent: Intent?): Boolean {
-        cacheCleanerModeActive.set(false)
-        if (instance === this) {
-            instance = null
-        }
+        cleanupResources()
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
+        cleanupResources()
+        super.onDestroy()
+    }
+
+    private fun cleanupResources() {
         cacheCleanerModeActive.set(false)
+        unregisterScreenOffReceiverSafe()
+        deviceAppLockOverlay?.destroy()
+        deviceAppLockOverlay = null
+        audioGuard?.release()
+        audioGuard = null
         if (instance === this) {
             instance = null
         }
-        super.onDestroy()
     }
 
     companion object {

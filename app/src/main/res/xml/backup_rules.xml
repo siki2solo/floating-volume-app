@@ -5,4 +5,6 @@
     <exclude domain="file" path="broker_registry/" />
     <exclude domain="root" path="no_backup/broker_registry/" />
     <exclude domain="root" path="no_backup/broker_registry/termux_bridge_token" />
+    <exclude domain="file" path="app_lock/" />
+    <exclude domain="root" path="no_backup/app_lock/" />
 </full-backup-content>
