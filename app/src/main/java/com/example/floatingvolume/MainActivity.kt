@@ -2746,9 +2746,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             Color.parseColor(if (dark) "#F2F2F5" else "#0F172A")
         )
         if (dark) {
-            btnThemeToggle.setPadding(dpI(5f), dpI(3f), dpI(24f), dpI(3f))
+            btnThemeToggle.setPadding(dpI(5), dpI(3), dpI(24), dpI(3))
         } else {
-            btnThemeToggle.setPadding(dpI(24f), dpI(3f), dpI(5f), dpI(3f))
+            btnThemeToggle.setPadding(dpI(24), dpI(3), dpI(5), dpI(3))
         }
         layoutThemeToggleHit.contentDescription = if (dark) {
             "Switch to Light Mode"
@@ -8196,7 +8196,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dpI(28f), dpI(48f), dpI(28f), dpI(28f))
+            setPadding(dpI(28), dpI(48), dpI(28), dpI(28))
         }
         box.addView(TextView(this).apply {
             text = heading
@@ -8210,7 +8210,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             textSize = 13f
             setTextColor(Color.parseColor(if (dark) "#9CA3AF" else "#64748B"))
             gravity = Gravity.CENTER
-            setPadding(0, dpI(8f), 0, 0)
+            setPadding(0, dpI(8), 0, 0)
         })
         overlay.addView(
             box,
