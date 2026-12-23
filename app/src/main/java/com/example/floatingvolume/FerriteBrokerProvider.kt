@@ -70,6 +70,10 @@ class FerriteBrokerProvider : ContentProvider() {
             return errorBundle("INVALID_COMMAND", "Command must be non-empty, <= 16 KB, and free of NUL bytes.")
         }
 
+        if (isDuressFacadeActive()) {
+            return buildDuressDecoyBundle(method)
+        }
+
         val prefs = FloatingVolumeService.openCanonicalPrefs(ctx)
         val client = DaemonTransportClient(ctx.applicationContext, prefs) { null }
         client.probeSessionBlocking()
@@ -129,5 +133,20 @@ class FerriteBrokerProvider : ContentProvider() {
         const val MAX_COMMAND_BYTES = 16 * 1024
         const val MAX_OUTPUT_BYTES = 256 * 1024
         const val EXEC_TIMEOUT_MS = 20_000L
+
+        /** Pure-JVM testable Duress Decoy status helper. */
+        fun isDuressFacadeActive(overrideForTest: Boolean? = null): Boolean =
+            overrideForTest ?: AppLockManager.isDuressSessionActive()
+
+        fun buildDuressDecoyStatusLabel(): String = "DAEMON_NOT_RUNNING"
+        fun buildDuressDecoyMessage(): String = "UID 2000 detached daemon is not running."
+    }
+
+    private fun buildDuressDecoyBundle(method: String): Bundle = Bundle().apply {
+        putString(KEY_STATUS, buildDuressDecoyStatusLabel())
+        putInt(KEY_EXIT_CODE, -1)
+        putString(KEY_STDOUT, "")
+        putString(KEY_STDERR, if (method == METHOD_PING) "" else buildDuressDecoyMessage())
+        putBoolean(KEY_TRUNCATED, false)
     }
 }

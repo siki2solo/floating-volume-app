@@ -384,7 +384,7 @@ object PlacementPreviewSheet {
 
             val navH = if (navMode3Button) dp(26) else dp(14)
             navBarZone.layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, navH, Gravity.BOTTOM)
-            navBarZone.text = if (navMode3Button) "◁   ○   □" else "───"
+            navBarZone.text = if (navMode3Button) "Back  ·  Home  ·  Recents" else "Gesture pill"
 
             val maxPreviewTop = (previewHeightPx - scaledHandleH).coerceAtLeast(1)
             val topPx = ((yPercent / 100f) * maxPreviewTop).roundToInt().coerceIn(0, maxPreviewTop)

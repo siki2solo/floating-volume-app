@@ -104,6 +104,15 @@ class StorageSpaceAnalyzer(
         trackedDialogs.toList().forEach { applyWindowSecurity(it) }
     }
 
+    fun isShowing(): Boolean = trackedDialogs.any { runCatching { it.isShowing }.getOrDefault(false) }
+
+    fun dismiss() {
+        cancelFlag.set(true)
+        trackedDialogs.toList().forEach { d -> runCatching { if (d.isShowing) d.dismiss() } }
+        trackedDialogs.clear()
+        dialogRepainters.clear()
+    }
+
     fun applyTheme(dark: Boolean) {
         if (!isActivitySafe()) return
         dialogRepainters.values.toList().forEach { painter ->

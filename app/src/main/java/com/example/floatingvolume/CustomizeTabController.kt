@@ -1,7 +1,7 @@
 package com.example.floatingvolume
 
 import android.app.Activity
-import android.app.AlertDialog
+import android.app.Dialog
 import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Color
@@ -379,40 +379,44 @@ class CustomizeTabController(
             mainHandler.post {
                 if (isDetached || activity.isFinishing || activity.isDestroyed) return@post
                 if (clips.isEmpty()) {
-                    showTrackedDialog(
-                        AlertDialog.Builder(activity)
-                            .setTitle("Clipboard Vault (0)")
-                            .setMessage("No clips saved yet. Use Extract & Clip from the Floating Tool Dock or tap Save Vault on a Clipboard Nudge.")
-                            .setPositiveButton("Close", null)
-                            .create()
-                    )
+                    FerriteDialogCompat.showDialog(
+                        context = activity,
+                        title = "Clipboard Vault (0)",
+                        message = "No clips saved yet. Use Extract & Clip from the Floating Tool Dock or tap Save Vault on a Clipboard Nudge.",
+                        positiveText = "Close",
+                        isDark = isDarkTheme,
+                        onDismissExtra = { activeDialogs.removeAll { !it.isShowing } }
+                    )?.let { activeDialogs.add(it) }
                     return@post
                 }
                 val labels = clips.map { c ->
                     "[${c.summary}] ${c.rawText.replace("\n", " ").take(68)}"
-                }.toTypedArray()
-                showTrackedDialog(
-                    AlertDialog.Builder(activity)
-                        .setTitle("Clipboard Vault (${clips.size})")
-                        .setItems(labels) { _, which ->
-                            val picked = clips.getOrNull(which) ?: return@setItems
-                            val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-                            cm?.setPrimaryClip(android.content.ClipData.newPlainText("Vault Clip", picked.rawText))
-                            Toast.makeText(activity, "Copied to clipboard", Toast.LENGTH_SHORT).show()
-                        }
-                        .setNeutralButton("Clear Vault") { _, _ ->
-                            bgExecutor.execute {
-                                runCatching { AsmChatRagStore(activity.applicationContext).clearClipboardVault() }
-                                mainHandler.post {
-                                    if (!isDetached && !activity.isFinishing && !activity.isDestroyed) {
-                                        Toast.makeText(activity, "Clipboard Vault cleared", Toast.LENGTH_SHORT).show()
-                                    }
+                }.toTypedArray<CharSequence>()
+                FerriteDialogCompat.showDialog(
+                    context = activity,
+                    title = "Clipboard Vault (${clips.size})",
+                    items = labels,
+                    onItemClick = { which ->
+                        val picked = clips.getOrNull(which) ?: return@showDialog
+                        val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("Vault Clip", picked.rawText))
+                        Toast.makeText(activity, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+                    },
+                    neutralText = "Clear Vault",
+                    onNeutral = {
+                        bgExecutor.execute {
+                            runCatching { AsmChatRagStore(activity.applicationContext).clearClipboardVault() }
+                            mainHandler.post {
+                                if (!isDetached && !activity.isFinishing && !activity.isDestroyed) {
+                                    Toast.makeText(activity, "Clipboard Vault cleared", Toast.LENGTH_SHORT).show()
                                 }
                             }
                         }
-                        .setPositiveButton("Close", null)
-                        .create()
-                )
+                    },
+                    positiveText = "Close",
+                    isDark = isDarkTheme,
+                    onDismissExtra = { activeDialogs.removeAll { !it.isShowing } }
+                )?.let { activeDialogs.add(it) }
             }
         }
     }
@@ -421,7 +425,7 @@ class CustomizeTabController(
         if (isDetached || activity.isFinishing || activity.isDestroyed) return
         val form = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(12), dp(18), dp(6))
+            setPadding(dp(4), dp(8), dp(4), dp(4))
         }
         val textPrimary = Color.parseColor(if (isDarkTheme) "#F2F2F5" else "#0F172A")
         val hintColor = Color.parseColor(if (isDarkTheme) "#64748B" else "#94A3B8")
@@ -438,6 +442,7 @@ class CustomizeTabController(
             setTextColor(textPrimary)
             setHintTextColor(hintColor)
             textSize = 13f
+            minHeight = dp(48)
         }
         val etToken = android.widget.EditText(activity).apply {
             hint = "Optional Bearer Token (stored locally only)"
@@ -446,49 +451,54 @@ class CustomizeTabController(
             setTextColor(textPrimary)
             setHintTextColor(hintColor)
             textSize = 13f
+            minHeight = dp(48)
         }
         form.addView(tvNote)
         form.addView(etEndpoint)
         form.addView(etToken)
 
-        showTrackedDialog(
-            AlertDialog.Builder(activity)
-                .setTitle("Local MCP Bridge")
-                .setView(form)
-                .setPositiveButton("Save") { _, _ ->
-                    val ep = etEndpoint.text.toString().trim().ifBlank { LocalMcpBridgeClient.DEFAULT_MCP_ENDPOINT }
-                    val tok = etToken.text.toString().trim()
-                    prefs.edit()
-                        .putString(LocalMcpBridgeClient.KEY_MCP_ENDPOINT, ep)
-                        .putString(LocalMcpBridgeClient.KEY_MCP_BEARER_TOKEN, tok)
-                        .apply()
-                    Toast.makeText(activity, "MCP settings saved", Toast.LENGTH_SHORT).show()
-                }
-                .setNeutralButton("Test MCP") { _, _ ->
-                    val ep = etEndpoint.text.toString().trim().ifBlank { LocalMcpBridgeClient.DEFAULT_MCP_ENDPOINT }
-                    val tok = etToken.text.toString().trim()
-                    prefs.edit()
-                        .putString(LocalMcpBridgeClient.KEY_MCP_ENDPOINT, ep)
-                        .putString(LocalMcpBridgeClient.KEY_MCP_BEARER_TOKEN, tok)
-                        .apply()
-                    Toast.makeText(activity, "Testing MCP server…", Toast.LENGTH_SHORT).show()
-                    LocalMcpBridgeClient().testConnectionAsync(prefs) { res ->
-                        mainHandler.post {
-                            if (!isDetached && !activity.isFinishing && !activity.isDestroyed) {
-                                showTrackedDialog(
-                                    AlertDialog.Builder(activity)
-                                        .setTitle(if (res.ok) "MCP Connected" else "MCP Connection Failed")
-                                        .setMessage(res.summary)
-                                        .setPositiveButton("OK", null)
-                                        .create()
-                                )
-                            }
+        FerriteDialogCompat.showDialog(
+            context = activity,
+            title = "Local MCP Bridge",
+            customView = form,
+            positiveText = "Save",
+            onPositive = {
+                val ep = etEndpoint.text.toString().trim().ifBlank { LocalMcpBridgeClient.DEFAULT_MCP_ENDPOINT }
+                val tok = etToken.text.toString().trim()
+                prefs.edit()
+                    .putString(LocalMcpBridgeClient.KEY_MCP_ENDPOINT, ep)
+                    .putString(LocalMcpBridgeClient.KEY_MCP_BEARER_TOKEN, tok)
+                    .apply()
+                Toast.makeText(activity, "MCP settings saved", Toast.LENGTH_SHORT).show()
+            },
+            neutralText = "Test MCP",
+            onNeutral = {
+                val ep = etEndpoint.text.toString().trim().ifBlank { LocalMcpBridgeClient.DEFAULT_MCP_ENDPOINT }
+                val tok = etToken.text.toString().trim()
+                prefs.edit()
+                    .putString(LocalMcpBridgeClient.KEY_MCP_ENDPOINT, ep)
+                    .putString(LocalMcpBridgeClient.KEY_MCP_BEARER_TOKEN, tok)
+                    .apply()
+                Toast.makeText(activity, "Testing MCP server…", Toast.LENGTH_SHORT).show()
+                LocalMcpBridgeClient().testConnectionAsync(prefs) { res ->
+                    mainHandler.post {
+                        if (!isDetached && !activity.isFinishing && !activity.isDestroyed) {
+                            FerriteDialogCompat.showDialog(
+                                context = activity,
+                                title = if (res.ok) "MCP Connected" else "MCP Connection Failed",
+                                message = res.summary,
+                                positiveText = "OK",
+                                isDark = isDarkTheme,
+                                onDismissExtra = { activeDialogs.removeAll { !it.isShowing } }
+                            )?.let { activeDialogs.add(it) }
                         }
                     }
                 }
-                .setNegativeButton("Cancel", null)
-                .create()
-        )
+            },
+            negativeText = "Cancel",
+            isDark = isDarkTheme,
+            onDismissExtra = { activeDialogs.removeAll { !it.isShowing } }
+        )?.let { activeDialogs.add(it) }
     }
 
     // Guard #3 & #10: preview-only SlimeOrbCanvasView — slop-gated horizontal rub (vertical ScrollView safe), zero XP awarded
@@ -772,14 +782,17 @@ class CustomizeTabController(
 
     private fun confirmReset(title: String, message: String, onConfirmed: () -> Unit) {
         if (isDetached || activity.isFinishing || activity.isDestroyed) return
-        showTrackedDialog(
-            AlertDialog.Builder(activity)
-                .setTitle(title)
-                .setMessage(message)
-                .setPositiveButton("Reset") { _, _ -> onConfirmed() }
-                .setNegativeButton("Cancel", null)
-                .create()
-        )
+        FerriteDialogCompat.showDialog(
+            context = activity,
+            title = title,
+            message = message,
+            positiveText = "Reset",
+            positiveDestructive = true,
+            onPositive = { onConfirmed() },
+            negativeText = "Cancel",
+            isDark = isDarkTheme,
+            onDismissExtra = { activeDialogs.removeAll { !it.isShowing } }
+        )?.let { activeDialogs.add(it) }
     }
 
     fun refresh() {

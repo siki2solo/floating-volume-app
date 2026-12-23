@@ -43,9 +43,7 @@ class LocalAdbEngine(
     private val prefs: SharedPreferences
 ) {
     private val appContext = context.applicationContext
-    private val ioExecutor = Executors.newCachedThreadPool { r ->
-        Thread(r, "ferrite-local-adb").apply { isDaemon = true }
-    }
+    private val ioExecutor = FerriteExecutors.adbPool
     private val nsdManager: NsdManager? =
         runCatching { appContext.getSystemService(Context.NSD_SERVICE) as? NsdManager }.getOrNull()
 
@@ -68,6 +66,22 @@ class LocalAdbEngine(
     @Volatile
     var connectedEndpoint: String? = null
         private set
+
+    @Volatile
+    var lastMdnsError: String = ""
+        private set
+
+    private val discoveryLogs = java.util.concurrent.CopyOnWriteArrayList<String>()
+
+    fun getDiscoveryLogs(): List<String> = discoveryLogs.toList()
+
+    private fun appendDiscoveryLog(msg: String) {
+        if (msg.isBlank()) return
+        discoveryLogs.add(msg)
+        while (discoveryLogs.size > 40) {
+            runCatching { discoveryLogs.removeAt(0) }
+        }
+    }
 
     // mDNS listeners (API 34+ service info callbacks vs API 31–33 serialized resolve)
     private var pairingDiscoveryListener: NsdManager.DiscoveryListener? = null
@@ -743,7 +757,7 @@ class LocalAdbEngine(
     fun shutdown() {
         stopAllDiscovery()
         disconnect()
-        runCatching { ioExecutor.shutdownNow() }
+        // Shared FerriteExecutors.adbPool is process-scoped; do not shut it down here.
     }
 
     private fun disconnectLocked() {
@@ -853,7 +867,16 @@ class LocalAdbEngine(
                 override fun onServiceInfoCallbackUnregistered() = Unit
             }
             synchronized(api34Callbacks) { api34Callbacks.add(callback) }
-            runCatching { mgr.registerServiceInfoCallback(service, exec, callback) }
+            try {
+                mgr.registerServiceInfoCallback(service, exec, callback)
+            } catch (se: SecurityException) {
+                synchronized(api34Callbacks) { api34Callbacks.remove(callback) }
+                lastMdnsError = "Local network permission required on Android 16/17 for wireless ADB mDNS discovery (${se.message ?: "SecurityException"}). Enter host:port manually or grant Local Network access."
+                appendDiscoveryLog(lastMdnsError)
+            } catch (t: Throwable) {
+                synchronized(api34Callbacks) { api34Callbacks.remove(callback) }
+                lastMdnsError = "mDNS service callback failed: ${t.message ?: t.javaClass.simpleName}"
+            }
         } else {
             // API 31–33: serialize resolveService() to prevent FAILURE_ALREADY_ACTIVE
             synchronized(resolveQueue) { resolveQueue.addLast(service to onFound) }

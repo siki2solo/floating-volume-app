@@ -1,7 +1,6 @@
 package com.example.floatingvolume
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -973,27 +972,30 @@ class MoreTabController(
         }
 
         btnClearAll.setOnClickListener {
-            showTrackedDialog(
-                AlertDialog.Builder(activity)
-                    .setTitle("Clear All RAG Memories?")
-                    .setMessage("Permanently deletes all locally indexed documents and memory chunks.")
-                    .setPositiveButton("Clear All") { _, _ ->
-                        bgExecutor.execute {
-                            runCatching { AsmChatRagStore(activity.applicationContext).clearAllRagDocuments() }
-                            mainHandler.post {
-                                if (!isDetached && !activity.isFinishing && !activity.isDestroyed) {
-                                    Toast.makeText(activity, "All RAG memories cleared", Toast.LENGTH_SHORT).show()
-                                    onRagChanged()
-                                    onReloadSavedSettings()
-                                    refreshRagCountAsync()
-                                    reloadList()
-                                }
+            FerriteDialogCompat.showDialog(
+                context = activity,
+                title = "Clear All RAG Memories?",
+                message = "Permanently deletes all locally indexed documents and memory chunks.",
+                positiveText = "Clear All",
+                positiveDestructive = true,
+                onPositive = {
+                    bgExecutor.execute {
+                        runCatching { AsmChatRagStore(activity.applicationContext).clearAllRagDocuments() }
+                        mainHandler.post {
+                            if (!isDetached && !activity.isFinishing && !activity.isDestroyed) {
+                                Toast.makeText(activity, "All RAG memories cleared", Toast.LENGTH_SHORT).show()
+                                onRagChanged()
+                                onReloadSavedSettings()
+                                refreshRagCountAsync()
+                                reloadList()
                             }
                         }
                     }
-                    .setNegativeButton("Cancel", null)
-                    .create()
-            )
+                },
+                negativeText = "Cancel",
+                isDark = isDarkTheme,
+                onDismissExtra = { activeDialogs.removeAll { !it.isShowing } }
+            )?.let { activeDialogs.add(it) }
         }
 
         dialog.setContentView(root)

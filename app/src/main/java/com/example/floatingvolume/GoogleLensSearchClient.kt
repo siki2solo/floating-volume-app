@@ -64,7 +64,7 @@ class GoogleLensSearchClient(
         val needsVerification: Boolean = false
     )
 
-    private val ioExecutor = Executors.newCachedThreadPool()
+    private val ioExecutor = FerriteExecutors.ioPool
     private val mainHandler = Handler(Looper.getMainLooper())
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val requestSeq = AtomicInteger(0)

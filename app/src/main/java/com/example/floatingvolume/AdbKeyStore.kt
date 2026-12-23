@@ -68,20 +68,15 @@ object AdbKeyStore {
     private var cachedIdentity: AdbIdentity? = null
     private val lock = Any()
 
-    /** Returns true if a file path belongs to the protected ADB identity directory. */
+    /** Returns true if a file path belongs to any protected secret directory. */
     fun isExcludedPath(path: String?): Boolean {
         if (path.isNullOrBlank()) return false
+        if (SecretBoundaryGuard.isExcludedPath(path)) return true
         val normalized = path.replace('\\', '/')
-        return normalized.contains("/$IDENTITY_DIR_NAME/") ||
-            normalized.endsWith("/$IDENTITY_DIR_NAME") ||
-            normalized == IDENTITY_DIR_NAME ||
-            normalized.contains("adb_rsa_priv") ||
+        return normalized.contains("adb_rsa_priv") ||
             normalized.contains("adb_rsa_pub") ||
             normalized.contains("adb_rsa_cert") ||
             normalized.contains("daemon_session") ||
-            normalized.contains("/broker_registry/") ||
-            normalized.endsWith("/broker_registry") ||
-            normalized == "broker_registry" ||
             normalized.contains("termux_bridge_token") ||
             normalized.contains("authorized_apps.json")
     }
@@ -340,15 +335,7 @@ object AdbKeyStore {
     }
 
     private fun writeSecureFile(file: File, bytes: ByteArray) {
-        val tmp = File(file.parentFile, "${file.name}.tmp")
-        tmp.writeBytes(bytes)
-        applyOwnerOnlyPermissions(tmp, isDirectory = false)
-        if (file.exists()) file.delete()
-        if (!tmp.renameTo(file)) {
-            tmp.copyTo(file, overwrite = true)
-            tmp.delete()
-        }
-        applyOwnerOnlyPermissions(file, isDirectory = false)
+        SecretBoundaryGuard.writePrivate0600Atomic(file, bytes)
     }
 
     private fun applyOwnerOnlyPermissions(file: File, isDirectory: Boolean) {

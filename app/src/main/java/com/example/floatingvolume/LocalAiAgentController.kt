@@ -120,6 +120,7 @@ class LocalAiAgentController(
     private var dismissPokeRunnable: Runnable? = null
 
     private var cardRoot: BackInterceptCardLayout? = null
+    private var cardBackCbRef: Any? = null
     private var cardParams: WindowManager.LayoutParams? = null
     private var cardAvatarView: SlimeOrbCanvasView? = null
     private var insideSlimeStripView: LinearLayout? = null
@@ -372,8 +373,9 @@ class LocalAiAgentController(
     fun syncVisibility(forceHidden: Boolean = false) {
         lastForceHidden = forceHidden
         val enabled = prefs.getBoolean(KEY_AI_ORB_ENABLED, DEFAULT_ORB_ENABLED)
-        if (!enabled || forceHidden) {
-            if (forceHidden) {
+        val lockHidden = DeviceAppLockOverlay.isShieldOrAudioGuardActive() || AppLockManager.isDuressSessionActive()
+        if (!enabled || forceHidden || lockHidden) {
+            if (forceHidden || lockHidden) {
                 cardAvatarView?.setScreenInteractive(false)
                 cardRoot?.visibility = View.GONE
             }
@@ -404,6 +406,9 @@ class LocalAiAgentController(
     }
 
     fun openAgentCardFromExternalTrigger() {
+        if (DeviceAppLockOverlay.isShieldOrAudioGuardActive() || AppLockManager.isDuressSessionActive()) {
+            return
+        }
         if (cardRoot != null) {
             cardRoot?.visibility = View.VISIBLE
             refreshHeaderStatus()
@@ -1699,7 +1704,7 @@ class LocalAiAgentController(
             gravity = Gravity.TOP or Gravity.START
             x = ((sw - cardW) / 2).coerceAtLeast(dp(10f))
             y = (sh * 0.08f).roundToInt().coerceIn(dp(26f), max(dp(26f), sh - dp(380f)))
-            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            softInputMode = FerritePlatformCompat.overlaySoftInputModeCompat()
         }
 
         // 1. Draggable Two-Row Top Header (v6.1: Row 1 = Avatar + Title/Status + Minimize; Row 2 = Horizontal Action Pills)
@@ -2802,6 +2807,7 @@ class LocalAiAgentController(
             windowManager.addView(root, params)
             cardRoot = root
             cardParams = params
+            registerCardBackApi33(root)
             applyThemePalette(isDarkTheme)
             root.animate()
                 .alpha(1f)
@@ -2850,6 +2856,33 @@ class LocalAiAgentController(
         }
     }
 
+    private fun registerCardBackApi33(view: View) {
+        unregisterCardBackApi33(view)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching {
+                val dispatcher = view.findOnBackInvokedDispatcher() ?: return@runCatching
+                val cb = android.window.OnBackInvokedCallback { closeFloatingCard(restoreOrb = true) }
+                dispatcher.registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    cb
+                )
+                cardBackCbRef = cb
+            }
+        }
+    }
+
+    private fun unregisterCardBackApi33(view: View?) {
+        val cb = cardBackCbRef ?: return
+        cardBackCbRef = null
+        if (view != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching {
+                (cb as? android.window.OnBackInvokedCallback)?.let {
+                    view.findOnBackInvokedDispatcher()?.unregisterOnBackInvokedCallback(it)
+                }
+            }
+        }
+    }
+
     private fun closeFloatingCard(restoreOrb: Boolean) {
         stopLoadingPulse()
         hideUndoBanner()
@@ -2868,6 +2901,7 @@ class LocalAiAgentController(
         cardAvatarView?.onPetTouch(0f, 0f, false)
         cardAvatarView?.setScreenInteractive(false)
         cardRoot?.let {
+            unregisterCardBackApi33(it)
             try {
                 it.animate().cancel()
                 if (it.isAttachedToWindow) windowManager.removeView(it)
@@ -4159,7 +4193,7 @@ class LocalAiAgentController(
         return try {
             val pm = context.packageManager
             val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-            val resolved = pm.queryIntentActivities(mainIntent, 0)
+            val resolved = FerritePlatformCompat.queryIntentActivitiesCompat(pm, mainIntent, 0L)
             val match = resolved.firstOrNull { info ->
                 info.loadLabel(pm).toString().lowercase(Locale.US) == target
             } ?: resolved.firstOrNull { info ->

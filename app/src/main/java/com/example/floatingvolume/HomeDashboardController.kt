@@ -753,19 +753,19 @@ class HomeDashboardController(
 
         val (badgeLabel, badgeFill, badgeStroke, badgeText) = when {
             running -> arrayOf(
-                "● RUNNING",
+                "RUNNING",
                 if (isDarkTheme) "#064E3B" else "#ECFDF5",
                 "#10B981",
                 if (isDarkTheme) "#6EE7B7" else "#047857"
             )
             stoppedUnexpectedly -> arrayOf(
-                "⚠ STOPPED",
+                "STOPPED",
                 if (isDarkTheme) "#451A03" else "#FFFBEB",
                 "#F59E0B",
                 if (isDarkTheme) "#FBBF24" else "#B45309"
             )
             else -> arrayOf(
-                "● STOPPED",
+                "STOPPED",
                 if (isDarkTheme) "#1E293B" else "#F1F5F9",
                 if (isDarkTheme) "#334155" else "#CBD5E1",
                 if (isDarkTheme) "#94A3B8" else "#475569"

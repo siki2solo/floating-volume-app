@@ -424,4 +424,256 @@ class AppLockTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun accessibilityModeArbiter_enforcesStrictPrecedenceAndCleanerScope() {
+        assertEquals(
+            FloatingAccessibilityService.AccessibilityMode.APP_LOCK_SHIELD,
+            FloatingAccessibilityService.resolveArbiterMode(
+                shieldActive = true,
+                cacheCleanerActive = true,
+                aiAgentActive = true
+            )
+        )
+        assertEquals(
+            FloatingAccessibilityService.AccessibilityMode.CACHE_CLEANER,
+            FloatingAccessibilityService.resolveArbiterMode(
+                shieldActive = false,
+                cacheCleanerActive = true,
+                aiAgentActive = true
+            )
+        )
+        assertEquals(
+            FloatingAccessibilityService.AccessibilityMode.AI_AGENT,
+            FloatingAccessibilityService.resolveArbiterMode(
+                shieldActive = false,
+                cacheCleanerActive = false,
+                aiAgentActive = true
+            )
+        )
+        assertEquals(
+            FloatingAccessibilityService.AccessibilityMode.IDLE,
+            FloatingAccessibilityService.resolveArbiterMode(
+                shieldActive = false,
+                cacheCleanerActive = false,
+                aiAgentActive = false
+            )
+        )
+
+        // AI Agent cannot interact under shield, cache cleaner, duress, or on locked/stealth apps
+        val blocked = setOf("com.secret.vault")
+        assertFalse(
+            FloatingAccessibilityService.canAiAgentInteract(
+                FloatingAccessibilityService.AccessibilityMode.APP_LOCK_SHIELD,
+                "com.example.notes",
+                blocked,
+                duressActive = false
+            )
+        )
+        assertFalse(
+            FloatingAccessibilityService.canAiAgentInteract(
+                FloatingAccessibilityService.AccessibilityMode.AI_AGENT,
+                "com.secret.vault",
+                blocked,
+                duressActive = false
+            )
+        )
+        assertFalse(
+            FloatingAccessibilityService.canAiAgentInteract(
+                FloatingAccessibilityService.AccessibilityMode.AI_AGENT,
+                "com.example.notes",
+                blocked,
+                duressActive = true
+            )
+        )
+        assertTrue(
+            FloatingAccessibilityService.canAiAgentInteract(
+                FloatingAccessibilityService.AccessibilityMode.AI_AGENT,
+                "com.example.notes",
+                blocked,
+                duressActive = false
+            )
+        )
+
+        // Cache Cleaner suppresses Anti-Tamper only for non-self target package in Settings
+        assertTrue(
+            FloatingAccessibilityService.shouldSuppressAntiTamperForCleaner(
+                cacheCleanerActive = true,
+                activeTargetPkg = "com.example.browser",
+                ownPkg = "dev.ferrite",
+                eventPkg = "com.android.settings"
+            )
+        )
+        assertFalse(
+            FloatingAccessibilityService.shouldSuppressAntiTamperForCleaner(
+                cacheCleanerActive = true,
+                activeTargetPkg = "dev.ferrite",
+                ownPkg = "dev.ferrite",
+                eventPkg = "com.android.settings"
+            )
+        )
+        assertFalse(
+            FloatingAccessibilityService.shouldSuppressAntiTamperForCleaner(
+                cacheCleanerActive = false,
+                activeTargetPkg = "com.example.browser",
+                ownPkg = "dev.ferrite",
+                eventPkg = "com.android.settings"
+            )
+        )
+    }
+
+    @Test
+    fun audioGuardSnapshot_tracksDidMuteStreamWhenFocusOrMuteDenied() {
+        val sm = AudioGuard.StateMachine()
+        val initial = sm.engage(currentMuted = false, currentVolume = 9)
+        assertNotNull(initial)
+        assertFalse("didMuteStream must start false until OS accepts mute", initial!!.didMuteStream)
+
+        // Denied audio focus / SecurityException: didMuteStream remains false so release won't clobber volume
+        val deniedJson = initial.toJsonString()
+        val recoveredDenied = AudioGuard.Snapshot.fromJsonString(deniedJson)
+        assertNotNull(recoveredDenied)
+        assertFalse(recoveredDenied!!.didMuteStream)
+
+        // OS accepted mute: didMuteStream persists as true
+        val muted = sm.markDidMuteStream(true)
+        assertNotNull(muted)
+        assertTrue(muted!!.didMuteStream)
+        val recoveredMuted = AudioGuard.Snapshot.fromJsonString(muted.toJsonString())
+        assertNotNull(recoveredMuted)
+        assertTrue(recoveredMuted!!.didMuteStream)
+        assertEquals(9, recoveredMuted.priorVolume)
+        assertFalse(recoveredMuted.priorMuted)
+
+        val released = sm.release()
+        assertTrue(released!!.didMuteStream)
+        assertNull(sm.release())
+    }
+
+    @Test
+    fun secretBoundaryGuard_coversAllThreeDirsAndPreWrite0600Order() {
+        // Exclusions across all 3 secret dirs + traversal safety
+        assertTrue(SecretBoundaryGuard.isExcludedPath("/data/user/0/pkg/no_backup/adb_identity/adb_rsa_priv"))
+        assertTrue(SecretBoundaryGuard.isExcludedPath("/data/user/0/pkg/no_backup/broker_registry/termux_bridge_token"))
+        assertTrue(SecretBoundaryGuard.isExcludedPath("/data/user/0/pkg/no_backup/app_lock/secrets.json"))
+        assertTrue(SecretBoundaryGuard.isExcludedPath("app_lock/../other/secrets.json"))
+        assertFalse(SecretBoundaryGuard.isExcludedPath("/data/user/0/pkg/files/zarchive_workspace/notes.txt"))
+
+        assertTrue(SecretBoundaryGuard.isSensitiveKey("termux_bridge_token"))
+        assertTrue(SecretBoundaryGuard.isSensitiveKey("duress_secret_hash"))
+        assertTrue(SecretBoundaryGuard.isSensitiveKey("hf_token"))
+        assertFalse(SecretBoundaryGuard.isSensitiveKey("dark_theme"))
+
+        // Atomic 0600 pre-write order & .tmp cleanup
+        val tempDir: File = Files.createTempDirectory("ferrite_secret_boundary_test").toFile()
+        try {
+            val target = File(tempDir, "broker_token")
+            val log = mutableListOf<String>()
+            val ok = SecretBoundaryGuard.writePrivate0600Atomic(
+                target = target,
+                text = "secret-hex-value",
+                chmodFn = { f, mode ->
+                    assertEquals(384, mode)
+                    val tag = if (f.name.endsWith(".tmp")) {
+                        if (f.length() == 0L) "tmp_0600_before_write" else "tmp_0600_after_write"
+                    } else {
+                        "target_0600_after_rename"
+                    }
+                    log.add(tag)
+                }
+            )
+            assertTrue(ok)
+            assertEquals("secret-hex-value", target.readText())
+            assertFalse(File(tempDir, ".broker_token.ferrite.tmp").exists())
+            assertEquals(listOf("tmp_0600_before_write", "target_0600_after_rename"), log)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun mainActivityBackPressChain_enforcesDeterministicPriority() {
+        // 1. Self-lock always wins over everything else
+        assertEquals(
+            MainActivity.BackPressStep.CONSUME_SELF_LOCK,
+            MainActivity.resolveBackPressStep(
+                selfLockVisible = true,
+                lockSettingsOpen = true,
+                filesUtilitySheetOpen = true,
+                activeTabConsumesBack = true,
+                currentSlideIndex = 2
+            )
+        )
+        // 2. Lock Settings sheet beats utility sheets & active tab
+        assertEquals(
+            MainActivity.BackPressStep.DISMISS_LOCK_SETTINGS,
+            MainActivity.resolveBackPressStep(false, true, true, true, 2)
+        )
+        // 3. Files utility sheets (TextLogEditorSheet / StorageSpaceAnalyzer) beat tab back stack
+        assertEquals(
+            MainActivity.BackPressStep.DISMISS_FILES_UTILITY,
+            MainActivity.resolveBackPressStep(false, false, true, true, 2)
+        )
+        // 4. Active tab handler (Files search/multi-select/up) beats returning Home
+        assertEquals(
+            MainActivity.BackPressStep.HANDLE_ACTIVE_TAB,
+            MainActivity.resolveBackPressStep(false, false, false, true, 2)
+        )
+        // 5. Non-Home tab returns to Home
+        assertEquals(
+            MainActivity.BackPressStep.RETURN_HOME,
+            MainActivity.resolveBackPressStep(false, false, false, false, 3)
+        )
+        // 6. Home slide with no sheets exits cleanly
+        assertEquals(
+            MainActivity.BackPressStep.EXIT_ACTIVITY,
+            MainActivity.resolveBackPressStep(false, false, false, false, 0)
+        )
+    }
+
+    @Test
+    fun appLockManager_processDuressFlagClearsSafely() {
+        AppLockManager.setProcessDuressSessionForTest(true)
+        assertTrue(AppLockManager.isDuressSessionActive())
+        AppLockManager.clearDuressSession()
+        assertFalse(AppLockManager.isDuressSessionActive())
+    }
+
+    @Test
+    fun processDeathRecovery_selfLockReArmAndAudioGuardSnapshotRestore() {
+        val tempDir: File = Files.createTempDirectory("ferrite_procdeath_test").toFile()
+        val nowElapsed = 120_000L
+        val mgr1 = AppLockManager(tempDir, "dev.ferrite", { nowElapsed }, { 1_700_000_000_000L })
+        var mgr2: AppLockManager? = null
+        try {
+            assertTrue(mgr1.setMasterSecretSync("4826", AppLockManager.LockAuthMode.PIN))
+            assertTrue(mgr1.updateConfig { it.copy(lockFerriteApp = true) })
+            mgr1.shutdownExecutorForTests()
+
+            // Simulate process death + fresh manager instance reading persisted noBackupFilesDir/app_lock/
+            mgr2 = AppLockManager(tempDir, "dev.ferrite", { nowElapsed + 5_000L }, { 1_700_000_005_000L })
+            assertTrue(mgr2.hasMasterSecret())
+            assertTrue(mgr2.isAppLocked)
+
+            // Simulate AudioGuard crash snapshot persistence + recovery on restart.
+            val snap = AudioGuard.Snapshot(
+                active = true,
+                priorMuted = false,
+                priorVolume = 9,
+                streamType = 3,
+                didMuteStream = true
+            )
+            val parsed = AudioGuard.Snapshot.fromJsonString(snap.toJsonString())
+            assertNotNull(parsed)
+            assertTrue(parsed!!.didMuteStream)
+            val sm = AudioGuard.StateMachine()
+            sm.loadRecovery(parsed)
+            val restored = sm.release()
+            assertEquals(9, restored?.priorVolume)
+            assertTrue(restored?.didMuteStream == true)
+        } finally {
+            mgr2?.shutdownExecutorForTests()
+            tempDir.deleteRecursively()
+        }
+    }
 }

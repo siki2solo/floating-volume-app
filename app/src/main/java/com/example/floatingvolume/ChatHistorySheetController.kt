@@ -1,7 +1,6 @@
 package com.example.floatingvolume
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.app.Dialog
 import android.content.Context
 import android.graphics.Color
@@ -198,7 +197,7 @@ class ChatHistorySheetController(
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             setGravity(Gravity.BOTTOM)
             setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            FerritePlatformCompat.setSoftInputAdjustResizeCompat(this)
         }
         activeDialog = dialog
         dialog.show()
@@ -453,31 +452,38 @@ class ChatHistorySheetController(
             setSingleLine(true)
             setPadding(dp(16), dp(12), dp(16), dp(12))
         }
-        AlertDialog.Builder(context, alertDialogTheme())
-            .setTitle("Rename Chat")
-            .setView(input)
-            .setPositiveButton("Save") { _, _ ->
+        FerriteDialogCompat.showDialog(
+            context = context,
+            title = "Rename Chat",
+            customView = input,
+            positiveText = "Save",
+            onPositive = {
                 val next = input.text.toString().trim()
                 if (next.isNotEmpty() && store.renameSession(session.id, next)) {
                     onSessionRenamed(session.id, next)
                     renderSessionCards()
                     Toast.makeText(context, "Chat renamed", Toast.LENGTH_SHORT).show()
                 }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+            },
+            negativeText = "Cancel",
+            isDark = isDark
+        )
     }
 
     private fun confirmDeleteDialog(session: AsmChatSession) {
-        AlertDialog.Builder(context, alertDialogTheme())
-            .setTitle("Delete Chat?")
-            .setMessage("Remove '${session.title}' and its ${session.messageCount} messages?")
-            .setPositiveButton("Delete") { _, _ ->
+        FerriteDialogCompat.showDialog(
+            context = context,
+            title = "Delete Chat?",
+            message = "Remove '${session.title}' and its ${session.messageCount} messages?",
+            positiveText = "Delete",
+            positiveDestructive = true,
+            onPositive = {
                 onDeleteSession(session.id)
                 renderSessionCards()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+            },
+            negativeText = "Cancel",
+            isDark = isDark
+        )
     }
 
     private fun formatRelativeTime(tsMs: Long): String {
@@ -493,9 +499,7 @@ class ChatHistorySheetController(
         }
     }
 
-    private fun alertDialogTheme(): Int =
-        if (isDark) android.R.style.Theme_DeviceDefault_Dialog_Alert
-        else android.R.style.Theme_DeviceDefault_Light_Dialog_Alert
+    // Unified theming handled by FerriteDialogCompat (no android.R.style refs).
 
     private fun makeRoundDrawable(fillColor: Int, strokeColor: Int, radiusDp: Int): GradientDrawable =
         GradientDrawable().apply {

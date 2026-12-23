@@ -1,7 +1,7 @@
 package com.example.floatingvolume
 
 import android.app.Activity
-import android.app.AlertDialog
+import android.app.Dialog
 import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Color
@@ -294,7 +294,7 @@ object SkillPackRepository {
         }
         container.addView(scroll)
 
-        var dialogRef: AlertDialog? = null
+        var dialogRef: Dialog? = null
 
         fun renderList() {
             listHost.removeAllViews()
@@ -391,27 +391,33 @@ object SkillPackRepository {
 
         renderList()
 
-        dialogRef = AlertDialog.Builder(activity)
-            .setTitle("Offline Skill Packs")
-            .setView(container)
-            .setPositiveButton("+ New Pack", null)
-            .setNeutralButton("Reset Defaults") { _, _ ->
+        var keepOpenOnNew = false
+        val rootDialog = FerriteDialogCompat.showDialog(
+            context = activity,
+            title = "Offline Skill Packs",
+            customView = container,
+            neutralText = "Reset Defaults",
+            onNeutral = {
                 resetDefaults(prefs)
                 Toast.makeText(activity, "Skill Packs reset to defaults", Toast.LENGTH_SHORT).show()
                 onUpdated?.invoke()
-            }
-            .setNegativeButton("Close", null)
-            .create()
-
-        dialogRef.setOnShowListener {
-            dialogRef.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+            },
+            negativeText = "Close",
+            positiveText = "+ New Pack",
+            onPositive = {
+                keepOpenOnNew = true
                 showEditSinglePackDialog(activity, prefs, null, isDarkTheme) {
                     renderList()
                     onUpdated?.invoke()
+                    showManagePacksDialog(activity, prefs, isDarkTheme, onUpdated)
                 }
-            }
+            },
+            isDark = isDarkTheme
+        )
+        if (rootDialog != null) {
+            dialogRef = rootDialog
         }
-        dialogRef.show()
+        if (keepOpenOnNew) return
     }
 
     private fun showEditSinglePackDialog(
@@ -421,15 +427,13 @@ object SkillPackRepository {
         isDarkTheme: Boolean,
         onSaved: () -> Unit
     ) {
-        val dp = { v: Int ->
-            TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), activity.resources.displayMetrics).toInt()
-        }
+        val dp = { v: Int -> FerriteUiHelpers.dpI(activity, v) }
         val textPrimary = Color.parseColor(if (isDarkTheme) "#F2F2F5" else "#0F172A")
         val hintColor = Color.parseColor(if (isDarkTheme) "#64748B" else "#94A3B8")
 
         val form = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(10), dp(16), dp(6))
+            setPadding(dp(8), dp(6), dp(8), dp(6))
         }
         fun field(hint: String, initial: String): EditText {
             return EditText(activity).apply {
@@ -438,6 +442,7 @@ object SkillPackRepository {
                 setTextColor(textPrimary)
                 setHintTextColor(hintColor)
                 textSize = 13f
+                minHeight = dp(48)
             }
         }
         val etName = field("Pack name (e.g. Gym Mode)", existing?.name.orEmpty())
@@ -450,11 +455,13 @@ object SkillPackRepository {
         val swDim = Switch(activity).apply {
             text = "Enable Extra Dim"
             setTextColor(textPrimary)
+            minHeight = dp(48)
             isChecked = existing?.extraDimEnabled == true
         }
         val swReadScreen = Switch(activity).apply {
             text = "Capture & read active screen"
             setTextColor(textPrimary)
+            minHeight = dp(48)
             isChecked = existing?.requiresScreenRead == true
         }
 
@@ -464,10 +471,12 @@ object SkillPackRepository {
 
         val scroll = ScrollView(activity).apply { addView(form) }
 
-        AlertDialog.Builder(activity)
-            .setTitle(if (existing == null) "New Skill Pack" else "Edit Skill Pack")
-            .setView(scroll)
-            .setPositiveButton("Save") { _, _ ->
+        FerriteDialogCompat.showDialog(
+            context = activity,
+            title = if (existing == null) "New Skill Pack" else "Edit Skill Pack",
+            customView = scroll,
+            positiveText = "Save",
+            onPositive = {
                 val name = etName.text.toString().trim().ifBlank { "Custom Pack" }.take(32)
                 val icon = etIcon.text.toString().trim().ifBlank { "⚡" }.take(4)
                 val vol = etVol.text.toString().trim().toIntOrNull()?.coerceIn(0, 100)
@@ -492,9 +501,10 @@ object SkillPackRepository {
                 )
                 upsert(prefs, draft.copy(description = buildSummaryDescription(draft)))
                 onSaved()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+            },
+            negativeText = "Cancel",
+            isDark = isDarkTheme
+        )
     }
 
     private fun buildSummaryDescription(pack: SkillPack): String {

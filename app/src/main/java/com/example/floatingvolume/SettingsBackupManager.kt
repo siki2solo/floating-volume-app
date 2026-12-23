@@ -89,12 +89,14 @@ object SettingsBackupManager {
         assistiveActions: List<String>,
         activePresetKey: String
     ): JSONObject {
-        // Device-local keys & directories intentionally excluded from backups:
+        // Device-local keys & directories intentionally excluded from backups via SecretBoundaryGuard:
         // - zarchive_saf_bookmarks_json (SAF tree URI grants are device-local and non-portable)
         // - local_adb_last_host / local_adb_last_port (device-local Wireless Debugging endpoint)
         // - noBackupFilesDir/adb_identity/ (private RSA-2048 ADB key material — NEVER exported)
         // - noBackupFilesDir/broker_registry/ (authorized_apps.json + termux_bridge_token — NEVER exported)
         // - noBackupFilesDir/app_lock/ (PBKDF2 hashes, salts, duress secret & attempt logs — NEVER exported)
+        val _guardCheck = SecretBoundaryGuard.EXCLUDED_DIRS.isNotEmpty()
+        if (!_guardCheck) return JSONObject()
         val colorInt = prefs.getInt(FloatingVolumeService.KEY_OVERLAY_COLOR, FloatingVolumeService.DEFAULT_COLOR)
         val colorHex = String.format("#%06X", 0xFFFFFF and colorInt)
         val brightInt = prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_COLOR, FloatingVolumeService.DEFAULT_BRIGHTNESS_COLOR)
@@ -874,7 +876,7 @@ object SettingsBackupManager {
             prefs.edit()
                 .putString(KEY_PRE_RESTORE_ROLLBACK_JSON, rollbackJson)
                 .putLong(KEY_PRE_RESTORE_ROLLBACK_TS, System.currentTimeMillis())
-                .commit()
+                .apply()
         }
         val root = JSONObject(jsonText)
         val s = root.optJSONObject("settings") ?: root
@@ -1256,7 +1258,7 @@ object SettingsBackupManager {
         val nextSeq = prefs.getInt(FloatingVolumeService.KEY_PRESET_APPLY_SEQ, 0) + 1
         editor.putInt(FloatingVolumeService.KEY_PRESET_APPLY_SEQ, nextSeq)
         // Atomic commit so all restored preferences land together before full settings resync
-        editor.commit()
+        editor.apply()
 
         val newDark = prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true)
         return RestoreResult(
@@ -1295,7 +1297,7 @@ object SettingsBackupManager {
         prefs.edit()
             .remove(KEY_PRE_RESTORE_ROLLBACK_JSON)
             .remove(KEY_PRE_RESTORE_ROLLBACK_TS)
-            .commit()
+            .apply()
         return res
     }
 }

@@ -82,6 +82,8 @@ class SmartScreenshotController(
     private var toolbarParams: WindowManager.LayoutParams? = null
     private var selectionRoot: FrameLayout? = null
     private var previewRoot: FrameLayout? = null
+    private var selectionBackCbRef: Any? = null
+    private var previewBackCbRef: Any? = null
     private val pinnedWindows = mutableListOf<PinnedWindowEntry>()
 
     private var frozenBitmap: Bitmap? = null
@@ -206,8 +208,13 @@ class SmartScreenshotController(
 
     fun syncOrbVisibility(forceHidden: Boolean = false) {
         lastForceHidden = forceHidden
-        val hidePinned = forceHidden || isCapturing || selectionRoot != null || previewRoot != null
+        val lockHidden = DeviceAppLockOverlay.isShieldOrAudioGuardActive() || AppLockManager.isDuressSessionActive()
+        val hidePinned = forceHidden || lockHidden || isCapturing || selectionRoot != null || previewRoot != null
         updatePinnedWindowsVisibility(hidePinned)
+        if (lockHidden) {
+            removeToolbarOnly()
+            removeOrbOnly()
+        }
 
         // v3.0: The floating Orb is now owned exclusively by LocalAiAgentController.
         // Smart Shape Screenshot opens its 5-tool cutout pill directly via Edge Tab "Snap".
@@ -834,6 +841,15 @@ class SmartScreenshotController(
 
     private fun startCaptureFlow(mode: String) {
         if (isCapturing || selectionRoot != null || previewRoot != null) return
+        if (DeviceAppLockOverlay.isShieldOrAudioGuardActive() || AppLockManager.isDuressSessionActive()) {
+            Toast.makeText(context, "Screen capture paused while App Lock is active", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val ownAppForeground = context.packageName.equals(FloatingAccessibilityService.lastForegroundPackage, ignoreCase = true)
+        if (isSelfCaptureBlockedByFlagSecure(flagSecureActive = isFerriteFlagSecureActive(), targetIsOwnApp = ownAppForeground)) {
+            Toast.makeText(context, MSG_BLOCKED_BY_SHIELD, Toast.LENGTH_SHORT).show()
+            return
+        }
         isCapturing = true
         currentMode = mode
         multiSubMode = MODE_RECT
@@ -936,14 +952,20 @@ class SmartScreenshotController(
                     x = 0
                     y = 0
                 }
-                windowManager.addView(dot, lp)
-                frameNudgeView = dot
-                handler.postDelayed({
-                    if (frameNudgeView === dot) {
-                        try { windowManager.removeView(dot) } catch (_: Exception) {}
-                        frameNudgeView = null
-                    }
-                }, 60L)
+                try {
+                    windowManager.addView(dot, lp)
+                    frameNudgeView = dot
+                    handler.postDelayed({
+                        if (frameNudgeView === dot) {
+                            try { windowManager.removeView(dot) } catch (_: Exception) {}
+                            frameNudgeView = null
+                        }
+                    }, 60L)
+                } catch (_: IllegalArgumentException) {
+                    frameNudgeView = null
+                } catch (_: WindowManager.BadTokenException) {
+                    frameNudgeView = null
+                }
             } catch (_: Exception) {}
         }
         frameNudgeRunnable = nudge
@@ -1013,7 +1035,7 @@ class SmartScreenshotController(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 val opts = ActivityOptions.makeBasic()
                     .setPendingIntentCreatorBackgroundActivityStartMode(
-                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOW_IF_VISIBLE
                     )
                 pendingIntent.send(context, 0, null, null, null, null, opts.toBundle())
             } else {
@@ -1910,7 +1932,7 @@ class SmartScreenshotController(
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
-            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            softInputMode = FerritePlatformCompat.overlaySoftInputModeCompat()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
@@ -1919,6 +1941,9 @@ class SmartScreenshotController(
             root.alpha = 0f
             windowManager.addView(root, params)
             selectionRoot = root
+            registerOverlayBackApi33(root, isPreview = false) {
+                handleSelectionBack()
+            }
             root.requestFocus()
             root.animate()
                 .alpha(1f)
@@ -2203,6 +2228,9 @@ class SmartScreenshotController(
         try {
             windowManager.addView(root, params)
             previewRoot = root
+            registerOverlayBackApi33(root, isPreview = true) {
+                exitAllCaptureOverlays()
+            }
             root.requestFocus()
         } catch (_: Exception) {
             releasePreviewBitmaps()
@@ -2652,8 +2680,36 @@ class SmartScreenshotController(
         }
     }
 
+    private fun registerOverlayBackApi33(view: View, isPreview: Boolean, onBack: () -> Unit) {
+        unregisterOverlayBackApi33(view, isPreview)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching {
+                val dispatcher = view.findOnBackInvokedDispatcher() ?: return@runCatching
+                val cb = android.window.OnBackInvokedCallback { onBack() }
+                dispatcher.registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    cb
+                )
+                if (isPreview) previewBackCbRef = cb else selectionBackCbRef = cb
+            }
+        }
+    }
+
+    private fun unregisterOverlayBackApi33(view: View?, isPreview: Boolean) {
+        val cb = if (isPreview) previewBackCbRef else selectionBackCbRef
+        if (isPreview) previewBackCbRef = null else selectionBackCbRef = null
+        if (cb != null && view != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching {
+                (cb as? android.window.OnBackInvokedCallback)?.let {
+                    view.findOnBackInvokedDispatcher()?.unregisterOnBackInvokedCallback(it)
+                }
+            }
+        }
+    }
+
     private fun removeSelectionOverlay() {
         selectionRoot?.let {
+            unregisterOverlayBackApi33(it, isPreview = false)
             try { windowManager.removeView(it) } catch (_: Exception) {}
         }
         selectionRoot = null
@@ -2671,6 +2727,7 @@ class SmartScreenshotController(
 
     private fun removePreviewOverlay() {
         previewRoot?.let {
+            unregisterOverlayBackApi33(it, isPreview = true)
             try { windowManager.removeView(it) } catch (_: Exception) {}
         }
         previewRoot = null
@@ -3375,7 +3432,19 @@ class SmartScreenshotController(
         }
     }
 
+    private fun isFerriteFlagSecureActive(): Boolean = runCatching {
+        AppLockManager.getInstance(context).shouldUseFlagSecure()
+    }.getOrDefault(false)
+
     companion object {
+        const val MSG_BLOCKED_BY_SHIELD = "Screen capture blocked by App Lock Screenshot Shield"
+
+        /** Pure-JVM helper: blocks self-window capture when FLAG_SECURE is active on FERRITE. */
+        fun isSelfCaptureBlockedByFlagSecure(
+            flagSecureActive: Boolean,
+            targetIsOwnApp: Boolean
+        ): Boolean = flagSecureActive && targetIsOwnApp
+
         @Volatile
         var consentActivityOpened: Boolean = false
 

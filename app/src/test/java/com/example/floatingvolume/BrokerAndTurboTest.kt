@@ -163,4 +163,33 @@ class BrokerAndTurboTest {
         assertFalse(AgentTurboBackend.hasValidPngHeader(badPng))
         assertFalse(AgentTurboBackend.hasValidPngHeader(ByteArray(4)))
     }
+
+    @Test
+    fun duressDecoyFacade_andFlagSecureSelfCaptureBlock() {
+        // TermuxHttpBridge Duress offline JSON (503, zero stack trace or token leak)
+        val (statusCode, reason, statusJson) = TermuxHttpBridge.buildDuressOfflineResponse("GET", "/status", 18422)
+        assertEquals(503, statusCode)
+        assertEquals("Service Unavailable", reason)
+        assertEquals("offline", statusJson.getString("bridge"))
+        assertFalse(statusJson.getBoolean("uid2000Connected"))
+
+        val (execCode, _, execJson) = TermuxHttpBridge.buildDuressOfflineResponse("POST", "/exec", 18422)
+        assertEquals(503, execCode)
+        assertEquals("UID 2000 engine is stopped", execJson.getString("error"))
+
+        // FerriteBrokerProvider Duress decoy labels
+        assertTrue(FerriteBrokerProvider.isDuressFacadeActive(overrideForTest = true))
+        assertFalse(FerriteBrokerProvider.isDuressFacadeActive(overrideForTest = false))
+        assertEquals("DAEMON_NOT_RUNNING", FerriteBrokerProvider.buildDuressDecoyStatusLabel())
+
+        // FLAG_SECURE self-capture blocking on both AgentTurboBackend & SmartScreenshotController
+        assertTrue(AgentTurboBackend.isSelfCaptureBlockedByFlagSecure(flagSecureActive = true, targetIsOwnApp = true))
+        assertFalse(AgentTurboBackend.isSelfCaptureBlockedByFlagSecure(flagSecureActive = true, targetIsOwnApp = false))
+        assertFalse(AgentTurboBackend.isSelfCaptureBlockedByFlagSecure(flagSecureActive = false, targetIsOwnApp = true))
+        assertTrue(SmartScreenshotController.isSelfCaptureBlockedByFlagSecure(flagSecureActive = true, targetIsOwnApp = true))
+        assertEquals(
+            "Screen capture blocked by App Lock Screenshot Shield",
+            SmartScreenshotController.MSG_BLOCKED_BY_SHIELD
+        )
+    }
 }

@@ -2874,19 +2874,19 @@ class SystemToolsController(
         }
         val pm = activity.packageManager
         val launchIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val resolved = runCatching { pm.queryIntentActivities(launchIntent, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY) }.getOrDefault(emptyList())
+        val resolved = runCatching { FerritePlatformCompat.queryIntentActivitiesCompat(pm, launchIntent, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY.toLong()) }.getOrDefault(emptyList())
         val appMap = LinkedHashMap<String, Pair<String, String>>()
         for (ri in resolved) {
             val pkg = ri.activityInfo?.packageName?.trim().orEmpty()
             if (pkg.isEmpty() || !LocalAdbEngine.validatePackageName(pkg) || appMap.containsKey(pkg)) continue
             val label = runCatching { ri.loadLabel(pm).toString() }.getOrDefault(pkg).ifBlank { pkg }
-            val ver = runCatching { pm.getPackageInfo(pkg, 0).versionName ?: "1.0" }.getOrDefault("1.0")
+            val ver = runCatching { FerritePlatformCompat.getPackageInfoCompat(pm, pkg, 0L).versionName ?: "1.0" }.getOrDefault("1.0")
             appMap[pkg] = label to ver
         }
         // Include loaded ADB apps if available
         loadedApps.forEach { entry ->
             if (!appMap.containsKey(entry.packageName) && LocalAdbEngine.validatePackageName(entry.packageName)) {
-                val ver = runCatching { pm.getPackageInfo(entry.packageName, 0).versionName ?: "1.0" }.getOrDefault("1.0")
+                val ver = runCatching { FerritePlatformCompat.getPackageInfoCompat(pm, entry.packageName, 0L).versionName ?: "1.0" }.getOrDefault("1.0")
                 appMap[entry.packageName] = entry.label to ver
             }
         }
@@ -3413,7 +3413,7 @@ class SystemToolsController(
             val pm = activity.packageManager
             val entries = pkgs.map { p ->
                 val label = runCatching {
-                    val info = pm.getApplicationInfo(p, 0)
+                    val info = FerritePlatformCompat.getApplicationInfoCompat(pm, p, 0L)
                     pm.getApplicationLabel(info).toString()
                 }.getOrDefault(p)
                 AppEntry(

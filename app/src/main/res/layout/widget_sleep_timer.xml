@@ -53,7 +53,7 @@
             android:layout_height="wrap_content"
             android:layout_marginStart="6dp"
             android:fontFamily="monospace"
-            android:text="● STOPPED"
+            android:text="STOPPED"
             android:textColor="#94A3B8"
             android:textSize="10.5sp"
             android:textStyle="bold" />

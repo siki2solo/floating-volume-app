@@ -551,4 +551,92 @@ class FilesUtilitiesTest {
             )
         )
     }
+
+    @Test
+    fun ferriteAppIconCache_lruEvictionHitPromotionAndTrimMemory() {
+        val lru = ByteBudgetLruCache<String, Int>(maxBytes = 100) { it }
+        assertNull(lru.get("missing"))
+        assertEquals(1L, lru.missCount())
+
+        lru.put("a", 40)
+        lru.put("b", 40)
+        assertEquals(80, lru.sizeBytes())
+        assertEquals(2, lru.entryCount())
+
+        // Promote "a" to MRU so "b" becomes LRU and is evicted first.
+        assertEquals(40, lru.get("a"))
+        assertEquals(1L, lru.hitCount())
+        lru.put("c", 40)
+        assertEquals(80, lru.sizeBytes())
+        assertNull(lru.get("b"))
+        assertEquals(40, lru.get("a"))
+        assertEquals(40, lru.get("c"))
+        assertTrue(lru.evictionCount() >= 1L)
+
+        // Oversized entry (> maxBytes) is not cached and does not blow up existing budget.
+        lru.put("huge", 250)
+        assertNull(lru.get("huge"))
+        assertEquals(80, lru.sizeBytes())
+
+        // Trim budget math for ComponentCallbacks2 levels.
+        assertEquals(0, FerriteAppIconCache.resolveTrimTargetBytes(level = 20, maxBytes = 4096)) // UI_HIDDEN
+        assertEquals(0, FerriteAppIconCache.resolveTrimTargetBytes(level = 15, maxBytes = 4096)) // RUNNING_CRITICAL
+        assertEquals(1024, FerriteAppIconCache.resolveTrimTargetBytes(level = 10, maxBytes = 4096)) // RUNNING_LOW
+        assertEquals(4096, FerriteAppIconCache.resolveTrimTargetBytes(level = 5, maxBytes = 4096)) // RUNNING_MODERATE
+
+        lru.trimToEmpty()
+        assertEquals(0, lru.sizeBytes())
+        assertEquals(0, lru.entryCount())
+    }
+
+    @Test
+    fun pruneStagingDirs_coldStartVsTrimMemoryStalenessAndActiveTempGuard() {
+        val cacheRoot = java.nio.file.Files.createTempDirectory("ferrite_stage_test").toFile()
+        try {
+            val adbStage = File(cacheRoot, "zarchive_adb_stage").apply { mkdirs() }
+            val parStage = File(cacheRoot, "zarchive_parallel_stage").apply { mkdirs() }
+            val nowMs = 1_700_000_000_000L
+            val staleTs = nowMs - (ZArchiverController.STAGING_MAX_AGE_MS + 60_000L)
+            val freshTs = nowMs - 60_000L
+
+            val staleAdb = File(adbStage, "old.zip").apply { writeText("old"); setLastModified(staleTs) }
+            val freshAdb = File(adbStage, "recent.zip").apply { writeText("new"); setLastModified(freshTs) }
+            val activePar = File(parStage, "active.zip.ferrite_tmp").apply { writeText("busy"); setLastModified(staleTs) }
+            val staleRootTmp = File(cacheRoot, "orphan.ferrite_tmp").apply { writeText("tmp"); setLastModified(staleTs) }
+            val freshRootTmp = File(cacheRoot, "inflight.ferrite_tmp").apply { writeText("tmp"); setLastModified(freshTs) }
+            val unrelatedFile = File(cacheRoot, "keep.dat").apply { writeText("keep"); setLastModified(staleTs) }
+
+            val activePaths = setOf(activePar.canonicalPath)
+
+            // onTrimMemory (forceAll = false): deletes stale non-active files, keeps <15m and active temp.
+            val trimDeleted = ZArchiverController.pruneStagingDirs(
+                cacheDir = cacheRoot,
+                forceAll = false,
+                nowMs = nowMs,
+                activePaths = activePaths
+            )
+            assertEquals(2, trimDeleted)
+            assertFalse(staleAdb.exists())
+            assertFalse(staleRootTmp.exists())
+            assertTrue(freshAdb.exists())
+            assertTrue(freshRootTmp.exists())
+            assertTrue(activePar.exists())
+            assertTrue(unrelatedFile.exists())
+
+            // Cold start (forceAll = true): wipes remaining non-active staged & .ferrite_tmp files, keeps active & unrelated.
+            val coldDeleted = ZArchiverController.pruneStagingDirs(
+                cacheDir = cacheRoot,
+                forceAll = true,
+                nowMs = nowMs,
+                activePaths = activePaths
+            )
+            assertEquals(2, coldDeleted)
+            assertFalse(freshAdb.exists())
+            assertFalse(freshRootTmp.exists())
+            assertTrue(activePar.exists())
+            assertTrue(unrelatedFile.exists())
+        } finally {
+            cacheRoot.deleteRecursively()
+        }
+    }
 }

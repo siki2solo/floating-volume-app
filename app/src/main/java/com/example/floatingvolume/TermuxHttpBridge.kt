@@ -45,8 +45,9 @@ class TermuxHttpBridge(
     private var acceptExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "FerriteTermuxAccept").apply { isDaemon = true }
     }
-    private val workerExecutor = Executors.newCachedThreadPool { r ->
-        Thread(r, "FerriteTermuxWorker").apply { isDaemon = true }
+    private val workerSeq = java.util.concurrent.atomic.AtomicInteger(1)
+    private var workerExecutor = Executors.newFixedThreadPool(MAX_BRIDGE_WORKERS) { r ->
+        Thread(r, "FerriteTermuxWorker-${workerSeq.getAndIncrement()}").apply { isDaemon = true }
     }
 
     fun isRunning(): Boolean = running.get() && serverSocket?.isClosed == false
@@ -71,6 +72,11 @@ class TermuxHttpBridge(
                 Thread(r, "FerriteTermuxAccept").apply { isDaemon = true }
             }
         }
+        if (workerExecutor.isShutdown) {
+            workerExecutor = Executors.newFixedThreadPool(MAX_BRIDGE_WORKERS) { r ->
+                Thread(r, "FerriteTermuxWorker-${workerSeq.getAndIncrement()}").apply { isDaemon = true }
+            }
+        }
         acceptExecutor.execute {
             while (running.get()) {
                 val sock = try {
@@ -78,7 +84,11 @@ class TermuxHttpBridge(
                 } catch (_: IOException) {
                     break
                 }
-                workerExecutor.execute { handleClient(sock) }
+                try {
+                    workerExecutor.execute { handleClient(sock) }
+                } catch (_: java.util.concurrent.RejectedExecutionException) {
+                    runCatching { sock.close() }
+                }
             }
         }
         return activePort
@@ -112,6 +122,12 @@ class TermuxHttpBridge(
                 val hostHeader = hdr.headers["host"]
                 if (!isValidLoopbackHostHeader(hostHeader, activePort)) {
                     writeJsonResponse(out, 403, "Forbidden", JSONObject().put("error", "Invalid Host header"))
+                    return
+                }
+
+                if (AppLockManager.isDuressSessionActive()) {
+                    val (code, reason, json) = buildDuressOfflineResponse(hdr.method, hdr.path, activePort)
+                    writeJsonResponse(out, code, reason, json)
                     return
                 }
 
@@ -235,11 +251,35 @@ class TermuxHttpBridge(
 
     companion object {
         const val DEFAULT_PORT = 18422
+        const val MAX_BRIDGE_WORKERS = 4
         const val SOCKET_READ_TIMEOUT_MS = 5000
         const val MAX_HEADER_BYTES = 8192
         const val MAX_BODY_BYTES = 16 * 1024
         const val MAX_OUTPUT_BYTES = 256 * 1024
         const val EXEC_TIMEOUT_MS = 20_000L
+
+        /**
+         * Pure-JVM testable Duress Decoy offline response (no stack traces, no token leakage).
+         */
+        fun buildDuressOfflineResponse(method: String, path: String, port: Int): Triple<Int, String, JSONObject> {
+            return if (method == "GET" && path == "/status") {
+                Triple(
+                    503,
+                    "Service Unavailable",
+                    JSONObject().apply {
+                        put("bridge", "offline")
+                        put("port", port)
+                        put("uid2000Connected", false)
+                    }
+                )
+            } else {
+                Triple(
+                    503,
+                    "Service Unavailable",
+                    JSONObject().put("error", "UID 2000 engine is stopped")
+                )
+            }
+        }
 
         fun parseHttpRequestHeader(raw: String): HttpRequestHeader? {
             val lines = raw.split("\r\n")

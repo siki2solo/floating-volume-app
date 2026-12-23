@@ -2,7 +2,6 @@ package com.example.floatingvolume
 
 import android.Manifest
 import android.app.Activity
-import android.app.AlertDialog
 import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -688,18 +687,20 @@ class AsmChatPanelController(
         if (!isUiAlive()) return
         val snap = orchestrator.getSnapshot()
         if (snap.activeModelId != null) {
-            showTrackedDialog(
-                AlertDialog.Builder(context, alertDialogTheme())
-                    .setTitle(snap.activeModelName ?: "Loaded Model")
-                    .setMessage("Loaded via ${snap.backendLabel} (~${snap.ramUsedMb} MB RAM). Unload to release memory?")
-                    .setPositiveButton("Unload RAM") { _, _ ->
-                        stopAgentOrLoad("Model unloaded")
-                        orchestrator.unloadModelAsync("Unloaded by user")
-                        Toast.makeText(context, "Model RAM released", Toast.LENGTH_SHORT).show()
-                    }
-                    .setNegativeButton("Keep Loaded", null)
-                    .create()
-            )
+            FerriteDialogCompat.showDialog(
+                context = context,
+                title = snap.activeModelName ?: "Loaded Model",
+                message = "Loaded via ${snap.backendLabel} (~${snap.ramUsedMb} MB RAM). Unload to release memory?",
+                positiveText = "Unload RAM",
+                onPositive = {
+                    stopAgentOrLoad("Model unloaded")
+                    orchestrator.unloadModelAsync("Unloaded by user")
+                    Toast.makeText(context, "Model RAM released", Toast.LENGTH_SHORT).show()
+                },
+                negativeText = "Keep Loaded",
+                isDark = isDarkTheme,
+                onDismissExtra = { activeDialogs.removeAll { !it.isShowing } }
+            )?.let { activeDialogs.add(it) }
             return
         }
         if (!isAutoLoading.compareAndSet(false, true)) {
@@ -1552,26 +1553,29 @@ class AsmChatPanelController(
 
     private fun confirmClearCurrentSession() {
         if (!isUiAlive()) return
-        showTrackedDialog(
-            AlertDialog.Builder(context, alertDialogTheme())
-                .setTitle("Clear Chat Session?")
-                .setMessage("Remove all messages in '${activeSession.title}' from local SQLite storage?")
-                .setPositiveButton("Clear Session") { _, _ ->
-                    stopAgentOrLoad("Session cleared")
-                    sessionDrafts.remove(activeSession.id)
-                    store.deleteSession(activeSession.id)
-                    activeSession = store.ensureDefaultSession()
-                    messages = store.getMessages(activeSession.id).toMutableList()
-                    orchestrator.setSharedSessionId(activeSession.id)
-                    if (::etPrompt.isInitialized) etPrompt.setText(sessionDrafts[activeSession.id].orEmpty())
-                    ragIoExecutor.execute { runCatching { orchestrator.onNewConversationStarted() } }
-                    renderChatMessages()
-                    dismissActiveSheetDialog()
-                    Toast.makeText(context, "Chat session cleared", Toast.LENGTH_SHORT).show()
-                }
-                .setNegativeButton("Cancel", null)
-                .create()
-        )
+        FerriteDialogCompat.showDialog(
+            context = context,
+            title = "Clear Chat Session?",
+            message = "Remove all messages in '${activeSession.title}' from local SQLite storage?",
+            positiveText = "Clear Session",
+            positiveDestructive = true,
+            onPositive = {
+                stopAgentOrLoad("Session cleared")
+                sessionDrafts.remove(activeSession.id)
+                store.deleteSession(activeSession.id)
+                activeSession = store.ensureDefaultSession()
+                messages = store.getMessages(activeSession.id).toMutableList()
+                orchestrator.setSharedSessionId(activeSession.id)
+                if (::etPrompt.isInitialized) etPrompt.setText(sessionDrafts[activeSession.id].orEmpty())
+                ragIoExecutor.execute { runCatching { orchestrator.onNewConversationStarted() } }
+                renderChatMessages()
+                dismissActiveSheetDialog()
+                Toast.makeText(context, "Chat session cleared", Toast.LENGTH_SHORT).show()
+            },
+            negativeText = "Cancel",
+            isDark = isDarkTheme,
+            onDismissExtra = { activeDialogs.removeAll { !it.isShowing } }
+        )?.let { activeDialogs.add(it) }
     }
 
     private fun applyTuningPreset(presetId: String) {
@@ -3749,25 +3753,28 @@ class AsmChatPanelController(
                 }
 
                 btnRow.addView(makeMutedDestructiveChip("Delete") {
-                    showTrackedDialog(
-                        AlertDialog.Builder(context, alertDialogTheme())
-                            .setTitle("Delete ${preset.title}?")
-                            .setMessage("Remove ${preset.fileName} (${preset.sizeLabel}) from device storage?")
-                            .setPositiveButton("Delete") { _, _ ->
-                                if (isEmbedder && isActive) {
-                                    orchestrator.unloadEmbedderAsync()
-                                } else if (isActive) {
-                                    orchestrator.unloadModelBlocking()
-                                }
-                                modelManager.deleteModel(preset)
-                                renderModelsList()
-                                onRuntimeStateChanged(orchestrator.getSnapshot())
-                                storageManagerController?.refresh()
-                                Toast.makeText(context, "Deleted ${preset.title}", Toast.LENGTH_SHORT).show()
+                    FerriteDialogCompat.showDialog(
+                        context = context,
+                        title = "Delete ${preset.title}?",
+                        message = "Remove ${preset.fileName} (${preset.sizeLabel}) from device storage?",
+                        positiveText = "Delete",
+                        positiveDestructive = true,
+                        onPositive = {
+                            if (isEmbedder && isActive) {
+                                orchestrator.unloadEmbedderAsync()
+                            } else if (isActive) {
+                                orchestrator.unloadModelBlocking()
                             }
-                            .setNegativeButton("Cancel", null)
-                            .create()
-                    )
+                            modelManager.deleteModel(preset)
+                            renderModelsList()
+                            onRuntimeStateChanged(orchestrator.getSnapshot())
+                            storageManagerController?.refresh()
+                            Toast.makeText(context, "Deleted ${preset.title}", Toast.LENGTH_SHORT).show()
+                        },
+                        negativeText = "Cancel",
+                        isDark = isDarkTheme,
+                        onDismissExtra = { activeDialogs.removeAll { !it.isShowing } }
+                    )?.let { activeDialogs.add(it) }
                 })
             } else {
                 val dlLabel = when {
@@ -4240,7 +4247,7 @@ class AsmChatPanelController(
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             setGravity(Gravity.BOTTOM)
             setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            FerritePlatformCompat.setSoftInputAdjustResizeCompat(this)
         }
         activeSheetDialog = dialog
         dialog.show()
@@ -4294,13 +4301,7 @@ class AsmChatPanelController(
         }
     }
 
-    private fun alertDialogTheme(): Int {
-        return if (isDarkTheme) {
-            android.R.style.Theme_DeviceDefault_Dialog_Alert
-        } else {
-            android.R.style.Theme_DeviceDefault_Light_Dialog_Alert
-        }
-    }
+    // Unified theming handled by FerriteDialogCompat (no android.R.style refs).
 
     /**
      * Full-width precision slider with above-track tabular monospace readout and flanking

@@ -527,7 +527,7 @@ class AndroidToolboxController(
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             setGravity(Gravity.BOTTOM)
             setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            FerritePlatformCompat.setSoftInputAdjustResizeCompat(this)
         }
         launcherDialog = dialog
         applyLauncherSheetTheme()
@@ -734,15 +734,7 @@ class AndroidToolboxController(
     }
 
     private fun loadBoundedAppIcon(pm: PackageManager, pkgName: String, maxPx: Int): Drawable? {
-        return runCatching {
-            val raw = pm.getApplicationIcon(pkgName)
-            val safeSize = maxPx.coerceIn(32, 160)
-            val bmp = Bitmap.createBitmap(safeSize, safeSize, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bmp)
-            raw.setBounds(0, 0, safeSize, safeSize)
-            raw.draw(canvas)
-            BitmapDrawable(activity.resources, bmp)
-        }.getOrNull()
+        return FerriteAppIconCache.getOrLoadDrawable(activity, pkgName, maxPx.coerceIn(32, 160))
     }
 
     private fun toggleFavoritePackage(pkgName: String) {

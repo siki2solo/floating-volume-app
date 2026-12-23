@@ -59,15 +59,10 @@ object BrokerAuthRegistry {
      */
     fun isExcludedPath(path: String?): Boolean {
         if (path.isNullOrBlank()) return false
+        if (SecretBoundaryGuard.isExcludedPath(path)) return true
         val normalized = path.replace('\\', '/').lowercase(Locale.ROOT)
-        return normalized.contains("/$REGISTRY_DIR_NAME/") ||
-            normalized.endsWith("/$REGISTRY_DIR_NAME") ||
-            normalized == REGISTRY_DIR_NAME ||
-            normalized.contains(TERMUX_TOKEN_FILE) ||
+        return normalized.contains(TERMUX_TOKEN_FILE) ||
             normalized.contains(AUTHORIZED_APPS_FILE) ||
-            normalized.contains("/adb_identity/") ||
-            normalized.endsWith("/adb_identity") ||
-            normalized == "adb_identity" ||
             normalized.contains("adb_rsa_priv") ||
             normalized.contains("adb_rsa_pub") ||
             normalized.contains("adb_rsa_cert") ||
@@ -247,7 +242,7 @@ object BrokerAuthRegistry {
         return runCatching {
             val pm = context.packageManager
             val rawSigBytes: ByteArray? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                val info = pm.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+                val info = FerritePlatformCompat.getPackageInfoCompat(pm, packageName, PackageManager.GET_SIGNING_CERTIFICATES.toLong())
                 val signingInfo = info.signingInfo
                 val sigs = when {
                     signingInfo == null -> null
@@ -257,7 +252,7 @@ object BrokerAuthRegistry {
                 sigs?.firstOrNull()?.toByteArray()
             } else {
                 @Suppress("DEPRECATION")
-                val info = pm.getPackageInfo(packageName, PackageManager.GET_SIGNATURES)
+                val info = FerritePlatformCompat.getPackageInfoCompat(pm, packageName, PackageManager.GET_SIGNATURES.toLong())
                 @Suppress("DEPRECATION")
                 info.signatures?.firstOrNull()?.toByteArray()
             }
@@ -286,8 +281,7 @@ object BrokerAuthRegistry {
             chars[i * 2 + 1] = HEX_CHARS[v and 0x0F]
         }
         val token = String(chars)
-        file.writeText(token, Charsets.UTF_8)
-        applyOwnerOnlyPermissions(file, isDir = false)
+        SecretBoundaryGuard.writePrivate0600Atomic(file, token)
         return token
     }
 
@@ -331,15 +325,8 @@ object BrokerAuthRegistry {
             })
         }
         val dir = getRegistryDir(context)
-        val tmp = File(dir, "$AUTHORIZED_APPS_FILE.tmp")
         val target = File(dir, AUTHORIZED_APPS_FILE)
-        tmp.writeText(arr.toString(), Charsets.UTF_8)
-        applyOwnerOnlyPermissions(tmp, isDir = false)
-        if (!tmp.renameTo(target)) {
-            target.writeText(arr.toString(), Charsets.UTF_8)
-            tmp.delete()
-        }
-        applyOwnerOnlyPermissions(target, isDir = false)
+        SecretBoundaryGuard.writePrivate0600Atomic(target, arr.toString())
     }
 
     private fun applyOwnerOnlyPermissions(file: File, isDir: Boolean) {

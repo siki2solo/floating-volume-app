@@ -119,10 +119,24 @@ object AgentTurboBackend {
     }
 
     /**
+     * Pure-JVM helper: checks whether self-window FLAG_SECURE blocks screencap -p.
+     */
+    fun isSelfCaptureBlockedByFlagSecure(
+        flagSecureActive: Boolean,
+        targetIsOwnApp: Boolean
+    ): Boolean = flagSecureActive && targetIsOwnApp
+
+    /**
      * Silent screencap -p via DaemonTransportClient.execRawStream capped at 16 MB
      * with strict 8-byte PNG magic header verification before Bitmap decoding.
+     * Aborts cleanly when FLAG_SECURE protects FERRITE's own foreground window.
      */
-    fun captureScreenshotPng(transport: DaemonTransportClient): ByteArray? {
+    fun captureScreenshotPng(
+        transport: DaemonTransportClient,
+        flagSecureActive: Boolean = false,
+        targetIsOwnApp: Boolean = false
+    ): ByteArray? {
+        if (isSelfCaptureBlockedByFlagSecure(flagSecureActive, targetIsOwnApp)) return null
         if (!transport.isConnected()) return null
         val out = ByteArrayOutputStream(256 * 1024)
         var exceeded = false
@@ -147,8 +161,12 @@ object AgentTurboBackend {
         return if (hasValidPngHeader(bytes)) bytes else null
     }
 
-    fun captureScreenshotBitmap(transport: DaemonTransportClient): Bitmap? {
-        val png = captureScreenshotPng(transport) ?: return null
+    fun captureScreenshotBitmap(
+        transport: DaemonTransportClient,
+        flagSecureActive: Boolean = false,
+        targetIsOwnApp: Boolean = false
+    ): Bitmap? {
+        val png = captureScreenshotPng(transport, flagSecureActive, targetIsOwnApp) ?: return null
         return runCatching { BitmapFactory.decodeByteArray(png, 0, png.size) }.getOrNull()
     }
 }

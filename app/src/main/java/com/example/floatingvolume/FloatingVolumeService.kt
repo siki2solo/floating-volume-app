@@ -111,6 +111,13 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
     private var aiAgentController: LocalAiAgentController? = null
     private var thermalStatusListener: Any? = null
     private var isSmartCaptureHidingOverlays: Boolean = false
+    private val appLockShieldListener: (Boolean) -> Unit = { _ ->
+        mainHandler.post {
+            if (isInstanceRunning) {
+                updateOverlayVisibilityState()
+            }
+        }
+    }
     private var drawerTab: String = "vol"
     private var sleepFadeInitialVol: Int? = null
     private var sleepFadeStream: Int? = null
@@ -417,6 +424,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                     scheduleAudioDeviceCheck(forceApplyOnEnable = false)
                 }
                 Intent.ACTION_SCREEN_OFF -> {
+                    AppLockManager.clearDuressSession()
+                    updateOverlayVisibilityState()
                     aiAgentController?.onScreenInteractiveChanged(false)
                 }
                 Intent.ACTION_SCREEN_ON -> {
@@ -473,8 +482,12 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         if (!view.isAttachedToWindow) return
         try {
             windowManager.updateViewLayout(view, lp)
+        } catch (_: IllegalArgumentException) {
+            // View detached concurrently
+        } catch (_: WindowManager.BadTokenException) {
+            // Window token invalidated
         } catch (_: Exception) {
-            // Window detached or token invalidated
+            // Defensive guard
         }
     }
 
@@ -561,6 +574,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         smartScreenshotController?.applyThemePalette(initialDark)
         aiAgentController?.applyThemePalette(initialDark)
         aiAgentController?.syncVisibility(isOverlayCurrentlyHidden())
+        DeviceAppLockOverlay.addShieldVisibilityListener(appLockShieldListener)
         syncSleepTimerLoop()
         syncOledShiftState()
         scheduleAutoDim()
@@ -848,6 +862,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         dismissDeviceBanner()
         removeBrightnessOverlay()
         removeExtraDimOverlay()
+        DeviceAppLockOverlay.removeShieldVisibilityListener(appLockShieldListener)
         FeedMemoryCatcher.destroy()
         aiAgentController?.destroy()
         aiAgentController = null
@@ -866,7 +881,9 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        runCatching { FerriteAppIconCache.onTrimMemory(level) }
         if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            runCatching { ZArchiverController.pruneStagingDirs(this, forceAll = false) }
             aiAgentController?.onLowMemoryTrim()
             AsmModelOrchestrator.getInstance(this).onTrimMemory(level)
         }
@@ -2096,7 +2113,13 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
     }
 
     private fun isOverlayCurrentlyHidden(): Boolean {
-        return isFullscreenHidden || isProtectedAppHidden || isCustomRuleHidden || isTempPaused() || isSmartCaptureHidingOverlays
+        return isFullscreenHidden ||
+            isProtectedAppHidden ||
+            isCustomRuleHidden ||
+            isTempPaused() ||
+            isSmartCaptureHidingOverlays ||
+            DeviceAppLockOverlay.isShieldOrAudioGuardActive() ||
+            AppLockManager.isDuressSessionActive()
     }
 
     private fun isEdgeHandleHidden(): Boolean {
@@ -5112,12 +5135,12 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         val manualOverride = prefs.getBoolean(KEY_MANUAL_OVERRIDE, false)
         val extAudio = isExternalAudioConnected()
         return when {
-            manualOverride -> "● Manual Override · Tap to see rule priority"
-            quietActive -> "● Quiet Hours (Top priority · overrides App & BT)"
-            appLabel.isNotBlank() -> "● App Rule: $appLabel (Wins over Bluetooth)"
-            btLabel.isNotBlank() -> "● BT Profile: $btLabel (Wins over Speaker)"
-            extAudio -> "● Headphones Connected · Tap for rule order"
-            else -> "● Speaker · Manual (Tap for rule priority)"
+            manualOverride -> "Manual Override · Tap to see rule priority"
+            quietActive -> "Quiet Hours (Top priority · overrides App & BT)"
+            appLabel.isNotBlank() -> "App Rule: $appLabel (Wins over Bluetooth)"
+            btLabel.isNotBlank() -> "BT Profile: $btLabel (Wins over Speaker)"
+            extAudio -> "Headphones Connected · Tap for rule order"
+            else -> "Speaker · Manual (Tap for rule priority)"
         }
     }
 
@@ -5241,7 +5264,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                         if (dockedX != layoutParams.x || cy != layoutParams.y) {
                             layoutParams.x = dockedX
                             layoutParams.y = cy
-                            windowManager.updateViewLayout(root, layoutParams)
+                            safeUpdateViewLayout(root, layoutParams)
                         }
                     }
                 }
@@ -5279,7 +5302,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                         reorderSideBadgeForScreenEdge()
                         if (targetX != layoutParams.x) {
                             layoutParams.x = targetX
-                            windowManager.updateViewLayout(root, layoutParams)
+                            safeUpdateViewLayout(root, layoutParams)
                         }
                     }
                 }
@@ -5399,7 +5422,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 val (cx, cy) = clampCoordinates(layoutParams.x, layoutParams.y + deltaY)
                 layoutParams.x = getDockedEdgeX(cx, currentRootWidthPx())
                 layoutParams.y = cy
-                windowManager.updateViewLayout(view, layoutParams)
+                safeUpdateViewLayout(view, layoutParams)
             }
         }
         brightnessFloatingView?.let { bView ->
@@ -5407,7 +5430,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 val (bx, by) = clampBrightnessCoordinates(brightnessLayoutParams.x, brightnessLayoutParams.y + deltaY)
                 brightnessLayoutParams.x = getDockedEdgeX(bx, brightnessHandleW)
                 brightnessLayoutParams.y = by
-                windowManager.updateViewLayout(bView, brightnessLayoutParams)
+                safeUpdateViewLayout(bView, brightnessLayoutParams)
             }
         }
     }
@@ -5531,7 +5554,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                         brightnessLayoutParams.x = cx
                         brightnessLayoutParams.y = cy
                         updateBrightnessTabCorners(cx)
-                        windowManager.updateViewLayout(v, brightnessLayoutParams)
+                        safeUpdateViewLayout(v, brightnessLayoutParams)
                     }
                     true
                 }
@@ -5554,7 +5577,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                         brightnessLayoutParams.x = resolved.first
                         brightnessLayoutParams.y = resolved.second
                         updateBrightnessTabCorners(brightnessLayoutParams.x)
-                        windowManager.updateViewLayout(v, brightnessLayoutParams)
+                        safeUpdateViewLayout(v, brightnessLayoutParams)
                         saveBrightnessPosition(brightnessLayoutParams.x, brightnessLayoutParams.y)
                     } else if (hypot(dx.toDouble(), dy.toDouble()) <= touchSlop) {
                         triggerHapticIfEnabled(v)

@@ -448,6 +448,7 @@ class AppLockManager(
     fun lockNow() {
         synchronized(lock) {
             duressSessionActive = false
+            processDuressSessionActive = false
             if (isConfigured()) {
                 isAppLocked = true
                 recordLogLocked("ferrite", "Manual", LockOutcome.LOCKED_NOW)
@@ -464,6 +465,7 @@ class AppLockManager(
     fun handleScreenOff() {
         synchronized(lock) {
             duressSessionActive = false
+            processDuressSessionActive = false
             if (isConfigured() && config.lockOnScreenOff) {
                 isAppLocked = true
             }
@@ -475,6 +477,7 @@ class AppLockManager(
             if (!isConfigured()) {
                 isAppLocked = false
                 duressSessionActive = false
+                processDuressSessionActive = false
                 return false
             }
             if (isAppLocked) return true
@@ -492,6 +495,7 @@ class AppLockManager(
             }
             if (shouldLock) {
                 duressSessionActive = false
+                processDuressSessionActive = false
                 isAppLocked = true
             }
             return isAppLocked
@@ -501,6 +505,7 @@ class AppLockManager(
     fun completeBiometricUnlock() {
         synchronized(lock) {
             duressSessionActive = false
+            processDuressSessionActive = false
             isAppLocked = false
             backgroundedAtElapsedMs = 0L
             config = config.copy(failedCount = 0, lockoutSetElapsedMs = 0L, lockoutUntilElapsedMs = 0L)
@@ -665,6 +670,7 @@ class AppLockManager(
         if (masterOk) {
             synchronized(lock) {
                 duressSessionActive = false
+                processDuressSessionActive = false
                 if (unlockAppOnMatch) {
                     isAppLocked = false
                     backgroundedAtElapsedMs = 0L
@@ -681,6 +687,7 @@ class AppLockManager(
             if (duressNorm.isNotEmpty() && verifySecretRecord(duressNorm, snapshotDuress)) {
                 synchronized(lock) {
                     duressSessionActive = true
+                    processDuressSessionActive = true
                     isAppLocked = false
                     backgroundedAtElapsedMs = 0L
                     // Do NOT mutate persisted failedCount, config, or secrets during duress entry.
@@ -1083,31 +1090,26 @@ class AppLockManager(
             chmodFn: (File) -> Unit = { defaultApplyPosix0600(it) },
             failBeforeRenameForTest: Boolean = false
         ): Boolean {
-            val parent = target.parentFile
-            if (parent != null && !parent.exists()) {
-                runCatching { parent.mkdirs() }
-            }
-            val tmp = File(parent, "${target.name}.tmp")
-            return try {
-                if (tmp.exists()) tmp.delete()
-                tmp.createNewFile()
-                chmodFn(tmp) // 0600 applied BEFORE any sensitive bytes are written
-                tmp.writeText(content, StandardCharsets.UTF_8)
-                if (failBeforeRenameForTest) {
+            if (failBeforeRenameForTest) {
+                val tmp = File(target.parentFile, ".${target.name}.ferrite.tmp")
+                return try {
+                    target.parentFile?.let { if (!it.exists()) runCatching { it.mkdirs() } }
+                    if (tmp.exists()) tmp.delete()
+                    tmp.createNewFile()
+                    chmodFn(tmp)
+                    tmp.writeText(content, StandardCharsets.UTF_8)
                     throw IllegalStateException("Injected rename failure for test")
+                } catch (_: Exception) {
+                    false
+                } finally {
+                    runCatching { if (tmp.exists()) tmp.delete() }
                 }
-                if (!tmp.renameTo(target)) {
-                    if (!target.exists()) target.createNewFile()
-                    chmodFn(target)
-                    target.writeText(content, StandardCharsets.UTF_8)
-                    tmp.delete()
-                }
-                chmodFn(target)
-                true
-            } catch (_: Exception) {
-                runCatching { if (tmp.exists()) tmp.delete() }
-                false
             }
+            return SecretBoundaryGuard.writePrivate0600Atomic(
+                target = target,
+                text = content,
+                chmodFn = { f, _ -> chmodFn(f) }
+            )
         }
 
         const val APP_LOCK_DIR_NAME = "app_lock"
@@ -1131,7 +1133,28 @@ class AppLockManager(
         const val DEFAULT_STEALTH_MESSAGE = "This app is not compatible with your device security policy."
 
         @Volatile
+        private var processDuressSessionActive: Boolean = false
+
+        @Volatile
         private var instance: AppLockManager? = null
+
+        /** Process-wide non-destructive Duress Decoy facade flag (reset on lock/screen-off). */
+        fun isDuressSessionActive(): Boolean = processDuressSessionActive
+
+        /** Explicitly clears the process-wide Duress Decoy state (used on screen-off/lock/tests). */
+        fun clearDuressSession() {
+            processDuressSessionActive = false
+            instance?.let { mgr ->
+                synchronized(mgr.lock) {
+                    mgr.duressSessionActive = false
+                }
+            }
+        }
+
+        /** Updates process-wide Duress Decoy state (primarily for pure-JVM regression tests). */
+        fun setProcessDuressSessionForTest(active: Boolean) {
+            processDuressSessionActive = active
+        }
 
         fun getInstance(context: Context): AppLockManager {
             val existing = instance
@@ -1145,16 +1168,14 @@ class AppLockManager(
         }
 
         /**
-         * Hard exclusion predicate reused by backup, export, and storage-manager layers.
+         * Hard exclusion predicate delegating to SecretBoundaryGuard (covers app_lock/,
+         * adb_identity/, and broker_registry/).
          */
         fun isExcludedPath(path: String?): Boolean {
             if (path.isNullOrBlank()) return false
+            if (SecretBoundaryGuard.isExcludedPath(path)) return true
             val normalized = path.replace('\\', '/').lowercase(Locale.US).trim()
-            return normalized == APP_LOCK_DIR_NAME ||
-                normalized.endsWith("/$APP_LOCK_DIR_NAME") ||
-                normalized.contains("/$APP_LOCK_DIR_NAME/") ||
-                normalized.startsWith("$APP_LOCK_DIR_NAME/") ||
-                normalized.contains("no_backup/$APP_LOCK_DIR_NAME")
+            return normalized.contains("no_backup/$APP_LOCK_DIR_NAME")
         }
 
         fun normalizeSecretInput(raw: String, mode: LockAuthMode): String? {

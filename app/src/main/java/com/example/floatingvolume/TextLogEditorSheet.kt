@@ -79,6 +79,13 @@ class TextLogEditorSheet(
         activeDialog?.let { applyWindowSecurity(it) }
     }
 
+    fun isShowing(): Boolean = activeDialog?.isShowing == true
+
+    fun dismiss() {
+        runCatching { activeDialog?.dismiss() }
+        activeDialog = null
+    }
+
     fun applyTheme(dark: Boolean) {
         if (!isActivitySafe()) return
         currentRepainter?.invoke(dark)

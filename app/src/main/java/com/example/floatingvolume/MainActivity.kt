@@ -79,7 +79,6 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.content.ContextCompat
@@ -125,6 +124,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_SCREEN_OFF) {
                 appLockManager?.handleScreenOff()
+                DeviceAppLockOverlay.clearAuthYieldLease()
                 applyFlagSecurePolicy()
                 if (appLockManager?.isAppLocked == true) {
                     showSelfLockGate(forSettings = false)
@@ -174,6 +174,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private var moreTabController: MoreTabController? = null
     private var androidToolboxController: AndroidToolboxController? = null
     private var dataExportHubController: DataExportHubController? = null
+    private val tabInitialized = BooleanArray(5)
+    private var deferredExportModelManager: LocalModelManager? = null
 
     // Thumb-zone bottom sheet host state (Safeguard #2: safe re-parenting)
     private var activeSheetDialog: Dialog? = null
@@ -948,20 +950,36 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         refreshAppLockBadge()
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (appLockOverlayContainer.visibility == View.VISIBLE) {
-                    if (lockGatePurposeSettings) {
-                        dismissSelfLockGate()
-                    } else {
-                        moveTaskToBack(true)
+                val selfLockVisible = appLockOverlayContainer.visibility == View.VISIBLE
+                val hasLockSheet = lockSettingsSheet?.isShowing() == true
+                val hasFilesUtilitySheet = zArchiverController?.hasOpenUtilitySheet() == true
+                val filesConsumed = currentSlideIndex == 2 && storageSubTabIndex == 2 && !hasFilesUtilitySheet && (zArchiverController?.hasBackStackOrSelection() == true)
+                when (
+                    resolveBackPressStep(
+                        selfLockVisible = selfLockVisible,
+                        lockSettingsOpen = hasLockSheet,
+                        filesUtilitySheetOpen = hasFilesUtilitySheet,
+                        activeTabConsumesBack = filesConsumed,
+                        currentSlideIndex = currentSlideIndex
+                    )
+                ) {
+                    BackPressStep.CONSUME_SELF_LOCK -> {
+                        if (lockGatePurposeSettings) {
+                            dismissSelfLockGate()
+                        } else {
+                            moveTaskToBack(true)
+                        }
                     }
-                    return
+                    BackPressStep.DISMISS_LOCK_SETTINGS -> lockSettingsSheet?.dismiss()
+                    BackPressStep.DISMISS_FILES_UTILITY -> zArchiverController?.dismissOpenUtilitySheet()
+                    BackPressStep.HANDLE_ACTIVE_TAB -> zArchiverController?.handleBackPress()
+                    BackPressStep.RETURN_HOME -> selectSlide(0, animate = true)
+                    BackPressStep.EXIT_ACTIVITY -> {
+                        isEnabled = false
+                        onBackPressedDispatcher.onBackPressed()
+                        isEnabled = true
+                    }
                 }
-                if (currentSlideIndex == 2 && storageSubTabIndex == 2 && zArchiverController?.handleBackPress() == true) {
-                    return
-                }
-                isEnabled = false
-                onBackPressedDispatcher.onBackPressed()
-                isEnabled = true
             }
         })
         val orchListener = object : AsmModelOrchestrator.StateListener {
@@ -976,6 +994,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         headerOrchestratorListener = orchListener
         AsmModelOrchestrator.getInstance(this).addListener(orchListener)
         refreshHeaderTelemetry()
+        ensureTabInitialized(restoredSlide)
         selectSlide(restoredSlide, animate = false)
         updatePermissionUi()
         updateServiceButtonsUi()
@@ -984,7 +1003,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         if (appLockManager?.isAppLocked == true) {
             showSelfLockGate(forSettings = false)
         }
-        uiHandler.post {
+        window.decorView.post {
+            ensureTabInitialized(2)
+            ensureTabInitialized(3)
+            ensureTabInitialized(4)
             if (appLockManager?.isAppLocked != true) {
                 guidedSetupController?.maybeShowOnFirstRun()
             }
@@ -1057,132 +1079,191 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             onUndoVolumeChange = { triggerQuickUndoVolume() }
         ).also { it.attach() }
 
-        customizeTabController = CustomizeTabController(
-            activity = this,
-            prefs = prefs,
-            slimeEvolutionManager = slimeEvolutionManager,
-            onFullResync = { performFullSettingsResync() },
-            onReloadSavedSettings = { performFullSettingsResync() }
-        ).also { it.attach() }
+        tabInitialized[0] = true
+        tabInitialized[1] = true
+        // Non-active tabs (2 = Storage/Files, 3 = Customize, 4 = More) initialize lazily
+        // via ensureTabInitialized(index) on first visit or post-frame idle.
+    }
 
-        moreTabController = MoreTabController(
-            activity = this,
-            prefs = prefs,
-            isAccessibilityEnabled = { isAccessibilityServiceEnabled() },
-            onFixOverlay = { requestOverlayPermissionIfNeeded() },
-            onFixAccessibility = { requestAccessibilityPermission() },
-            onFixWriteSettings = { requestWriteSettingsPermissionIfNeeded() },
-            onFixNotifications = { requestNotificationPermissionSmart() },
-            onFixBatteryOpt = { requestDirectBatteryOptimization() },
-            onFixOemAutostart = { requestBackgroundAutostartPermission() },
-            onOpenClipboardSheet = {
-                openSectionBottomSheet(
-                    title = "Focus-Safe Clipboard Vault",
-                    subtitle = "Save and pin snippets inside the Tool Hub Clips tab",
-                    contentView = sheetContentClipboard
-                )
-            },
-            onOpenAssistiveSheet = {
-                openSectionBottomSheet(
-                    title = "Assistive Touch Quick Menu",
-                    subtitle = "Torch, lock screen, screenshot and navigation shortcuts",
-                    contentView = sheetContentAssistive
-                )
-            },
-            onOpenSmartShotTab = {
-                selectSlide(3)
-                selectCustomizeSubTab(1)
-            },
-            onRagChanged = {
-                homeDashboardController?.refreshRagCountAsync()
-            },
-            onReloadSavedSettings = { performFullSettingsResync() },
-            onOpenGuidedSetup = { guidedSetupController?.showSetupSheet(isFirstRun = false) },
-            onRestartFloatingService = { restartFloatingService(openTestPanel = false) },
-            onOpenExportHub = { dataExportHubController?.openExportHubSheet() }
-        ).also { it.attach() }
-
-        androidToolboxController = AndroidToolboxController(
-            activity = this,
-            prefs = prefs
-        ).also { it.attach() }
-
-        val exportModelManager = LocalModelManager(this, prefs)
-        val exportOrchestrator = AsmModelOrchestrator.getInstance(this)
-        dataExportHubController = DataExportHubController(
-            activity = this,
-            prefs = prefs,
-            modelManager = exportModelManager,
-            orchestrator = exportOrchestrator,
-            isAccessibilityEnabled = { isAccessibilityServiceEnabled() },
-            buildSettingsBackupJson = {
-                SettingsBackupManager.buildBackupJson(
-                    context = this,
-                    prefs = prefs,
-                    maxPortraitBounds = getMaxBoundsForOrientation(false),
-                    maxLandscapeBounds = getMaxBoundsForOrientation(true),
-                    perAppRules = getSavedPerAppRulesArray(),
-                    btDeviceRules = getSavedBtDeviceRulesArray(),
-                    presets = getSavedPresetsArray(),
-                    assistiveActions = getAssistiveActionsList(),
-                    activePresetKey = KEY_ACTIVE_PRESET_ID
-                )
-            },
-            launchSafCreateDocument = { mimeType, suggestedName ->
-                val safIntent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    type = mimeType
-                    putExtra(Intent.EXTRA_TITLE, suggestedName)
+    private fun ensureTabInitialized(index: Int) {
+        val safeIdx = index.coerceIn(0, 4)
+        if (tabInitialized[safeIdx]) return
+        if (isFinishing || isDestroyed) return
+        when (safeIdx) {
+            2 -> {
+                val exportModelManager = deferredExportModelManager ?: LocalModelManager(this, prefs).also {
+                    deferredExportModelManager = it
                 }
-                dataExportSafLauncher.launch(safIntent)
+                if (systemToolsController == null) {
+                    systemToolsController = SystemToolsController(
+                        activity = this,
+                        hostContainer = systemToolsHostContainer,
+                        isDarkThemeProvider = { isDarkModeActive() },
+                        onPickPackageDocument = {
+                            pickInstallPackageLauncher.launch(arrayOf("*/*"))
+                        },
+                        prefs = prefs
+                    ).also { it.attach() }
+                }
+                if (zArchiverController == null) {
+                    zArchiverController = ZArchiverController(
+                        activity = this,
+                        prefs = prefs,
+                        hostContainer = zArchiverHostContainer,
+                        isDarkThemeProvider = { isDarkModeActive() },
+                        canonicalModelsDirProvider = { runCatching { exportModelManager.getModelsDir() }.getOrNull() },
+                        onPickTreeUri = {
+                            runCatching { pickZArchiveTreeLauncher.launch(null) }
+                        },
+                        onPickSingleFileUri = {
+                            runCatching { pickZArchiveDocumentLauncher.launch(arrayOf("*/*")) }
+                        },
+                        onPickCreateArchiveUri = { mimeType, suggestedName ->
+                            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                type = mimeType
+                                putExtra(Intent.EXTRA_TITLE, suggestedName)
+                            }
+                            runCatching { createZArchiveOutputLauncher.launch(intent) }
+                        },
+                        onInstallPackageUri = { uri, displayName ->
+                            ensureTabInitialized(2)
+                            selectStorageSubTab(1)
+                            systemToolsController?.openInstallFromUri(uri, displayName)
+                        },
+                        localAdbEngineProvider = { systemToolsController?.getLocalAdbEngine() },
+                        transportClientProvider = { systemToolsController?.getTransportClient() },
+                        onOpenAdbTab = {
+                            ensureTabInitialized(2)
+                            selectStorageSubTab(1)
+                        },
+                        onOpenCacheCleaner = {
+                            ensureTabInitialized(2)
+                            selectStorageSubTab(1)
+                            systemToolsController?.openCacheCleanerSheet()
+                        },
+                        onExitToPrimaryTab = { selectSlide(0) }
+                    ).also {
+                        it.setScreenshotProtection(appLockManager?.shouldUseFlagSecure() == true)
+                        it.attach()
+                    }
+                }
+                tabInitialized[2] = true
+                // Apply current live theme, FLAG_SECURE, and Duress state after deferred init.
+                val liveSecure = appLockManager?.shouldUseFlagSecure() == true
+                zArchiverController?.setScreenshotProtection(liveSecure)
+                systemToolsController?.refresh()
+                zArchiverController?.refresh()
+                if (appLockManager?.duressSessionActive == true) {
+                    applyDuressDecoyUiState()
+                }
             }
-        ).also { it.attach() }
-
-        systemToolsController = SystemToolsController(
-            activity = this,
-            hostContainer = systemToolsHostContainer,
-            isDarkThemeProvider = { isDarkModeActive() },
-            onPickPackageDocument = {
-                pickInstallPackageLauncher.launch(arrayOf("*/*"))
-            },
-            prefs = prefs
-        ).also { it.attach() }
-
-        zArchiverController = ZArchiverController(
-            activity = this,
-            prefs = prefs,
-            hostContainer = zArchiverHostContainer,
-            isDarkThemeProvider = { isDarkModeActive() },
-            canonicalModelsDirProvider = { runCatching { exportModelManager.getModelsDir() }.getOrNull() },
-            onPickTreeUri = {
-                runCatching { pickZArchiveTreeLauncher.launch(null) }
-            },
-            onPickSingleFileUri = {
-                runCatching { pickZArchiveDocumentLauncher.launch(arrayOf("*/*")) }
-            },
-            onPickCreateArchiveUri = { mimeType, suggestedName ->
-                val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-                    addCategory(Intent.CATEGORY_OPENABLE)
-                    type = mimeType
-                    putExtra(Intent.EXTRA_TITLE, suggestedName)
+            3 -> {
+                if (customizeTabController == null) {
+                    customizeTabController = CustomizeTabController(
+                        activity = this,
+                        prefs = prefs,
+                        slimeEvolutionManager = slimeEvolutionManager,
+                        onFullResync = { performFullSettingsResync() },
+                        onReloadSavedSettings = { performFullSettingsResync() }
+                    ).also { it.attach() }
                 }
-                runCatching { createZArchiveOutputLauncher.launch(intent) }
-            },
-            onInstallPackageUri = { uri, displayName ->
-                selectStorageSubTab(1)
-                systemToolsController?.openInstallFromUri(uri, displayName)
-            },
-            localAdbEngineProvider = { systemToolsController?.getLocalAdbEngine() },
-            transportClientProvider = { systemToolsController?.getTransportClient() },
-            onOpenAdbTab = { selectStorageSubTab(1) },
-            onOpenCacheCleaner = {
-                selectStorageSubTab(1)
-                systemToolsController?.openCacheCleanerSheet()
-            },
-            onExitToPrimaryTab = { selectSlide(0) }
-        ).also {
-            it.setScreenshotProtection(appLockManager?.shouldUseFlagSecure() == true)
-            it.attach()
+                tabInitialized[3] = true
+                customizeTabController?.refresh()
+                if (appLockManager?.duressSessionActive == true) {
+                    applyDuressDecoyUiState()
+                }
+            }
+            4 -> {
+                if (moreTabController == null) {
+                    moreTabController = MoreTabController(
+                        activity = this,
+                        prefs = prefs,
+                        isAccessibilityEnabled = { isAccessibilityServiceEnabled() },
+                        onFixOverlay = { requestOverlayPermissionIfNeeded() },
+                        onFixAccessibility = { requestAccessibilityPermission() },
+                        onFixWriteSettings = { requestWriteSettingsPermissionIfNeeded() },
+                        onFixNotifications = { requestNotificationPermissionSmart() },
+                        onFixBatteryOpt = { requestDirectBatteryOptimization() },
+                        onFixOemAutostart = { requestBackgroundAutostartPermission() },
+                        onOpenClipboardSheet = {
+                            openSectionBottomSheet(
+                                title = "Focus-Safe Clipboard Vault",
+                                subtitle = "Save and pin snippets inside the Tool Hub Clips tab",
+                                contentView = sheetContentClipboard
+                            )
+                        },
+                        onOpenAssistiveSheet = {
+                            openSectionBottomSheet(
+                                title = "Assistive Touch Quick Menu",
+                                subtitle = "Torch, lock screen, screenshot and navigation shortcuts",
+                                contentView = sheetContentAssistive
+                            )
+                        },
+                        onOpenSmartShotTab = {
+                            selectSlide(3)
+                            selectCustomizeSubTab(1)
+                        },
+                        onRagChanged = {
+                            homeDashboardController?.refreshRagCountAsync()
+                        },
+                        onReloadSavedSettings = { performFullSettingsResync() },
+                        onOpenGuidedSetup = { guidedSetupController?.showSetupSheet(isFirstRun = false) },
+                        onRestartFloatingService = { restartFloatingService(openTestPanel = false) },
+                        onOpenExportHub = {
+                            ensureTabInitialized(4)
+                            dataExportHubController?.openExportHubSheet()
+                        }
+                    ).also { it.attach() }
+                }
+                if (androidToolboxController == null) {
+                    androidToolboxController = AndroidToolboxController(
+                        activity = this,
+                        prefs = prefs
+                    ).also { it.attach() }
+                }
+                if (dataExportHubController == null) {
+                    val exportModelManager = deferredExportModelManager ?: LocalModelManager(this, prefs).also {
+                        deferredExportModelManager = it
+                    }
+                    val exportOrchestrator = AsmModelOrchestrator.getInstance(this)
+                    dataExportHubController = DataExportHubController(
+                        activity = this,
+                        prefs = prefs,
+                        modelManager = exportModelManager,
+                        orchestrator = exportOrchestrator,
+                        isAccessibilityEnabled = { isAccessibilityServiceEnabled() },
+                        buildSettingsBackupJson = {
+                            SettingsBackupManager.buildBackupJson(
+                                context = this,
+                                prefs = prefs,
+                                maxPortraitBounds = getMaxBoundsForOrientation(false),
+                                maxLandscapeBounds = getMaxBoundsForOrientation(true),
+                                perAppRules = getSavedPerAppRulesArray(),
+                                btDeviceRules = getSavedBtDeviceRulesArray(),
+                                presets = getSavedPresetsArray(),
+                                assistiveActions = getAssistiveActionsList(),
+                                activePresetKey = KEY_ACTIVE_PRESET_ID
+                            )
+                        },
+                        launchSafCreateDocument = { mimeType, suggestedName ->
+                            val safIntent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                type = mimeType
+                                putExtra(Intent.EXTRA_TITLE, suggestedName)
+                            }
+                            dataExportSafLauncher.launch(safIntent)
+                        }
+                    ).also { it.attach() }
+                }
+                tabInitialized[4] = true
+                moreTabController?.refresh()
+                androidToolboxController?.refresh()
+                dataExportHubController?.refresh()
+                if (appLockManager?.duressSessionActive == true) {
+                    applyDuressDecoyUiState()
+                }
+            }
         }
     }
 
@@ -2745,6 +2826,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         systemToolsController?.applyTheme(dark)
         zArchiverController?.applyTheme(dark)
         lockSettingsSheet?.applyTheme(dark)
+        FerriteDialogCompat.repaintOpenDialogs(dark)
 
         layoutActivityHeader.setBackgroundColor(
             Color.parseColor(if (dark) "#000000" else "#FFFFFF")
@@ -3008,6 +3090,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private fun selectSlide(index: Int, animate: Boolean = true, direction: Int = 0) {
         val prevIndex = currentSlideIndex
         currentSlideIndex = index.coerceIn(0, 4)
+        ensureTabInitialized(currentSlideIndex)
 
         val slides: List<View> = listOf(slideHome, slideChat, slideModels, slideCustomize, slideMore)
         slides.forEachIndexed { idx, view ->
@@ -3255,7 +3338,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         val stoppedUnexpectedly = FloatingVolumeService.isStoppedUnexpectedly(this, prefs)
         val dark = isDarkModeActive()
         if (running) {
-            btnStartService.text = "●  Floating Service Active"
+            btnStartService.text = "Floating Service Active"
             btnStartService.background = makePillDrawable(
                 fillHex = if (dark) "#064E3B" else "#ECFDF5",
                 strokeHex = "#10B981",
@@ -3804,15 +3887,17 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         box.addView(spEq)
         box.addView(cbRestore)
 
-        AlertDialog.Builder(this)
-            .setTitle(if (editIndex == null) "Add Bluetooth Device Rule" else "Edit Bluetooth Device Rule")
-            .setView(box)
-            .setPositiveButton(if (editIndex == null) "Add Rule" else "Save") { _, _ ->
+        FerriteDialogCompat.showDialog(
+            context = this,
+            title = if (editIndex == null) "Add Bluetooth Device Rule" else "Edit Bluetooth Device Rule",
+            customView = box,
+            positiveText = if (editIndex == null) "Add Rule" else "Save",
+            onPositive = {
                 val devName = etName.text.toString().trim()
                 val devAddr = etAddr.text.toString().trim()
                 if (devName.isEmpty() && devAddr.isEmpty()) {
                     Toast.makeText(this, "Enter a Bluetooth device name or MAC address", Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
+                    return@showDialog
                 }
                 val vol = (etVol.text.toString().trim().toIntOrNull() ?: 60).coerceIn(0, 100)
                 val presetId = pIds.getOrElse(spPreset.selectedItemPosition) { pIds.firstOrNull() ?: "gaming" }
@@ -3834,9 +3919,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                     cur.put(obj)
                 }
                 saveBtDeviceRulesArray(cur)
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+            },
+            negativeText = "Cancel",
+            isDark = isDarkModeActive()
+        )
     }
 
     private fun updatePanelSkinSelectorUi() {
@@ -3894,24 +3980,25 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private fun showConfigureAssistiveActionsDialog() {
         val activeSet = getAssistiveActionsList().toMutableSet()
         val checked = BooleanArray(assistiveCatalogIds.size) { idx -> assistiveCatalogIds[idx] in activeSet }
-        AlertDialog.Builder(this)
-            .setTitle("Assistive Touch Menu Tiles")
-            .setMultiChoiceItems(assistiveCatalogLabels.toTypedArray(), checked) { _, which, isChecked ->
-                checked[which] = isChecked
+        FerriteDialogCompat.showMultiChoiceDialog(
+            context = this,
+            title = "Assistive Touch Menu Tiles",
+            options = assistiveCatalogLabels.toTypedArray<CharSequence>(),
+            initialChecked = checked,
+            positiveText = "Save",
+            negativeText = "Cancel",
+            isDark = isDarkModeActive()
+        ) { nextChecked ->
+            val chosen = mutableListOf<String>()
+            for (i in assistiveCatalogIds.indices) {
+                if (nextChecked.getOrElse(i) { false }) chosen.add(assistiveCatalogIds[i])
             }
-            .setPositiveButton("Save") { _, _ ->
-                val chosen = mutableListOf<String>()
-                for (i in assistiveCatalogIds.indices) {
-                    if (checked[i]) chosen.add(assistiveCatalogIds[i])
-                }
-                if (chosen.isEmpty()) {
-                    chosen.add("flashlight")
-                }
-                prefs.edit().putString(FloatingVolumeService.KEY_ASSISTIVE_ACTIONS, chosen.joinToString(",")).apply()
-                updateAssistiveSummaryUi()
+            if (chosen.isEmpty()) {
+                chosen.add("flashlight")
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+            prefs.edit().putString(FloatingVolumeService.KEY_ASSISTIVE_ACTIONS, chosen.joinToString(",")).apply()
+            updateAssistiveSummaryUi()
+        }
     }
 
     private fun getSavedPresetsArray(): JSONArray {
@@ -4169,14 +4256,16 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         box.addView(cbRestoreOnExit)
         box.addView(cbHideOverlay)
 
-        AlertDialog.Builder(this)
-            .setTitle(if (editIndex == null) "Add Per-App Preset Rule" else "Edit Per-App Rule")
-            .setView(box)
-            .setPositiveButton(if (editIndex == null) "Add Rule" else "Save Rule") { _, _ ->
+        FerriteDialogCompat.showDialog(
+            context = this,
+            title = if (editIndex == null) "Add Per-App Preset Rule" else "Edit Per-App Rule",
+            customView = box,
+            positiveText = if (editIndex == null) "Add Rule" else "Save Rule",
+            onPositive = {
                 val pkgName = etPkg.text.toString().trim()
                 if (pkgName.isEmpty()) {
                     Toast.makeText(this, "Enter an Android package name", Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
+                    return@showDialog
                 }
                 val label = etLabel.text.toString().trim().ifEmpty { pkgName.substringAfterLast('.') }
                 val presetId = ids.getOrElse(spPreset.selectedItemPosition) { ids.firstOrNull() ?: "gaming" }
@@ -4199,9 +4288,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                     current.put(ruleJson)
                 }
                 savePerAppRulesArray(current)
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+            },
+            negativeText = "Cancel",
+            isDark = isDarkModeActive()
+        )
     }
 
     private fun renderPresetButtons() {
@@ -4492,14 +4582,17 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         sbG.setOnSeekBarChangeListener(listener)
         sbB.setOnSeekBarChangeListener(listener)
 
-        AlertDialog.Builder(this)
-            .setTitle("Preset Color")
-            .setView(container)
-            .setPositiveButton("Apply") { _, _ ->
+        FerriteDialogCompat.showDialog(
+            context = this,
+            title = "Preset Color",
+            customView = container,
+            positiveText = "Apply",
+            onPositive = {
                 onPicked(String.format("#%06X", 0xFFFFFF and currentColor))
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+            },
+            negativeText = "Cancel",
+            isDark = isDarkModeActive()
+        )
     }
 
     private fun setupGestureSpinnerAdapters() {
@@ -4687,17 +4780,26 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     }
 
     private fun showPresetEditorDialog(index: Int, existing: JSONObject) {
+        val dark = isDarkModeActive()
         val currentId = existing.optString("id", "preset_$index")
         val currentName = existing.optString("name", "Preset")
-        val input = EditText(this).apply { setText(currentName) }
+        val input = EditText(this).apply {
+            setText(currentName)
+            setTextColor(Color.parseColor(if (dark) "#F8FAFC" else "#0F172A"))
+            minHeight = dpI(48)
+        }
+        val arr = getSavedPresetsArray()
+        val canDelete = arr.length() > 1
 
-        val builder = AlertDialog.Builder(this)
-            .setTitle("Edit Preset: $currentName")
-            .setView(input)
-            .setPositiveButton("Save Current & Name") { _, _ ->
+        FerriteDialogCompat.showDialog(
+            context = this,
+            title = "Edit Preset: $currentName",
+            customView = input,
+            positiveText = "Save Current & Name",
+            onPositive = {
                 val nextName = input.text.toString().trim().ifEmpty { currentName }
-                val arr = getSavedPresetsArray()
-                arr.put(index, captureCurrentSettingsAsPreset(currentId, nextName))
+                val curArr = getSavedPresetsArray()
+                curArr.put(index, captureCurrentSettingsAsPreset(currentId, nextName))
                 selectedEditPresetId = currentId
                 val nextSeq = prefs.getInt(FloatingVolumeService.KEY_PRESET_APPLY_SEQ, 0) + 1
                 suppressPrefReload = true
@@ -4706,35 +4808,35 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                     .putInt(FloatingVolumeService.KEY_PRESET_APPLY_SEQ, nextSeq)
                     .apply()
                 suppressPrefReload = false
-                savePresetsArray(arr)
+                savePresetsArray(curArr)
                 syncInlinePresetEditorViews(preserveFocusedInputs = false)
                 updatePresetPriorityStatusRow()
                 Toast.makeText(this, "Updated $nextName", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("Cancel", null)
-
-        val arr = getSavedPresetsArray()
-        if (arr.length() > 1) {
-            builder.setNeutralButton("Delete") { _, _ ->
-                val nextArr = JSONArray()
-                for (i in 0 until arr.length()) {
-                    if (i != index) nextArr.put(arr.get(i))
+            },
+            neutralText = if (canDelete) "Delete" else null,
+            onNeutral = if (canDelete) {
+                {
+                    val nextArr = JSONArray()
+                    for (i in 0 until arr.length()) {
+                        if (i != index) nextArr.put(arr.get(i))
+                    }
+                    val fallbackId = nextArr.optJSONObject(0)?.optString("id", "") ?: ""
+                    if (selectedEditPresetId == currentId) {
+                        selectedEditPresetId = fallbackId
+                    }
+                    if (prefs.getString(KEY_ACTIVE_PRESET_ID, "") == currentId) {
+                        prefs.edit().putString(KEY_ACTIVE_PRESET_ID, "custom").apply()
+                    }
+                    cleanupDeletedPresetReferences(currentId, fallbackId)
+                    savePresetsArray(nextArr)
+                    syncInlinePresetEditorViews(preserveFocusedInputs = false)
+                    updatePresetPriorityStatusRow()
+                    Toast.makeText(this, "Deleted $currentName", Toast.LENGTH_SHORT).show()
                 }
-                val fallbackId = nextArr.optJSONObject(0)?.optString("id", "") ?: ""
-                if (selectedEditPresetId == currentId) {
-                    selectedEditPresetId = fallbackId
-                }
-                if (prefs.getString(KEY_ACTIVE_PRESET_ID, "") == currentId) {
-                    prefs.edit().putString(KEY_ACTIVE_PRESET_ID, "custom").apply()
-                }
-                cleanupDeletedPresetReferences(currentId, fallbackId)
-                savePresetsArray(nextArr)
-                syncInlinePresetEditorViews(preserveFocusedInputs = false)
-                updatePresetPriorityStatusRow()
-                Toast.makeText(this, "Deleted $currentName", Toast.LENGTH_SHORT).show()
-            }
-        }
-        builder.show()
+            } else null,
+            negativeText = "Cancel",
+            isDark = dark
+        )
     }
 
     private fun loadSavedSettingsIntoViews() {
@@ -5387,10 +5489,13 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
 
         btnResetPresets.setOnClickListener {
-            AlertDialog.Builder(this)
-                .setTitle("Reset Built-In Presets?")
-                .setMessage("This will restore Gaming, Bedtime, and Stealth to default values and remove custom presets.")
-                .setPositiveButton("Reset") { _, _ ->
+            FerriteDialogCompat.showDialog(
+                context = this,
+                title = "Reset Built-In Presets?",
+                message = "This will restore Gaming, Bedtime, and Stealth to default values and remove custom presets.",
+                positiveText = "Reset",
+                positiveDestructive = true,
+                onPositive = {
                     val defaults = buildDefaultPresetsArray()
                     selectedEditPresetId = defaults.optJSONObject(0)?.optString("id", "gaming")
                     prefs.edit().putString(KEY_ACTIVE_PRESET_ID, "custom").apply()
@@ -5398,9 +5503,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                     syncInlinePresetEditorViews(preserveFocusedInputs = false)
                     updatePresetPriorityStatusRow()
                     Toast.makeText(this, "Restored default presets", Toast.LENGTH_SHORT).show()
-                }
-                .setNegativeButton("Cancel", null)
-                .show()
+                },
+                negativeText = "Cancel",
+                isDark = isDarkModeActive()
+            )
         }
 
         btnExportBackup.setOnClickListener {
@@ -5784,19 +5890,23 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
 
         btnAiGoogleClearSession.setOnClickListener {
-            AlertDialog.Builder(this)
-                .setTitle("Clear Google Session?")
-                .setMessage("Remove saved Google Lens / AI Mode session cookies from the built-in browser?")
-                .setPositiveButton("Clear Session") { _, _ ->
+            FerriteDialogCompat.showDialog(
+                context = this,
+                title = "Clear Google Session?",
+                message = "Remove saved Google Lens / AI Mode session cookies from the built-in browser?",
+                positiveText = "Clear Session",
+                positiveDestructive = true,
+                onPositive = {
                     GoogleLensSearchClient.clearGoogleSessionCookies {
                         runOnUiThread {
                             refreshGoogleSessionStatusUi()
                             Toast.makeText(this, "Cleared saved Google session cookies", Toast.LENGTH_SHORT).show()
                         }
                     }
-                }
-                .setNegativeButton("Cancel", null)
-                .show()
+                },
+                negativeText = "Cancel",
+                isDark = isDarkModeActive()
+            )
         }
 
         btnOpenModelsFromOrb.setOnClickListener {
@@ -7019,22 +7129,23 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             launchAccessibilitySettingsDirect()
             return
         }
-        AlertDialog.Builder(this)
-            .setTitle("Accessibility Service Privacy Notice")
-            .setMessage(
-                "What it reads (ONLY when you enable optional automation):\n" +
-                    "• Active foreground app package name (for Per-App Volume Rules).\n" +
-                    "• Active screen layout or capture only when you tap Smart Screenshot or AI Orb tools.\n\n" +
-                    "What it NEVER collects or sends:\n" +
-                    "• Never reads passwords, keystrokes, private notifications, or banking text.\n" +
-                    "• Never uploads screen data off-device.\n\n" +
-                    "This service is completely optional. Volume slider, widgets, and presets work without it."
-            )
-            .setPositiveButton("Continue to Settings") { _, _ ->
+        FerriteDialogCompat.showDialog(
+            context = this,
+            title = "Accessibility Service Privacy Notice",
+            message = "What it reads (ONLY when you enable optional automation):\n" +
+                "• Active foreground app package name (for Per-App Volume Rules).\n" +
+                "• Active screen layout or capture only when you tap Smart Screenshot or AI Orb tools.\n\n" +
+                "What it NEVER collects or sends:\n" +
+                "• Never reads passwords, keystrokes, private notifications, or banking text.\n" +
+                "• Never uploads screen data off-device.\n\n" +
+                "This service is completely optional. Volume slider, widgets, and presets work without it.",
+            positiveText = "Continue to Settings",
+            onPositive = {
                 launchAccessibilitySettingsDirect()
-            }
-            .setNegativeButton("Not Now", null)
-            .show()
+            },
+            negativeText = "Not Now",
+            isDark = isDarkModeActive()
+        )
     }
 
     private fun toggleHomeTorch() {
@@ -7463,40 +7574,42 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         container.addView(tvNote)
         container.addView(wv)
 
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("Google AI Mode Sign-In")
-            .setView(container)
-            .setPositiveButton("Done (Save Cookies)") { _, _ ->
+        val dialog = FerriteDialogCompat.showDialog(
+            context = this,
+            title = "Google AI Mode Sign-In",
+            customView = container,
+            positiveText = "Done (Save Cookies)",
+            onPositive = {
                 try { CookieManager.getInstance().flush() } catch (_: Exception) {}
                 refreshGoogleSessionStatusUi()
                 Toast.makeText(this, "Google session cookies saved", Toast.LENGTH_SHORT).show()
-            }
-            .setNeutralButton("Clear Session") { _, _ ->
+            },
+            neutralText = "Clear Session",
+            onNeutral = {
                 GoogleLensSearchClient.clearGoogleSessionCookies {
                     runOnUiThread {
                         refreshGoogleSessionStatusUi()
                         Toast.makeText(this, "Google session cleared", Toast.LENGTH_SHORT).show()
                     }
                 }
+            },
+            negativeText = "Close",
+            isDark = isDarkModeActive(),
+            onDismissExtra = {
+                try {
+                    wv.stopLoading()
+                    (wv.parent as? ViewGroup)?.removeView(wv)
+                    wv.destroy()
+                } catch (_: Exception) {}
+                refreshGoogleSessionStatusUi()
             }
-            .setNegativeButton("Close", null)
-            .create()
-
-        dialog.setOnDismissListener {
-            try {
-                wv.stopLoading()
-                (wv.parent as? ViewGroup)?.removeView(wv)
-                wv.destroy()
-            } catch (_: Exception) {}
-            refreshGoogleSessionStatusUi()
-        }
-        dialog.show()
+        )
         try {
-            dialog.window?.clearFlags(
+            dialog?.window?.clearFlags(
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
             )
-            dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            FerritePlatformCompat.setSoftInputAdjustResizeCompat(dialog?.window)
         } catch (_: Exception) {}
     }
 
@@ -7611,6 +7724,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        runCatching { FerriteAppIconCache.onTrimMemory(level) }
+        runCatching { ZArchiverController.pruneStagingDirs(this, forceAll = false) }
         AsmModelOrchestrator.getInstance(this).onTrimMemory(level)
     }
 
@@ -7830,8 +7945,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                 setGravity(Gravity.BOTTOM)
                 setDimAmount(0.62f)
-                @Suppress("DEPRECATION")
-                setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+                FerritePlatformCompat.setSoftInputAdjustResizeCompat(this)
             }
         }
 
@@ -7902,19 +8016,23 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     }
 
     private fun confirmAndResetAllDefaults() {
-        AlertDialog.Builder(this)
-            .setTitle("Reset to Factory Defaults?")
-            .setMessage("This will restore default overlay size, opacity, presets, gestures, and theme settings. Downloaded GGUF models are kept.")
-            .setPositiveButton("Reset Defaults") { _, _ ->
+        FerriteDialogCompat.showDialog(
+            context = this,
+            title = "Reset to Factory Defaults?",
+            message = "This will restore default overlay size, opacity, presets, gestures, and theme settings. Downloaded GGUF models are kept.",
+            positiveText = "Reset Defaults",
+            positiveDestructive = true,
+            onPositive = {
                 val keepDark = isDarkModeActive()
                 prefs.edit().clear().putBoolean(FloatingVolumeService.KEY_DARK_THEME, keepDark).apply()
                 ensureDefaultPositionsExist()
                 ensurePresetsExist()
                 performFullSettingsResync()
                 Toast.makeText(this, "Factory defaults restored", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+            },
+            negativeText = "Cancel",
+            isDark = isDarkModeActive()
+        )
     }
 
     private fun registerDynamicScreenOffReceiver() {
@@ -7939,6 +8057,15 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
         lockSettingsSheet?.setScreenshotProtection(secure)
         zArchiverController?.setScreenshotProtection(secure)
+    }
+
+    enum class BackPressStep {
+        CONSUME_SELF_LOCK,
+        DISMISS_LOCK_SETTINGS,
+        DISMISS_FILES_UTILITY,
+        HANDLE_ACTIVE_TAB,
+        RETURN_HOME,
+        EXIT_ACTIVITY
     }
 
     private fun refreshAppLockBadge() {
@@ -8276,7 +8403,32 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         super.onDestroy()
     }
 
+    enum class BackPressStep {
+        CONSUME_SELF_LOCK,
+        DISMISS_LOCK_SETTINGS,
+        DISMISS_FILES_UTILITY,
+        HANDLE_ACTIVE_TAB,
+        RETURN_HOME,
+        EXIT_ACTIVITY
+    }
+
     companion object {
+        /** Pure-JVM testable deterministic Back-Press priority chain. */
+        fun resolveBackPressStep(
+            selfLockVisible: Boolean,
+            lockSettingsOpen: Boolean,
+            filesUtilitySheetOpen: Boolean,
+            activeTabConsumesBack: Boolean,
+            currentSlideIndex: Int
+        ): BackPressStep = when {
+            selfLockVisible -> BackPressStep.CONSUME_SELF_LOCK
+            lockSettingsOpen -> BackPressStep.DISMISS_LOCK_SETTINGS
+            filesUtilitySheetOpen -> BackPressStep.DISMISS_FILES_UTILITY
+            activeTabConsumesBack -> BackPressStep.HANDLE_ACTIVE_TAB
+            currentSlideIndex != 0 -> BackPressStep.RETURN_HOME
+            else -> BackPressStep.EXIT_ACTIVITY
+        }
+
         private const val KEY_ACTIVE_PRESET_ID = "active_preset_id"
         private const val KEY_STORAGE_SUB_TAB = "storage_hub_sub_tab_idx"
         private const val STATE_SLIDE_INDEX = "state_slide_index"

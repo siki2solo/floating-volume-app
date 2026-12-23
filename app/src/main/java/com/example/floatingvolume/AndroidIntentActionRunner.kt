@@ -78,7 +78,7 @@ object AndroidIntentActionRunner {
             val mainIntent = Intent(Intent.ACTION_MAIN, null).apply {
                 addCategory(Intent.CATEGORY_LAUNCHER)
             }
-            val apps = pm.queryIntentActivities(mainIntent, 0)
+            val apps = FerritePlatformCompat.queryIntentActivitiesCompat(pm, mainIntent, 0L)
             val match = apps.firstOrNull { ri ->
                 val label = ri.loadLabel(pm)?.toString()?.lowercase(Locale.US).orEmpty()
                 val pkg = ri.activityInfo?.packageName?.lowercase(Locale.US).orEmpty()

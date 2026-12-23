@@ -10,9 +10,20 @@ import android.content.ComponentCallbacks2
  */
 class FerriteApplication : Application() {
 
+    override fun onCreate() {
+        super.onCreate()
+        FerriteExecutors.executeIo {
+            runCatching { ZArchiverController.pruneStagingDirs(this, forceAll = true) }
+        }
+    }
+
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        runCatching { FerriteAppIconCache.onTrimMemory(level) }
         if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            runCatching {
+                ZArchiverController.pruneStagingDirs(this, forceAll = false)
+            }
             runCatching {
                 AsmModelOrchestrator.getInstance(this).onTrimMemory(level)
             }
@@ -22,6 +33,8 @@ class FerriteApplication : Application() {
     @Deprecated("Deprecated in Java")
     override fun onLowMemory() {
         super.onLowMemory()
+        runCatching { FerriteAppIconCache.clear() }
+        runCatching { ZArchiverController.pruneStagingDirs(this, forceAll = false) }
         runCatching {
             AsmModelOrchestrator.getInstance(this)
                 .onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)

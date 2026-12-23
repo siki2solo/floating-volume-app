@@ -269,8 +269,29 @@ class ZArchiverController(
         }
     }
 
+    fun hasOpenUtilitySheet(): Boolean =
+        activeTextEditorSheet?.isShowing() == true || activeStorageAnalyzer?.isShowing() == true
+
+    fun dismissOpenUtilitySheet(): Boolean {
+        if (activeTextEditorSheet?.isShowing() == true) {
+            activeTextEditorSheet?.dismiss()
+            return true
+        }
+        if (activeStorageAnalyzer?.isShowing() == true) {
+            activeStorageAnalyzer?.dismiss()
+            return true
+        }
+        return false
+    }
+
+    fun hasBackStackOrSelection(): Boolean {
+        if (!uiBuilt || isDetached.get()) return false
+        return searchOpen || multiSelectMode || selectedIds.isNotEmpty() || canNavigateUp()
+    }
+
     fun handleBackPress(): Boolean {
         if (!uiBuilt || isDetached.get()) return false
+        if (dismissOpenUtilitySheet()) return true
         if (searchOpen) {
             closeInlineSearch()
             return true
@@ -4835,7 +4856,7 @@ class ZArchiverController(
         dialog.window?.apply {
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             setGravity(Gravity.BOTTOM)
-            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            FerritePlatformCompat.setSoftInputAdjustResizeCompat(this)
         }
         applyDialogWindowSecurity(dialog)
 
@@ -5349,6 +5370,76 @@ class ZArchiverController(
     }
 
     companion object {
+        const val STAGING_MAX_AGE_MS = 15L * 60L * 1000L
+        private val activeTempPaths = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+        fun registerActiveTempPath(path: String?) {
+            if (!path.isNullOrBlank()) activeTempPaths.add(path)
+        }
+
+        fun unregisterActiveTempPath(path: String?) {
+            if (!path.isNullOrBlank()) activeTempPaths.remove(path)
+        }
+
+        /**
+         * Context-backed convenience wrapper invoking [pruneStagingDirs] on app cacheDir.
+         * Cold start uses forceAll=true; onTrimMemory uses forceAll=false (15m staleness guard).
+         */
+        fun pruneStagingDirs(context: Context, forceAll: Boolean): Int =
+            runCatching {
+                pruneStagingDirs(
+                    cacheDir = context.cacheDir,
+                    forceAll = forceAll,
+                    activePaths = activeTempPaths.toSet()
+                )
+            }.getOrDefault(0)
+
+        /**
+         * Pure-JVM testable staging & orphan temp cleaner for zarchive_adb_stage/,
+         * zarchive_parallel_stage/, and stray .ferrite_tmp files inside [cacheDir].
+         * - When [forceAll] is true (cold start): removes all staged & non-active .ferrite_tmp files.
+         * - When [forceAll] is false (onTrimMemory): only removes files older than [maxAgeMs] (15m)
+         *   and never deletes paths present in [activePaths].
+         */
+        fun pruneStagingDirs(
+            cacheDir: File,
+            forceAll: Boolean,
+            nowMs: Long = System.currentTimeMillis(),
+            maxAgeMs: Long = STAGING_MAX_AGE_MS,
+            activePaths: Set<String> = activeTempPaths.toSet()
+        ): Int {
+            var deleted = 0
+            fun shouldDelete(file: File): Boolean {
+                val abs = runCatching { file.canonicalPath }.getOrElse { file.absolutePath }
+                val raw = file.absolutePath
+                if (activePaths.contains(abs) || activePaths.contains(raw)) return false
+                if (forceAll) return true
+                return (nowMs - file.lastModified()) > maxAgeMs
+            }
+
+            fun sweepDir(dir: File, onlyFerriteTmp: Boolean) {
+                if (!dir.exists() || !dir.isDirectory) return
+                val children = dir.listFiles() ?: return
+                for (child in children) {
+                    if (child.isDirectory) {
+                        sweepDir(child, onlyFerriteTmp)
+                        if (!onlyFerriteTmp && forceAll && (child.listFiles()?.isEmpty() == true)) {
+                            if (runCatching { child.delete() }.getOrDefault(false)) deleted++
+                        }
+                    } else {
+                        if (onlyFerriteTmp && !child.name.endsWith(".ferrite_tmp")) continue
+                        if (shouldDelete(child)) {
+                            if (runCatching { child.delete() }.getOrDefault(false)) deleted++
+                        }
+                    }
+                }
+            }
+
+            sweepDir(File(cacheDir, "zarchive_adb_stage"), onlyFerriteTmp = false)
+            sweepDir(File(cacheDir, "zarchive_parallel_stage"), onlyFerriteTmp = false)
+            sweepDir(cacheDir, onlyFerriteTmp = true)
+            return deleted
+        }
         const val PREF_SAF_BOOKMARKS_JSON = "zarchive_saf_bookmarks_json"
         const val PREF_VIEW_MODE = "zarchive_view_mode"
         const val PREF_SHOW_HIDDEN = "zarchive_show_hidden"

@@ -446,6 +446,7 @@ class CacheCleanerController(
                         }
                     }
 
+                    FloatingAccessibilityService.setCacheCleanerTargetPackage(app.packageName)
                     val launched = runCatching {
                         val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
                             data = Uri.fromParts("package", app.packageName, null)
@@ -533,6 +534,7 @@ class CacheCleanerController(
                     }
                 }
             } finally {
+                FloatingAccessibilityService.clearCacheCleanerTargetPackage()
                 FloatingAccessibilityService.releaseCacheCleanerMode()
                 isRunning.set(false)
                 mainHandler.post {
@@ -646,7 +648,7 @@ class CacheCleanerController(
         val pm = activity.packageManager
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val resolved = runCatching {
-            pm.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
+            FerritePlatformCompat.queryIntentActivitiesCompat(pm, intent, PackageManager.MATCH_DEFAULT_ONLY.toLong())
         }.getOrDefault(emptyList())
         val map = LinkedHashMap<String, LaunchableApp>()
         for (ri in resolved) {

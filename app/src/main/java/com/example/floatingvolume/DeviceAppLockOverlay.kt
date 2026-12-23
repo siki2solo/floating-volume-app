@@ -37,6 +37,7 @@ class DeviceAppLockOverlay(
     }
 
     private var container: KeyInterceptFrameLayout? = null
+    private var backInvokedCallbackRef: Any? = null
     private var activeGateHandle: LockPromptViews.LockGateHandle? = null
     private var currentPkg: String = ""
     private var currentRule: AppLockManager.AppRule? = null
@@ -272,7 +273,7 @@ class DeviceAppLockOverlay(
             PixelFormat.OPAQUE
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            softInputMode = FerritePlatformCompat.overlaySoftInputModeCompat()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
@@ -280,6 +281,35 @@ class DeviceAppLockOverlay(
         runCatching {
             wm?.addView(root, lp)
             container = root
+            registerOverlayBackCallbackApi33(root)
+            notifyShieldVisibilityChanged(true)
+        }
+    }
+
+    private fun registerOverlayBackCallbackApi33(view: View) {
+        unregisterOverlayBackCallbackApi33(view)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching {
+                val dispatcher = view.findOnBackInvokedDispatcher() ?: return@runCatching
+                val cb = android.window.OnBackInvokedCallback { handleBackPressed() }
+                dispatcher.registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    cb
+                )
+                backInvokedCallbackRef = cb
+            }
+        }
+    }
+
+    private fun unregisterOverlayBackCallbackApi33(view: View?) {
+        val cb = backInvokedCallbackRef ?: return
+        backInvokedCallbackRef = null
+        if (view != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching {
+                (cb as? android.window.OnBackInvokedCallback)?.let {
+                    view.findOnBackInvokedDispatcher()?.unregisterOnBackInvokedCallback(it)
+                }
+            }
         }
     }
 
@@ -372,10 +402,15 @@ class DeviceAppLockOverlay(
     private fun removeOverlayViewOnly() {
         activeGateHandle?.dispose()
         activeGateHandle = null
+        val hadContainer = container != null
         container?.let { v ->
+            unregisterOverlayBackCallbackApi33(v)
             runCatching { wm?.removeViewImmediate(v) }
         }
         container = null
+        if (hadContainer) {
+            notifyShieldVisibilityChanged(false)
+        }
     }
 
     fun destroy() {
@@ -436,6 +471,46 @@ class DeviceAppLockOverlay(
 
         fun notifyAuthActivityActive(active: Boolean) {
             if (active) beginAuthYieldLease() else clearAuthYieldLease()
+        }
+
+        @Volatile
+        private var shieldVisibleFlag: Boolean = false
+
+        @Volatile
+        private var audioGuardEngagedFlag: Boolean = false
+
+        private val shieldListeners = java.util.concurrent.CopyOnWriteArraySet<(Boolean) -> Unit>()
+
+        /** Returns true whenever DeviceAppLockOverlay OR AudioGuard is actively shielding the device. */
+        fun isShieldOrAudioGuardActive(): Boolean = shieldVisibleFlag || audioGuardEngagedFlag
+
+        fun addShieldVisibilityListener(listener: (Boolean) -> Unit) {
+            shieldListeners.add(listener)
+            if (isShieldOrAudioGuardActive()) {
+                runCatching { listener(true) }
+            }
+        }
+
+        fun removeShieldVisibilityListener(listener: (Boolean) -> Unit) {
+            shieldListeners.remove(listener)
+        }
+
+        fun notifyShieldVisibilityChanged(active: Boolean) {
+            val prev = isShieldOrAudioGuardActive()
+            shieldVisibleFlag = active
+            val next = isShieldOrAudioGuardActive()
+            if (prev != next) {
+                shieldListeners.forEach { l -> runCatching { l(next) } }
+            }
+        }
+
+        fun notifyAudioGuardActive(active: Boolean) {
+            val prev = isShieldOrAudioGuardActive()
+            audioGuardEngagedFlag = active
+            val next = isShieldOrAudioGuardActive()
+            if (prev != next) {
+                shieldListeners.forEach { l -> runCatching { l(next) } }
+            }
         }
 
         fun onExternalAuthResult(

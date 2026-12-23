@@ -289,4 +289,29 @@ class DaemonAndTweaksTest {
         assertEquals("/data/app/~~abc==/com.example.demo-xyz==/split_config.arm64_v8a.apk", parsedPaths[1])
         assertEquals("/data/app/~~abc==/com.example.demo-xyz==/split_config.en.apk", parsedPaths[2])
     }
+
+    @Test
+    fun ferriteShellDaemon_controlFastPathAndBoundedWorkers() {
+        assertEquals(4, FerriteShellDaemon.MAX_WORKER_CONCURRENCY)
+        assertTrue(FerriteShellDaemon.SESSION_READ_TIMEOUT_MS >= 60_000)
+        assertTrue(FerriteShellDaemon.isControlFastPathFrame(FerriteShellDaemon.FRAME_CMD_HEARTBEAT))
+        assertTrue(FerriteShellDaemon.isControlFastPathFrame(FerriteShellDaemon.FRAME_CMD_SHUTDOWN))
+        assertFalse(FerriteShellDaemon.isControlFastPathFrame(FerriteShellDaemon.FRAME_CMD_EXEC_RAW))
+
+        assertEquals(4, FerriteExecutors.IO_MAX_THREADS)
+        assertEquals(4, FerriteExecutors.ADB_MAX_THREADS)
+        assertEquals(2, FerriteExecutors.CRYPTO_MAX_THREADS)
+    }
+
+    @Test
+    fun processDeathRecovery_daemonSessionRebootDetection() {
+        val hb = FerriteShellDaemon.parseHeartbeatJson(
+            """{"versionCode":36,"pid":1234,"uid":2000,"startedAtElapsedMs":50000}"""
+        )
+        assertNotNull(hb)
+        assertEquals(36, hb!!.versionCode)
+        assertEquals(2000, hb.uid)
+        assertFalse(FerriteShellDaemon.isRebootDetected(currentElapsedMs = 80_000L, lastRecordedElapsedMs = 50_000L))
+        assertTrue(FerriteShellDaemon.isRebootDetected(currentElapsedMs = 10_000L, lastRecordedElapsedMs = 50_000L))
+    }
 }

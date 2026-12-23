@@ -117,7 +117,7 @@ class LockSettingsSheet(
         val d = Dialog(activity).apply {
             requestWindowFeature(Window.FEATURE_NO_TITLE)
             window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            FerritePlatformCompat.setSoftInputAdjustResizeCompat(window)
         }
         dialog = d
         registerDialog(d)
@@ -184,6 +184,8 @@ class LockSettingsSheet(
         )
         d.show()
     }
+
+    fun isShowing(): Boolean = dialog?.isShowing == true || trackedDialogs.any { runCatching { it.isShowing }.getOrDefault(false) }
 
     fun dismiss() {
         trackedDialogs.toList().forEach { d -> runCatching { if (d.isShowing) d.dismiss() } }
@@ -291,7 +293,7 @@ class LockSettingsSheet(
         val dlg = Dialog(activity).apply {
             requestWindowFeature(Window.FEATURE_NO_TITLE)
             window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+            FerritePlatformCompat.setSoftInputAdjustResizeCompat(window, alsoStateVisible = true)
         }
         val root = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         val tvTitle = TextView(activity).apply { text = title; textSize = 16.5f; setTypeface(null, Typeface.BOLD) }
@@ -932,7 +934,7 @@ class LockSettingsSheet(
     private fun discoverHomePackages(): Set<String> {
         return runCatching {
             val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-            val resolved = activity.packageManager.queryIntentActivities(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+            val resolved = FerritePlatformCompat.queryIntentActivitiesCompat(activity.packageManager, homeIntent, PackageManager.MATCH_DEFAULT_ONLY.toLong())
             resolved.mapNotNull { it.activityInfo?.packageName }.toSet()
         }.getOrDefault(emptySet())
     }
@@ -940,7 +942,7 @@ class LockSettingsSheet(
     private fun discoverLaunchableApps(homePkgs: Set<String>): List<Pair<String, String>> {
         return runCatching {
             val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-            val resolved = activity.packageManager.queryIntentActivities(mainIntent, 0)
+            val resolved = FerritePlatformCompat.queryIntentActivitiesCompat(activity.packageManager, mainIntent, 0L)
             val dedup = linkedMapOf<String, String>()
             resolved.forEach { info ->
                 val pkg = info.activityInfo?.packageName ?: return@forEach
@@ -1157,7 +1159,7 @@ class LockSettingsSheet(
         val editorDialog = Dialog(activity).apply {
             requestWindowFeature(Window.FEATURE_NO_TITLE)
             window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            FerritePlatformCompat.setSoftInputAdjustResizeCompat(window)
         }
         registerDialog(editorDialog)
         val root = LinearLayout(activity).apply {

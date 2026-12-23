@@ -30,13 +30,15 @@ class AudioGuard(
         val active: Boolean,
         val priorMuted: Boolean,
         val priorVolume: Int,
-        val streamType: Int = STREAM_MUSIC_ID
+        val streamType: Int = STREAM_MUSIC_ID,
+        val didMuteStream: Boolean = false
     ) {
         fun toJsonString(): String = JSONObject().apply {
             put("active", active)
             put("priorMuted", priorMuted)
             put("priorVolume", priorVolume.coerceAtLeast(0))
             put("streamType", STREAM_MUSIC_ID)
+            put("didMuteStream", didMuteStream)
         }.toString()
 
         companion object {
@@ -50,8 +52,15 @@ class AudioGuard(
                     val muted = o.optBoolean("priorMuted", false)
                     val vol = o.optInt("priorVolume", 0).coerceAtLeast(0)
                     val st = o.optInt("streamType", STREAM_MUSIC_ID)
+                    val didMute = o.optBoolean("didMuteStream", !muted && active)
                     if (st != STREAM_MUSIC_ID) return null // Never restore call/alarm streams
-                    Snapshot(active = active, priorMuted = muted, priorVolume = vol, streamType = STREAM_MUSIC_ID)
+                    Snapshot(
+                        active = active,
+                        priorMuted = muted,
+                        priorVolume = vol,
+                        streamType = STREAM_MUSIC_ID,
+                        didMuteStream = didMute
+                    )
                 }.getOrNull()
             }
         }
@@ -70,11 +79,21 @@ class AudioGuard(
                 active = true,
                 priorMuted = currentMuted,
                 priorVolume = currentVolume.coerceAtLeast(0),
-                streamType = Snapshot.STREAM_MUSIC_ID
+                streamType = Snapshot.STREAM_MUSIC_ID,
+                didMuteStream = false
             )
             active = true
             snapshot = snap
             return snap
+        }
+
+        /** Records whether the OS actually accepted muting STREAM_MUSIC so denied focus never corrupts restore. */
+        fun markDidMuteStream(didMute: Boolean): Snapshot? {
+            val cur = snapshot ?: return null
+            if (!active) return null
+            val updated = cur.copy(didMuteStream = didMute)
+            snapshot = updated
+            return updated
         }
 
         /** Returns the snapshot to restore on active -> inactive transition, else null (no-op). */
@@ -132,17 +151,31 @@ class AudioGuard(
 
             val captured = machine.engage(currentMuted, currentVol) ?: return
             persistSnapshotFile(captured)
-            requestExclusiveFocusLocked(am)
+            val focusGranted = requestExclusiveFocusLocked(am)
+            var didMute = false
             if (!captured.priorMuted) {
-                runCatching {
+                val mutedRes = runCatching {
                     am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0)
-                }.onFailure {
-                    // Fallback volume=0 only if SecurityException was NOT thrown
-                    if (it !is SecurityException) {
-                        runCatching { am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0) }
+                    val nowMuted = runCatching {
+                        am.isStreamMute(AudioManager.STREAM_MUSIC) || am.getStreamVolume(AudioManager.STREAM_MUSIC) == 0
+                    }.getOrDefault(focusGranted)
+                    nowMuted
+                }.getOrElse { err ->
+                    if (err is SecurityException) {
+                        false
+                    } else {
+                        runCatching {
+                            am.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
+                            am.getStreamVolume(AudioManager.STREAM_MUSIC) == 0
+                        }.getOrDefault(false)
                     }
                 }
+                didMute = mutedRes
             }
+            machine.markDidMuteStream(didMute)?.let { updated ->
+                persistSnapshotFile(updated)
+            }
+            DeviceAppLockOverlay.notifyAudioGuardActive(true)
         }
     }
 
@@ -153,15 +186,17 @@ class AudioGuard(
         synchronized(lock) {
             val toRestore = machine.release() ?: run {
                 clearSnapshotFile()
+                DeviceAppLockOverlay.notifyAudioGuardActive(false)
                 return
             }
             restoreAudioLocked(toRestore)
             clearSnapshotFile()
+            DeviceAppLockOverlay.notifyAudioGuardActive(false)
         }
     }
 
-    private fun requestExclusiveFocusLocked(am: AudioManager) {
-        runCatching {
+    private fun requestExclusiveFocusLocked(am: AudioManager): Boolean {
+        return runCatching {
             val attrs = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
@@ -171,9 +206,15 @@ class AudioGuard(
                 .setWillPauseWhenDucked(true)
                 .setAcceptsDelayedFocusGain(false)
                 .build()
-            focusRequest = req
-            am.requestAudioFocus(req)
-        }
+            val result = am.requestAudioFocus(req)
+            if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                focusRequest = req
+                true
+            } else {
+                focusRequest = null
+                false
+            }
+        }.getOrDefault(false)
     }
 
     private fun restoreAudioLocked(snap: Snapshot) {
@@ -182,26 +223,25 @@ class AudioGuard(
             focusRequest?.let { req -> am.abandonAudioFocusRequest(req) }
         }
         focusRequest = null
-        // Keep already-muted devices muted; only unmute & restore prior volume if priorMuted == false.
-        if (!snap.priorMuted) {
-            runCatching {
-                am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
-            }
-            runCatching {
-                val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-                am.setStreamVolume(AudioManager.STREAM_MUSIC, snap.priorVolume.coerceIn(0, maxVol), 0)
+        // Only unmute & restore prior volume if WE actually muted STREAM_MUSIC and it was previously unmuted.
+        if (!snap.priorMuted && snap.didMuteStream) {
+            val currentlyMuted = runCatching {
+                am.isStreamMute(AudioManager.STREAM_MUSIC) || am.getStreamVolume(AudioManager.STREAM_MUSIC) == 0
+            }.getOrDefault(false)
+            if (currentlyMuted) {
+                runCatching {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0)
+                }
+                runCatching {
+                    val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                    am.setStreamVolume(AudioManager.STREAM_MUSIC, snap.priorVolume.coerceIn(0, maxVol), 0)
+                }
             }
         }
     }
 
     private fun persistSnapshotFile(snap: Snapshot) {
-        snapshotFile.parentFile?.let { dir ->
-            if (!dir.exists()) runCatching { dir.mkdirs() }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                runCatching { Os.chmod(dir.absolutePath, 448) } // 0700
-            }
-        }
-        AppLockManager.writeAtomicPrivateFileWithMode(snapshotFile, snap.toJsonString())
+        SecretBoundaryGuard.writePrivate0600Atomic(snapshotFile, snap.toJsonString())
     }
 
     private fun readSnapshotFile(): Snapshot? = runCatching {

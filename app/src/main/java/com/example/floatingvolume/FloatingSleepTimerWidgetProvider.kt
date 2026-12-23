@@ -167,10 +167,10 @@ class FloatingSleepTimerWidgetProvider : AppWidgetProvider() {
             val minsLeft = if (sleepActive) ((sleepRemMs + 59_999L) / 60_000L).toInt().coerceAtLeast(1) else 0
 
             val statusLabel = when {
-                paused -> "⏸ PAUSED"
-                running -> "● RUNNING"
-                stoppedUnexpectedly -> "⚠ STOPPED"
-                else -> "● STOPPED"
+                paused -> "PAUSED"
+                running -> "RUNNING"
+                stoppedUnexpectedly -> "STOPPED"
+                else -> "STOPPED"
             }
             val statusColor = when {
                 paused -> Color.parseColor(if (isDark) "#38BDF8" else "#0284C7")

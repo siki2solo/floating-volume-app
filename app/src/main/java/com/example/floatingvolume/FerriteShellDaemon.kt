@@ -37,6 +37,8 @@ object FerriteShellDaemon {
     const val MAX_FRAME_PAYLOAD_BYTES = 16 * 1024 * 1024 // 16 MiB cap
     const val STREAM_CHUNK_BYTES = 32 * 1024
     const val READY_POLL_TIMEOUT_MS = 2000L
+    const val MAX_WORKER_CONCURRENCY = 4
+    const val SESSION_READ_TIMEOUT_MS = 5 * 60 * 1000
 
     // Length-prefixed binary framing: [1B type][4B big-endian length][payload]
     const val FRAME_AUTH_TOKEN: Byte = 0x01
@@ -386,13 +388,21 @@ object FerriteShellDaemon {
         val startedAtElapsedMs = SystemClock.elapsedRealtime()
         val versionCode = BuildConfig.VERSION_CODE
         val running = AtomicBoolean(true)
-        val workerPool = Executors.newCachedThreadPool { r ->
-            Thread(r, "FerriteDaemonClient").apply { isDaemon = true }
+        // Dedicated single-thread control fast-path handles handshake + CMD_HEARTBEAT/CMD_SHUTDOWN
+        // so 4 saturated streaming workers can never starve daemon health checks.
+        val controlPool = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "FerriteDaemonControl").apply { isDaemon = true }
+        }
+        val workerSeq = java.util.concurrent.atomic.AtomicInteger(1)
+        val workerPool = Executors.newFixedThreadPool(MAX_WORKER_CONCURRENCY) { r ->
+            Thread(r, "FerriteDaemonWorker-${workerSeq.getAndIncrement()}").apply { isDaemon = true }
         }
 
         val serverSocket = try {
             LocalServerSocket(socketName)
         } catch (_: Throwable) {
+            runCatching { controlPool.shutdownNow() }
+            runCatching { workerPool.shutdownNow() }
             System.exit(3)
             return
         }
@@ -405,8 +415,8 @@ object FerriteShellDaemon {
                     if (!running.get()) break
                     continue
                 }
-                workerPool.execute {
-                    handleClient(
+                controlPool.execute {
+                    dispatchClientFastPath(
                         socket = client,
                         ownerUid = ownerUid,
                         expectedToken = token,
@@ -415,18 +425,27 @@ object FerriteShellDaemon {
                         versionCode = versionCode,
                         startedAtElapsedMs = startedAtElapsedMs,
                         running = running,
-                        serverSocket = serverSocket
+                        serverSocket = serverSocket,
+                        workerPool = workerPool
                     )
                 }
             }
         } finally {
             runCatching { serverSocket.close() }
+            runCatching { controlPool.shutdownNow() }
             runCatching { workerPool.shutdownNow() }
         }
         System.exit(0)
     }
 
-    private fun handleClient(
+    /**
+     * Pure-JVM helper: returns true for lightweight daemon control frames that must execute
+     * on the dedicated fast-path slot without queuing behind heavy exec/file workers.
+     */
+    internal fun isControlFastPathFrame(frameType: Byte): Boolean =
+        frameType == FRAME_CMD_HEARTBEAT || frameType == FRAME_CMD_SHUTDOWN
+
+    private fun dispatchClientFastPath(
         socket: LocalSocket,
         ownerUid: Int,
         expectedToken: String,
@@ -435,35 +454,35 @@ object FerriteShellDaemon {
         versionCode: Int,
         startedAtElapsedMs: Long,
         running: AtomicBoolean,
-        serverSocket: LocalServerSocket
+        serverSocket: LocalServerSocket,
+        workerPool: java.util.concurrent.ExecutorService
     ) {
+        var handedOffToWorker = false
         try {
-            socket.use { sock ->
-                sock.soTimeout = HANDSHAKE_TIMEOUT_MS
-                val peerUid = runCatching { sock.peerCredentials.uid }.getOrDefault(-1)
-                val inp = BufferedInputStream(sock.inputStream, STREAM_CHUNK_BYTES)
-                val out = sock.outputStream
-                val writeLock = Any()
+            socket.soTimeout = HANDSHAKE_TIMEOUT_MS
+            val peerUid = runCatching { socket.peerCredentials.uid }.getOrDefault(-1)
+            val inp = BufferedInputStream(socket.inputStream, STREAM_CHUNK_BYTES)
+            val out = socket.outputStream
+            val writeLock = Any()
 
-                val authFrame = readFrame(inp, maxPayload = 256)
-                val provided = if (authFrame != null && authFrame.type == FRAME_AUTH_TOKEN) {
-                    String(authFrame.payload, Charsets.UTF_8).trim()
-                } else ""
+            val authFrame = readFrame(inp, maxPayload = 256)
+            val provided = if (authFrame != null && authFrame.type == FRAME_AUTH_TOKEN) {
+                String(authFrame.payload, Charsets.UTF_8).trim()
+            } else ""
 
-                if (!verifyPeerAuth(peerUid, ownerUid, expectedToken, provided)) {
-                    synchronized(writeLock) {
-                        runCatching { writeFrame(out, FRAME_AUTH_FAIL, "Unauthorized".toByteArray(Charsets.UTF_8)) }
-                    }
-                    return
-                }
-
+            if (!verifyPeerAuth(peerUid, ownerUid, expectedToken, provided)) {
                 synchronized(writeLock) {
-                    writeFrame(out, FRAME_AUTH_OK)
+                    runCatching { writeFrame(out, FRAME_AUTH_FAIL, "Unauthorized".toByteArray(Charsets.UTF_8)) }
                 }
-                // Clear handshake timeout for streaming commands
-                sock.soTimeout = 0
+                return
+            }
 
-                val cmdFrame = readFrame(inp) ?: return
+            synchronized(writeLock) {
+                writeFrame(out, FRAME_AUTH_OK)
+            }
+
+            val cmdFrame = readFrame(inp) ?: return
+            if (isControlFastPathFrame(cmdFrame.type)) {
                 when (cmdFrame.type) {
                     FRAME_CMD_HEARTBEAT -> {
                         val json = buildHeartbeatJson(versionCode, daemonPid, daemonUid, startedAtElapsedMs)
@@ -478,14 +497,40 @@ object FerriteShellDaemon {
                         running.set(false)
                         runCatching { serverSocket.close() }
                     }
-                    FRAME_CMD_EXEC_RAW -> {
-                        val command = String(cmdFrame.payload, Charsets.UTF_8)
-                        executeRawCommand(command, inp, out, writeLock)
+                }
+                return
+            }
+
+            if (cmdFrame.type == FRAME_CMD_EXEC_RAW) {
+                val command = String(cmdFrame.payload, Charsets.UTF_8)
+                handedOffToWorker = true
+                try {
+                    workerPool.execute {
+                        try {
+                            socket.use { sock ->
+                                sock.soTimeout = SESSION_READ_TIMEOUT_MS
+                                executeRawCommand(command, inp, out, writeLock)
+                            }
+                        } catch (_: Throwable) {
+                            // Worker stream disconnected or timed out — keep daemon alive
+                        }
+                    }
+                } catch (_: java.util.concurrent.RejectedExecutionException) {
+                    handedOffToWorker = false
+                    synchronized(writeLock) {
+                        runCatching {
+                            writeFrame(out, FRAME_STDERR_CHUNK, "Daemon busy (max worker limit)".toByteArray(Charsets.UTF_8))
+                            writeFrame(out, FRAME_EXEC_EXIT, encodeExitCode(75))
+                        }
                     }
                 }
             }
         } catch (_: Throwable) {
-            // Client disconnected or timed out — keep daemon alive
+            // Client disconnected or handshake timed out — keep daemon alive
+        } finally {
+            if (!handedOffToWorker) {
+                runCatching { socket.close() }
+            }
         }
     }
 

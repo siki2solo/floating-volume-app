@@ -189,17 +189,21 @@ class FloatingAccessibilityService : AccessibilityService() {
             if (!ignoredForShield && mgr != null && overlay != null) {
                 val cached = mgr.getCachedSnapshot()
                 val isSettings = pkgName.equals("com.android.settings", ignoreCase = true)
+                val suppressAntiTamperForCleaner = isSettings &&
+                    isCacheCleanerTargetActive() &&
+                    !cacheCleanerTargetPkg.equals(packageName, ignoreCase = true)
                 if (!isSettings) {
                     if (isWindowStateChanged) {
                         mgr.clearAntiTamperGrace()
                     }
-                } else if (cached.config.antiTamperEnabled && cached.configured) {
+                } else if (!suppressAntiTamperForCleaner && cached.config.antiTamperEnabled && cached.configured) {
                     // Throttle ONLY expensive com.android.settings Anti-Tamper text scans.
                     val now = System.currentTimeMillis()
                     if (isWindowStateChanged || now - lastSettingsNodeScanMs >= 650L) {
                         lastSettingsNodeScanMs = now
                         val text = collectBoundedWindowText(40)
                         if (mgr.shouldShowAntiTamperPrompt(pkgName, text)) {
+                            currentArbiterMode = AccessibilityMode.APP_LOCK_SHIELD
                             overlay.showAntiTamperGate(pkgName)
                             return
                         }
@@ -212,17 +216,30 @@ class FloatingAccessibilityService : AccessibilityService() {
                     if (activeBlocked.isNotEmpty() && pkgName != activeBlocked) {
                         DeviceAppLockOverlay.clearAuthYieldLease()
                     }
-                    val rule = mgr.shouldInterceptPackage(pkgName)
+                    val suppressRuleForCleaner = cacheCleanerModeActive.get() &&
+                        cacheCleanerTargetPkg.isNotBlank() &&
+                        pkgName.equals(cacheCleanerTargetPkg, ignoreCase = true) &&
+                        !pkgName.equals(packageName, ignoreCase = true)
+                    val rule = if (suppressRuleForCleaner) null else mgr.shouldInterceptPackage(pkgName)
                     if (rule != null) {
+                        currentArbiterMode = AccessibilityMode.APP_LOCK_SHIELD
                         overlay.showForRule(rule)
+                        return
                     } else if (overlay.isShowing() && pkgName != activeBlocked) {
                         overlay.dismissAndReleaseAudio()
+                        currentArbiterMode = if (cacheCleanerModeActive.get()) AccessibilityMode.CACHE_CLEANER else AccessibilityMode.IDLE
                     }
                 }
             }
         }
 
-        if (pkgName.isNotBlank() && !ForegroundContextResolver.isIgnoredPackage(pkgName, packageName)) {
+        // Skip interactive node snapshots whenever APP_LOCK_SHIELD or DeviceAppLockOverlay is active.
+        val shieldBlockingAi = currentArbiterMode == AccessibilityMode.APP_LOCK_SHIELD ||
+            deviceAppLockOverlay?.isShowing() == true ||
+            DeviceAppLockOverlay.isShieldOrAudioGuardActive() ||
+            AppLockManager.isDuressSessionActive()
+
+        if (!shieldBlockingAi && pkgName.isNotBlank() && !ForegroundContextResolver.isIgnoredPackage(pkgName, packageName)) {
             lastForegroundPackage = pkgName
             if (isWindowStateChanged) {
                 val now = System.currentTimeMillis()
@@ -300,10 +317,101 @@ class FloatingAccessibilityService : AccessibilityService() {
 
         private val cacheCleanerModeActive = AtomicBoolean(false)
 
-        fun tryAcquireCacheCleanerMode(): Boolean = cacheCleanerModeActive.compareAndSet(false, true)
+        enum class AccessibilityMode {
+            IDLE,
+            CACHE_CLEANER,
+            AI_AGENT,
+            APP_LOCK_SHIELD
+        }
+
+        @Volatile
+        private var currentArbiterMode: AccessibilityMode = AccessibilityMode.IDLE
+
+        @Volatile
+        private var cacheCleanerTargetPkg: String = ""
+
+        /**
+         * Pure-JVM deterministic arbiter precedence:
+         * APP_LOCK_SHIELD > CACHE_CLEANER (scoped to active target pkg) > AI_AGENT > IDLE.
+         */
+        fun resolveArbiterMode(
+            shieldActive: Boolean,
+            cacheCleanerActive: Boolean,
+            aiAgentActive: Boolean
+        ): AccessibilityMode = when {
+            shieldActive -> AccessibilityMode.APP_LOCK_SHIELD
+            cacheCleanerActive -> AccessibilityMode.CACHE_CLEANER
+            aiAgentActive -> AccessibilityMode.AI_AGENT
+            else -> AccessibilityMode.IDLE
+        }
+
+        /**
+         * Returns true when AI Agent actions are allowed on [targetPkg].
+         * Strictly denies interaction whenever shield is active, Duress mode is active, or package is locked/stealth.
+         */
+        fun canAiAgentInteract(
+            mode: AccessibilityMode,
+            targetPkg: String,
+            blockedOrStealthPkgs: Set<String>,
+            duressActive: Boolean
+        ): Boolean {
+            if (duressActive || mode == AccessibilityMode.APP_LOCK_SHIELD) return false
+            if (mode == AccessibilityMode.CACHE_CLEANER) return false
+            val clean = targetPkg.trim().lowercase(Locale.US)
+            if (clean.isBlank()) return false
+            return blockedOrStealthPkgs.none { it.trim().lowercase(Locale.US) == clean }
+        }
+
+        /**
+         * Returns true when Anti-Tamper may be suppressed solely for Cache Cleaner's active target package.
+         * Never suppresses Anti-Tamper for FERRITE's own package.
+         */
+        fun shouldSuppressAntiTamperForCleaner(
+            cacheCleanerActive: Boolean,
+            activeTargetPkg: String,
+            ownPkg: String,
+            eventPkg: String
+        ): Boolean {
+            if (!cacheCleanerActive) return false
+            if (!eventPkg.equals("com.android.settings", ignoreCase = true)) return false
+            val cleanTarget = activeTargetPkg.trim()
+            if (cleanTarget.isBlank()) return false
+            if (ownPkg.isNotBlank() && cleanTarget.equals(ownPkg, ignoreCase = true)) return false
+            return true
+        }
+
+        fun getArbiterMode(): AccessibilityMode = currentArbiterMode
+
+        fun isCacheCleanerTargetActive(): Boolean =
+            cacheCleanerModeActive.get() && cacheCleanerTargetPkg.isNotBlank()
+
+        fun setCacheCleanerTargetPackage(pkg: String) {
+            cacheCleanerTargetPkg = pkg.trim()
+        }
+
+        fun clearCacheCleanerTargetPackage() {
+            cacheCleanerTargetPkg = ""
+        }
+
+        fun tryAcquireCacheCleanerMode(): Boolean {
+            if (currentArbiterMode == AccessibilityMode.APP_LOCK_SHIELD) return false
+            val ok = cacheCleanerModeActive.compareAndSet(false, true)
+            if (ok) {
+                currentArbiterMode = AccessibilityMode.CACHE_CLEANER
+            }
+            return ok
+        }
 
         fun releaseCacheCleanerMode() {
+            cacheCleanerTargetPkg = ""
             cacheCleanerModeActive.set(false)
+            if (currentArbiterMode == AccessibilityMode.CACHE_CLEANER) {
+                currentArbiterMode = if (DeviceAppLockOverlay.isShieldOrAudioGuardActive()) {
+                    AccessibilityMode.APP_LOCK_SHIELD
+                } else {
+                    AccessibilityMode.IDLE
+                }
+            }
         }
 
         fun isCacheCleanerModeActive(): Boolean = cacheCleanerModeActive.get()

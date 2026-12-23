@@ -484,7 +484,7 @@ class DataExportHubController(
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             setGravity(Gravity.BOTTOM)
             setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            FerritePlatformCompat.setSoftInputAdjustResizeCompat(this)
         }
         hubDialog = dialog
         applyThemeToHubChrome()
@@ -2885,12 +2885,12 @@ class DataExportHubController(
         }.getOrNull()
 
         private fun sumDirBytes(dir: File?): Long {
-            if (dir == null || !dir.exists() || AdbKeyStore.isExcludedPath(dir.path) || AppLockManager.isExcludedPath(dir.path)) return 0L
+            if (dir == null || !dir.exists() || SecretBoundaryGuard.isExcludedPath(dir.path)) return 0L
             if (dir.isFile) return dir.length().coerceAtLeast(0L)
             var total = 0L
             val children = dir.listFiles() ?: return 0L
             for (c in children) {
-                if (c.name == "no_backup" || AdbKeyStore.isExcludedPath(c.path) || AppLockManager.isExcludedPath(c.path)) continue
+                if (c.name == "no_backup" || SecretBoundaryGuard.isExcludedPath(c.path)) continue
                 total += if (c.isDirectory) sumDirBytes(c) else c.length().coerceAtLeast(0L)
             }
             return total

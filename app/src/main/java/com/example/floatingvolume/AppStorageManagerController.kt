@@ -1,7 +1,6 @@
 package com.example.floatingvolume
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.app.Dialog
 import android.content.Context
 import android.content.Intent
@@ -164,12 +163,6 @@ class AppStorageManagerController(
                 sheetBodyCol = null
             }
         }
-    }
-
-    private fun showTrackedAlert(dialog: AlertDialog) {
-        if (!isUiAlive()) return
-        trackDialog(dialog)
-        runCatching { dialog.show() }.onFailure { activeDialogs.remove(dialog) }
     }
 
     override fun onRuntimeStateChanged(snapshot: AsmRuntimeSnapshot) {
@@ -467,7 +460,7 @@ class AppStorageManagerController(
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             setGravity(Gravity.BOTTOM)
             setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            FerritePlatformCompat.setSoftInputAdjustResizeCompat(this)
         }
         sheetDialog = dialog
         applyThemeToSheetChrome()
@@ -885,19 +878,24 @@ class AppStorageManagerController(
                 append("\n• ${mm.name} (${formatBytes(entry.mmprojBytes)})")
             }
         }
-        val dialog = AlertDialog.Builder(context, alertDialogTheme())
-            .setTitle("Delete ${entry.displayName}?")
-            .setMessage("This will permanently remove:\n$targetNames\n\nReclaimable: ${formatBytes(entry.totalBytes)}")
-            .setPositiveButton("Delete") { _, _ ->
+        val dialog = FerriteDialogCompat.showDialog(
+            context = context,
+            title = "Delete ${entry.displayName}?",
+            message = "This will permanently remove:\n$targetNames\n\nReclaimable: ${formatBytes(entry.totalBytes)}",
+            positiveText = "Delete",
+            positiveDestructive = true,
+            onPositive = {
                 executeDeleteFilesAsync(
                     filesToDelete = listOfNotNull(entry.weightsFile, entry.pairedMmprojFile),
                     clearActiveIfMatchedPath = entry.weightsFile.absolutePath,
                     actionTitle = entry.displayName
                 )
-            }
-            .setNegativeButton("Cancel", null)
-            .create()
-        showTrackedAlert(dialog)
+            },
+            negativeText = "Cancel",
+            isDark = isDarkTheme,
+            onDismissExtra = { activeDialogs.removeAll { !it.isShowing } }
+        )
+        dialog?.let { activeDialogs.add(it) }
     }
 
     private fun confirmAndDeleteSingleFile(title: String, file: File, note: String) {
@@ -908,19 +906,24 @@ class AppStorageManagerController(
             return
         }
         val size = file.length().coerceAtLeast(0L)
-        val dialog = AlertDialog.Builder(context, alertDialogTheme())
-            .setTitle(title)
-            .setMessage("File: ${file.name} (${formatBytes(size)})\n\n$note")
-            .setPositiveButton("Delete") { _, _ ->
+        val dialog = FerriteDialogCompat.showDialog(
+            context = context,
+            title = title,
+            message = "File: ${file.name} (${formatBytes(size)})\n\n$note",
+            positiveText = "Delete",
+            positiveDestructive = true,
+            onPositive = {
                 executeDeleteFilesAsync(
                     filesToDelete = listOf(file),
                     clearActiveIfMatchedPath = null,
                     actionTitle = file.name
                 )
-            }
-            .setNegativeButton("Cancel", null)
-            .create()
-        showTrackedAlert(dialog)
+            },
+            negativeText = "Cancel",
+            isDark = isDarkTheme,
+            onDismissExtra = { activeDialogs.removeAll { !it.isShowing } }
+        )
+        dialog?.let { activeDialogs.add(it) }
     }
 
     private fun confirmAndDeleteUnlockedPartials(entries: List<PartialFileEntry>) {
@@ -935,31 +938,37 @@ class AppStorageManagerController(
         val total = deletable.sumOf { it.sizeBytes }
         val previewNames = deletable.take(4).joinToString("\n") { "• ${it.file.name} (${formatBytes(it.sizeBytes)})" }
         val moreLine = if (deletable.size > 4) "\n• +${deletable.size - 4} more" else ""
-        val dialog = AlertDialog.Builder(context, alertDialogTheme())
-            .setTitle("Clear ${deletable.size} Stale .part File(s)?")
-            .setMessage("$previewNames$moreLine\n\nActive downloads stay locked. Reclaimable: ${formatBytes(total)}")
-            .setPositiveButton("Delete Stale .part") { _, _ ->
+        val dialog = FerriteDialogCompat.showDialog(
+            context = context,
+            title = "Clear ${deletable.size} Stale .part File(s)?",
+            message = "$previewNames$moreLine\n\nActive downloads stay locked. Reclaimable: ${formatBytes(total)}",
+            positiveText = "Delete Stale .part",
+            positiveDestructive = true,
+            onPositive = {
                 executeDeleteFilesAsync(
                     filesToDelete = deletable.map { it.file },
                     clearActiveIfMatchedPath = null,
                     actionTitle = "${deletable.size} stale .part file(s)"
                 )
-            }
-            .setNegativeButton("Cancel", null)
-            .create()
-        showTrackedAlert(dialog)
+            },
+            negativeText = "Cancel",
+            isDark = isDarkTheme,
+            onDismissExtra = { activeDialogs.removeAll { !it.isShowing } }
+        )
+        dialog?.let { activeDialogs.add(it) }
     }
 
     private fun confirmAndClearAppCache() {
         if (!isUiAlive()) return
         val cacheEstimate = latestAudit?.cacheBytes ?: 0L
-        val dialog = AlertDialog.Builder(context, alertDialogTheme())
-            .setTitle("Clear App Cache & Temp?")
-            .setMessage(
-                "Removes cached temporary files and screenshot cutouts inside cacheDir / externalCacheDir (~${formatBytes(cacheEstimate)}).\n\n" +
-                    "Downloaded models, .part files, databases, and presets are NOT touched."
-            )
-            .setPositiveButton("Clear Cache") { _, _ ->
+        val dialog = FerriteDialogCompat.showDialog(
+            context = context,
+            title = "Clear App Cache & Temp?",
+            message = "Removes cached temporary files and screenshot cutouts inside cacheDir / externalCacheDir (~${formatBytes(cacheEstimate)}).\n\n" +
+                "Downloaded models, .part files, databases, and presets are NOT touched.",
+            positiveText = "Clear Cache",
+            positiveDestructive = true,
+            onPositive = {
                 runCatching {
                     ioExecutor.execute {
                         if (isDetached) return@execute
@@ -981,10 +990,12 @@ class AppStorageManagerController(
                         }
                     }
                 }
-            }
-            .setNegativeButton("Cancel", null)
-            .create()
-        showTrackedAlert(dialog)
+            },
+            negativeText = "Cancel",
+            isDark = isDarkTheme,
+            onDismissExtra = { activeDialogs.removeAll { !it.isShowing } }
+        )
+        dialog?.let { activeDialogs.add(it) }
     }
 
     private fun executeDeleteFilesAsync(
@@ -1206,12 +1217,12 @@ class AppStorageManagerController(
     }
 
     private fun sumDirSize(dir: File?): Long {
-        if (dir == null || !dir.exists() || AdbKeyStore.isExcludedPath(dir.path) || BrokerAuthRegistry.isExcludedPath(dir.path) || AppLockManager.isExcludedPath(dir.path)) return 0L
+        if (dir == null || !dir.exists() || SecretBoundaryGuard.isExcludedPath(dir.path)) return 0L
         if (dir.isFile) return dir.length().coerceAtLeast(0L)
         var total = 0L
         val children = dir.listFiles() ?: return 0L
         for (child in children) {
-            if (child.name == "no_backup" || AdbKeyStore.isExcludedPath(child.path) || BrokerAuthRegistry.isExcludedPath(child.path) || AppLockManager.isExcludedPath(child.path)) continue
+            if (child.name == "no_backup" || SecretBoundaryGuard.isExcludedPath(child.path)) continue
             total += if (child.isDirectory) sumDirSize(child) else child.length().coerceAtLeast(0L)
         }
         return total
@@ -1222,10 +1233,10 @@ class AppStorageManagerController(
         freedOut: (Long) -> Unit,
         failedOut: MutableList<String>
     ) {
-        if (dir == null || !dir.exists() || !dir.isDirectory || AdbKeyStore.isExcludedPath(dir.path) || BrokerAuthRegistry.isExcludedPath(dir.path) || AppLockManager.isExcludedPath(dir.path)) return
+        if (dir == null || !dir.exists() || !dir.isDirectory || SecretBoundaryGuard.isExcludedPath(dir.path)) return
         val children = dir.listFiles() ?: return
         for (child in children) {
-            if (child.name == "no_backup" || AdbKeyStore.isExcludedPath(child.path) || BrokerAuthRegistry.isExcludedPath(child.path) || AppLockManager.isExcludedPath(child.path)) continue
+            if (child.name == "no_backup" || SecretBoundaryGuard.isExcludedPath(child.path)) continue
             if (child.isDirectory) {
                 clearDirChildrenSafe(child, freedOut, failedOut)
                 runCatching { child.delete() }
@@ -1259,9 +1270,7 @@ class AppStorageManagerController(
     private val colorDangerMutedBg: Int get() = if (isDarkTheme) 0xFF1A1114.toInt() else 0xFFFEF2F2.toInt()
     private val colorDangerMutedBorder: Int get() = if (isDarkTheme) 0xFF3F1D24.toInt() else 0xFFFECACA.toInt()
 
-    private fun alertDialogTheme(): Int =
-        if (isDarkTheme) android.R.style.Theme_DeviceDefault_Dialog_Alert
-        else android.R.style.Theme_DeviceDefault_Light_Dialog_Alert
+    // Unified theming handled by FerriteDialogCompat (no android.R.style refs).
 
     private fun makeInnerCard(): LinearLayout = LinearLayout(context).apply {
         setPadding(dp(12), dp(10), dp(12), dp(10))
