@@ -38,6 +38,7 @@ class FloatingAccessibilityService : AccessibilityService() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_SCREEN_OFF) {
                 appLockManager?.handleDeviceScreenOff()
+                DeviceAppLockOverlay.clearAuthYieldLease()
                 deviceAppLockOverlay?.dismissAndReleaseAudio()
             }
         }
@@ -164,24 +165,38 @@ class FloatingAccessibilityService : AccessibilityService() {
         val pkgName = event?.packageName?.toString()?.trim().orEmpty()
         val eventType = event?.eventType ?: return
 
-        // Never treat LockAuthActivity trampoline or IME/SystemUI overlays as leaving a blocked app.
-        val isWindowIme = isEventWindowIme(event)
-        val ignoredForShield = DeviceAppLockOverlay.authActivityActive ||
-            AppLockManager.isIgnoredForegroundWindow(pkgName, packageName, isWindowIme, getKnownImePackages())
+        // Skip high-frequency non-navigation events for per-app locking (never throttle TYPE_WINDOW_STATE_CHANGED).
+        val isWindowStateChanged = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        val isContentChanged = eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+        val isHighFreqSkipped = eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED ||
+            eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
+        val isSettingsEvt = pkgName.equals("com.android.settings", ignoreCase = true)
+        val lockEventAction = AppLockManager.classifyAccessibilityEventForLock(
+            isWindowStateChanged = isWindowStateChanged,
+            isContentChanged = isContentChanged,
+            isHighFreqScrollOrText = isHighFreqSkipped,
+            isSettingsPackage = isSettingsEvt
+        )
 
-        if (!ignoredForShield &&
-            (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
-                eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
-        ) {
+        if (lockEventAction != AppLockManager.LockEventAction.SKIP) {
+            val isWindowIme = isEventWindowIme(event)
+            val isYielded = DeviceAppLockOverlay.isAuthYieldActiveNow()
+            val ignoredForShield = isYielded ||
+                AppLockManager.isIgnoredForegroundWindow(pkgName, packageName, isWindowIme, getKnownImePackages())
+
             val mgr = appLockManager
             val overlay = deviceAppLockOverlay
-            if (mgr != null && overlay != null) {
+            if (!ignoredForShield && mgr != null && overlay != null) {
+                val cached = mgr.getCachedSnapshot()
                 val isSettings = pkgName.equals("com.android.settings", ignoreCase = true)
                 if (!isSettings) {
-                    mgr.clearAntiTamperGrace()
-                } else if (mgr.getConfig().antiTamperEnabled) {
+                    if (isWindowStateChanged) {
+                        mgr.clearAntiTamperGrace()
+                    }
+                } else if (cached.config.antiTamperEnabled && cached.configured) {
+                    // Throttle ONLY expensive com.android.settings Anti-Tamper text scans.
                     val now = System.currentTimeMillis()
-                    if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || now - lastSettingsNodeScanMs >= 650L) {
+                    if (isWindowStateChanged || now - lastSettingsNodeScanMs >= 650L) {
                         lastSettingsNodeScanMs = now
                         val text = collectBoundedWindowText(40)
                         if (mgr.shouldShowAntiTamperPrompt(pkgName, text)) {
@@ -191,11 +206,16 @@ class FloatingAccessibilityService : AccessibilityService() {
                     }
                 }
 
-                if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                // Unthrottled per-app lock evaluation on every genuine TYPE_WINDOW_STATE_CHANGED.
+                if (isWindowStateChanged) {
+                    val activeBlocked = overlay.getBlockedPackage()
+                    if (activeBlocked.isNotEmpty() && pkgName != activeBlocked) {
+                        DeviceAppLockOverlay.clearAuthYieldLease()
+                    }
                     val rule = mgr.shouldInterceptPackage(pkgName)
                     if (rule != null) {
                         overlay.showForRule(rule)
-                    } else if (overlay.isShowing() && pkgName != overlay.getBlockedPackage()) {
+                    } else if (overlay.isShowing() && pkgName != activeBlocked) {
                         overlay.dismissAndReleaseAudio()
                     }
                 }
@@ -204,7 +224,7 @@ class FloatingAccessibilityService : AccessibilityService() {
 
         if (pkgName.isNotBlank() && !ForegroundContextResolver.isIgnoredPackage(pkgName, packageName)) {
             lastForegroundPackage = pkgName
-            if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            if (isWindowStateChanged) {
                 val now = System.currentTimeMillis()
                 if (now - lastNonFerriteCacheAttemptMs >= 2_500L) {
                     lastNonFerriteCacheAttemptMs = now

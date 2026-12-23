@@ -303,4 +303,125 @@ class AppLockTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun authYieldLease_respects50sMonotonicWindowAndRebootReset() {
+        val start = 100_000L
+        val until = start + DeviceAppLockOverlay.AUTH_YIELD_LEASE_MS
+        assertTrue(DeviceAppLockOverlay.isAuthYieldActive(start, start, until))
+        assertTrue(DeviceAppLockOverlay.isAuthYieldActive(start + 49_999L, start, until))
+        assertFalse(DeviceAppLockOverlay.isAuthYieldActive(until, start, until))
+        assertFalse(DeviceAppLockOverlay.isAuthYieldActive(until + 5_000L, start, until))
+        // Reboot clock reset (nowElapsed < setElapsed) invalidates stale lease immediately
+        assertFalse(DeviceAppLockOverlay.isAuthYieldActive(1_000L, start, until))
+        // Cleared / unset lease is never active
+        assertFalse(DeviceAppLockOverlay.isAuthYieldActive(start, 0L, 0L))
+    }
+
+    @Test
+    fun ruleCacheInvalidation_andAccessibilityEventFilter() {
+        val tempDir: File = Files.createTempDirectory("ferrite_cache_test").toFile()
+        val mgr = AppLockManager(tempDir, "dev.ferrite", { 5_000L }, { 1_700_000_000_000L })
+        try {
+            val v0 = mgr.getPolicyVersion()
+            assertTrue(mgr.setMasterSecretSync("4826", AppLockManager.LockAuthMode.PIN))
+            val v1 = mgr.getPolicyVersion()
+            assertTrue("policyVersion must increment after setting master secret", v1 > v0)
+
+            val rule = AppLockManager.AppRule(
+                packageName = "com.example.chat",
+                appLabel = "Chat",
+                enabled = true,
+                protectionMode = AppLockManager.ProtectionMode.MASTER
+            )
+            assertTrue(mgr.upsertRule(rule))
+            val v2 = mgr.getPolicyVersion()
+            assertTrue("policyVersion must increment on upsertRule", v2 > v1)
+            assertNotNull(mgr.getCachedSnapshot().rulesByPackage["com.example.chat"])
+
+            assertTrue(mgr.removeRule("com.example.chat"))
+            val v3 = mgr.getPolicyVersion()
+            assertTrue("policyVersion must increment on removeRule", v3 > v2)
+            assertNull(mgr.getCachedSnapshot().rulesByPackage["com.example.chat"])
+
+            // Event-type filter: TYPE_WINDOW_STATE_CHANGED is never skipped; SCROLL/TEXT/non-Settings CONTENT are skipped
+            assertEquals(
+                AppLockManager.LockEventAction.EVALUATE_LOCK_AND_TAMPER,
+                AppLockManager.classifyAccessibilityEventForLock(
+                    isWindowStateChanged = true,
+                    isContentChanged = false,
+                    isHighFreqScrollOrText = false,
+                    isSettingsPackage = false
+                )
+            )
+            assertEquals(
+                AppLockManager.LockEventAction.SKIP,
+                AppLockManager.classifyAccessibilityEventForLock(
+                    isWindowStateChanged = false,
+                    isContentChanged = true,
+                    isHighFreqScrollOrText = false,
+                    isSettingsPackage = false
+                )
+            )
+            assertEquals(
+                AppLockManager.LockEventAction.ANTI_TAMPER_SCAN_ONLY,
+                AppLockManager.classifyAccessibilityEventForLock(
+                    isWindowStateChanged = false,
+                    isContentChanged = true,
+                    isHighFreqScrollOrText = false,
+                    isSettingsPackage = true
+                )
+            )
+            assertEquals(
+                AppLockManager.LockEventAction.SKIP,
+                AppLockManager.classifyAccessibilityEventForLock(
+                    isWindowStateChanged = false,
+                    isContentChanged = false,
+                    isHighFreqScrollOrText = true,
+                    isSettingsPackage = true
+                )
+            )
+        } finally {
+            mgr.shutdownExecutorForTests()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun writeAtomicPrivateFileWithMode_applies0600BeforeWriteAndCleansTmpOnFailure() {
+        val tempDir: File = Files.createTempDirectory("ferrite_atomic_0600_test").toFile()
+        try {
+            val target = File(tempDir, "secrets.json")
+            val events = mutableListOf<String>()
+            val ok = AppLockManager.writeAtomicPrivateFileWithMode(
+                target = target,
+                content = "{\"ok\":true}",
+                chmodFn = { f ->
+                    val phase = if (f.name.endsWith(".tmp")) {
+                        if (f.length() == 0L) "chmod_tmp_before_write" else "chmod_tmp_after_write"
+                    } else {
+                        "chmod_target_after_rename"
+                    }
+                    events.add(phase)
+                }
+            )
+            assertTrue(ok)
+            assertEquals("{\"ok\":true}", target.readText())
+            assertFalse(File(tempDir, "secrets.json.tmp").exists())
+            assertEquals(listOf("chmod_tmp_before_write", "chmod_target_after_rename"), events)
+
+            // Failure before rename must clean up .tmp and preserve previous target content
+            val failed = AppLockManager.writeAtomicPrivateFileWithMode(
+                target = target,
+                content = "{\"corrupt\":true}",
+                chmodFn = {},
+                failBeforeRenameForTest = true
+            )
+            assertFalse(failed)
+            assertFalse(File(tempDir, "secrets.json.tmp").exists())
+            assertEquals("{\"ok\":true}", target.readText())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

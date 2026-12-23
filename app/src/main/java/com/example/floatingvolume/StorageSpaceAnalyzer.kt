@@ -1,10 +1,10 @@
 package com.example.floatingvolume
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.app.Dialog
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaScannerConnection
 import android.os.Handler
@@ -14,6 +14,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -83,21 +84,49 @@ class StorageSpaceAnalyzer(
     }
     private val cancelFlag = AtomicBoolean(false)
     private val isClosed = AtomicBoolean(false)
+    private var screenshotProtectionEnabled: Boolean = false
+    private val trackedDialogs = mutableListOf<Dialog>()
+    private val dialogRepainters = mutableMapOf<Dialog, (Boolean) -> Unit>()
+
+    private fun isActivitySafe(): Boolean = !activity.isFinishing && !activity.isDestroyed
+
+    private fun applyWindowSecurity(d: Dialog) {
+        val win = d.window ?: return
+        if (screenshotProtectionEnabled) {
+            win.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            win.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    fun setScreenshotProtection(enabled: Boolean) {
+        screenshotProtectionEnabled = enabled
+        trackedDialogs.toList().forEach { applyWindowSecurity(it) }
+    }
+
+    fun applyTheme(dark: Boolean) {
+        if (!isActivitySafe()) return
+        dialogRepainters.values.toList().forEach { painter ->
+            runCatching { painter(dark) }
+        }
+    }
 
     fun open(rootDir: File, onFilesChanged: () -> Unit = {}) {
+        if (!isActivitySafe()) return
         cancelFlag.set(false)
         isClosed.set(false)
 
         val dark = isDarkThemeProvider()
-        val bgHex = if (dark) "#0A0A0E" else "#FFFFFF"
-        val cardHex = if (dark) "#13131A" else "#F8FAFC"
-        val strokeHex = if (dark) "#242430" else "#CBD5E1"
+        val bgHex = if (dark) "#0E0E12" else "#FFFFFF"
+        val cardHex = if (dark) "#16161D" else "#F1F5F9"
+        val strokeHex = if (dark) "#1E1E26" else "#E2E8F0"
         val textPrimary = Color.parseColor(if (dark) "#F2F2F5" else "#0F172A")
-        val textMuted = Color.parseColor(if (dark) "#8A8A98" else "#475569")
+        val textMuted = Color.parseColor(if (dark) "#9CA3AF" else "#475569")
 
         val dialog = Dialog(activity)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         dialog.window?.setBackgroundDrawable(makeRoundedBg(bgHex, strokeHex, 16f))
+        applyWindowSecurity(dialog)
 
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -175,14 +204,36 @@ class StorageSpaceAnalyzer(
         root.addView(btnRow, matchWrap(top = dp(8)))
 
         dialog.setContentView(root)
+        var lastReport: AnalysisReport? = null
+        dialogRepainters[dialog] = { d ->
+            val rBg = if (d) "#0E0E12" else "#FFFFFF"
+            val rCard = if (d) "#16161D" else "#F1F5F9"
+            val rStroke = if (d) "#1E1E26" else "#E2E8F0"
+            val rPri = Color.parseColor(if (d) "#F2F2F5" else "#0F172A")
+            val rMut = Color.parseColor(if (d) "#9CA3AF" else "#475569")
+            dialog.window?.setBackgroundDrawable(makeRoundedBg(rBg, rStroke, 16f))
+            title.setTextColor(rPri)
+            subtitle.setTextColor(rMut)
+            progressWrap.background = makeRoundedBg(rCard, rStroke, 10f)
+            progressTv.setTextColor(rPri)
+            btnClose.background = makeRoundedBg(rCard, if (d) "#262D40" else "#CBD5E1", 10f)
+            btnClose.setTextColor(rPri)
+            lastReport?.let { rep ->
+                renderReport(body, rep, d, onFilesChanged) { runCatching { dialog.dismiss() } }
+            }
+        }
+        trackedDialogs.add(dialog)
         dialog.setOnDismissListener {
             isClosed.set(true)
             cancelFlag.set(true)
+            trackedDialogs.remove(dialog)
+            dialogRepainters.remove(dialog)
             unregisterDialog(dialog)
             runCatching { ioExecutor.shutdownNow() }
         }
 
         registerDialog(dialog)
+        applyWindowSecurity(dialog)
         dialog.show()
 
         ioExecutor.execute {
@@ -198,9 +249,10 @@ class StorageSpaceAnalyzer(
             }
             mainHandler.post {
                 if (isClosed.get() || !dialog.isShowing) return@post
+                lastReport = report
                 progressWrap.visibility = View.GONE
                 btnCancel.visibility = View.GONE
-                renderReport(body, report, dark, onFilesChanged) {
+                renderReport(body, report, isDarkThemeProvider(), onFilesChanged) {
                     runCatching { dialog.dismiss() }
                 }
             }
@@ -312,33 +364,30 @@ class StorageSpaceAnalyzer(
             body.addView(mutedLine("No deletable empty folders found.", textMuted))
         } else {
             val btnCleanEmpty = makeButton("Delete ${report.emptyFolders.size} Empty Folder(s)", dark, danger = true) {
-                val confirm = AlertDialog.Builder(activity)
-                    .setTitle("Delete ${report.emptyFolders.size} empty folder(s)?")
-                    .setMessage("Protected system and storage roots are always skipped.")
-                    .setPositiveButton("Delete") { _, _ ->
-                        var deleted = 0
-                        val deletedPaths = mutableListOf<String>()
-                        report.emptyFolders.forEach { p ->
-                            if (!LocalAdbEngine.isProtectedCriticalRoot(p)) {
-                                val f = File(p)
-                                if (f.exists() && f.isDirectory && f.listFiles()?.isEmpty() == true && f.delete()) {
-                                    deleted++
-                                    deletedPaths.add(p)
-                                }
+                showThemedConfirmDialog(
+                    title = "Delete ${report.emptyFolders.size} empty folder(s)?",
+                    message = "Protected system and storage roots are always skipped.",
+                    positiveLabel = "Delete",
+                    isDestructive = true
+                ) {
+                    var deleted = 0
+                    val deletedPaths = mutableListOf<String>()
+                    report.emptyFolders.forEach { p ->
+                        if (!LocalAdbEngine.isProtectedCriticalRoot(p)) {
+                            val f = File(p)
+                            if (f.exists() && f.isDirectory && f.listFiles()?.isEmpty() == true && f.delete()) {
+                                deleted++
+                                deletedPaths.add(p)
                             }
                         }
-                        if (deletedPaths.isNotEmpty()) {
-                            runCatching { MediaScannerConnection.scanFile(activity, deletedPaths.toTypedArray(), null, null) }
-                        }
-                        Toast.makeText(activity, "Removed $deleted empty folder(s)", Toast.LENGTH_SHORT).show()
-                        onFilesChanged()
-                        dismissParent()
                     }
-                    .setNegativeButton("Cancel", null)
-                    .create()
-                registerDialog(confirm)
-                confirm.setOnDismissListener { unregisterDialog(confirm) }
-                confirm.show()
+                    if (deletedPaths.isNotEmpty()) {
+                        runCatching { MediaScannerConnection.scanFile(activity, deletedPaths.toTypedArray(), null, null) }
+                    }
+                    Toast.makeText(activity, "Removed $deleted empty folder(s)", Toast.LENGTH_SHORT).show()
+                    onFilesChanged()
+                    dismissParent()
+                }
             }
             body.addView(btnCleanEmpty, matchWrap(bottom = dp(6)))
             report.emptyFolders.take(12).forEach { p ->
@@ -446,6 +495,95 @@ class StorageSpaceAnalyzer(
         setPadding(0, dp(2), 0, dp(2))
     }
 
+    private fun showThemedConfirmDialog(
+        title: String,
+        message: String,
+        positiveLabel: String,
+        isDestructive: Boolean = false,
+        onConfirm: () -> Unit
+    ) {
+        if (!isActivitySafe()) return
+        val dlg = Dialog(activity)
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dlg.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(18), dp(18), dp(16))
+        }
+        val titleTv = TextView(activity).apply {
+            text = title
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setTypeface(null, Typeface.BOLD)
+        }
+        val msgTv = TextView(activity).apply {
+            text = message
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(0, dp(8), 0, dp(16))
+        }
+        val row = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val btnCancel = Button(activity).apply {
+            isAllCaps = false
+            text = "Cancel"
+            minWidth = 0
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener { runCatching { dlg.dismiss() } }
+        }
+        val btnOk = Button(activity).apply {
+            isAllCaps = false
+            text = positiveLabel
+            minWidth = 0
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener {
+                runCatching { dlg.dismiss() }
+                onConfirm()
+            }
+        }
+        row.addView(btnCancel, weighted(1f, dp(8)))
+        row.addView(btnOk, weighted(1f, 0))
+        card.addView(titleTv)
+        card.addView(msgTv)
+        card.addView(row, matchWrap())
+
+        val repaint: (Boolean) -> Unit = { d ->
+            card.background = makeRoundedBg(if (d) "#0E0E12" else "#FFFFFF", if (d) "#1E1E26" else "#E2E8F0", 16f)
+            titleTv.setTextColor(Color.parseColor(if (d) "#F2F2F5" else "#0F172A"))
+            msgTv.setTextColor(Color.parseColor(if (d) "#9CA3AF" else "#475569"))
+            btnCancel.background = makeRoundedBg(if (d) "#16161D" else "#F1F5F9", if (d) "#1E1E26" else "#E2E8F0", 12f)
+            btnCancel.setTextColor(Color.parseColor(if (d) "#F2F2F5" else "#0F172A"))
+            btnOk.background = makeRoundedBg(
+                if (isDestructive) "#EF4444" else "#2563EB",
+                if (isDestructive) "#F87171" else "#3B82F6",
+                12f
+            )
+            btnOk.setTextColor(Color.WHITE)
+        }
+        repaint(isDarkThemeProvider())
+
+        dlg.setContentView(card)
+        dlg.window?.setLayout(
+            (activity.resources.displayMetrics.widthPixels * 0.90f).toInt(),
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        dialogRepainters[dlg] = repaint
+        trackedDialogs.add(dlg)
+        registerDialog(dlg)
+        applyWindowSecurity(dlg)
+        dlg.setOnDismissListener {
+            trackedDialogs.remove(dlg)
+            dialogRepainters.remove(dlg)
+            unregisterDialog(dlg)
+        }
+        dlg.show()
+    }
+
     private fun makeButton(label: String, dark: Boolean, primary: Boolean = false, danger: Boolean = false, onClick: () -> Unit) =
         Button(activity).apply {
             isAllCaps = false
@@ -455,11 +593,11 @@ class StorageSpaceAnalyzer(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTypeface(null, Typeface.BOLD)
             background = when {
-                danger -> makeRoundedBg("#991B1B", "#EF4444", 10f)
-                primary -> makeRoundedBg("#0D9488", "#14B8A6", 10f)
-                else -> makeRoundedBg(if (dark) "#1A1A24" else "#F1F5F9", if (dark) "#2C2C3C" else "#CBD5E1", 10f)
+                danger -> makeRoundedBg("#EF4444", "#F87171", 10f)
+                primary -> makeRoundedBg("#2563EB", "#3B82F6", 10f)
+                else -> makeRoundedBg(if (dark) "#16161D" else "#F1F5F9", if (dark) "#1E1E26" else "#E2E8F0", 10f)
             }
-            setTextColor(if (primary || danger) Color.WHITE else Color.parseColor(if (dark) "#E2E8F0" else "#0F172A"))
+            setTextColor(if (primary || danger) Color.WHITE else Color.parseColor(if (dark) "#F2F2F5" else "#0F172A"))
             setOnClickListener { onClick() }
         }
 

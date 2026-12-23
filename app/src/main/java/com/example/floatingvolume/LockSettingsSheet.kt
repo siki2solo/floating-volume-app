@@ -15,6 +15,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -23,18 +24,19 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 /**
- * Wave 1 Lock Settings Sheet:
+ * Lock Settings Sheet (AMOLED #000000 / Light Mode themed, per-dialog FLAG_SECURE):
  * - Setup Wizard (when Master Lock is unconfigured)
  * - FERRITE Lock tab (method, biometric, scramble, invisible pattern, FLAG_SECURE, timeout,
- *   screen-off auto-lock, Fake Crash w/ owner bypass, Duress Decoy PIN, Attempt Log viewer)
+ *   screen-off auto-lock, Fake Crash w/ owner bypass, Targeted Anti-Tamper Guard, Duress Decoy PIN, Attempt Log viewer)
+ * - Protected Apps tab & per-app rule editor
  * - Strictly non-destructive unconfigured decoy view when opened during Duress Decoy Mode.
- * (Protected Apps tab & per-app rule editor ship in Wave 2.)
  */
 class LockSettingsSheet(
     private val activity: Activity,
@@ -43,11 +45,55 @@ class LockSettingsSheet(
     private val onPolicyChanged: () -> Unit
 ) {
     private var dialog: Dialog? = null
+    private var lastForceSetupWizard: Boolean = false
+    private var screenshotProtectionEnabled: Boolean = false
+    private val trackedDialogs = mutableListOf<Dialog>()
+    private val dialogRepainters = mutableMapOf<Dialog, (Boolean) -> Unit>()
     private var activeTabIndex: Int = 0 // 0 = FERRITE Lock, 1 = Protected Apps
     private var appsFilterMode: Int = 0 // 0 = All, 1 = Protected, 2 = Stealth
     private var appsSearchQuery: String = ""
 
     private fun dp(v: Float): Int = (v * activity.resources.displayMetrics.density + 0.5f).toInt()
+
+    private fun isActivitySafe(): Boolean = !activity.isFinishing && !activity.isDestroyed
+
+    private fun applyDialogWindowSecurity(d: Dialog) {
+        val w = d.window ?: return
+        if (screenshotProtectionEnabled || manager.shouldUseFlagSecure()) {
+            w.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            w.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    private fun registerDialog(d: Dialog, painter: ((Boolean) -> Unit)? = null) {
+        trackedDialogs.add(d)
+        if (painter != null) {
+            dialogRepainters[d] = painter
+        }
+        applyDialogWindowSecurity(d)
+        d.setOnDismissListener {
+            trackedDialogs.remove(d)
+            dialogRepainters.remove(d)
+            if (dialog === d) dialog = null
+        }
+    }
+
+    fun setScreenshotProtection(enabled: Boolean) {
+        screenshotProtectionEnabled = enabled
+        trackedDialogs.toList().forEach { applyDialogWindowSecurity(it) }
+    }
+
+    fun applyTheme(dark: Boolean) {
+        if (!isActivitySafe()) return
+        val mainDlg = dialog
+        if (mainDlg != null && mainDlg.isShowing) {
+            show(forceSetupWizard = lastForceSetupWizard)
+        }
+        dialogRepainters.values.toList().forEach { painter ->
+            runCatching { painter(dark) }
+        }
+    }
 
     private fun bg(fillHex: String, strokeHex: String?, radiusDp: Float): GradientDrawable =
         GradientDrawable().apply {
@@ -58,6 +104,8 @@ class LockSettingsSheet(
         }
 
     fun show(forceSetupWizard: Boolean = false) {
+        if (!isActivitySafe()) return
+        lastForceSetupWizard = forceSetupWizard
         dismiss()
         val dark = isDarkThemeProvider()
         val sheetBg = if (dark) "#000000" else "#F8FAFC"
@@ -69,8 +117,10 @@ class LockSettingsSheet(
         val d = Dialog(activity).apply {
             requestWindowFeature(Window.FEATURE_NO_TITLE)
             window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         }
         dialog = d
+        registerDialog(d)
 
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -136,8 +186,176 @@ class LockSettingsSheet(
     }
 
     fun dismiss() {
-        runCatching { dialog?.dismiss() }
+        trackedDialogs.toList().forEach { d -> runCatching { if (d.isShowing) d.dismiss() } }
+        trackedDialogs.clear()
+        dialogRepainters.clear()
         dialog = null
+    }
+
+    private fun showThemedConfirmDialog(
+        title: String,
+        message: String,
+        positiveLabel: String,
+        isDestructive: Boolean = false,
+        onConfirm: () -> Unit
+    ) {
+        if (!isActivitySafe()) return
+        val dlg = Dialog(activity).apply {
+            requestWindowFeature(Window.FEATURE_NO_TITLE)
+            window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        }
+        val root = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val tvTitle = TextView(activity).apply { text = title; textSize = 16.5f; setTypeface(null, Typeface.BOLD) }
+        val tvMsg = TextView(activity).apply { text = message; textSize = 13f; setPadding(0, dp(8f), 0, dp(16f)) }
+        val btnCancel = Button(activity).apply {
+            isAllCaps = false; text = "Cancel"; textSize = 13f; minHeight = dp(48f)
+            setOnClickListener { dlg.dismiss() }
+        }
+        val btnOk = Button(activity).apply {
+            isAllCaps = false; text = positiveLabel; textSize = 13f; setTypeface(null, Typeface.BOLD); minHeight = dp(48f)
+            setOnClickListener { dlg.dismiss(); onConfirm() }
+        }
+        val btnRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        btnRow.addView(btnCancel, LinearLayout.LayoutParams(0, dp(48f), 1f).apply { marginEnd = dp(8f) })
+        btnRow.addView(btnOk, LinearLayout.LayoutParams(0, dp(48f), 1f))
+        root.addView(tvTitle); root.addView(tvMsg); root.addView(btnRow)
+
+        val paint: (Boolean) -> Unit = { dark ->
+            root.background = bg(if (dark) "#0E0E12" else "#FFFFFF", if (dark) "#1E1E26" else "#E2E8F0", 16f)
+            root.setPadding(dp(18f), dp(16f), dp(18f), dp(16f))
+            tvTitle.setTextColor(Color.parseColor(if (dark) "#F2F2F5" else "#0F172A"))
+            tvMsg.setTextColor(Color.parseColor(if (dark) "#9CA3AF" else "#475569"))
+            btnCancel.background = bg(if (dark) "#16161D" else "#F1F5F9", if (dark) "#262D40" else "#CBD5E1", 10f)
+            btnCancel.setTextColor(Color.parseColor(if (dark) "#E2E8F0" else "#334155"))
+            btnOk.background = bg(if (isDestructive) "#B91C1C" else "#2563EB", if (isDestructive) "#EF4444" else "#3B82F6", 10f)
+            btnOk.setTextColor(Color.WHITE)
+        }
+        paint(isDarkThemeProvider())
+        dlg.setContentView(root)
+        registerDialog(dlg, paint)
+        val dm = activity.resources.displayMetrics
+        dlg.window?.setLayout((dm.widthPixels * 0.90f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+        dlg.show()
+    }
+
+    private fun showThemedPatternDialog(
+        title: String,
+        onPatternEntered: (Dialog, PatternLockView, List<Int>) -> Unit
+    ) {
+        if (!isActivitySafe()) return
+        val dlg = Dialog(activity).apply {
+            requestWindowFeature(Window.FEATURE_NO_TITLE)
+            window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        }
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        val tvTitle = TextView(activity).apply { text = title; textSize = 16.5f; setTypeface(null, Typeface.BOLD); setPadding(0, 0, 0, dp(10f)) }
+        val pv = PatternLockView(activity).apply { darkTheme = isDarkThemeProvider() }
+        val btnCancel = Button(activity).apply {
+            isAllCaps = false; text = "Cancel"; textSize = 13f; minHeight = dp(48f)
+            setOnClickListener { dlg.dismiss() }
+        }
+        root.addView(tvTitle)
+        root.addView(pv, LinearLayout.LayoutParams(dp(240f), dp(240f)))
+        root.addView(btnCancel, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48f)).apply { topMargin = dp(10f) })
+
+        val paint: (Boolean) -> Unit = { dark ->
+            root.background = bg(if (dark) "#0E0E12" else "#FFFFFF", if (dark) "#1E1E26" else "#E2E8F0", 16f)
+            root.setPadding(dp(18f), dp(16f), dp(18f), dp(16f))
+            tvTitle.setTextColor(Color.parseColor(if (dark) "#F2F2F5" else "#0F172A"))
+            pv.darkTheme = dark
+            pv.invalidate()
+            btnCancel.background = bg(if (dark) "#16161D" else "#F1F5F9", if (dark) "#262D40" else "#CBD5E1", 10f)
+            btnCancel.setTextColor(Color.parseColor(if (dark) "#E2E8F0" else "#334155"))
+        }
+        paint(isDarkThemeProvider())
+        pv.onPatternComplete = { nodes -> onPatternEntered(dlg, pv, nodes) }
+        dlg.setContentView(root)
+        registerDialog(dlg, paint)
+        val dm = activity.resources.displayMetrics
+        dlg.window?.setLayout((dm.widthPixels * 0.90f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+        dlg.show()
+    }
+
+    private fun showThemedInputDialog(
+        title: String,
+        message: String?,
+        hint: String,
+        isPin: Boolean,
+        positiveLabel: String,
+        onSubmit: (String) -> Unit
+    ) {
+        if (!isActivitySafe()) return
+        val dlg = Dialog(activity).apply {
+            requestWindowFeature(Window.FEATURE_NO_TITLE)
+            window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+        }
+        val root = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val tvTitle = TextView(activity).apply { text = title; textSize = 16.5f; setTypeface(null, Typeface.BOLD) }
+        val tvMsg = if (!message.isNullOrBlank()) TextView(activity).apply { text = message; textSize = 12.5f; setPadding(0, dp(6f), 0, dp(10f)) } else null
+        val input = EditText(activity).apply {
+            this.hint = hint
+            inputType = if (isPin) {
+                InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            } else {
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            }
+            setSingleLine(true)
+            minHeight = dp(48f)
+            setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
+        }
+        val btnCancel = Button(activity).apply {
+            isAllCaps = false; text = "Cancel"; textSize = 13f; minHeight = dp(48f)
+            setOnClickListener { dlg.dismiss() }
+        }
+        val btnSave = Button(activity).apply {
+            isAllCaps = false; text = positiveLabel; textSize = 13f; setTypeface(null, Typeface.BOLD); minHeight = dp(48f)
+            setOnClickListener {
+                val value = input.text?.toString().orEmpty()
+                dlg.dismiss()
+                onSubmit(value)
+            }
+        }
+        val btnRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(12f), 0, 0)
+        }
+        btnRow.addView(btnCancel, LinearLayout.LayoutParams(0, dp(48f), 1f).apply { marginEnd = dp(8f) })
+        btnRow.addView(btnSave, LinearLayout.LayoutParams(0, dp(48f), 1f))
+        root.addView(tvTitle)
+        if (tvMsg != null) root.addView(tvMsg) else input.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10f) }
+        root.addView(input)
+        root.addView(btnRow)
+
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+            val imeBot = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            v.setPadding(dp(18f), dp(16f), dp(18f), dp(16f) + imeBot)
+            insets
+        }
+
+        val paint: (Boolean) -> Unit = { dark ->
+            root.background = bg(if (dark) "#0E0E12" else "#FFFFFF", if (dark) "#1E1E26" else "#E2E8F0", 16f)
+            root.setPadding(dp(18f), dp(16f), dp(18f), dp(16f))
+            tvTitle.setTextColor(Color.parseColor(if (dark) "#F2F2F5" else "#0F172A"))
+            tvMsg?.setTextColor(Color.parseColor(if (dark) "#9CA3AF" else "#475569"))
+            input.background = bg(if (dark) "#16161D" else "#F1F5F9", if (dark) "#262D40" else "#CBD5E1", 10f)
+            input.setTextColor(Color.parseColor(if (dark) "#F2F2F5" else "#0F172A"))
+            input.setHintTextColor(Color.parseColor(if (dark) "#64748B" else "#94A3B8"))
+            btnCancel.background = bg(if (dark) "#16161D" else "#F1F5F9", if (dark) "#262D40" else "#CBD5E1", 10f)
+            btnCancel.setTextColor(Color.parseColor(if (dark) "#E2E8F0" else "#334155"))
+            btnSave.background = bg("#2563EB", "#3B82F6", 10f)
+            btnSave.setTextColor(Color.WHITE)
+        }
+        paint(isDarkThemeProvider())
+        dlg.setContentView(root)
+        registerDialog(dlg, paint)
+        val dm = activity.resources.displayMetrics
+        dlg.window?.setLayout((dm.widthPixels * 0.90f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+        dlg.show()
+        input.requestFocus()
     }
 
     /**
@@ -432,16 +650,16 @@ class LockSettingsSheet(
             background = bg(if (dark) "#1A0B0D" else "#FEF2F2", "#EF4444", 10f)
             minHeight = dp(48f)
             setOnClickListener {
-                AlertDialog.Builder(activity)
-                    .setTitle("Disable App Lock?")
-                    .setMessage("Clears your Master Lock and Duress PIN from app_lock/.")
-                    .setPositiveButton("Disable") { _, _ ->
-                        manager.disableMasterLock()
-                        onPolicyChanged()
-                        d.dismiss()
-                    }
-                    .setNegativeButton("Cancel", null)
-                    .show()
+                showThemedConfirmDialog(
+                    title = "Disable App Lock?",
+                    message = "Clears your Master Lock and Duress PIN from app_lock/.",
+                    positiveLabel = "Disable",
+                    isDestructive = true
+                ) {
+                    manager.disableMasterLock()
+                    onPolicyChanged()
+                    d.dismiss()
+                }
             }
         }, LinearLayout.LayoutParams(0, dp(48f), 1f))
         statusCard.addView(actRow)
@@ -614,15 +832,7 @@ class LockSettingsSheet(
     private fun showDuressDialog(parentDialog: Dialog) {
         val mode = manager.getMasterMode()
         if (mode == AppLockManager.LockAuthMode.PATTERN) {
-            val pv = PatternLockView(activity).apply {
-                darkTheme = isDarkThemeProvider()
-            }
-            val dlg = AlertDialog.Builder(activity)
-                .setTitle("Draw Duress Pattern")
-                .setView(pv)
-                .setNegativeButton("Cancel", null)
-                .create()
-            pv.onPatternComplete = { nodes ->
+            showThemedPatternDialog("Draw Duress Pattern") { dlg, pv, nodes ->
                 val encoded = AppLockManager.encodePattern(nodes)
                 manager.setDuressSecretAsync(encoded, mode) { ok ->
                     activity.runOnUiThread {
@@ -641,38 +851,28 @@ class LockSettingsSheet(
                     }
                 }
             }
-            dlg.show()
             return
         }
 
         val isPin = mode == AppLockManager.LockAuthMode.PIN
-        val input = EditText(activity).apply {
-            hint = if (isPin) "Decoy PIN (4–8 digits)" else "Decoy Password (min 4 chars)"
-            inputType = if (isPin) {
-                InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
-            } else {
-                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            }
-            setSingleLine(true)
-        }
-        AlertDialog.Builder(activity)
-            .setTitle("Set Duress Decoy Code")
-            .setMessage("Must differ from your Master code. Opening this code never modifies or deletes your real data.")
-            .setView(input)
-            .setPositiveButton("Save") { _, _ ->
-                manager.setDuressSecretAsync(input.text?.toString().orEmpty(), mode) { ok ->
-                    activity.runOnUiThread {
-                        Toast.makeText(
-                            activity,
-                            if (ok) "Duress decoy code saved" else "Invalid code or matches Master",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                        if (ok) show()
-                    }
+        showThemedInputDialog(
+            title = "Set Duress Decoy Code",
+            message = "Must differ from your Master code. Opening this code never modifies or deletes your real data.",
+            hint = if (isPin) "Decoy PIN (4–8 digits)" else "Decoy Password (min 4 chars)",
+            isPin = isPin,
+            positiveLabel = "Save"
+        ) { value ->
+            manager.setDuressSecretAsync(value, mode) { ok ->
+                activity.runOnUiThread {
+                    Toast.makeText(
+                        activity,
+                        if (ok) "Duress decoy code saved" else "Invalid code or matches Master",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    if (ok) show()
                 }
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+        }
     }
 
     private fun makeCard(fillHex: String, strokeHex: String): LinearLayout =
@@ -833,12 +1033,13 @@ class LockSettingsSheet(
                     isFocusable = true
                     setOnClickListener {
                         if (pkg == "com.android.settings" && rule == null) {
-                            AlertDialog.Builder(activity)
-                                .setTitle("Protect Android Settings?")
-                                .setMessage("Locking Settings can block troubleshooting if you forget your code. Prefer Anti-Tamper Guard on the FERRITE Lock tab unless you really want full Settings locking.")
-                                .setPositiveButton("Configure") { _, _ -> openPerAppRuleEditor(pkg, label, null, homePkgs, dark, cardBg, strokeHex, textPri, textSec) }
-                                .setNegativeButton("Cancel", null)
-                                .show()
+                            showThemedConfirmDialog(
+                                title = "Protect Android Settings?",
+                                message = "Locking Settings can block troubleshooting if you forget your code. Prefer Anti-Tamper Guard on the FERRITE Lock tab unless you really want full Settings locking.",
+                                positiveLabel = "Configure"
+                            ) {
+                                openPerAppRuleEditor(pkg, label, null, homePkgs, dark, cardBg, strokeHex, textPri, textSec)
+                            }
                         } else {
                             openPerAppRuleEditor(pkg, label, rule, homePkgs, dark, cardBg, strokeHex, textPri, textSec)
                         }
@@ -888,15 +1089,14 @@ class LockSettingsSheet(
                     setOnCheckedChangeListener { _, checked ->
                         if (checked && pkg == "com.android.settings" && rule == null) {
                             isChecked = false
-                            AlertDialog.Builder(activity)
-                                .setTitle("Protect Android Settings?")
-                                .setMessage("Use Targeted Anti-Tamper Guard unless you want all Settings screens locked.")
-                                .setPositiveButton("Enable") { _, _ ->
-                                    manager.upsertRule(AppLockManager.AppRule(pkg, label, enabled = true), homePkgs)
-                                    renderApps()
-                                }
-                                .setNegativeButton("Cancel", null)
-                                .show()
+                            showThemedConfirmDialog(
+                                title = "Protect Android Settings?",
+                                message = "Use Targeted Anti-Tamper Guard unless you want all Settings screens locked.",
+                                positiveLabel = "Enable"
+                            ) {
+                                manager.upsertRule(AppLockManager.AppRule(pkg, label, enabled = true), homePkgs)
+                                renderApps()
+                            }
                             return@setOnCheckedChangeListener
                         }
                         val nextRule = (rule ?: AppLockManager.AppRule(pkg, label)).copy(enabled = checked)
@@ -957,7 +1157,9 @@ class LockSettingsSheet(
         val editorDialog = Dialog(activity).apply {
             requestWindowFeature(Window.FEATURE_NO_TITLE)
             window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         }
+        registerDialog(editorDialog)
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             background = bg(if (dark) "#000000" else "#F8FAFC", strokeHex, 18f)
@@ -1213,13 +1415,7 @@ class LockSettingsSheet(
 
     private fun showCustomAppSecretDialog(pkg: String, label: String, mode: AppLockManager.LockAuthMode) {
         if (mode == AppLockManager.LockAuthMode.PATTERN) {
-            val pv = PatternLockView(activity).apply { darkTheme = isDarkThemeProvider() }
-            val dlg = AlertDialog.Builder(activity)
-                .setTitle("Pattern for $label")
-                .setView(pv)
-                .setNegativeButton("Cancel", null)
-                .create()
-            pv.onPatternComplete = { nodes ->
+            showThemedPatternDialog("Pattern for $label") { dlg, pv, nodes ->
                 val encoded = AppLockManager.encodePattern(nodes)
                 manager.setAppCustomSecretAsync(pkg, encoded, mode) { ok ->
                     activity.runOnUiThread {
@@ -1228,30 +1424,21 @@ class LockSettingsSheet(
                     }
                 }
             }
-            dlg.show()
             return
         }
         val isPin = mode == AppLockManager.LockAuthMode.PIN
-        val input = EditText(activity).apply {
-            hint = if (isPin) "Custom PIN (4–8 digits)" else "Custom Password (min 4 chars)"
-            inputType = if (isPin) {
-                InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
-            } else {
-                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            }
-            setSingleLine(true)
-        }
-        AlertDialog.Builder(activity)
-            .setTitle("Secret for $label")
-            .setView(input)
-            .setPositiveButton("Save") { _, _ ->
-                manager.setAppCustomSecretAsync(pkg, input.text?.toString().orEmpty(), mode) { ok ->
-                    activity.runOnUiThread {
-                        Toast.makeText(activity, if (ok) "Custom secret saved" else "Invalid code", Toast.LENGTH_SHORT).show()
-                    }
+        showThemedInputDialog(
+            title = "Secret for $label",
+            message = "Stored separately from your Master Lock.",
+            hint = if (isPin) "Custom PIN (4–8 digits)" else "Custom Password (min 4 chars)",
+            isPin = isPin,
+            positiveLabel = "Save"
+        ) { value ->
+            manager.setAppCustomSecretAsync(pkg, value, mode) { ok ->
+                activity.runOnUiThread {
+                    Toast.makeText(activity, if (ok) "Custom secret saved" else "Invalid code", Toast.LENGTH_SHORT).show()
                 }
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+        }
     }
 }

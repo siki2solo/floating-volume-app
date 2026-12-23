@@ -419,4 +419,136 @@ class FilesUtilitiesTest {
         assertEquals(PureArchiveEngine.ArchiveFormat.ZST, PureArchiveEngine.detectFormat(zst, "data.bin"))
         assertEquals(PureArchiveEngine.ArchiveFormat.CAB, PureArchiveEngine.detectFormat(cab, "data.bin"))
     }
+
+    @Test
+    fun formatRootDisplayLabel_standardizesInternalStorageAndPreservesSubfolders() {
+        assertEquals("Internal Storage", ZArchiverController.formatRootDisplayLabel("/storage/emulated/0"))
+        assertEquals("Internal Storage", ZArchiverController.formatRootDisplayLabel("/storage/emulated/0/"))
+        assertEquals("Internal Storage", ZArchiverController.formatRootDisplayLabel("0"))
+        assertEquals("/", ZArchiverController.formatRootDisplayLabel("/"))
+        assertEquals("/", ZArchiverController.formatRootDisplayLabel(""))
+        assertEquals("Download", ZArchiverController.formatRootDisplayLabel("/storage/emulated/0/Download"))
+        assertEquals("files", ZArchiverController.formatRootDisplayLabel("/storage/emulated/0/Android/data/com.example/files/"))
+        assertEquals("Storage", ZArchiverController.formatParentBreadcrumb("/storage/emulated/0"))
+        assertEquals("Internal Storage", ZArchiverController.formatParentBreadcrumb("/storage/emulated/0/Download"))
+        assertEquals("Internal Storage/Download", ZArchiverController.formatParentBreadcrumb("/storage/emulated/0/Download/Docs"))
+        assertEquals("ROOT", ZArchiverController.formatParentBreadcrumb("/"))
+    }
+
+    @Test
+    fun canWriteCurrentDir_enforcesPermissionsReadOnly0711AndSafRules() {
+        // Missing both All Files Access and ADB
+        assertFalse(
+            ZArchiverController.canWriteCurrentDir(
+                path = "/storage/emulated/0/Download",
+                hasAllFilesAccess = false,
+                adbConnected = false,
+                isRootReadOnly = false,
+                isRestricted0711 = false,
+                isSafWritable = false
+            )
+        )
+        // ROOT_READ_ONLY paths always false even with full permissions + ADB
+        listOf("/", "/system", "/system/app", "/vendor", "/etc", "/proc/self").forEach { roPath ->
+            assertFalse(
+                "Expected RO path $roPath to be non-writable",
+                ZArchiverController.canWriteCurrentDir(
+                    path = roPath,
+                    hasAllFilesAccess = true,
+                    adbConnected = true,
+                    isRootReadOnly = false,
+                    isRestricted0711 = false,
+                    isSafWritable = false
+                )
+            )
+        }
+        // 0711 traverse-only parents always false
+        listOf("/storage/emulated", "/data").forEach { p ->
+            assertFalse(
+                "Expected 0711 parent $p to be non-writable",
+                ZArchiverController.canWriteCurrentDir(
+                    path = p,
+                    hasAllFilesAccess = true,
+                    adbConnected = true,
+                    isRootReadOnly = false,
+                    isRestricted0711 = false,
+                    isSafWritable = false
+                )
+            )
+        }
+        // Explicit isRootReadOnly / isRestricted0711 flags
+        assertFalse(
+            ZArchiverController.canWriteCurrentDir(
+                path = "/storage/emulated/0/Download",
+                hasAllFilesAccess = true,
+                adbConnected = true,
+                isRootReadOnly = true,
+                isRestricted0711 = false,
+                isSafWritable = false
+            )
+        )
+        assertFalse(
+            ZArchiverController.canWriteCurrentDir(
+                path = "/storage/emulated/0/Download",
+                hasAllFilesAccess = true,
+                adbConnected = true,
+                isRootReadOnly = false,
+                isRestricted0711 = true,
+                isSafWritable = false
+            )
+        )
+        // SAF read-only vs writable
+        assertFalse(
+            ZArchiverController.canWriteCurrentDir(
+                path = "content://com.android.externalstorage.documents/tree/primary%3ADownload",
+                hasAllFilesAccess = true,
+                adbConnected = true,
+                isRootReadOnly = false,
+                isRestricted0711 = false,
+                isSafWritable = false
+            )
+        )
+        assertTrue(
+            ZArchiverController.canWriteCurrentDir(
+                path = "content://com.android.externalstorage.documents/tree/primary%3ADownload",
+                hasAllFilesAccess = false,
+                adbConnected = false,
+                isRootReadOnly = false,
+                isRestricted0711 = false,
+                isSafWritable = true
+            )
+        )
+        // Writable Internal Storage with All Files Access
+        assertTrue(
+            ZArchiverController.canWriteCurrentDir(
+                path = "/storage/emulated/0/Download",
+                hasAllFilesAccess = true,
+                adbConnected = false,
+                isRootReadOnly = false,
+                isRestricted0711 = false,
+                isSafWritable = false
+            )
+        )
+        // Android/data requires ADB UID 2000
+        assertFalse(
+            ZArchiverController.canWriteCurrentDir(
+                path = "/storage/emulated/0/Android/data/com.example/files",
+                hasAllFilesAccess = true,
+                adbConnected = false,
+                isRootReadOnly = false,
+                isRestricted0711 = false,
+                isSafWritable = false
+            )
+        )
+        assertTrue(
+            ZArchiverController.canWriteCurrentDir(
+                path = "/storage/emulated/0/Android/data/com.example/files",
+                hasAllFilesAccess = false,
+                adbConnected = true,
+                isRootReadOnly = false,
+                isRestricted0711 = false,
+                isSafWritable = false
+            )
+        )
+    }
 }

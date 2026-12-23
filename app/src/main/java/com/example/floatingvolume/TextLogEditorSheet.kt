@@ -18,6 +18,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
+import android.view.WindowManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -58,6 +59,30 @@ class TextLogEditorSheet(
         Thread(r, "FerriteTextEditorIo").apply { isDaemon = true }
     }
     private val isClosed = AtomicBoolean(false)
+    private var screenshotProtectionEnabled: Boolean = false
+    private var activeDialog: Dialog? = null
+    private var currentRepainter: ((Boolean) -> Unit)? = null
+
+    private fun isActivitySafe(): Boolean = !activity.isFinishing && !activity.isDestroyed
+
+    private fun applyWindowSecurity(d: Dialog) {
+        val win = d.window ?: return
+        if (screenshotProtectionEnabled) {
+            win.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            win.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    fun setScreenshotProtection(enabled: Boolean) {
+        screenshotProtectionEnabled = enabled
+        activeDialog?.let { applyWindowSecurity(it) }
+    }
+
+    fun applyTheme(dark: Boolean) {
+        if (!isActivitySafe()) return
+        currentRepainter?.invoke(dark)
+    }
 
     fun open(
         title: String,
@@ -69,6 +94,7 @@ class TextLogEditorSheet(
         saveAtomicBytes: ((bytes: ByteArray, tempPath: String) -> String?)? = null,
         onSaved: () -> Unit = {}
     ) {
+        if (!isActivitySafe()) return
         if (byteSizeHint > MAX_EDITOR_BYTES.toLong()) {
             Toast.makeText(
                 activity,
@@ -79,15 +105,16 @@ class TextLogEditorSheet(
         }
 
         val dark = isDarkThemeProvider()
-        val bgHex = if (dark) "#0A0A0E" else "#FFFFFF"
-        val cardHex = if (dark) "#13131A" else "#F8FAFC"
-        val strokeHex = if (dark) "#242430" else "#CBD5E1"
+        val bgHex = if (dark) "#0E0E12" else "#FFFFFF"
+        val cardHex = if (dark) "#16161D" else "#F1F5F9"
+        val strokeHex = if (dark) "#1E1E26" else "#E2E8F0"
         val textPrimary = Color.parseColor(if (dark) "#F2F2F5" else "#0F172A")
-        val textMuted = Color.parseColor(if (dark) "#8A8A98" else "#475569")
+        val textMuted = Color.parseColor(if (dark) "#9CA3AF" else "#475569")
 
         val dialog = Dialog(activity)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         dialog.window?.setBackgroundDrawable(makeRoundedBg(bgHex, strokeHex, 16f))
+        applyWindowSecurity(dialog)
 
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -228,8 +255,35 @@ class TextLogEditorSheet(
         root.addView(btnRow, matchWrap())
 
         dialog.setContentView(root)
+        val repaint: (Boolean) -> Unit = { d ->
+            val rBg = if (d) "#0E0E12" else "#FFFFFF"
+            val rCard = if (d) "#16161D" else "#F1F5F9"
+            val rStroke = if (d) "#1E1E26" else "#E2E8F0"
+            val rPri = Color.parseColor(if (d) "#F2F2F5" else "#0F172A")
+            val rMut = Color.parseColor(if (d) "#9CA3AF" else "#475569")
+            dialog.window?.setBackgroundDrawable(makeRoundedBg(rBg, rStroke, 16f))
+            headerTv.setTextColor(rPri)
+            pathTv.setTextColor(rMut)
+            searchInput.setTextColor(rPri)
+            searchInput.setHintTextColor(rMut)
+            searchInput.background = makeRoundedBg(rCard, rStroke, 10f)
+            matchTv.setTextColor(rMut)
+            scroll.background = makeRoundedBg(rCard, rStroke, 10f)
+            editor.setTextColor(rPri)
+            statusTv.setTextColor(rMut)
+            btnCopy.background = makeRoundedBg(rCard, if (d) "#262D40" else "#CBD5E1", 10f)
+            btnCopy.setTextColor(rPri)
+            btnClose.background = makeRoundedBg(rCard, if (d) "#262D40" else "#CBD5E1", 10f)
+            btnClose.setTextColor(rPri)
+            btnSave.background = makeRoundedBg("#2563EB", "#3B82F6", 10f)
+            btnSave.setTextColor(Color.WHITE)
+        }
+        activeDialog = dialog
+        currentRepainter = repaint
         dialog.setOnDismissListener {
             isClosed.set(true)
+            activeDialog = null
+            currentRepainter = null
             unregisterDialog(dialog)
             runCatching { ioExecutor.shutdownNow() }
         }
@@ -284,7 +338,9 @@ class TextLogEditorSheet(
             }
         }
 
+        if (!isActivitySafe()) return
         registerDialog(dialog)
+        applyWindowSecurity(dialog)
         dialog.show()
 
         ioExecutor.execute {

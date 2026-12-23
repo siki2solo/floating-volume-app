@@ -15,6 +15,7 @@ import java.util.Locale
 import java.util.Random
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
 
@@ -26,7 +27,8 @@ class AppLockManager(
     private val storageDir: File,
     private val ownPackage: String = "",
     private val elapsedClock: () -> Long = { SystemClock.elapsedRealtime() },
-    private val wallClock: () -> Long = { System.currentTimeMillis() }
+    private val wallClock: () -> Long = { System.currentTimeMillis() },
+    private val chmodFn: (File) -> Unit = { defaultApplyPosix0600(it) }
 ) {
 
     enum class LockAuthMode {
@@ -260,6 +262,13 @@ class AppLockManager(
         val failedCount: Int = 0
     )
 
+    data class CachedLockSnapshot(
+        val version: Long = 0L,
+        val configured: Boolean = false,
+        val config: AppLockConfig = AppLockConfig(),
+        val rules: Map<String, AppRule> = emptyMap()
+    )
+
     private val lock = Any()
     private val configFile = File(storageDir, FILE_CONFIG)
     private val secretsFile = File(storageDir, FILE_SECRETS)
@@ -303,6 +312,9 @@ class AppLockManager(
         clampRebootStaleLockoutLocked()
         if (config.masterEnabled && masterSecret != null) {
             isAppLocked = true
+        }
+        synchronized(lock) {
+            publishSnapshotLocked()
         }
     }
 
@@ -349,6 +361,7 @@ class AppLockManager(
             if (attemptLog.size > MAX_ATTEMPT_LOG) {
                 attemptLog = attemptLog.takeLast(MAX_ATTEMPT_LOG).toMutableList()
             }
+            publishSnapshotLocked()
         }
     }
 
@@ -377,6 +390,21 @@ class AppLockManager(
     }
 
     fun getConfig(): AppLockConfig = synchronized(lock) { config }
+
+    fun getCachedSnapshot(): CachedLockSnapshot = processCachedSnapshot
+
+    fun getPolicyVersion(): Long = processPolicyVersion.get()
+
+    private fun publishSnapshotLocked() {
+        val nextVer = processPolicyVersion.incrementAndGet()
+        val snap = CachedLockSnapshot(
+            version = nextVer,
+            configured = config.masterEnabled && masterSecret != null,
+            config = config,
+            rules = appRules.toMap()
+        )
+        processCachedSnapshot = snap
+    }
 
     fun isConfigured(): Boolean = synchronized(lock) {
         config.masterEnabled && masterSecret != null
@@ -859,6 +887,7 @@ class AppLockManager(
                 lastUnlockedSetElapsedMs = now,
                 lastUnlockedAtElapsedMs = now
             )
+            publishSnapshotLocked()
         }
     }
 
@@ -912,7 +941,7 @@ class AppLockManager(
                     if (clearScreenOffTemp) rulesDirty = true
                 }
             }
-            if (rulesDirty) persistRulesLocked()
+            if (rulesDirty) persistRulesLocked() else publishSnapshotLocked()
         }
     }
 
@@ -937,11 +966,10 @@ class AppLockManager(
     }
 
     fun shouldInterceptPackage(packageName: String): AppRule? {
-        synchronized(lock) {
-            if (!isConfigured()) return null
-            val rule = appRules[packageName] ?: return null
-            return if (shouldInterceptAppRule(rule, elapsedClock())) rule else null
-        }
+        val snap = processCachedSnapshot
+        if (!snap.configured) return null
+        val rule = snap.rules[packageName] ?: return null
+        return if (shouldInterceptAppRule(rule, elapsedClock())) rule else null
     }
 
     private fun recordLogLocked(scopePkg: String, methodLabel: String, outcome: LockOutcome) {
@@ -957,12 +985,14 @@ class AppLockManager(
 
     private fun persistConfigLocked() {
         writeAtomicPrivateFile(configFile, config.toJson().toString())
+        publishSnapshotLocked()
     }
 
     private fun persistRulesLocked() {
         val root = JSONObject()
         appRules.forEach { (pkgKey, r) -> root.put(pkgKey, r.toJson()) }
         writeAtomicPrivateFile(rulesFile, root.toString())
+        publishSnapshotLocked()
     }
 
     private fun persistSecretsLocked() {
@@ -976,6 +1006,7 @@ class AppLockManager(
             }
         }
         writeAtomicPrivateFile(secretsFile, root.toString())
+        publishSnapshotLocked()
     }
 
     private fun persistAttemptLogLocked() {
@@ -985,17 +1016,7 @@ class AppLockManager(
     }
 
     private fun writeAtomicPrivateFile(target: File, content: String) {
-        runCatching {
-            if (!storageDir.exists()) storageDir.mkdirs()
-            val tmp = File(storageDir, "${target.name}.tmp")
-            tmp.writeText(content, StandardCharsets.UTF_8)
-            applyPosixMode(tmp, 384) // 0600
-            if (!tmp.renameTo(target)) {
-                target.writeText(content, StandardCharsets.UTF_8)
-                tmp.delete()
-            }
-            applyPosixMode(target, 384) // 0600
-        }
+        writeAtomicPrivateFileWithMode(target, content, chmodFn)
     }
 
     private fun readJsonFile(file: File): JSONObject? = runCatching {
@@ -1016,7 +1037,79 @@ class AppLockManager(
         }
     }
 
+    enum class LockEventAction {
+        EVALUATE_LOCK_AND_TAMPER,
+        ANTI_TAMPER_SCAN_ONLY,
+        SKIP
+    }
+
     companion object {
+        fun classifyAccessibilityEventForLock(
+            isWindowStateChanged: Boolean,
+            isContentChanged: Boolean,
+            isHighFreqScrollOrText: Boolean,
+            isSettingsPackage: Boolean
+        ): LockEventAction {
+            if (isHighFreqScrollOrText) return LockEventAction.SKIP
+            if (isWindowStateChanged) return LockEventAction.EVALUATE_LOCK_AND_TAMPER
+            if (isContentChanged && isSettingsPackage) return LockEventAction.ANTI_TAMPER_SCAN_ONLY
+            return LockEventAction.SKIP
+        }
+
+        private val processPolicyVersion = AtomicLong(0L)
+
+        @Volatile
+        private var processCachedSnapshot: CachedLockSnapshot = CachedLockSnapshot()
+
+        fun getProcessCachedSnapshot(): CachedLockSnapshot = processCachedSnapshot
+
+        fun getProcessPolicyVersion(): Long = processPolicyVersion.get()
+
+        fun defaultApplyPosix0600(file: File) {
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    Os.chmod(file.absolutePath, 384) // 0600 owner rw only
+                }
+            }
+        }
+
+        /**
+         * Strictly orders temp-file creation -> 0600 chmod BEFORE writing bytes -> atomic rename -> 0600 chmod,
+         * cleaning up the .tmp file on any failure. Accepts injected chmodFn for pure-JVM unit tests.
+         */
+        fun writeAtomicPrivateFileWithMode(
+            target: File,
+            content: String,
+            chmodFn: (File) -> Unit = { defaultApplyPosix0600(it) },
+            failBeforeRenameForTest: Boolean = false
+        ): Boolean {
+            val parent = target.parentFile
+            if (parent != null && !parent.exists()) {
+                runCatching { parent.mkdirs() }
+            }
+            val tmp = File(parent, "${target.name}.tmp")
+            return try {
+                if (tmp.exists()) tmp.delete()
+                tmp.createNewFile()
+                chmodFn(tmp) // 0600 applied BEFORE any sensitive bytes are written
+                tmp.writeText(content, StandardCharsets.UTF_8)
+                if (failBeforeRenameForTest) {
+                    throw IllegalStateException("Injected rename failure for test")
+                }
+                if (!tmp.renameTo(target)) {
+                    if (!target.exists()) target.createNewFile()
+                    chmodFn(target)
+                    target.writeText(content, StandardCharsets.UTF_8)
+                    tmp.delete()
+                }
+                chmodFn(target)
+                true
+            } catch (_: Exception) {
+                runCatching { if (tmp.exists()) tmp.delete() }
+                false
+            }
+        }
+
         const val APP_LOCK_DIR_NAME = "app_lock"
         const val FILE_CONFIG = "config.json"
         const val FILE_SECRETS = "secrets.json"

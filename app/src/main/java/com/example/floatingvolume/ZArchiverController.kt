@@ -1,7 +1,6 @@
 package com.example.floatingvolume
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.app.Dialog
 import android.content.ActivityNotFoundException
 import android.content.ClipData
@@ -9,6 +8,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.Typeface
@@ -31,18 +31,26 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.Window
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.webkit.MimeTypeMap
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -159,6 +167,10 @@ class ZArchiverController(
         Thread(r, "FerriteFilesIo").apply { isDaemon = true }
     }
     private val activeDialogs = CopyOnWriteArrayList<Dialog>()
+    private val dialogRepainters = mutableMapOf<Dialog, (Boolean) -> Unit>()
+    private var screenshotProtectionEnabled: Boolean = false
+    private var activeTextEditorSheet: TextLogEditorSheet? = null
+    private var activeStorageAnalyzer: StorageSpaceAnalyzer? = null
     private val isDetached = AtomicBoolean(false)
     private val isBusy = AtomicBoolean(false)
     private val cancelOpFlag = AtomicBoolean(false)
@@ -204,7 +216,7 @@ class ZArchiverController(
     private lateinit var tvHeaderTitle: TextView
     private lateinit var tvHeaderParent: TextView
     private lateinit var btnHeaderSearch: Button
-    private lateinit var btnHeaderViewSort: Button
+    private lateinit var btnHeaderViewSort: ImageButton
     private lateinit var btnHeaderMore: Button
     private lateinit var btnSearchClose: Button
     private lateinit var etSearchQuery: EditText
@@ -239,7 +251,7 @@ class ZArchiverController(
         }
         applyTheme(isDark)
         if (currentFrame == null) {
-            openInternalStorageRoot(LocalAdbEngine.INTERNAL_STORAGE_ROOT, "0")
+            openInternalStorageRoot(LocalAdbEngine.INTERNAL_STORAGE_ROOT, "Internal Storage")
         } else {
             refreshCurrentDirectory()
         }
@@ -311,10 +323,12 @@ class ZArchiverController(
             b.setTextColor(textPrimary)
         }
 
-        listOf(btnHeaderBack, btnHeaderSearch, btnHeaderViewSort, btnHeaderMore, btnSearchClose, btnSearchClear).forEach { b ->
+        listOf(btnHeaderBack, btnHeaderSearch, btnHeaderMore, btnSearchClose, btnSearchClear).forEach { b ->
             b.background = ColorDrawable(Color.TRANSPARENT)
             b.setTextColor(textPrimary)
         }
+        btnHeaderViewSort.background = ColorDrawable(Color.TRANSPARENT)
+        btnHeaderViewSort.imageTintList = ColorStateList.valueOf(textPrimary)
         etSearchQuery.setTextColor(textPrimary)
         etSearchQuery.setHintTextColor(textMuted)
         btnCancelProgress.background = makeRoundedBg("#991B1B", "#EF4444", 10f)
@@ -353,6 +367,30 @@ class ZArchiverController(
         updateHeaderText()
         renderClipboardBar()
         renderFileRows()
+        activeTextEditorSheet?.applyTheme(dark)
+        activeStorageAnalyzer?.applyTheme(dark)
+        dialogRepainters.values.toList().forEach { painter ->
+            runCatching { painter(dark) }
+        }
+    }
+
+    fun setScreenshotProtection(enabled: Boolean) {
+        screenshotProtectionEnabled = enabled
+        activeDialogs.toList().forEach { applyDialogWindowSecurity(it) }
+        activeTextEditorSheet?.setScreenshotProtection(enabled)
+        activeStorageAnalyzer?.setScreenshotProtection(enabled)
+    }
+
+    private fun isActivitySafe(): Boolean =
+        !isDetached.get() && !activity.isFinishing && !activity.isDestroyed
+
+    private fun applyDialogWindowSecurity(d: Dialog) {
+        val win = d.window ?: return
+        if (screenshotProtectionEnabled) {
+            win.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            win.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
     }
 
     fun isPointInsideInteractiveHorizontal(rawX: Int, rawY: Int): Boolean = false
@@ -451,6 +489,9 @@ class ZArchiverController(
         clearKeepScreenOn()
         activeDialogs.forEach { d -> runCatching { if (d.isShowing) d.dismiss() } }
         activeDialogs.clear()
+        dialogRepainters.clear()
+        activeTextEditorSheet = null
+        activeStorageAnalyzer = null
         cleanupAdbStageDir()
         cleanupParallelStageDir()
         runCatching { ioExecutor.shutdownNow() }
@@ -501,14 +542,14 @@ class ZArchiverController(
             setOnClickListener { showQuickJumpSheet() }
         }
         tvHeaderTitle = TextView(activity).apply {
-            text = "0"
+            text = "Internal Storage"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             setTypeface(null, Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
         tvHeaderParent = TextView(activity).apply {
-            text = "/storage/emulated ▾"
+            text = "Storage ▾"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.MONOSPACE
             fontFeatureSettings = "tnum"
@@ -521,7 +562,17 @@ class ZArchiverController(
         headerTitleBtn.addView(tvHeaderParent)
 
         btnHeaderSearch = iconBtn("⌕", "Search current folder") { openInlineSearch() }
-        btnHeaderViewSort = iconBtn("☰", "View and Sort") { showViewSortSheet() }
+        btnHeaderViewSort = ImageButton(activity).apply {
+            setImageResource(R.drawable.ic_view_sort)
+            contentDescription = "View and sort"
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            minimumWidth = dp(48)
+            minimumHeight = dp(48)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = ColorDrawable(Color.TRANSPARENT)
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+            setOnClickListener { showViewSortSheet() }
+        }
         btnHeaderMore = iconBtn("⋮", "More options") { showOverflowMenu() }
 
         normalHeaderRow.addView(btnHeaderBack)
@@ -815,7 +866,7 @@ class ZArchiverController(
         lastTraversalNotice = null
         backStack.clear()
         selectedIds.clear()
-        val resolvedLabel = if (norm == "/") "/" else norm.substringAfterLast('/').ifBlank { label }
+        val resolvedLabel = formatRootDisplayLabel(norm)
         currentFrame = if (targetMode == SourceMode.INTERNAL_STORAGE) {
             NavFrame(mode = targetMode, label = resolvedLabel, localDir = File(norm))
         } else {
@@ -844,7 +895,7 @@ class ZArchiverController(
         lastSelinuxDeniedMessage = null
         lastTraversalNotice = null
         selectedIds.clear()
-        val label = if (norm == "/") "/" else norm.substringAfterLast('/').ifBlank { norm }
+        val label = formatRootDisplayLabel(norm)
         currentFrame = if (useAdb) {
             NavFrame(mode = nextMode, label = label, adbPath = norm)
         } else {
@@ -995,7 +1046,7 @@ class ZArchiverController(
         val frame = currentFrame ?: return
         if (frame.mode == SourceMode.SAF_TREE) {
             if (backStack.isEmpty()) {
-                openInternalStorageRoot(LocalAdbEngine.INTERNAL_STORAGE_ROOT, "0")
+                openInternalStorageRoot(LocalAdbEngine.INTERNAL_STORAGE_ROOT, "Internal Storage")
                 return
             }
             val prev = backStack.removeAt(backStack.lastIndex)
@@ -1069,7 +1120,7 @@ class ZArchiverController(
             selectedIds.clear()
             lastAdbGateMessage = null
             lastLoadedViaAdb = false
-            lastAllFilesGateMessage = "Grant All Files Access or connect UID 2000 ADB to browse Internal Storage (/storage/emulated/0)."
+            lastAllFilesGateMessage = "Grant All Files Access or connect UID 2000 ADB to browse Internal Storage."
             updateHeaderText()
             setStatus("Access required")
             applyTheme(isDark)
@@ -1891,12 +1942,12 @@ class ZArchiverController(
     }
 
     private fun show7zReadOnlyNotice() {
-        val dialog = AlertDialog.Builder(activity)
-            .setTitle(".7z Format Notice")
-            .setMessage("Creating or extracting .7z requires native C++ libraries not bundled in this zero-.so build. Use .zip or .tar.gz, or open existing .7z files with an external app.")
-            .setPositiveButton("OK", null)
-            .create()
-        trackAndShowDialog(dialog)
+        showThemedConfirmDialog(
+            title = ".7z Format Notice",
+            message = "Creating or extracting .7z requires native C++ libraries not bundled in this zero-.so build. Use .zip or .tar.gz, or open existing .7z files with an external app.",
+            positiveLabel = "OK",
+            negativeLabel = null
+        )
     }
 
     private fun showItemActionsDialog(item: BrowserItem) {
@@ -1965,49 +2016,48 @@ class ZArchiverController(
             options.add(if (isFav) "Remove from Favorites" else "Add to Favorites")
         }
 
-        val dialog = AlertDialog.Builder(activity)
-            .setTitle(item.name)
-            .setItems(options.toTypedArray()) { _, which ->
-                when (options[which]) {
-                    "Install" -> launchPackageInstall(item)
-                    "View contents", "View / Inspect" -> inspectArchive(item)
-                    "Extract here" -> extractArchiveToWorkspace(item)
-                    "Extract to…" -> showExtractTargetDialog(item)
-                    "Test archive" -> testArchiveIntegrity(item)
-                    "Edit ZIP (Add / Rename / Delete)…" -> showZipEditMenu(item)
-                    "View / Edit" -> openInTextEditor(item, itemTier)
-                    "Open with… ↗" -> openWithExternalApp(item)
-                    "Compress to *.zip" -> quickCompress(item, PureArchiveEngine.CreateFormat.ZIP)
-                    "Compress to *.tar.gz" -> quickCompress(item, PureArchiveEngine.CreateFormat.TAR_GZ)
-                    "Compress to *.7z" -> show7zReadOnlyNotice()
-                    "Compress…" -> openCompressDialog(singleOverride = listOf(item))
-                    "Copy" -> setClipboard(ClipboardOp.COPY, listOf(item))
-                    "Cut" -> setClipboard(ClipboardOp.MOVE, listOf(item))
-                    "Copy to App Workspace" -> copyOutAdbToWorkspace(item)
-                    "Copy to SAF Folder…" -> {
-                        pendingSafCopyOutItem = item
-                        pendingSafExtractArchive = null
-                        onPickTreeUri()
-                    }
-                    "Copy to ADB Folder…" -> promptCopyItemToAdbFolder(item)
-                    "Information" -> showPropertiesDialog(item, itemTier)
-                    "Rename" -> promptRenameItem(item)
-                    "Delete" -> confirmDeleteItems(listOf(item))
-                    "Add to Favorites" -> if (itemPath != null) {
-                        addFavorite(FavoriteItem(itemPath, item.name, item.isDirectory))
-                        Toast.makeText(activity, "Added to Favorites", Toast.LENGTH_SHORT).show()
-                        renderFileRows()
-                    }
-                    "Remove from Favorites" -> if (itemPath != null) {
-                        removeFavorite(itemPath)
-                        Toast.makeText(activity, "Removed from Favorites", Toast.LENGTH_SHORT).show()
-                        renderFileRows()
-                    }
+        showThemedListSheet(
+            title = item.name,
+            items = options,
+            destructiveLabels = setOf("Delete")
+        ) { which ->
+            when (options[which]) {
+                "Install" -> launchPackageInstall(item)
+                "View contents", "View / Inspect" -> inspectArchive(item)
+                "Extract here" -> extractArchiveToWorkspace(item)
+                "Extract to…" -> showExtractTargetDialog(item)
+                "Test archive" -> testArchiveIntegrity(item)
+                "Edit ZIP (Add / Rename / Delete)…" -> showZipEditMenu(item)
+                "View / Edit" -> openInTextEditor(item, itemTier)
+                "Open with… ↗" -> openWithExternalApp(item)
+                "Compress to *.zip" -> quickCompress(item, PureArchiveEngine.CreateFormat.ZIP)
+                "Compress to *.tar.gz" -> quickCompress(item, PureArchiveEngine.CreateFormat.TAR_GZ)
+                "Compress to *.7z" -> show7zReadOnlyNotice()
+                "Compress…" -> openCompressDialog(singleOverride = listOf(item))
+                "Copy" -> setClipboard(ClipboardOp.COPY, listOf(item))
+                "Cut" -> setClipboard(ClipboardOp.MOVE, listOf(item))
+                "Copy to App Workspace" -> copyOutAdbToWorkspace(item)
+                "Copy to SAF Folder…" -> {
+                    pendingSafCopyOutItem = item
+                    pendingSafExtractArchive = null
+                    onPickTreeUri()
+                }
+                "Copy to ADB Folder…" -> promptCopyItemToAdbFolder(item)
+                "Information" -> showPropertiesDialog(item, itemTier)
+                "Rename" -> promptRenameItem(item)
+                "Delete" -> confirmDeleteItems(listOf(item))
+                "Add to Favorites" -> if (itemPath != null) {
+                    addFavorite(FavoriteItem(itemPath, item.name, item.isDirectory))
+                    Toast.makeText(activity, "Added to Favorites", Toast.LENGTH_SHORT).show()
+                    renderFileRows()
+                }
+                "Remove from Favorites" -> if (itemPath != null) {
+                    removeFavorite(itemPath)
+                    Toast.makeText(activity, "Removed from Favorites", Toast.LENGTH_SHORT).show()
+                    renderFileRows()
                 }
             }
-            .setNegativeButton("Close", null)
-            .create()
-        trackAndShowDialog(dialog)
+        }
     }
 
     private fun launchPackageInstall(item: BrowserItem) {
@@ -2034,22 +2084,17 @@ class ZArchiverController(
     private fun showExtractTargetDialog(item: BrowserItem) {
         val opts = mutableListOf("Extract to App Workspace", "Extract to SAF Folder…")
         if (isAdbConnected()) opts.add("Extract to ADB Folder…")
-        val d = AlertDialog.Builder(activity)
-            .setTitle("Extract ${item.name}")
-            .setItems(opts.toTypedArray()) { _, idx ->
-                when (opts[idx]) {
-                    "Extract to App Workspace" -> extractArchiveToWorkspace(item)
-                    "Extract to SAF Folder…" -> {
-                        pendingSafExtractArchive = item
-                        pendingSafCopyOutItem = null
-                        onPickTreeUri()
-                    }
-                    "Extract to ADB Folder…" -> promptExtractToAdbFolder(item)
+        showThemedListSheet(title = "Extract ${item.name}", items = opts) { idx ->
+            when (opts[idx]) {
+                "Extract to App Workspace" -> extractArchiveToWorkspace(item)
+                "Extract to SAF Folder…" -> {
+                    pendingSafExtractArchive = item
+                    pendingSafCopyOutItem = null
+                    onPickTreeUri()
                 }
+                "Extract to ADB Folder…" -> promptExtractToAdbFolder(item)
             }
-            .setNegativeButton("Cancel", null)
-            .create()
-        trackAndShowDialog(d)
+        }
     }
 
     private fun quickCompress(item: BrowserItem, fmt: PureArchiveEngine.CreateFormat) {
@@ -2057,28 +2102,26 @@ class ZArchiverController(
         val base = item.name.replace(Regex("[^A-Za-z0-9._-]"), "_")
         val suggested = base + ext
         val mime = if (fmt == PureArchiveEngine.CreateFormat.TAR_GZ) "application/gzip" else "application/zip"
-        val destDialog = AlertDialog.Builder(activity)
-            .setTitle("Save $suggested")
-            .setItems(arrayOf("Save to Current Folder (if writable)", "Save to App Workspace", "Choose SAF Location…")) { _, which ->
-                when (which) {
-                    0 -> {
-                        val localDir = currentFrame?.localDir
-                        if (localDir != null && !isCurrentRootReadOnly() && hasAllFilesAccess()) {
-                            runCompressOperation(listOf(item), fmt, outputUri = null, outputFile = File(localDir, suggested), encryptPassword = null)
-                        } else {
-                            runCompressOperation(listOf(item), fmt, outputUri = null, outputFile = File(getWorkspaceDir(), suggested), encryptPassword = null)
-                        }
-                    }
-                    1 -> runCompressOperation(listOf(item), fmt, outputUri = null, outputFile = File(getWorkspaceDir(), suggested), encryptPassword = null)
-                    2 -> {
-                        pendingCompress = PendingCompressRequest(fmt, listOf(item), encryptPassword = null)
-                        onPickCreateArchiveUri(mime, suggested)
+        showThemedListSheet(
+            title = "Save $suggested",
+            items = listOf("Save to Current Folder (if writable)", "Save to App Workspace", "Choose SAF Location…")
+        ) { which ->
+            when (which) {
+                0 -> {
+                    val localDir = currentFrame?.localDir
+                    if (localDir != null && !isCurrentRootReadOnly() && hasAllFilesAccess()) {
+                        runCompressOperation(listOf(item), fmt, outputUri = null, outputFile = File(localDir, suggested), encryptPassword = null)
+                    } else {
+                        runCompressOperation(listOf(item), fmt, outputUri = null, outputFile = File(getWorkspaceDir(), suggested), encryptPassword = null)
                     }
                 }
+                1 -> runCompressOperation(listOf(item), fmt, outputUri = null, outputFile = File(getWorkspaceDir(), suggested), encryptPassword = null)
+                2 -> {
+                    pendingCompress = PendingCompressRequest(fmt, listOf(item), encryptPassword = null)
+                    onPickCreateArchiveUri(mime, suggested)
+                }
             }
-            .setNegativeButton("Cancel", null)
-            .create()
-        trackAndShowDialog(destDialog)
+        }
     }
 
     private fun isZipLikeName(name: String): Boolean {
@@ -2171,17 +2214,21 @@ class ZArchiverController(
                     lines.append("… and ${result.entries.size - 80} more entries")
                 }
                 val editable = isEditableZipItem(item, canMutate)
-                val builder = AlertDialog.Builder(activity)
-                    .setTitle(item.name)
-                    .setMessage(lines.toString())
-                    .setPositiveButton("Extract Workspace") { _, _ ->
+                showThemedConfirmDialog(
+                    title = item.name,
+                    message = lines.toString(),
+                    positiveLabel = "Extract Workspace",
+                    neutralLabel = if (editable) "Edit ZIP…" else "Test Integrity",
+                    negativeLabel = "Close",
+                    monospaceMessage = true,
+                    onPositive = {
                         if (result.isEncrypted) {
                             promptArchivePasswordDialog(item, "Unlock & Extract", "Enter password for ${item.name}")
                         } else {
                             extractArchiveToWorkspace(item)
                         }
-                    }
-                    .setNeutralButton(if (editable) "Edit ZIP…" else "Test Integrity") { _, _ ->
+                    },
+                    onNeutral = {
                         if (editable) {
                             showZipEditMenu(item)
                         } else if (result.isEncrypted) {
@@ -2190,8 +2237,7 @@ class ZArchiverController(
                             testArchiveIntegrity(item)
                         }
                     }
-                    .setNegativeButton("Close", null)
-                trackAndShowDialog(builder.create())
+                )
             }
         }
     }
@@ -2380,30 +2426,21 @@ class ZArchiverController(
         } else {
             LocalAdbEngine.ANDROID_DATA_ROOT
         }
-        val input = EditText(activity).apply {
-            setText(defaultDest)
-            hint = "/storage/emulated/0/Android/data/<pkg>/files"
-            minHeight = dp(48)
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-            typeface = Typeface.MONOSPACE
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-        }
-        val dialog = AlertDialog.Builder(activity)
-            .setTitle("Extract to ADB Folder")
-            .setMessage("Enter a target path strictly inside Android/data/ or Android/obb/.")
-            .setView(input)
-            .setPositiveButton("Extract") { _, _ ->
-                val raw = input.text?.toString()?.trim().orEmpty()
-                val confined = LocalAdbEngine.confineAndroidDataOrObbPath(raw)
-                if (confined == null) {
-                    Toast.makeText(activity, "Path must stay inside Android/data or Android/obb", Toast.LENGTH_LONG).show()
-                    return@setPositiveButton
-                }
-                startExtractToAdbFolder(item, confined)
+        showThemedInputDialog(
+            title = "Extract to ADB Folder",
+            message = "Enter a target path strictly inside Android/data/ or Android/obb/.",
+            initialText = defaultDest,
+            hint = "/storage/emulated/0/Android/data/<pkg>/files",
+            monospace = true,
+            positiveLabel = "Extract"
+        ) { raw ->
+            val confined = LocalAdbEngine.confineAndroidDataOrObbPath(raw.trim())
+            if (confined == null) {
+                Toast.makeText(activity, "Path must stay inside Android/data or Android/obb", Toast.LENGTH_LONG).show()
+                return@showThemedInputDialog
             }
-            .setNegativeButton("Cancel", null)
-            .create()
-        trackAndShowDialog(dialog)
+            startExtractToAdbFolder(item, confined)
+        }
     }
 
     private fun startExtractToAdbFolder(item: BrowserItem, targetRootRaw: String) {
@@ -2563,20 +2600,15 @@ class ZArchiverController(
     private fun promptCopyInToCurrentAdbDir() {
         val frame = currentFrame ?: return
         val destDir = frame.adbPath?.let { LocalAdbEngine.confineAndroidDataOrObbPath(it) } ?: return
-        val options = arrayOf("Pick File via SAF…", "Pick from App Workspace…")
-        val dialog = AlertDialog.Builder(activity)
-            .setTitle("Copy In to ${frame.label}")
-            .setItems(options) { _, idx ->
-                if (idx == 0) {
-                    pendingAdbImportDestDir = destDir
-                    onPickSingleFileUri()
-                } else {
-                    promptPickWorkspaceFileForAdbCopy(destDir)
-                }
+        val options = listOf("Pick File via SAF…", "Pick from App Workspace…")
+        showThemedListSheet(title = "Copy In to ${frame.label}", items = options) { idx ->
+            if (idx == 0) {
+                pendingAdbImportDestDir = destDir
+                onPickSingleFileUri()
+            } else {
+                promptPickWorkspaceFileForAdbCopy(destDir)
             }
-            .setNegativeButton("Cancel", null)
-            .create()
-        trackAndShowDialog(dialog)
+        }
     }
 
     private fun promptPickWorkspaceFileForAdbCopy(destDir: String) {
@@ -2585,49 +2617,36 @@ class ZArchiverController(
             Toast.makeText(activity, "App Workspace has no files yet", Toast.LENGTH_SHORT).show()
             return
         }
-        val labels = wsFiles.map { "${it.name} (${formatBytes(it.length())})" }.toTypedArray()
-        val dialog = AlertDialog.Builder(activity)
-            .setTitle("Copy from Workspace")
-            .setItems(labels) { _, which ->
-                val f = wsFiles[which]
-                if (!PureArchiveEngine.validatePathSegment(f.name)) return@setItems
-                val destPath = "$destDir/${f.name}"
-                startCopyInStreamToAdb(f.name, f.length(), destPath) { f.inputStream() }
-            }
-            .setNegativeButton("Cancel", null)
-            .create()
-        trackAndShowDialog(dialog)
+        val labels = wsFiles.map { "${it.name} (${formatBytes(it.length())})" }
+        showThemedListSheet(title = "Copy from Workspace", items = labels) { which ->
+            val f = wsFiles[which]
+            if (!PureArchiveEngine.validatePathSegment(f.name)) return@showThemedListSheet
+            val destPath = "$destDir/${f.name}"
+            startCopyInStreamToAdb(f.name, f.length(), destPath) { f.inputStream() }
+        }
     }
 
     private fun promptCopyItemToAdbFolder(item: BrowserItem) {
-        val input = EditText(activity).apply {
-            setText(LocalAdbEngine.ANDROID_DATA_ROOT + "/")
-            hint = "/storage/emulated/0/Android/data/<pkg>/files"
-            minHeight = dp(48)
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-            typeface = Typeface.MONOSPACE
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-        }
-        val dialog = AlertDialog.Builder(activity)
-            .setTitle("Copy ${item.name} to ADB")
-            .setMessage("Enter target folder inside Android/data/ or Android/obb/.")
-            .setView(input)
-            .setPositiveButton("Copy") { _, _ ->
-                val dirRaw = input.text?.toString()?.trim()?.trimEnd('/').orEmpty()
-                if (!PureArchiveEngine.validatePathSegment(item.name)) {
-                    Toast.makeText(activity, "Invalid filename", Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
-                }
-                val destPath = LocalAdbEngine.confineAndroidDataOrObbPath("$dirRaw/${item.name}")
-                if (destPath == null || LocalAdbEngine.isAndroidDataOrObbRoot(destPath)) {
-                    Toast.makeText(activity, "Destination must be inside Android/data/ or Android/obb/", Toast.LENGTH_LONG).show()
-                    return@setPositiveButton
-                }
-                startCopyInStreamToAdb(item.name, item.sizeBytes, destPath) { openItemInputStream(item) }
+        showThemedInputDialog(
+            title = "Copy ${item.name} to ADB",
+            message = "Enter target folder inside Android/data/ or Android/obb/.",
+            initialText = LocalAdbEngine.ANDROID_DATA_ROOT + "/",
+            hint = "/storage/emulated/0/Android/data/<pkg>/files",
+            monospace = true,
+            positiveLabel = "Copy"
+        ) { raw ->
+            val dirRaw = raw.trim().trimEnd('/')
+            if (!PureArchiveEngine.validatePathSegment(item.name)) {
+                Toast.makeText(activity, "Invalid filename", Toast.LENGTH_SHORT).show()
+                return@showThemedInputDialog
             }
-            .setNegativeButton("Cancel", null)
-            .create()
-        trackAndShowDialog(dialog)
+            val destPath = LocalAdbEngine.confineAndroidDataOrObbPath("$dirRaw/${item.name}")
+            if (destPath == null || LocalAdbEngine.isAndroidDataOrObbRoot(destPath)) {
+                Toast.makeText(activity, "Destination must be inside Android/data/ or Android/obb/", Toast.LENGTH_LONG).show()
+                return@showThemedInputDialog
+            }
+            startCopyInStreamToAdb(item.name, item.sizeBytes, destPath) { openItemInputStream(item) }
+        }
     }
 
     private fun startCopyInStreamToAdb(
@@ -2910,79 +2929,62 @@ class ZArchiverController(
             options.add("GZIP (.gz — single file)")
             formats.add(PureArchiveEngine.CreateFormat.GZIP)
         }
-        val dialog = AlertDialog.Builder(activity)
-            .setTitle("Compress ${targets.size} item(s) to…")
-            .setItems(options.toTypedArray()) { _, idx ->
-                val fmt = formats[idx]
-                val base = (if (targets.size == 1) targets[0].name else "ferrite_archive").replace(Regex("[^A-Za-z0-9._-]"), "_")
-                val suggested = when (fmt) {
-                    PureArchiveEngine.CreateFormat.ZIP -> "${base}.zip"
-                    PureArchiveEngine.CreateFormat.TAR -> "${base}.tar"
-                    PureArchiveEngine.CreateFormat.TAR_GZ -> "${base}.tar.gz"
-                    PureArchiveEngine.CreateFormat.GZIP -> "${base}.gz"
-                }
-                val mime = when (fmt) {
-                    PureArchiveEngine.CreateFormat.ZIP -> "application/zip"
-                    PureArchiveEngine.CreateFormat.TAR -> "application/x-tar"
-                    PureArchiveEngine.CreateFormat.TAR_GZ, PureArchiveEngine.CreateFormat.GZIP -> "application/gzip"
-                }
-                val proceedWithPassword: (String?) -> Unit = { encPw ->
-                    val destDialog = AlertDialog.Builder(activity)
-                        .setTitle("Save $suggested" + if (encPw != null) " (AES-256)" else "")
-                        .setItems(arrayOf("Choose SAF Location…", "Save to App Workspace")) { _, destIdx ->
-                            if (destIdx == 0) {
-                                pendingCompress = PendingCompressRequest(fmt, targets, encryptPassword = encPw)
-                                onPickCreateArchiveUri(mime, suggested)
-                            } else {
-                                val outFile = File(getWorkspaceDir(), suggested)
-                                runCompressOperation(targets, fmt, outputUri = null, outputFile = outFile, encryptPassword = encPw)
-                            }
-                        }
-                        .setNegativeButton("Cancel", null)
-                        .create()
-                    trackAndShowDialog(destDialog)
-                }
-                if (fmt == PureArchiveEngine.CreateFormat.ZIP) {
-                    val encDialog = AlertDialog.Builder(activity)
-                        .setTitle("ZIP Security")
-                        .setItems(arrayOf("Standard ZIP (Unencrypted)", "Encrypt with WinZip AES-256…")) { _, encIdx ->
-                            if (encIdx == 0) {
-                                proceedWithPassword(null)
-                            } else {
-                                val pwInput = EditText(activity).apply {
-                                    hint = "Enter AES-256 password"
-                                    inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
-                                    typeface = Typeface.MONOSPACE
-                                    minHeight = dp(48)
-                                    setPadding(dp(16), dp(12), dp(16), dp(12))
-                                }
-                                val pwDialog = AlertDialog.Builder(activity)
-                                    .setTitle("WinZip AES-256 Password")
-                                    .setMessage("Uses PBKDF2-HMAC-SHA1 (1000 iter) + AES-256 LE-CTR + HMAC-SHA1.")
-                                    .setView(pwInput)
-                                    .setPositiveButton("Continue") { _, _ ->
-                                        val pw = pwInput.text?.toString().orEmpty()
-                                        if (pw.isEmpty()) {
-                                            Toast.makeText(activity, "Password cannot be empty", Toast.LENGTH_SHORT).show()
-                                        } else {
-                                            proceedWithPassword(pw)
-                                        }
-                                    }
-                                    .setNegativeButton("Cancel", null)
-                                    .create()
-                                trackAndShowDialog(pwDialog)
-                            }
-                        }
-                        .setNegativeButton("Cancel", null)
-                        .create()
-                    trackAndShowDialog(encDialog)
-                } else {
-                    proceedWithPassword(null)
+        showThemedListSheet(title = "Compress ${targets.size} item(s) to…", items = options) { idx ->
+            val fmt = formats[idx]
+            val base = (if (targets.size == 1) targets[0].name else "ferrite_archive").replace(Regex("[^A-Za-z0-9._-]"), "_")
+            val suggested = when (fmt) {
+                PureArchiveEngine.CreateFormat.ZIP -> "${base}.zip"
+                PureArchiveEngine.CreateFormat.TAR -> "${base}.tar"
+                PureArchiveEngine.CreateFormat.TAR_GZ -> "${base}.tar.gz"
+                PureArchiveEngine.CreateFormat.GZIP -> "${base}.gz"
+            }
+            val mime = when (fmt) {
+                PureArchiveEngine.CreateFormat.ZIP -> "application/zip"
+                PureArchiveEngine.CreateFormat.TAR -> "application/x-tar"
+                PureArchiveEngine.CreateFormat.TAR_GZ, PureArchiveEngine.CreateFormat.GZIP -> "application/gzip"
+            }
+            val proceedWithPassword: (String?) -> Unit = { encPw ->
+                showThemedListSheet(
+                    title = "Save $suggested" + if (encPw != null) " (AES-256)" else "",
+                    items = listOf("Choose SAF Location…", "Save to App Workspace")
+                ) { destIdx ->
+                    if (destIdx == 0) {
+                        pendingCompress = PendingCompressRequest(fmt, targets, encryptPassword = encPw)
+                        onPickCreateArchiveUri(mime, suggested)
+                    } else {
+                        val outFile = File(getWorkspaceDir(), suggested)
+                        runCompressOperation(targets, fmt, outputUri = null, outputFile = outFile, encryptPassword = encPw)
+                    }
                 }
             }
-            .setNegativeButton("Cancel", null)
-            .create()
-        trackAndShowDialog(dialog)
+            if (fmt == PureArchiveEngine.CreateFormat.ZIP) {
+                showThemedListSheet(
+                    title = "ZIP Security",
+                    items = listOf("Standard ZIP (Unencrypted)", "Encrypt with WinZip AES-256…")
+                ) { encIdx ->
+                    if (encIdx == 0) {
+                        proceedWithPassword(null)
+                    } else {
+                        showThemedInputDialog(
+                            title = "WinZip AES-256 Password",
+                            message = "Uses PBKDF2-HMAC-SHA1 (1000 iter) + AES-256 LE-CTR + HMAC-SHA1.",
+                            hint = "Enter AES-256 password",
+                            isPassword = true,
+                            monospace = true,
+                            positiveLabel = "Continue"
+                        ) { pw ->
+                            if (pw.isEmpty()) {
+                                Toast.makeText(activity, "Password cannot be empty", Toast.LENGTH_SHORT).show()
+                            } else {
+                                proceedWithPassword(pw)
+                            }
+                        }
+                    }
+                }
+            } else {
+                proceedWithPassword(null)
+            }
+        }
     }
 
     private fun runCompressOperation(
@@ -3194,52 +3196,45 @@ class ZArchiverController(
     }
 
     private fun promptArchivePasswordDialog(item: BrowserItem, title: String, subtitle: String) {
-        val input = EditText(activity).apply {
-            hint = "Archive password"
-            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
-            typeface = Typeface.MONOSPACE
-            minHeight = dp(48)
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-        }
-        val dialog = AlertDialog.Builder(activity)
-            .setTitle(title)
-            .setMessage(subtitle)
-            .setView(input)
-            .setPositiveButton("Extract") { _, _ ->
-                val pw = input.text?.toString().orEmpty()
-                if (pw.isEmpty()) {
-                    Toast.makeText(activity, "Password cannot be empty", Toast.LENGTH_SHORT).show()
-                } else {
-                    extractArchiveToWorkspace(item, password = pw)
-                }
-            }
-            .setNeutralButton("Test Integrity") { _, _ ->
-                val pw = input.text?.toString().orEmpty()
+        showThemedInputDialog(
+            title = title,
+            message = subtitle,
+            hint = "Archive password",
+            isPassword = true,
+            monospace = true,
+            positiveLabel = "Extract",
+            neutralLabel = "Test Integrity",
+            negativeLabel = "External App",
+            onNeutral = { pw ->
                 if (pw.isEmpty()) {
                     Toast.makeText(activity, "Password cannot be empty", Toast.LENGTH_SHORT).show()
                 } else {
                     testArchiveIntegrity(item, password = pw)
                 }
+            },
+            onNegative = { openWithExternalApp(item) }
+        ) { pw ->
+            if (pw.isEmpty()) {
+                Toast.makeText(activity, "Password cannot be empty", Toast.LENGTH_SHORT).show()
+            } else {
+                extractArchiveToWorkspace(item, password = pw)
             }
-            .setNegativeButton("External App") { _, _ -> openWithExternalApp(item) }
-            .create()
-        trackAndShowDialog(dialog)
+        }
     }
 
     private fun showZipEditMenu(item: BrowserItem) {
-        val options = arrayOf("Add File from Workspace…", "Rename Entry…", "Delete Entry…")
-        val dialog = AlertDialog.Builder(activity)
-            .setTitle("Edit ${item.name}")
-            .setItems(options) { _, which ->
-                when (which) {
-                    0 -> promptZipAddWorkspaceFile(item)
-                    1 -> promptZipRenameOrDeleteEntry(item, isDelete = false)
-                    2 -> promptZipRenameOrDeleteEntry(item, isDelete = true)
-                }
+        val options = listOf("Add File from Workspace…", "Rename Entry…", "Delete Entry…")
+        showThemedListSheet(
+            title = "Edit ${item.name}",
+            items = options,
+            destructiveLabels = setOf("Delete Entry…")
+        ) { which ->
+            when (which) {
+                0 -> promptZipAddWorkspaceFile(item)
+                1 -> promptZipRenameOrDeleteEntry(item, isDelete = false)
+                2 -> promptZipRenameOrDeleteEntry(item, isDelete = true)
             }
-            .setNegativeButton("Close", null)
-            .create()
-        trackAndShowDialog(dialog)
+        }
     }
 
     private fun promptZipAddWorkspaceFile(zipItem: BrowserItem) {
@@ -3249,23 +3244,18 @@ class ZArchiverController(
             Toast.makeText(activity, "No files in App Workspace to add", Toast.LENGTH_SHORT).show()
             return
         }
-        val labels = files.map { "${it.name} (${formatBytes(it.length())})" }.toTypedArray()
-        val dialog = AlertDialog.Builder(activity)
-            .setTitle("Add File to ${zipItem.name}")
-            .setItems(labels) { _, idx ->
-                val chosen = files[idx]
-                val srcItem = PureArchiveEngine.ArchiveSourceItem(
-                    archivePath = chosen.name,
-                    isDirectory = false,
-                    sizeBytes = chosen.length(),
-                    lastModifiedMs = chosen.lastModified(),
-                    openStream = { chosen.inputStream() }
-                )
-                executeAtomicZipEdit(zipItem, PureArchiveEngine.ZipEditPlan(additions = listOf(srcItem)))
-            }
-            .setNegativeButton("Cancel", null)
-            .create()
-        trackAndShowDialog(dialog)
+        val labels = files.map { "${it.name} (${formatBytes(it.length())})" }
+        showThemedListSheet(title = "Add File to ${zipItem.name}", items = labels) { idx ->
+            val chosen = files[idx]
+            val srcItem = PureArchiveEngine.ArchiveSourceItem(
+                archivePath = chosen.name,
+                isDirectory = false,
+                sizeBytes = chosen.length(),
+                lastModifiedMs = chosen.lastModified(),
+                openStream = { chosen.inputStream() }
+            )
+            executeAtomicZipEdit(zipItem, PureArchiveEngine.ZipEditPlan(additions = listOf(srcItem)))
+        }
     }
 
     private fun promptZipRenameOrDeleteEntry(zipItem: BrowserItem, isDelete: Boolean) {
@@ -3296,48 +3286,40 @@ class ZArchiverController(
                     Toast.makeText(activity, "No entries found in ${zipItem.name}", Toast.LENGTH_SHORT).show()
                     return@finishBusyOnMain
                 }
-                val picker = AlertDialog.Builder(activity)
-                    .setTitle(if (isDelete) "Delete Entry" else "Rename Entry")
-                    .setItems(entries.toTypedArray()) { _, idx ->
-                        val targetName = entries[idx]
-                        if (isDelete) {
-                            val confirm = AlertDialog.Builder(activity)
-                                .setTitle("Delete Entry?")
-                                .setMessage("Remove '$targetName' in-place without recompressing other entries?")
-                                .setPositiveButton("Delete") { _, _ ->
-                                    executeAtomicZipEdit(zipItem, PureArchiveEngine.ZipEditPlan(deletions = setOf(targetName)))
-                                }
-                                .setNegativeButton("Cancel", null)
-                                .create()
-                            trackAndShowDialog(confirm)
-                        } else {
-                            val input = EditText(activity).apply {
-                                setText(targetName.trimEnd('/'))
-                                minHeight = dp(48)
-                                setPadding(dp(16), dp(12), dp(16), dp(12))
+                showThemedListSheet(
+                    title = if (isDelete) "Delete Entry" else "Rename Entry",
+                    items = entries
+                ) { idx ->
+                    val targetName = entries[idx]
+                    if (isDelete) {
+                        showThemedConfirmDialog(
+                            title = "Delete Entry?",
+                            message = "Remove '$targetName' in-place without recompressing other entries?",
+                            positiveLabel = "Delete",
+                            isDestructive = true,
+                            onPositive = {
+                                executeAtomicZipEdit(zipItem, PureArchiveEngine.ZipEditPlan(deletions = setOf(targetName)))
                             }
-                            val renameDlg = AlertDialog.Builder(activity)
-                                .setTitle("Rename '$targetName'")
-                                .setView(input)
-                                .setPositiveButton("Rename") { _, _ ->
-                                    val newPath = input.text?.toString()?.trim().orEmpty()
-                                    if (PureArchiveEngine.normalizeArchiveRelativePath(newPath) == null) {
-                                        Toast.makeText(activity, "Invalid archive entry path", Toast.LENGTH_SHORT).show()
-                                        return@setPositiveButton
-                                    }
-                                    executeAtomicZipEdit(
-                                        zipItem,
-                                        PureArchiveEngine.ZipEditPlan(renames = mapOf(targetName to newPath))
-                                    )
-                                }
-                                .setNegativeButton("Cancel", null)
-                                .create()
-                            trackAndShowDialog(renameDlg)
+                        )
+                    } else {
+                        showThemedInputDialog(
+                            title = "Rename '$targetName'",
+                            initialText = targetName.trimEnd('/'),
+                            hint = "New archive entry path",
+                            positiveLabel = "Rename"
+                        ) { raw ->
+                            val newPath = raw.trim()
+                            if (PureArchiveEngine.normalizeArchiveRelativePath(newPath) == null) {
+                                Toast.makeText(activity, "Invalid archive entry path", Toast.LENGTH_SHORT).show()
+                                return@showThemedInputDialog
+                            }
+                            executeAtomicZipEdit(
+                                zipItem,
+                                PureArchiveEngine.ZipEditPlan(renames = mapOf(targetName to newPath))
+                            )
                         }
                     }
-                    .setNegativeButton("Cancel", null)
-                    .create()
-                trackAndShowDialog(picker)
+                }
             }
         }
     }
@@ -3425,13 +3407,13 @@ class ZArchiverController(
     }
 
     private fun showExternalFallbackDialog(title: String, body: String, item: BrowserItem) {
-        val dialog = AlertDialog.Builder(activity)
-            .setTitle(title)
-            .setMessage(body)
-            .setPositiveButton("Open with External App") { _, _ -> openWithExternalApp(item) }
-            .setNegativeButton("Close", null)
-            .create()
-        trackAndShowDialog(dialog)
+        showThemedConfirmDialog(
+            title = title,
+            message = body,
+            positiveLabel = "Open with External App",
+            negativeLabel = "Close",
+            onPositive = { openWithExternalApp(item) }
+        )
     }
 
     private fun promptNewFolder() {
@@ -3448,61 +3430,54 @@ class ZArchiverController(
             Toast.makeText(activity, "Connect Local ADB first", Toast.LENGTH_SHORT).show()
             return
         }
-        val input = EditText(activity).apply {
-            hint = "Folder name"
-            minHeight = dp(48)
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-        }
-        val dialog = AlertDialog.Builder(activity)
-            .setTitle("New Folder")
-            .setView(input)
-            .setPositiveButton("Create") { _, _ ->
-                val name = input.text?.toString()?.trim().orEmpty()
-                if (!PureArchiveEngine.validatePathSegment(name)) {
-                    Toast.makeText(activity, "Invalid folder name", Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
-                }
-                ioExecutor.execute {
-                    val createdScanPaths = mutableListOf<String>()
-                    val ok = runCatching {
-                        when (frame.mode) {
-                            SourceMode.INTERNAL_STORAGE, SourceMode.APP_STORAGE -> {
-                                val target = File(frame.localDir!!, name)
-                                val made = target.mkdirs()
-                                if (made) createdScanPaths.add(target.absolutePath)
-                                made
-                            }
-                            SourceMode.SAF_TREE -> {
-                                val parentUri = DocumentsContract.buildDocumentUriUsingTree(frame.treeUri!!, frame.documentId!!)
-                                DocumentsContract.createDocument(activity.contentResolver, parentUri, DocumentsContract.Document.MIME_TYPE_DIR, name) != null
-                            }
-                            SourceMode.ADB_DATA, SourceMode.ADB_OBB, SourceMode.ADB_ROOT -> {
-                                val engine = transportClientProvider() ?: return@runCatching false
-                                val parent = frame.adbPath ?: return@runCatching false
-                                val newPath = LocalAdbEngine.normalizeStoragePath("$parent/$name") ?: return@runCatching false
-                                if (LocalAdbEngine.classifyPathTier(newPath, hasAllFilesAccess = hasAllFilesAccess()) != LocalAdbEngine.PathTier.ADB_WRITABLE ||
-                                    LocalAdbEngine.isProtectedCriticalRoot(newPath)
-                                ) return@runCatching false
-                                val res = engine.executeShellV2("mkdir -p ${LocalAdbEngine.shellSingleQuote(newPath)}", timeoutMs = 15_000L)
-                                if (res.exitCode == 0) {
-                                    createdScanPaths.add(newPath)
-                                    true
-                                } else false
-                            }
+        showThemedInputDialog(
+            title = "New Folder",
+            hint = "Folder name",
+            positiveLabel = "Create"
+        ) { raw ->
+            val name = raw.trim()
+            if (!PureArchiveEngine.validatePathSegment(name)) {
+                Toast.makeText(activity, "Invalid folder name", Toast.LENGTH_SHORT).show()
+                return@showThemedInputDialog
+            }
+            ioExecutor.execute {
+                val createdScanPaths = mutableListOf<String>()
+                val ok = runCatching {
+                    when (frame.mode) {
+                        SourceMode.INTERNAL_STORAGE, SourceMode.APP_STORAGE -> {
+                            val target = File(frame.localDir!!, name)
+                            val made = target.mkdirs()
+                            if (made) createdScanPaths.add(target.absolutePath)
+                            made
                         }
-                    }.getOrDefault(false)
-                    if (createdScanPaths.isNotEmpty()) notifyMediaScanner(createdScanPaths)
-                    mainHandler.post {
-                        if (!isDetached.get()) {
-                            Toast.makeText(activity, if (ok) "Folder created" else "Could not create folder", Toast.LENGTH_SHORT).show()
-                            refreshCurrentDirectory()
+                        SourceMode.SAF_TREE -> {
+                            val parentUri = DocumentsContract.buildDocumentUriUsingTree(frame.treeUri!!, frame.documentId!!)
+                            DocumentsContract.createDocument(activity.contentResolver, parentUri, DocumentsContract.Document.MIME_TYPE_DIR, name) != null
                         }
+                        SourceMode.ADB_DATA, SourceMode.ADB_OBB, SourceMode.ADB_ROOT -> {
+                            val engine = transportClientProvider() ?: return@runCatching false
+                            val parent = frame.adbPath ?: return@runCatching false
+                            val newPath = LocalAdbEngine.normalizeStoragePath("$parent/$name") ?: return@runCatching false
+                            if (LocalAdbEngine.classifyPathTier(newPath, hasAllFilesAccess = hasAllFilesAccess()) != LocalAdbEngine.PathTier.ADB_WRITABLE ||
+                                LocalAdbEngine.isProtectedCriticalRoot(newPath)
+                            ) return@runCatching false
+                            val res = engine.executeShellV2("mkdir -p ${LocalAdbEngine.shellSingleQuote(newPath)}", timeoutMs = 15_000L)
+                            if (res.exitCode == 0) {
+                                createdScanPaths.add(newPath)
+                                true
+                            } else false
+                        }
+                    }
+                }.getOrDefault(false)
+                if (createdScanPaths.isNotEmpty()) notifyMediaScanner(createdScanPaths)
+                mainHandler.post {
+                    if (!isDetached.get()) {
+                        Toast.makeText(activity, if (ok) "Folder created" else "Could not create folder", Toast.LENGTH_SHORT).show()
+                        refreshCurrentDirectory()
                     }
                 }
             }
-            .setNegativeButton("Cancel", null)
-            .create()
-        trackAndShowDialog(dialog)
+        }
     }
 
     private fun promptRenameItem(item: BrowserItem) {
@@ -3511,65 +3486,59 @@ class ZArchiverController(
             Toast.makeText(activity, "Blocked: cannot rename protected or read-only path", Toast.LENGTH_LONG).show()
             return
         }
-        val input = EditText(activity).apply {
-            setText(item.name)
-            minHeight = dp(48)
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-        }
-        val dialog = AlertDialog.Builder(activity)
-            .setTitle("Rename")
-            .setView(input)
-            .setPositiveButton("Rename") { _, _ ->
-                val newName = input.text?.toString()?.trim().orEmpty()
-                if (!PureArchiveEngine.validatePathSegment(newName)) {
-                    Toast.makeText(activity, "Invalid name", Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
-                }
-                ioExecutor.execute {
-                    val scanPaths = mutableListOf<String>()
-                    val ok = runCatching {
-                        when {
-                            item.localFile != null -> {
-                                val dest = File(item.localFile.parentFile, newName)
-                                val renamed = item.localFile.renameTo(dest)
-                                if (renamed) {
-                                    scanPaths.add(item.localFile.absolutePath)
-                                    scanPaths.add(dest.absolutePath)
-                                }
-                                renamed
+        showThemedInputDialog(
+            title = "Rename",
+            initialText = item.name,
+            hint = "New name",
+            positiveLabel = "Rename"
+        ) { raw ->
+            val newName = raw.trim()
+            if (!PureArchiveEngine.validatePathSegment(newName)) {
+                Toast.makeText(activity, "Invalid name", Toast.LENGTH_SHORT).show()
+                return@showThemedInputDialog
+            }
+            ioExecutor.execute {
+                val scanPaths = mutableListOf<String>()
+                val ok = runCatching {
+                    when {
+                        item.localFile != null -> {
+                            val dest = File(item.localFile.parentFile, newName)
+                            val renamed = item.localFile.renameTo(dest)
+                            if (renamed) {
+                                scanPaths.add(item.localFile.absolutePath)
+                                scanPaths.add(dest.absolutePath)
                             }
-                            item.documentUri != null -> DocumentsContract.renameDocument(activity.contentResolver, item.documentUri, newName) != null
-                            item.adbPath != null -> {
-                                val engine = transportClientProvider() ?: return@runCatching false
-                                if (!LocalAdbEngine.canDeleteOrRenameTieredPath(item.adbPath)) return@runCatching false
-                                val parent = item.adbPath.substringBeforeLast('/')
-                                val dest = LocalAdbEngine.normalizeStoragePath("$parent/$newName") ?: return@runCatching false
-                                if (!LocalAdbEngine.canDeleteOrRenameTieredPath(dest)) return@runCatching false
-                                val res = engine.executeShellV2(
-                                    "mv ${LocalAdbEngine.shellSingleQuote(item.adbPath)} ${LocalAdbEngine.shellSingleQuote(dest)}",
-                                    timeoutMs = 15_000L
-                                )
-                                if (res.exitCode == 0) {
-                                    scanPaths.add(item.adbPath)
-                                    scanPaths.add(dest)
-                                    true
-                                } else false
-                            }
-                            else -> false
+                            renamed
                         }
-                    }.getOrDefault(false)
-                    if (scanPaths.isNotEmpty()) notifyMediaScanner(scanPaths)
-                    mainHandler.post {
-                        if (!isDetached.get()) {
-                            Toast.makeText(activity, if (ok) "Renamed" else "Rename failed", Toast.LENGTH_SHORT).show()
-                            refreshCurrentDirectory()
+                        item.documentUri != null -> DocumentsContract.renameDocument(activity.contentResolver, item.documentUri, newName) != null
+                        item.adbPath != null -> {
+                            val engine = transportClientProvider() ?: return@runCatching false
+                            if (!LocalAdbEngine.canDeleteOrRenameTieredPath(item.adbPath)) return@runCatching false
+                            val parent = item.adbPath.substringBeforeLast('/')
+                            val dest = LocalAdbEngine.normalizeStoragePath("$parent/$newName") ?: return@runCatching false
+                            if (!LocalAdbEngine.canDeleteOrRenameTieredPath(dest)) return@runCatching false
+                            val res = engine.executeShellV2(
+                                "mv ${LocalAdbEngine.shellSingleQuote(item.adbPath)} ${LocalAdbEngine.shellSingleQuote(dest)}",
+                                timeoutMs = 15_000L
+                            )
+                            if (res.exitCode == 0) {
+                                scanPaths.add(item.adbPath)
+                                scanPaths.add(dest)
+                                true
+                            } else false
                         }
+                        else -> false
+                    }
+                }.getOrDefault(false)
+                if (scanPaths.isNotEmpty()) notifyMediaScanner(scanPaths)
+                mainHandler.post {
+                    if (!isDetached.get()) {
+                        Toast.makeText(activity, if (ok) "Renamed" else "Rename failed", Toast.LENGTH_SHORT).show()
+                        refreshCurrentDirectory()
                     }
                 }
             }
-            .setNegativeButton("Cancel", null)
-            .create()
-        trackAndShowDialog(dialog)
+        }
     }
 
     private fun confirmDeleteSelected() {
@@ -3593,10 +3562,12 @@ class ZArchiverController(
             Toast.makeText(activity, "No deletable items selected", Toast.LENGTH_SHORT).show()
             return
         }
-        val dialog = AlertDialog.Builder(activity)
-            .setTitle("Delete ${safeTargets.size} item(s)?")
-            .setMessage("This action cannot be undone.")
-            .setPositiveButton("Delete") { _, _ ->
+        showThemedConfirmDialog(
+            title = "Delete ${safeTargets.size} item(s)?",
+            message = "This action cannot be undone.",
+            positiveLabel = "Delete",
+            isDestructive = true,
+            onPositive = {
                 ioExecutor.execute {
                     var deleted = 0
                     val scanPaths = mutableListOf<String>()
@@ -3638,9 +3609,7 @@ class ZArchiverController(
                     }
                 }
             }
-            .setNegativeButton("Cancel", null)
-            .create()
-        trackAndShowDialog(dialog)
+        )
     }
 
     private fun toggleSelectAll() {
@@ -3711,10 +3680,37 @@ class ZArchiverController(
         runCatching { activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
     }
 
+    private fun isCurrentSafWritable(): Boolean {
+        val frame = currentFrame ?: return false
+        val tree = frame.treeUri ?: return false
+        val hasWritePerm = activity.contentResolver.persistedUriPermissions.any {
+            it.uri == tree && it.isWritePermission
+        }
+        if (!hasWritePerm) return false
+        val docId = frame.documentId ?: return true
+        return runCatching {
+            val docUri = DocumentsContract.buildDocumentUriUsingTree(tree, docId)
+            activity.contentResolver.query(
+                docUri,
+                arrayOf(DocumentsContract.Document.COLUMN_FLAGS),
+                null, null, null
+            )?.use { c ->
+                if (c.moveToFirst() && !c.isNull(0)) {
+                    (c.getInt(0) and DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE) != 0
+                } else {
+                    true
+                }
+            } ?: true
+        }.getOrDefault(hasWritePerm)
+    }
+
     private fun updateActionStates() {
         val busy = isBusy.get()
-        val atRootMenu = sourceMode == SourceMode.APP_STORAGE && currentFrame?.localDir == null
-        val adbBlocked = lastAdbGateMessage != null && (isCurrentAdbMode() || !hasAllFilesAccess())
+        val frame = currentFrame
+        val atRootMenu = sourceMode == SourceMode.APP_STORAGE && frame?.localDir == null
+        val adbReady = isAdbConnected()
+        val hasAll = hasAllFilesAccess()
+        val adbBlocked = lastAdbGateMessage != null && (isCurrentAdbMode() || !hasAll)
         val allFilesBlocked = sourceMode == SourceMode.INTERNAL_STORAGE && lastAllFilesGateMessage != null
         val readOnly = isCurrentRootReadOnly()
         val navBlocked = adbBlocked || allFilesBlocked
@@ -3729,7 +3725,23 @@ class ZArchiverController(
         btnDeleteSelected.isEnabled = !busy && hasSel && !readOnly
         btnClipboardPaste.isEnabled = !busy && !atRootMenu && !navBlocked && !readOnly && clipboardEntry != null
         btnClipboardCancel.isEnabled = !busy
-        fabCreate.isEnabled = !busy && !atRootMenu && !navBlocked && !readOnly
+
+        val dirPathForWrite: String? = when {
+            frame == null || atRootMenu -> null
+            frame.mode == SourceMode.SAF_TREE -> frame.treeUri?.toString()
+            frame.mode == SourceMode.APP_STORAGE -> frame.localDir?.absolutePath
+            else -> getCurrentDirectoryPath()
+        }
+        val canWrite = !navBlocked && canWriteCurrentDir(
+            path = dirPathForWrite,
+            hasAllFilesAccess = hasAll || (frame?.mode == SourceMode.APP_STORAGE && frame.localDir != null),
+            adbConnected = adbReady,
+            isRootReadOnly = readOnly,
+            isRestricted0711 = dirPathForWrite != null && isRestricted0711Parent(dirPathForWrite),
+            isSafWritable = frame?.mode == SourceMode.SAF_TREE && isCurrentSafWritable()
+        )
+        fabCreate.visibility = if (canWrite) View.VISIBLE else View.GONE
+        fabCreate.isEnabled = canWrite && !busy
         fabCreate.alpha = if (fabCreate.isEnabled) 1f else 0.45f
     }
 
@@ -3738,8 +3750,8 @@ class ZArchiverController(
         val frame = currentFrame
         when {
             frame == null -> {
-                tvHeaderTitle.text = "0"
-                tvHeaderParent.text = "/storage/emulated ▾"
+                tvHeaderTitle.text = "Internal Storage"
+                tvHeaderParent.text = "Storage ▾"
             }
             frame.mode == SourceMode.APP_STORAGE && frame.localDir == null -> {
                 tvHeaderTitle.text = "App Storage"
@@ -3751,13 +3763,8 @@ class ZArchiverController(
             }
             else -> {
                 val p = getCurrentDirectoryPath() ?: LocalAdbEngine.INTERNAL_STORAGE_ROOT
-                if (p == "/") {
-                    tvHeaderTitle.text = "/"
-                    tvHeaderParent.text = "ROOT ▾"
-                } else {
-                    tvHeaderTitle.text = p.substringAfterLast('/').ifBlank { p }
-                    tvHeaderParent.text = computeParentPath(p) + " ▾"
-                }
+                tvHeaderTitle.text = formatRootDisplayLabel(p)
+                tvHeaderParent.text = formatParentBreadcrumb(p) + " ▾"
             }
         }
     }
@@ -3778,39 +3785,214 @@ class ZArchiverController(
             .apply()
     }
 
+    private fun applyViewSortChange() {
+        saveViewSortPrefs()
+        currentItems = sortItems(currentItems)
+        renderFileRows()
+    }
+
     private fun showViewSortSheet() {
-        val opts = arrayOf(
-            (if (viewMode == ViewMode.DETAILED) "● " else "○ ") + "View: Detailed",
-            (if (viewMode == ViewMode.COMPACT) "● " else "○ ") + "View: Compact",
-            (if (viewMode == ViewMode.GRID) "● " else "○ ") + "View: Grid",
-            (if (showHidden) "☑ " else "☐ ") + "Show Hidden Files",
-            (if (sortField == SortField.NAME) "● " else "○ ") + "Sort: Name",
-            (if (sortField == SortField.SIZE) "● " else "○ ") + "Sort: Size",
-            (if (sortField == SortField.DATE) "● " else "○ ") + "Sort: Date",
-            (if (sortField == SortField.TYPE) "● " else "○ ") + "Sort: Type",
-            (if (!sortAscending) "☑ " else "☐ ") + "Sort Descending"
+        if (!isActivitySafe()) return
+        val (dialog, body, footer, repaintShell) = createBottomSheetShell(
+            title = "View & Sort",
+            subtitle = "Updates list live"
         )
-        val dialog = AlertDialog.Builder(activity)
-            .setTitle("View & Sort")
-            .setItems(opts) { _, which ->
-                when (which) {
-                    0 -> viewMode = ViewMode.DETAILED
-                    1 -> viewMode = ViewMode.COMPACT
-                    2 -> viewMode = ViewMode.GRID
-                    3 -> showHidden = !showHidden
-                    4 -> sortField = SortField.NAME
-                    5 -> sortField = SortField.SIZE
-                    6 -> sortField = SortField.DATE
-                    7 -> sortField = SortField.TYPE
-                    8 -> sortAscending = !sortAscending
-                }
-                saveViewSortPrefs()
-                currentItems = sortItems(currentItems)
-                renderFileRows()
+
+        fun sectionTitle(textStr: String) = TextView(activity).apply {
+            text = textStr
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, dp(10), 0, dp(6))
+        }
+
+        val viewModeHeader = sectionTitle("View Mode")
+        body.addView(viewModeHeader)
+        val segRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val modeEntries = listOf(
+            ViewMode.DETAILED to "Detailed",
+            ViewMode.COMPACT to "Compact",
+            ViewMode.GRID to "Grid"
+        )
+        val modeButtons = mutableListOf<Pair<ViewMode, Button>>()
+
+        val hiddenRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(52)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            isClickable = true
+            isFocusable = true
+        }
+        val hiddenLabel = TextView(activity).apply {
+            text = "Show Hidden Files"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTypeface(null, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val hiddenSwitch = Switch(activity).apply {
+            isChecked = showHidden
+        }
+        hiddenRow.addView(hiddenLabel)
+        hiddenRow.addView(hiddenSwitch)
+
+        val sortHeader = sectionTitle("Sort By")
+        val sortRow1 = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val sortRow2 = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val sortEntries = listOf(
+            SortField.NAME to "Name",
+            SortField.SIZE to "Size",
+            SortField.DATE to "Date",
+            SortField.TYPE to "Type"
+        )
+        val sortButtons = mutableListOf<Pair<SortField, Button>>()
+
+        val orderRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(52)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            isClickable = true
+            isFocusable = true
+        }
+        val orderLabel = TextView(activity).apply {
+            text = "Sort Descending"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTypeface(null, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val descSwitch = Switch(activity).apply {
+            isChecked = !sortAscending
+        }
+        orderRow.addView(orderLabel)
+        orderRow.addView(descSwitch)
+
+        val btnDone = Button(activity).apply {
+            isAllCaps = false
+            text = "Done"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener { runCatching { dialog.dismiss() } }
+        }
+
+        val repaintSheet: (Boolean) -> Unit = { d ->
+            repaintShell(d)
+            val txtPri = Color.parseColor(if (d) "#F2F2F5" else "#0F172A")
+            val txtSec = Color.parseColor(if (d) "#9CA3AF" else "#475569")
+            val pillFill = if (d) "#16161D" else "#F1F5F9"
+            val pillStroke = if (d) "#1E1E26" else "#E2E8F0"
+            val activeBg = "#2563EB"
+            val activeStroke = "#3B82F6"
+            viewModeHeader.setTextColor(txtSec)
+            sortHeader.setTextColor(txtSec)
+            hiddenRow.background = makeRoundedBg(pillFill, pillStroke, 12f)
+            hiddenLabel.setTextColor(txtPri)
+            orderRow.background = makeRoundedBg(pillFill, pillStroke, 12f)
+            orderLabel.setTextColor(txtPri)
+            val trackTint = ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                intArrayOf(Color.parseColor("#2563EB"), Color.parseColor(if (d) "#334155" else "#CBD5E1"))
+            )
+            val thumbTint = ColorStateList.valueOf(Color.WHITE)
+            hiddenSwitch.trackTintList = trackTint
+            hiddenSwitch.thumbTintList = thumbTint
+            descSwitch.trackTintList = trackTint
+            descSwitch.thumbTintList = thumbTint
+            modeButtons.forEach { (mode, b) ->
+                val sel = viewMode == mode
+                b.background = makeRoundedBg(if (sel) activeBg else pillFill, if (sel) activeStroke else pillStroke, 12f)
+                b.setTextColor(if (sel) Color.WHITE else txtPri)
             }
-            .setNegativeButton("Close", null)
-            .create()
-        trackAndShowDialog(dialog)
+            sortButtons.forEach { (field, b) ->
+                val sel = sortField == field
+                b.background = makeRoundedBg(if (sel) activeBg else pillFill, if (sel) activeStroke else pillStroke, 12f)
+                b.setTextColor(if (sel) Color.WHITE else txtPri)
+            }
+            btnDone.background = makeRoundedBg(pillFill, pillStroke, 12f)
+            btnDone.setTextColor(txtPri)
+        }
+
+        modeEntries.forEachIndexed { idx, (mode, label) ->
+            val b = Button(activity).apply {
+                isAllCaps = false
+                text = label
+                minWidth = 0
+                minHeight = dp(48)
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTypeface(null, Typeface.BOLD)
+                setOnClickListener {
+                    viewMode = mode
+                    applyViewSortChange()
+                    repaintSheet(isDark)
+                }
+            }
+            modeButtons.add(mode to b)
+            segRow.addView(
+                b,
+                LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+                    if (idx < modeEntries.lastIndex) marginEnd = dp(8)
+                }
+            )
+        }
+        body.addView(segRow, matchWrap(bottom = dp(10)))
+        body.addView(hiddenRow, matchWrap(bottom = dp(6)))
+
+        sortEntries.forEachIndexed { idx, (field, label) ->
+            val b = Button(activity).apply {
+                isAllCaps = false
+                text = label
+                minWidth = 0
+                minHeight = dp(48)
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTypeface(null, Typeface.BOLD)
+                setOnClickListener {
+                    sortField = field
+                    applyViewSortChange()
+                    repaintSheet(isDark)
+                }
+            }
+            sortButtons.add(field to b)
+            val lp = LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+                if (idx % 2 == 0) marginEnd = dp(8)
+            }
+            if (idx < 2) sortRow1.addView(b, lp) else sortRow2.addView(b, lp)
+        }
+        body.addView(sortHeader)
+        body.addView(sortRow1, matchWrap(bottom = dp(8)))
+        body.addView(sortRow2, matchWrap(bottom = dp(10)))
+        body.addView(orderRow, matchWrap(bottom = dp(4)))
+
+        hiddenSwitch.setOnCheckedChangeListener { _, checked ->
+            if (showHidden != checked) {
+                showHidden = checked
+                applyViewSortChange()
+            }
+        }
+        hiddenRow.setOnClickListener { hiddenSwitch.isChecked = !hiddenSwitch.isChecked }
+
+        descSwitch.setOnCheckedChangeListener { _, checked ->
+            val wantAsc = !checked
+            if (sortAscending != wantAsc) {
+                sortAscending = wantAsc
+                applyViewSortChange()
+            }
+        }
+        orderRow.setOnClickListener { descSwitch.isChecked = !descSwitch.isChecked }
+
+        footer.addView(btnDone, matchWrap(top = dp(8)))
+        repaintSheet(isDark)
+        trackAndShowDialog(dialog, repaintSheet)
     }
 
     private fun showQuickJumpSheet() {
@@ -3822,10 +4004,10 @@ class ZArchiverController(
         }.getOrDefault("")
         val labels = mutableListOf(
             "ROOT  (/)",
-            "Device storage  (/storage/emulated/0)" + if (storageLine.isNotEmpty()) "  • $storageLine" else "",
-            "Download  (/storage/emulated/0/Download)",
-            "Music  (/storage/emulated/0/Music)",
-            "Documents  (/storage/emulated/0/Documents)",
+            "Internal Storage" + if (storageLine.isNotEmpty()) "  • $storageLine" else "",
+            "Download",
+            "Music",
+            "Documents",
             "Android/data",
             "Android/obb",
             "Android/media",
@@ -3851,18 +4033,15 @@ class ZArchiverController(
             actions.add { openSafTreeRoot(Uri.parse(bm.treeUri), bm.label) }
         }
         loadFavorites().forEach { fav ->
-            labels.add("★ ${fav.label}  (${fav.path})")
+            labels.add("★ ${fav.label}  (${formatRootDisplayLabel(fav.path)})")
             actions.add {
                 if (fav.isDirectory) openAnyPath(fav.path, pushToBackStack = false)
                 else openAnyPath(computeParentPath(fav.path), pushToBackStack = false)
             }
         }
-        val dialog = AlertDialog.Builder(activity)
-            .setTitle("Go To")
-            .setItems(labels.toTypedArray()) { _, which -> actions[which]() }
-            .setNegativeButton("Close", null)
-            .create()
-        trackAndShowDialog(dialog)
+        showThemedListSheet(title = "Go To", items = labels) { which ->
+            actions[which]()
+        }
     }
 
     private fun showCreateMenuSheet() {
@@ -3870,28 +4049,23 @@ class ZArchiverController(
         if (isCurrentAdbMode() && !isCurrentRootReadOnly()) {
             opts.add("Copy File In (ADB)…")
         }
-        val dialog = AlertDialog.Builder(activity)
-            .setTitle("Create")
-            .setItems(opts.toTypedArray()) { _, which ->
-                when (opts[which]) {
-                    "New Folder" -> promptNewFolder()
-                    "New File" -> promptNewFile()
-                    "New Archive (from selection)…" -> {
-                        if (selectedIds.isEmpty()) {
-                            multiSelectMode = true
-                            updateActionStates()
-                            renderFileRows()
-                            Toast.makeText(activity, "Tap items to select, then tap Zip", Toast.LENGTH_SHORT).show()
-                        } else {
-                            openCompressDialog()
-                        }
+        showThemedListSheet(title = "Create", items = opts) { which ->
+            when (opts[which]) {
+                "New Folder" -> promptNewFolder()
+                "New File" -> promptNewFile()
+                "New Archive (from selection)…" -> {
+                    if (selectedIds.isEmpty()) {
+                        multiSelectMode = true
+                        updateActionStates()
+                        renderFileRows()
+                        Toast.makeText(activity, "Tap items to select, then tap Zip", Toast.LENGTH_SHORT).show()
+                    } else {
+                        openCompressDialog()
                     }
-                    "Copy File In (ADB)…" -> promptCopyInToCurrentAdbDir()
                 }
+                "Copy File In (ADB)…" -> promptCopyInToCurrentAdbDir()
             }
-            .setNegativeButton("Cancel", null)
-            .create()
-        trackAndShowDialog(dialog)
+        }
     }
 
     private fun promptNewFile() {
@@ -3904,94 +4078,80 @@ class ZArchiverController(
             Toast.makeText(activity, "Cannot create files on a read-only path", Toast.LENGTH_SHORT).show()
             return
         }
-        val input = EditText(activity).apply {
-            hint = "Filename (e.g. notes.txt)"
-            minHeight = dp(48)
-            setPadding(dp(16), dp(12), dp(16), dp(12))
-        }
-        val dialog = AlertDialog.Builder(activity)
-            .setTitle("New File")
-            .setView(input)
-            .setPositiveButton("Create") { _, _ ->
-                val name = input.text?.toString()?.trim().orEmpty()
-                if (!PureArchiveEngine.validatePathSegment(name)) {
-                    Toast.makeText(activity, "Invalid filename", Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
-                }
-                ioExecutor.execute {
-                    val ok = runCatching {
-                        when {
-                            isCurrentAdbMode() && frame.adbPath != null -> {
-                                val engine = transportClientProvider() ?: return@runCatching false
-                                val target = LocalAdbEngine.normalizeStoragePath("${frame.adbPath}/$name") ?: return@runCatching false
-                                if (LocalAdbEngine.classifyPathTier(target, hasAllFilesAccess()) != LocalAdbEngine.PathTier.ADB_WRITABLE) return@runCatching false
-                                val res = engine.exec("touch ${LocalAdbEngine.shellSingleQuote(target)}", timeoutMs = 10_000L)
-                                if (res.exitCode == 0) { notifyMediaScanner(listOf(target)); true } else false
-                            }
-                            frame.mode == SourceMode.SAF_TREE -> {
-                                val parentUri = DocumentsContract.buildDocumentUriUsingTree(frame.treeUri!!, frame.documentId!!)
-                                DocumentsContract.createDocument(activity.contentResolver, parentUri, guessMimeType(name, "text/plain"), name) != null
-                            }
-                            frame.localDir != null -> {
-                                val f = File(frame.localDir, name)
-                                val created = f.createNewFile()
-                                if (created) notifyMediaScanner(listOf(f.absolutePath))
-                                created
-                            }
-                            else -> false
+        showThemedInputDialog(
+            title = "New File",
+            hint = "Filename (e.g. notes.txt)",
+            positiveLabel = "Create"
+        ) { raw ->
+            val name = raw.trim()
+            if (!PureArchiveEngine.validatePathSegment(name)) {
+                Toast.makeText(activity, "Invalid filename", Toast.LENGTH_SHORT).show()
+                return@showThemedInputDialog
+            }
+            ioExecutor.execute {
+                val ok = runCatching {
+                    when {
+                        isCurrentAdbMode() && frame.adbPath != null -> {
+                            val engine = transportClientProvider() ?: return@runCatching false
+                            val target = LocalAdbEngine.normalizeStoragePath("${frame.adbPath}/$name") ?: return@runCatching false
+                            if (LocalAdbEngine.classifyPathTier(target, hasAllFilesAccess()) != LocalAdbEngine.PathTier.ADB_WRITABLE) return@runCatching false
+                            val res = engine.exec("touch ${LocalAdbEngine.shellSingleQuote(target)}", timeoutMs = 10_000L)
+                            if (res.exitCode == 0) { notifyMediaScanner(listOf(target)); true } else false
                         }
-                    }.getOrDefault(false)
-                    mainHandler.post {
-                        if (!isDetached.get()) {
-                            Toast.makeText(activity, if (ok) "File created" else "Could not create file", Toast.LENGTH_SHORT).show()
-                            refreshCurrentDirectory()
+                        frame.mode == SourceMode.SAF_TREE -> {
+                            val parentUri = DocumentsContract.buildDocumentUriUsingTree(frame.treeUri!!, frame.documentId!!)
+                            DocumentsContract.createDocument(activity.contentResolver, parentUri, guessMimeType(name, "text/plain"), name) != null
                         }
+                        frame.localDir != null -> {
+                            val f = File(frame.localDir, name)
+                            val created = f.createNewFile()
+                            if (created) notifyMediaScanner(listOf(f.absolutePath))
+                            created
+                        }
+                        else -> false
+                    }
+                }.getOrDefault(false)
+                mainHandler.post {
+                    if (!isDetached.get()) {
+                        Toast.makeText(activity, if (ok) "File created" else "Could not create file", Toast.LENGTH_SHORT).show()
+                        refreshCurrentDirectory()
                     }
                 }
             }
-            .setNegativeButton("Cancel", null)
-            .create()
-        trackAndShowDialog(dialog)
+        }
     }
 
     private fun showOverflowMenu() {
-        val opts = arrayOf(
+        val opts = listOf(
             if (multiSelectMode) "Exit Multi-select" else "Multi-select",
             "Create ▸",
             "Storage Analyzer",
-            "Settings",
+            "View & Sort",
             "About",
             "Exit"
         )
-        val dialog = AlertDialog.Builder(activity)
-            .setTitle("Files")
-            .setItems(opts) { _, which ->
-                when (which) {
-                    0 -> {
-                        if (multiSelectMode) exitMultiSelect()
-                        else {
-                            multiSelectMode = true
-                            updateActionStates()
-                            renderFileRows()
-                        }
+        showThemedListSheet(title = "Files", items = opts) { which ->
+            when (which) {
+                0 -> {
+                    if (multiSelectMode) exitMultiSelect()
+                    else {
+                        multiSelectMode = true
+                        updateActionStates()
+                        renderFileRows()
                     }
-                    1 -> showCreateMenuSheet()
-                    2 -> openStorageAnalyzer()
-                    3 -> showViewSortSheet()
-                    4 -> {
-                        val about = AlertDialog.Builder(activity)
-                            .setTitle("FERRITE Files")
-                            .setMessage("Zero-native-library explorer with transparent UID 2000 ADB access for /, /storage, Android/data, Android/obb, and Android/media.\n\nArchive creation: .zip (AES-256 optional), .tar, .tar.gz, .gz.\n.7z requires native C++ libraries not bundled in this build.")
-                            .setPositiveButton("OK", null)
-                            .create()
-                        trackAndShowDialog(about)
-                    }
-                    5 -> onExitToPrimaryTab()
                 }
+                1 -> showCreateMenuSheet()
+                2 -> openStorageAnalyzer()
+                3 -> showViewSortSheet()
+                4 -> showThemedConfirmDialog(
+                    title = "FERRITE Files",
+                    message = "Zero-native-library explorer with transparent UID 2000 ADB access for /, /storage, Android/data, Android/obb, and Android/media.\n\nArchive creation: .zip (AES-256 optional), .tar, .tar.gz, .gz.\n.7z requires native C++ libraries not bundled in this build.",
+                    positiveLabel = "OK",
+                    negativeLabel = null
+                )
+                5 -> onExitToPrimaryTab()
             }
-            .setNegativeButton("Close", null)
-            .create()
-        trackAndShowDialog(dialog)
+        }
     }
 
     private fun loadFavorites(): List<FavoriteItem> {
@@ -4051,8 +4211,13 @@ class ZArchiverController(
             activity = activity,
             isDarkThemeProvider = { isDark },
             registerDialog = { d -> activeDialogs.add(d) },
-            unregisterDialog = { d -> activeDialogs.remove(d) }
+            unregisterDialog = { d ->
+                activeDialogs.remove(d)
+                activeTextEditorSheet = null
+            }
         )
+        editor.setScreenshotProtection(screenshotProtectionEnabled)
+        activeTextEditorSheet = editor
         val readBytes: () -> ByteArray = {
             if (item.adbPath != null) {
                 val engine = transportClientProvider() ?: throw IOException("Local ADB disconnected")
@@ -4136,13 +4301,19 @@ class ZArchiverController(
             activity = activity,
             isDarkThemeProvider = { isDark },
             registerDialog = { d -> activeDialogs.add(d) },
-            unregisterDialog = { d -> activeDialogs.remove(d) },
+            unregisterDialog = { d ->
+                activeDialogs.remove(d)
+                if (activeDialogs.isEmpty()) activeStorageAnalyzer = null
+            },
             onOpenCacheCleaner = { onOpenCacheCleaner() }
         )
+        analyzer.setScreenshotProtection(screenshotProtectionEnabled)
+        activeStorageAnalyzer = analyzer
         analyzer.open(targetRoot) { refreshCurrentDirectory() }
     }
 
     private fun showPropertiesDialog(item: BrowserItem, itemTier: LocalAdbEngine.PathTier) {
+        if (!isActivitySafe()) return
         val pathDisplay = item.adbPath ?: item.localFile?.absolutePath ?: item.documentUri?.toString().orEmpty()
         val tierLabel = when (itemTier) {
             LocalAdbEngine.PathTier.DIRECT_WRITABLE -> "DIRECT_WRITABLE"
@@ -4160,28 +4331,33 @@ class ZArchiverController(
             }
             append("Modified: ").append(formatShortDate(item.lastModifiedMs)).append("\n")
         }
+        var hashesText = ""
         val msgTv = TextView(activity).apply {
             text = baseText + if (!item.isDirectory && !item.isSymlink) "\nSHA-256: calculating…\nMD5: calculating…" else ""
             typeface = Typeface.MONOSPACE
             fontFeatureSettings = "tnum"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            setPadding(dp(18), dp(12), dp(18), dp(8))
+            setPadding(dp(12), dp(12), dp(12), dp(12))
             setTextIsSelectable(true)
         }
-        var hashesText = ""
-        val dialog = AlertDialog.Builder(activity)
-            .setTitle("Properties")
-            .setView(msgTv)
-            .setNeutralButton("Copy Hashes") { _, _ ->
+        val dialog = showThemedCustomSheet(
+            title = "Properties",
+            subtitle = formatRootDisplayLabel(pathDisplay),
+            onContent = { body, d ->
+                msgTv.background = makeRoundedBg(if (d) "#16161D" else "#F1F5F9", if (d) "#1E1E26" else "#E2E8F0", 12f)
+                msgTv.setTextColor(Color.parseColor(if (d) "#F2F2F5" else "#0F172A"))
+                if (msgTv.parent == null) body.addView(msgTv, matchWrap())
+            },
+            primaryLabel = "Close",
+            neutralLabel = "Copy Hashes",
+            onNeutral = {
                 if (hashesText.isNotEmpty()) {
                     val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                     cm?.setPrimaryClip(ClipData.newPlainText(item.name + " checksums", hashesText))
                     Toast.makeText(activity, "Checksums copied", Toast.LENGTH_SHORT).show()
                 }
             }
-            .setPositiveButton("Close", null)
-            .create()
-        trackAndShowDialog(dialog)
+        ) ?: return
         if (!item.isDirectory && !item.isSymlink) {
             ioExecutor.execute {
                 val computed = runCatching {
@@ -4571,7 +4747,7 @@ class ZArchiverController(
     }
 
     private fun buildBreadcrumbText(): String {
-        val parts = backStack.map { it.label } + listOfNotNull(currentFrame?.label)
+        val parts = backStack.map { formatRootDisplayLabel(it.label) } + listOfNotNull(currentFrame?.label?.let { formatRootDisplayLabel(it) })
         return parts.joinToString(" / ")
     }
 
@@ -4620,10 +4796,489 @@ class ZArchiverController(
         if (uiBuilt) tvStatusBanner.text = msg
     }
 
-    private fun trackAndShowDialog(dialog: Dialog) {
+    private fun trackAndShowDialog(dialog: Dialog, repainter: ((Boolean) -> Unit)? = null) {
+        if (!isActivitySafe()) return
+        applyDialogWindowSecurity(dialog)
         activeDialogs.add(dialog)
-        dialog.setOnDismissListener { activeDialogs.remove(dialog) }
-        dialog.show()
+        if (repainter != null) dialogRepainters[dialog] = repainter
+        dialog.setOnDismissListener {
+            activeDialogs.remove(dialog)
+            dialogRepainters.remove(dialog)
+        }
+        runCatching { dialog.show() }
+    }
+
+    private data class SheetShell(
+        val dialog: Dialog,
+        val body: LinearLayout,
+        val footer: LinearLayout,
+        val repaint: (Boolean) -> Unit
+    )
+
+    private fun makeSheetTopRoundedBg(fillHex: String, strokeHex: String, radiusDp: Float): GradientDrawable {
+        val r = radiusDp * activity.resources.displayMetrics.density
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+            setColor(Color.parseColor(fillHex))
+            setStroke(dp(1), Color.parseColor(strokeHex))
+        }
+    }
+
+    private fun createBottomSheetShell(
+        title: String,
+        subtitle: String? = null,
+        maxHeightFraction: Float = 0.78f
+    ): SheetShell {
+        val dialog = Dialog(activity)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setGravity(Gravity.BOTTOM)
+            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        }
+        applyDialogWindowSecurity(dialog)
+
+        val shell = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(10), dp(16), dp(16))
+        }
+        val handle = View(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(4)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(12)
+            }
+        }
+        val titleTv = TextView(activity).apply {
+            text = title
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            setTypeface(null, Typeface.BOLD)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        shell.addView(handle)
+        shell.addView(titleTv)
+        val subTv: TextView? = if (!subtitle.isNullOrBlank()) {
+            TextView(activity).apply {
+                text = subtitle
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(0, dp(2), 0, dp(6))
+            }.also { shell.addView(it) }
+        } else {
+            null
+        }
+        val scroll = ScrollView(activity).apply {
+            isFillViewport = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(6)
+                weight = 1f
+            }
+        }
+        val body = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        scroll.addView(body, matchWrap())
+        shell.addView(scroll)
+
+        val footer = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        shell.addView(footer, matchWrap())
+
+        ViewCompat.setOnApplyWindowInsetsListener(shell) { v, insets ->
+            val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            val navBottom = insets.getInsets(WindowInsetsCompat.Type.systemBars()).bottom
+            val extraBottom = imeBottom.coerceAtLeast(navBottom)
+            v.setPadding(dp(16), dp(10), dp(16), dp(16) + extraBottom)
+            insets
+        }
+
+        val repaint: (Boolean) -> Unit = { d ->
+            shell.background = makeSheetTopRoundedBg(if (d) "#0E0E12" else "#FFFFFF", if (d) "#1E1E26" else "#E2E8F0", 20f)
+            handle.background = makeRoundedBg(if (d) "#2E2E3A" else "#CBD5E1", if (d) "#2E2E3A" else "#CBD5E1", 2f)
+            titleTv.setTextColor(Color.parseColor(if (d) "#F2F2F5" else "#0F172A"))
+            subTv?.setTextColor(Color.parseColor(if (d) "#9CA3AF" else "#475569"))
+        }
+        repaint(isDark)
+
+        dialog.setContentView(shell)
+        dialog.window?.setLayout(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        // Cap max height cleanly without collapsing behind the soft keyboard on API 35+
+        val maxPx = (activity.resources.displayMetrics.heightPixels * maxHeightFraction).toInt()
+        shell.addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
+            if (bottom - top > maxPx) {
+                dialog.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, maxPx)
+            }
+        }
+        return SheetShell(dialog, body, footer, repaint)
+    }
+
+    private fun showThemedListSheet(
+        title: String,
+        items: List<String>,
+        subtitle: String? = null,
+        destructiveLabels: Set<String> = emptySet(),
+        onSelect: (Int) -> Unit
+    ) {
+        if (!isActivitySafe()) return
+        val (dialog, body, footer, repaintShell) = createBottomSheetShell(title = title, subtitle = subtitle)
+        val rowViews = mutableListOf<Triple<TextView, View, Boolean>>()
+        items.forEachIndexed { idx, label ->
+            val isDestructive = label in destructiveLabels
+            val rowTv = TextView(activity).apply {
+                text = label
+                minHeight = dp(48)
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(12), dp(12), dp(12))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                setTypeface(null, if (isDestructive) Typeface.BOLD else Typeface.NORMAL)
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    runCatching { dialog.dismiss() }
+                    onSelect(idx)
+                }
+            }
+            val divider = View(activity).apply {
+                visibility = if (idx < items.lastIndex) View.VISIBLE else View.GONE
+            }
+            body.addView(rowTv, matchWrap())
+            body.addView(divider, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)))
+            rowViews.add(Triple(rowTv, divider, isDestructive))
+        }
+        val btnClose = Button(activity).apply {
+            isAllCaps = false
+            text = "Close"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener { runCatching { dialog.dismiss() } }
+        }
+        footer.addView(btnClose, matchWrap(top = dp(10)))
+
+        val repaint: (Boolean) -> Unit = { d ->
+            repaintShell(d)
+            val txtPri = Color.parseColor(if (d) "#F2F2F5" else "#0F172A")
+            val divCol = Color.parseColor(if (d) "#1E1E26" else "#E2E8F0")
+            val pillBg = if (d) "#16161D" else "#F1F5F9"
+            val pillStroke = if (d) "#1E1E26" else "#E2E8F0"
+            rowViews.forEach { (tv, div, isDest) ->
+                tv.setTextColor(if (isDest) Color.parseColor("#EF4444") else txtPri)
+                div.setBackgroundColor(divCol)
+            }
+            btnClose.background = makeRoundedBg(pillBg, pillStroke, 12f)
+            btnClose.setTextColor(txtPri)
+        }
+        repaint(isDark)
+        trackAndShowDialog(dialog, repaint)
+    }
+
+    private fun showThemedConfirmDialog(
+        title: String,
+        message: String,
+        positiveLabel: String = "OK",
+        negativeLabel: String? = "Cancel",
+        neutralLabel: String? = null,
+        isDestructive: Boolean = false,
+        monospaceMessage: Boolean = false,
+        onPositive: () -> Unit = {},
+        onNeutral: (() -> Unit)? = null,
+        onNegative: (() -> Unit)? = null
+    ) {
+        if (!isActivitySafe()) return
+        val dlg = Dialog(activity)
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dlg.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(18), dp(18), dp(16))
+        }
+        val titleTv = TextView(activity).apply {
+            text = title
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f)
+            setTypeface(null, Typeface.BOLD)
+        }
+        val scroll = ScrollView(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8)
+                bottomMargin = dp(14)
+            }
+        }
+        val msgTv = TextView(activity).apply {
+            text = message
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (monospaceMessage) 11.5f else 13.5f)
+            if (monospaceMessage) {
+                typeface = Typeface.MONOSPACE
+                fontFeatureSettings = "tnum"
+            }
+            setTextIsSelectable(monospaceMessage)
+        }
+        scroll.addView(msgTv, matchWrap())
+
+        val btnRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val btnNeg: Button? = if (negativeLabel != null) {
+            Button(activity).apply {
+                isAllCaps = false
+                text = negativeLabel
+                minWidth = 0
+                minHeight = dp(48)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTypeface(null, Typeface.BOLD)
+                setOnClickListener {
+                    runCatching { dlg.dismiss() }
+                    onNegative?.invoke()
+                }
+            }
+        } else null
+        val btnNeu: Button? = if (neutralLabel != null) {
+            Button(activity).apply {
+                isAllCaps = false
+                text = neutralLabel
+                minWidth = 0
+                minHeight = dp(48)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setTypeface(null, Typeface.BOLD)
+                setOnClickListener {
+                    runCatching { dlg.dismiss() }
+                    onNeutral?.invoke()
+                }
+            }
+        } else null
+        val btnPos = Button(activity).apply {
+            isAllCaps = false
+            text = positiveLabel
+            minWidth = 0
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener {
+                runCatching { dlg.dismiss() }
+                onPositive()
+            }
+        }
+        if (btnNeg != null) {
+            btnRow.addView(btnNeg, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(8) })
+        }
+        if (btnNeu != null) {
+            btnRow.addView(btnNeu, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(8) })
+        }
+        btnRow.addView(btnPos, LinearLayout.LayoutParams(0, dp(48), 1f))
+
+        card.addView(titleTv)
+        card.addView(scroll)
+        card.addView(btnRow, matchWrap())
+
+        val repaint: (Boolean) -> Unit = { d ->
+            card.background = makeRoundedBg(if (d) "#0E0E12" else "#FFFFFF", if (d) "#1E1E26" else "#E2E8F0", 16f)
+            titleTv.setTextColor(Color.parseColor(if (d) "#F2F2F5" else "#0F172A"))
+            msgTv.setTextColor(Color.parseColor(if (d) "#9CA3AF" else "#475569"))
+            val secBg = if (d) "#16161D" else "#F1F5F9"
+            val secStroke = if (d) "#1E1E26" else "#E2E8F0"
+            val secText = Color.parseColor(if (d) "#F2F2F5" else "#0F172A")
+            btnNeg?.background = makeRoundedBg(secBg, secStroke, 12f)
+            btnNeg?.setTextColor(secText)
+            btnNeu?.background = makeRoundedBg(secBg, secStroke, 12f)
+            btnNeu?.setTextColor(Color.parseColor("#2563EB"))
+            btnPos.background = makeRoundedBg(
+                if (isDestructive) "#EF4444" else "#2563EB",
+                if (isDestructive) "#F87171" else "#3B82F6",
+                12f
+            )
+            btnPos.setTextColor(Color.WHITE)
+        }
+        repaint(isDark)
+
+        dlg.setContentView(card)
+        val dm = activity.resources.displayMetrics
+        dlg.window?.setLayout((dm.widthPixels * 0.92f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+        if (monospaceMessage) {
+            val maxH = (dm.heightPixels * 0.72f).toInt()
+            card.addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
+                if (bottom - top > maxH) {
+                    dlg.window?.setLayout((dm.widthPixels * 0.92f).toInt(), maxH)
+                }
+            }
+        }
+        trackAndShowDialog(dlg, repaint)
+    }
+
+    private fun showThemedInputDialog(
+        title: String,
+        message: String? = null,
+        initialText: String = "",
+        hint: String = "",
+        isPassword: Boolean = false,
+        monospace: Boolean = false,
+        positiveLabel: String = "Save",
+        neutralLabel: String? = null,
+        negativeLabel: String = "Cancel",
+        onNeutral: ((String) -> Unit)? = null,
+        onNegative: (() -> Unit)? = null,
+        onPositive: (String) -> Unit
+    ) {
+        if (!isActivitySafe()) return
+        val (dialog, body, footer, repaintShell) = createBottomSheetShell(
+            title = title,
+            subtitle = message,
+            maxHeightFraction = 0.85f
+        )
+        val input = EditText(activity).apply {
+            setText(initialText)
+            this.hint = hint
+            isSingleLine = true
+            minHeight = dp(48)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (monospace) 12.5f else 14f)
+            if (monospace) typeface = Typeface.MONOSPACE
+            if (isPassword) {
+                inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            }
+            setSelection(text?.length ?: 0)
+        }
+        body.addView(input, matchWrap(top = dp(4), bottom = dp(10)))
+
+        val btnRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val btnNeg = Button(activity).apply {
+            isAllCaps = false
+            text = negativeLabel
+            minWidth = 0
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener {
+                runCatching { dialog.dismiss() }
+                onNegative?.invoke()
+            }
+        }
+        val btnNeu: Button? = if (neutralLabel != null) {
+            Button(activity).apply {
+                isAllCaps = false
+                text = neutralLabel
+                minWidth = 0
+                minHeight = dp(48)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setTypeface(null, Typeface.BOLD)
+                setOnClickListener {
+                    val value = input.text?.toString().orEmpty()
+                    runCatching { dialog.dismiss() }
+                    onNeutral?.invoke(value)
+                }
+            }
+        } else null
+        val btnPos = Button(activity).apply {
+            isAllCaps = false
+            text = positiveLabel
+            minWidth = 0
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener {
+                val value = input.text?.toString().orEmpty()
+                runCatching { dialog.dismiss() }
+                onPositive(value)
+            }
+        }
+        btnRow.addView(btnNeg, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(8) })
+        if (btnNeu != null) {
+            btnRow.addView(btnNeu, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(8) })
+        }
+        btnRow.addView(btnPos, LinearLayout.LayoutParams(0, dp(48), 1f))
+        footer.addView(btnRow, matchWrap(top = dp(4)))
+
+        val repaint: (Boolean) -> Unit = { d ->
+            repaintShell(d)
+            val txtPri = Color.parseColor(if (d) "#F2F2F5" else "#0F172A")
+            val txtSec = Color.parseColor(if (d) "#9CA3AF" else "#475569")
+            val fill = if (d) "#16161D" else "#F1F5F9"
+            val stroke = if (d) "#1E1E26" else "#E2E8F0"
+            input.background = makeRoundedBg(fill, stroke, 12f)
+            input.setTextColor(txtPri)
+            input.setHintTextColor(txtSec)
+            btnNeg.background = makeRoundedBg(fill, stroke, 12f)
+            btnNeg.setTextColor(txtPri)
+            btnNeu?.background = makeRoundedBg(fill, stroke, 12f)
+            btnNeu?.setTextColor(Color.parseColor("#2563EB"))
+            btnPos.background = makeRoundedBg("#2563EB", "#3B82F6", 12f)
+            btnPos.setTextColor(Color.WHITE)
+        }
+        repaint(isDark)
+        trackAndShowDialog(dialog, repaint)
+        input.post {
+            input.requestFocus()
+            val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+        }
+    }
+
+    private fun showThemedCustomSheet(
+        title: String,
+        subtitle: String? = null,
+        onContent: (LinearLayout, Boolean) -> Unit,
+        primaryLabel: String = "Close",
+        neutralLabel: String? = null,
+        onNeutral: (() -> Unit)? = null
+    ): Dialog? {
+        if (!isActivitySafe()) return null
+        val (dialog, body, footer, repaintShell) = createBottomSheetShell(title = title, subtitle = subtitle)
+        val btnRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val btnNeu: Button? = if (neutralLabel != null) {
+            Button(activity).apply {
+                isAllCaps = false
+                text = neutralLabel
+                minWidth = 0
+                minHeight = dp(48)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTypeface(null, Typeface.BOLD)
+                setOnClickListener { onNeutral?.invoke() }
+            }
+        } else null
+        val btnPri = Button(activity).apply {
+            isAllCaps = false
+            text = primaryLabel
+            minWidth = 0
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener { runCatching { dialog.dismiss() } }
+        }
+        if (btnNeu != null) {
+            btnRow.addView(btnNeu, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(8) })
+        }
+        btnRow.addView(btnPri, LinearLayout.LayoutParams(0, dp(48), 1f))
+        footer.addView(btnRow, matchWrap(top = dp(10)))
+
+        val repaint: (Boolean) -> Unit = { d ->
+            repaintShell(d)
+            onContent(body, d)
+            val fill = if (d) "#16161D" else "#F1F5F9"
+            val stroke = if (d) "#1E1E26" else "#E2E8F0"
+            btnNeu?.background = makeRoundedBg(fill, stroke, 12f)
+            btnNeu?.setTextColor(Color.parseColor("#2563EB"))
+            btnPri.background = makeRoundedBg("#2563EB", "#3B82F6", 12f)
+            btnPri.setTextColor(Color.WHITE)
+        }
+        repaint(isDark)
+        trackAndShowDialog(dialog, repaint)
+        return dialog
     }
 
     private fun createCard(topMargin: Int = 0): LinearLayout {
@@ -4701,5 +5356,68 @@ class ZArchiverController(
         const val PREF_SORT_ASC = "zarchive_sort_asc"
         const val PREF_FAVORITES_JSON = "zarchive_favorites_json"
         private const val PROGRESS_THROTTLE_MS = 120L
+
+        /**
+         * Pure-JVM root label normalizer: standardizes /storage/emulated/0 -> "Internal Storage"
+         * while preserving subfolders and "/".
+         */
+        fun formatRootDisplayLabel(path: String): String {
+            val trimmed = path.trim().replace('\\', '/')
+            if (trimmed.isEmpty() || trimmed == "/") return "/"
+            val clean = trimmed.trimEnd('/')
+            if (clean == "/storage/emulated/0" || clean == "0") return "Internal Storage"
+            if (clean.startsWith("content://")) return clean.substringAfterLast(':').substringAfterLast('/').ifBlank { "SAF Folder" }
+            return clean.substringAfterLast('/').ifBlank { clean }
+        }
+
+        fun formatParentBreadcrumb(path: String): String {
+            val clean = path.trim().replace('\\', '/').trimEnd('/')
+            if (clean.isEmpty() || clean == "/") return "ROOT"
+            if (clean == "/storage/emulated/0") return "Storage"
+            val parent = clean.substringBeforeLast('/', "")
+            return when {
+                parent.isEmpty() || parent == "/" -> "/"
+                parent == "/storage/emulated/0" -> "Internal Storage"
+                else -> parent.replace("/storage/emulated/0", "Internal Storage")
+            }
+        }
+
+        fun isRestricted0711Parent(path: String): Boolean {
+            val clean = path.trim().replace('\\', '/').trimEnd('/')
+            return clean == "/storage/emulated" || clean == "/data"
+        }
+
+        fun isRootReadOnlyPath(path: String): Boolean {
+            val clean = path.trim().replace('\\', '/').trimEnd('/').ifEmpty { "/" }
+            if (clean == "/") return true
+            val roRoots = listOf("/system", "/vendor", "/etc", "/proc")
+            return roRoots.any { root -> clean == root || clean.startsWith("$root/") }
+        }
+
+        /**
+         * Pure-JVM FAB writability rule for the Files browser.
+         */
+        fun canWriteCurrentDir(
+            path: String?,
+            hasAllFilesAccess: Boolean,
+            adbConnected: Boolean,
+            isRootReadOnly: Boolean,
+            isRestricted0711: Boolean,
+            isSafWritable: Boolean
+        ): Boolean {
+            if (path.isNullOrBlank()) return false
+            if (isRootReadOnly || isRestricted0711) return false
+            val clean = path.trim().replace('\\', '/').trimEnd('/').ifEmpty { "/" }
+            if (clean.startsWith("content://")) return isSafWritable
+            if (isRootReadOnlyPath(clean) || isRestricted0711Parent(clean)) return false
+            if (clean == "/storage/emulated/0/Android/data" ||
+                clean.startsWith("/storage/emulated/0/Android/data/") ||
+                clean == "/storage/emulated/0/Android/obb" ||
+                clean.startsWith("/storage/emulated/0/Android/obb/")
+            ) {
+                return adbConnected
+            }
+            return hasAllFilesAccess || adbConnected
+        }
     }
 }

@@ -114,6 +114,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private var headerOrchestratorListener: AsmModelOrchestrator.StateListener? = null
     private var appLockManager: AppLockManager? = null
     private var lockSettingsSheet: LockSettingsSheet? = null
+    private var lastSkinnedDarkTheme: Boolean? = null
     private var activeLockGateHandle: LockPromptViews.LockGateHandle? = null
     private var pendingUnlockAction: (() -> Unit)? = null
     private var duressDecoyOverlay: FrameLayout? = null
@@ -941,6 +942,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 applyDuressDecoyUiState()
             }
         )
+        lockSettingsSheet?.setScreenshotProtection(appLockManager?.shouldUseFlagSecure() == true)
         registerDynamicScreenOffReceiver()
         applyFlagSecurePolicy()
         refreshAppLockBadge()
@@ -1178,7 +1180,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 systemToolsController?.openCacheCleanerSheet()
             },
             onExitToPrimaryTab = { selectSlide(0) }
-        ).also { it.attach() }
+        ).also {
+            it.setScreenshotProtection(appLockManager?.shouldUseFlagSecure() == true)
+            it.attach()
+        }
     }
 
     private fun notifyServiceRefreshAppearance() {
@@ -2065,6 +2070,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
     private fun applySystemBarTheme(dark: Boolean) {
         val barColor = Color.parseColor(if (dark) "#000000" else "#F8FAFC")
+        window.decorView.setBackgroundColor(barColor)
+        if (::mainRootLayout.isInitialized) {
+            mainRootLayout.setBackgroundColor(barColor)
+        }
         @Suppress("DEPRECATION")
         window.statusBarColor = barColor
         @Suppress("DEPRECATION")
@@ -2719,10 +2728,13 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
     }
 
-    private fun applyThemeAwareButtonSkins() {
+    private fun applyThemeAwareButtonSkins(forceSkin: Boolean = false) {
         val dark = isDarkModeActive()
         applySystemBarTheme(dark)
-        skinViewTree(mainRootLayout, dark)
+        if (forceSkin || lastSkinnedDarkTheme != dark) {
+            skinViewTree(mainRootLayout, dark)
+            lastSkinnedDarkTheme = dark
+        }
         asmPanelController?.refreshTheme()
         appStorageManagerController?.applyTheme(dark)
         homeDashboardController?.applyTheme(dark)
@@ -2732,6 +2744,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         dataExportHubController?.applyTheme(dark)
         systemToolsController?.applyTheme(dark)
         zArchiverController?.applyTheme(dark)
+        lockSettingsSheet?.applyTheme(dark)
 
         layoutActivityHeader.setBackgroundColor(
             Color.parseColor(if (dark) "#000000" else "#FFFFFF")
@@ -2739,11 +2752,12 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         headerHairlineDivider.setBackgroundColor(
             Color.parseColor(if (dark) "#1E1E26" else "#E2E8F0")
         )
+        // Moon when Dark Mode is active, Sun when Light Mode is active.
         btnThemeToggle.setImageResource(
-            if (dark) R.drawable.ic_theme_sun else R.drawable.ic_theme_moon
+            if (dark) R.drawable.ic_theme_moon else R.drawable.ic_theme_sun
         )
         btnThemeToggle.imageTintList = ColorStateList.valueOf(
-            Color.parseColor(if (dark) "#F2F2F5" else "#0F172A")
+            Color.parseColor(if (dark) "#93C5FD" else "#D97706")
         )
         if (dark) {
             btnThemeToggle.setPadding(dpI(5), dpI(3), dpI(24), dpI(3))
@@ -2751,9 +2765,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             btnThemeToggle.setPadding(dpI(24), dpI(3), dpI(5), dpI(3))
         }
         layoutThemeToggleHit.contentDescription = if (dark) {
-            "Switch to Light Mode"
+            "Dark mode active. Double tap to switch to Light mode"
         } else {
-            "Switch to AMOLED Dark Mode"
+            "Light mode active. Double tap to switch to Dark mode"
         }
         btnThemeToggle.background = makePillDrawable(
             fillHex = if (dark) "#0E0E12" else "#E2E8F0",
@@ -5069,11 +5083,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         layoutThemeToggleHit.setOnClickListener {
             val nextDark = !isDarkModeActive()
             prefs.edit().putBoolean(FloatingVolumeService.KEY_DARK_THEME, nextDark).apply()
+            // Instant in-place theme switch — never call AppCompatDelegate.setDefaultNightMode() here (avoids Activity recreate lag).
+            applyThemeAwareButtonSkins(forceSkin = true)
             notifyServiceRefreshAppearance()
-            AppCompatDelegate.setDefaultNightMode(
-                if (nextDark) AppCompatDelegate.MODE_NIGHT_YES
-                else AppCompatDelegate.MODE_NIGHT_NO
-            )
         }
 
         layoutAppLockHit.setOnClickListener {
@@ -6385,9 +6397,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             snapAllOrientationsToEdgeIfNeeded()
 
             if (result.newDarkTheme != result.prevDarkTheme) {
-                AppCompatDelegate.setDefaultNightMode(
-                    if (result.newDarkTheme) AppCompatDelegate.MODE_NIGHT_YES else AppCompatDelegate.MODE_NIGHT_NO
-                )
+                applyThemeAwareButtonSkins(forceSkin = true)
+                notifyServiceRefreshAppearance()
             }
 
             performFullSettingsResync()
@@ -6442,9 +6453,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         ensurePresetsExist()
         snapAllOrientationsToEdgeIfNeeded()
         if (result.newDarkTheme != result.prevDarkTheme) {
-            AppCompatDelegate.setDefaultNightMode(
-                if (result.newDarkTheme) AppCompatDelegate.MODE_NIGHT_YES else AppCompatDelegate.MODE_NIGHT_NO
-            )
+            applyThemeAwareButtonSkins(forceSkin = true)
+            notifyServiceRefreshAppearance()
         }
         performFullSettingsResync()
         Toast.makeText(this, "Reverted to pre-restore snapshot", Toast.LENGTH_SHORT).show()
@@ -7927,6 +7937,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         }
+        lockSettingsSheet?.setScreenshotProtection(secure)
+        zArchiverController?.setScreenshotProtection(secure)
     }
 
     private fun refreshAppLockBadge() {

@@ -40,6 +40,7 @@ class LockAuthActivity : Activity() {
     private var isAntiTamper: Boolean = false
     private var authCompletedSuccess: Boolean = false
     private var authLaunched: Boolean = false
+    private var waitingForSystemCredential: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -200,9 +201,13 @@ class LockAuthActivity : Activity() {
             "Confirm your device screen lock"
         )
         if (confirmIntent != null) {
+            waitingForSystemCredential = true
             @Suppress("DEPRECATION")
             runCatching { startActivityForResult(confirmIntent, REQ_DEVICE_CREDENTIAL) }
-                .onFailure { finishWithFailure(requestMasterFallback = true) }
+                .onFailure {
+                    waitingForSystemCredential = false
+                    finishWithFailure(requestMasterFallback = true)
+                }
         } else {
             finishWithFailure(requestMasterFallback = true)
         }
@@ -213,6 +218,7 @@ class LockAuthActivity : Activity() {
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_DEVICE_CREDENTIAL) {
+            waitingForSystemCredential = false
             if (resultCode == RESULT_OK) {
                 finishWithSuccess()
             } else {
@@ -224,7 +230,8 @@ class LockAuthActivity : Activity() {
     private fun finishWithSuccess() {
         if (authCompletedSuccess) return
         authCompletedSuccess = true
-        DeviceAppLockOverlay.notifyAuthActivityActive(false)
+        waitingForSystemCredential = false
+        DeviceAppLockOverlay.clearAuthYieldLease()
         DeviceAppLockOverlay.onExternalAuthResult(targetPkg, isAntiTamper, success = true, requestMasterFallback = false)
         finish()
         overridePendingTransition(0, 0)
@@ -232,7 +239,8 @@ class LockAuthActivity : Activity() {
 
     private fun finishWithFailure(requestMasterFallback: Boolean) {
         if (authCompletedSuccess) return
-        DeviceAppLockOverlay.notifyAuthActivityActive(false)
+        waitingForSystemCredential = false
+        DeviceAppLockOverlay.clearAuthYieldLease()
         DeviceAppLockOverlay.onExternalAuthResult(targetPkg, isAntiTamper, success = false, requestMasterFallback = requestMasterFallback)
         finish()
         overridePendingTransition(0, 0)
@@ -241,9 +249,12 @@ class LockAuthActivity : Activity() {
     override fun onDestroy() {
         cancelSignal?.cancel()
         cancelSignal = null
-        DeviceAppLockOverlay.notifyAuthActivityActive(false)
-        if (!authCompletedSuccess) {
-            DeviceAppLockOverlay.onExternalAuthResult(targetPkg, isAntiTamper, success = false, requestMasterFallback = false)
+        // Only clear the ~50s yield lease on genuine finish — never while waiting for system credential UI.
+        if (isFinishing && !waitingForSystemCredential) {
+            DeviceAppLockOverlay.clearAuthYieldLease()
+            if (!authCompletedSuccess) {
+                DeviceAppLockOverlay.onExternalAuthResult(targetPkg, isAntiTamper, success = false, requestMasterFallback = false)
+            }
         }
         super.onDestroy()
     }

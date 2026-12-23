@@ -116,7 +116,7 @@
                 android:layout_height="30dp"
                 android:clickable="true"
                 android:focusable="true"
-                android:contentDescription="Switch to Light Mode">
+                android:contentDescription="Dark mode active. Double tap to switch to Light mode">
 
                 <ImageButton
                     android:id="@+id/btnThemeToggle"
@@ -132,7 +132,7 @@
                     android:focusable="false"
                     android:importantForAccessibility="no"
                     android:background="@drawable/bg_pill_inactive"
-                    android:src="@drawable/ic_theme_sun" />
+                    android:src="@drawable/ic_theme_moon" />
             </FrameLayout>
 
             <!-- 48dp-wide dedicated hit container wrapping the compact blue padlock button -->

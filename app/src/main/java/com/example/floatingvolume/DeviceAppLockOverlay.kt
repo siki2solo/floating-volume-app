@@ -75,7 +75,7 @@ class DeviceAppLockOverlay(
             if (!Settings.canDrawOverlays(context) || wm == null) return@post
             val isStealth = AppLockManager.isStealthMode(rule.protectionMode)
             if (container != null && currentPkg == rule.packageName && !currentIsAntiTamper && !forceMasterFallback) {
-                if (isYielded && !authActivityActive) {
+                if (isYielded && !isAuthYieldActiveNow()) {
                     setYielded(false)
                 }
                 return@post
@@ -194,7 +194,7 @@ class DeviceAppLockOverlay(
         uiHandler.post {
             if (!Settings.canDrawOverlays(context) || wm == null) return@post
             if (container != null && currentIsAntiTamper && !forceMasterFallback) {
-                if (isYielded && !authActivityActive) {
+                if (isYielded && !isAuthYieldActiveNow()) {
                     setYielded(false)
                 }
                 return@post
@@ -385,16 +385,57 @@ class DeviceAppLockOverlay(
     }
 
     companion object {
+        const val AUTH_YIELD_LEASE_MS = 50_000L
+
         @Volatile
         private var activeInstance: DeviceAppLockOverlay? = null
+
+        @Volatile
+        private var authYieldSetElapsedMs: Long = 0L
+
+        @Volatile
+        private var authYieldUntilElapsedMs: Long = 0L
 
         @Volatile
         var authActivityActive: Boolean = false
             private set
 
+        /** Pure-JVM testable monotonic lease check (~50s window, reboot-safe). */
+        fun isAuthYieldActive(nowElapsedMs: Long, setElapsedMs: Long, leaseUntilElapsedMs: Long): Boolean {
+            if (leaseUntilElapsedMs <= 0L) return false
+            if (setElapsedMs > 0L && nowElapsedMs < setElapsedMs) return false // Reboot jumped clock backward
+            return nowElapsedMs < leaseUntilElapsedMs && (leaseUntilElapsedMs - nowElapsedMs) <= (AUTH_YIELD_LEASE_MS + 15_000L)
+        }
+
+        fun isAuthYieldActiveNow(): Boolean {
+            val now = android.os.SystemClock.elapsedRealtime()
+            val active = isAuthYieldActive(now, authYieldSetElapsedMs, authYieldUntilElapsedMs)
+            if (!active && authActivityActive) {
+                authActivityActive = false
+                authYieldSetElapsedMs = 0L
+                authYieldUntilElapsedMs = 0L
+            }
+            return active
+        }
+
+        fun beginAuthYieldLease(leaseMs: Long = AUTH_YIELD_LEASE_MS) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            val bounded = leaseMs.coerceIn(10_000L, 60_000L)
+            authYieldSetElapsedMs = now
+            authYieldUntilElapsedMs = now + bounded
+            authActivityActive = true
+            activeInstance?.setYielded(true)
+        }
+
+        fun clearAuthYieldLease() {
+            authYieldSetElapsedMs = 0L
+            authYieldUntilElapsedMs = 0L
+            authActivityActive = false
+            activeInstance?.setYielded(false)
+        }
+
         fun notifyAuthActivityActive(active: Boolean) {
-            authActivityActive = active
-            activeInstance?.setYielded(active)
+            if (active) beginAuthYieldLease() else clearAuthYieldLease()
         }
 
         fun onExternalAuthResult(

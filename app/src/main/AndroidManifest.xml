@@ -137,8 +137,7 @@
         <activity
             android:name=".LockAuthActivity"
             android:exported="false"
-            android:launchMode="singleInstance"
-            android:noHistory="true"
+            android:launchMode="singleTop"
             android:taskAffinity="${applicationId}.lock_auth"
             android:excludeFromRecents="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />

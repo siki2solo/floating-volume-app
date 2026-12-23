@@ -195,26 +195,13 @@ class AudioGuard(
     }
 
     private fun persistSnapshotFile(snap: Snapshot) {
-        runCatching {
-            snapshotFile.parentFile?.let { dir ->
-                if (!dir.exists()) dir.mkdirs()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                    runCatching { Os.chmod(dir.absolutePath, 448) } // 0700
-                }
-            }
-            val tmp = File(snapshotFile.parentFile, "${snapshotFile.name}.tmp")
-            tmp.writeText(snap.toJsonString(), StandardCharsets.UTF_8)
+        snapshotFile.parentFile?.let { dir ->
+            if (!dir.exists()) runCatching { dir.mkdirs() }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                runCatching { Os.chmod(tmp.absolutePath, 384) } // 0600
-            }
-            if (!tmp.renameTo(snapshotFile)) {
-                snapshotFile.writeText(snap.toJsonString(), StandardCharsets.UTF_8)
-                tmp.delete()
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                runCatching { Os.chmod(snapshotFile.absolutePath, 384) } // 0600
+                runCatching { Os.chmod(dir.absolutePath, 448) } // 0700
             }
         }
+        AppLockManager.writeAtomicPrivateFileWithMode(snapshotFile, snap.toJsonString())
     }
 
     private fun readSnapshotFile(): Snapshot? = runCatching {
