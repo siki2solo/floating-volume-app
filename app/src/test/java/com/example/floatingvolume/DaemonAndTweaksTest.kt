@@ -306,7 +306,7 @@ class DaemonAndTweaksTest {
     @Test
     fun processDeathRecovery_daemonSessionRebootDetection() {
         val hb = FerriteShellDaemon.parseHeartbeatJson(
-            """{"versionCode":36,"pid":1234,"uid":2000,"startedAtElapsedMs":50000}"""
+            """{"versionCode":36,"daemonPid":1234,"uid":2000,"startedAtElapsedMs":50000}"""
         )
         assertNotNull(hb)
         assertEquals(36, hb!!.versionCode)
