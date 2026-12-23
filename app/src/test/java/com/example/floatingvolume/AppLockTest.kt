@@ -332,17 +332,17 @@ class AppLockTest {
                 packageName = "com.example.chat",
                 appLabel = "Chat",
                 enabled = true,
-                protectionMode = AppLockManager.ProtectionMode.MASTER
+                protectionMode = AppLockManager.ProtectionMode.MASTER_LOCK
             )
             assertTrue(mgr.upsertRule(rule))
             val v2 = mgr.getPolicyVersion()
             assertTrue("policyVersion must increment on upsertRule", v2 > v1)
-            assertNotNull(mgr.getCachedSnapshot().rulesByPackage["com.example.chat"])
+            assertNotNull(mgr.getCachedSnapshot().rules["com.example.chat"])
 
             assertTrue(mgr.removeRule("com.example.chat"))
             val v3 = mgr.getPolicyVersion()
             assertTrue("policyVersion must increment on removeRule", v3 > v2)
-            assertNull(mgr.getCachedSnapshot().rulesByPackage["com.example.chat"])
+            assertNull(mgr.getCachedSnapshot().rules["com.example.chat"])
 
             // Event-type filter: TYPE_WINDOW_STATE_CHANGED is never skipped; SCROLL/TEXT/non-Settings CONTENT are skipped
             assertEquals(
@@ -647,12 +647,12 @@ class AppLockTest {
         var mgr2: AppLockManager? = null
         try {
             assertTrue(mgr1.setMasterSecretSync("4826", AppLockManager.LockAuthMode.PIN))
-            assertTrue(mgr1.updateConfig { it.copy(lockFerriteApp = true) })
+            assertTrue(mgr1.updatePolicy { it.copy(masterEnabled = true) })
             mgr1.shutdownExecutorForTests()
 
             // Simulate process death + fresh manager instance reading persisted noBackupFilesDir/app_lock/
             mgr2 = AppLockManager(tempDir, "dev.ferrite", { nowElapsed + 5_000L }, { 1_700_000_005_000L })
-            assertTrue(mgr2.hasMasterSecret())
+            assertTrue(mgr2.isConfigured())
             assertTrue(mgr2.isAppLocked)
 
             // Simulate AudioGuard crash snapshot persistence + recovery on restart.

@@ -282,6 +282,13 @@ class FloatingAccessibilityService : AccessibilityService() {
         }
     }
 
+    enum class AccessibilityMode {
+        IDLE,
+        CACHE_CLEANER,
+        AI_AGENT,
+        APP_LOCK_SHIELD
+    }
+
     companion object {
         @Volatile
         var instance: FloatingAccessibilityService? = null
@@ -316,13 +323,6 @@ class FloatingAccessibilityService : AccessibilityService() {
         fun isRunning(): Boolean = instance != null
 
         private val cacheCleanerModeActive = AtomicBoolean(false)
-
-        enum class AccessibilityMode {
-            IDLE,
-            CACHE_CLEANER,
-            AI_AGENT,
-            APP_LOCK_SHIELD
-        }
 
         @Volatile
         private var currentArbiterMode: AccessibilityMode = AccessibilityMode.IDLE
