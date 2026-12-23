@@ -8059,15 +8059,6 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         zArchiverController?.setScreenshotProtection(secure)
     }
 
-    enum class BackPressStep {
-        CONSUME_SELF_LOCK,
-        DISMISS_LOCK_SETTINGS,
-        DISMISS_FILES_UTILITY,
-        HANDLE_ACTIVE_TAB,
-        RETURN_HOME,
-        EXIT_ACTIVITY
-    }
-
     private fun refreshAppLockBadge() {
         val dark = isDarkModeActive()
         val mgr = appLockManager

@@ -409,7 +409,7 @@ object SkillPackRepository {
                 showEditSinglePackDialog(activity, prefs, null, isDarkTheme) {
                     renderList()
                     onUpdated?.invoke()
-                    showManagePacksDialog(activity, prefs, isDarkTheme, onUpdated)
+                    showEditorDialog(activity, prefs, isDarkTheme, onRunPack, onUpdated)
                 }
             },
             isDark = isDarkTheme

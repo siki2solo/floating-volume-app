@@ -588,7 +588,7 @@ object FerriteDialogCompat {
             val row = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                minHeight = FerriteUiHelpers.dpI(context, 48)
+                minimumHeight = FerriteUiHelpers.dpI(context, 48)
                 val pH = FerriteUiHelpers.dpI(context, 12)
                 val pV = FerriteUiHelpers.dpI(context, 10)
                 setPadding(pH, pV, pH, pV)
@@ -685,7 +685,7 @@ object FerriteDialogCompat {
             val row = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                minHeight = FerriteUiHelpers.dpI(context, 48)
+                minimumHeight = FerriteUiHelpers.dpI(context, 48)
                 val pH = FerriteUiHelpers.dpI(context, 12)
                 val pV = FerriteUiHelpers.dpI(context, 10)
                 setPadding(pH, pV, pH, pV)
