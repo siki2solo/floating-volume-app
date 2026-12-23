@@ -490,6 +490,84 @@ class LocalAdbProtocolTest {
         assertTrue(LocalAdbEngine.synthesizeTraversableChildren("/sdcard/Download", "0").isEmpty())
     }
 
+    @Test
+    fun shellV2StdinPacer_enforcesStrictOneInFlightWriteAndCloseOrder() {
+        // Multi-chunk payload: must emit strictly one SendChunk per A_OKAY, then CloseStdin, then Done.
+        val payload = ByteArray(10) { it.toByte() }
+        val stream = java.io.ByteArrayInputStream(payload)
+        val pacer = LocalAdbEngine.ShellV2StdinPacer(maxChunkBytes = 4, closeWhenDone = true, hasStdin = true)
+
+        // Chunk 1 (bytes 0..3)
+        val a1 = pacer.nextAction(stream)
+        assertTrue(a1 is LocalAdbEngine.ShellV2StdinAction.SendChunk)
+        assertEquals(4, (a1 as LocalAdbEngine.ShellV2StdinAction.SendChunk).data.size)
+        assertTrue(pacer.isAwaitingAck())
+        // Without A_OKAY, must WAIT (never send back-to-back A_WRTE)
+        assertTrue(pacer.nextAction(stream) is LocalAdbEngine.ShellV2StdinAction.Wait)
+
+        // ACK -> Chunk 2 (bytes 4..7)
+        pacer.onAckReceived()
+        val a2 = pacer.nextAction(stream)
+        assertTrue(a2 is LocalAdbEngine.ShellV2StdinAction.SendChunk)
+        assertEquals(4, (a2 as LocalAdbEngine.ShellV2StdinAction.SendChunk).data.size)
+        assertTrue(pacer.nextAction(stream) is LocalAdbEngine.ShellV2StdinAction.Wait)
+
+        // ACK -> Chunk 3 (bytes 8..9)
+        pacer.onAckReceived()
+        val a3 = pacer.nextAction(stream)
+        assertTrue(a3 is LocalAdbEngine.ShellV2StdinAction.SendChunk)
+        assertEquals(2, (a3 as LocalAdbEngine.ShellV2StdinAction.SendChunk).data.size)
+        assertTrue(pacer.nextAction(stream) is LocalAdbEngine.ShellV2StdinAction.Wait)
+
+        // ACK -> EOF -> CloseStdin (still strictly 1 in-flight A_WRTE)
+        pacer.onAckReceived()
+        val a4 = pacer.nextAction(stream)
+        assertTrue(a4 is LocalAdbEngine.ShellV2StdinAction.CloseStdin)
+        assertTrue(pacer.nextAction(stream) is LocalAdbEngine.ShellV2StdinAction.Wait)
+
+        // ACK -> Done
+        pacer.onAckReceived()
+        assertTrue(pacer.nextAction(stream) is LocalAdbEngine.ShellV2StdinAction.Done)
+
+        // No stdin + closeWhenDone=true emits CloseStdin once after initial A_OKAY
+        val noStdinPacer = LocalAdbEngine.ShellV2StdinPacer(maxChunkBytes = 4096, closeWhenDone = true, hasStdin = false)
+        assertTrue(noStdinPacer.nextAction(null) is LocalAdbEngine.ShellV2StdinAction.CloseStdin)
+        noStdinPacer.onAckReceived()
+        assertTrue(noStdinPacer.nextAction(null) is LocalAdbEngine.ShellV2StdinAction.Done)
+    }
+
+    @Test
+    fun connectErrorFormatter_preservesUnderlyingStlsAndMdnsDetails() {
+        val detailed = LocalAdbEngine.formatConnectErrorMessage(
+            candidatePort = 41235,
+            firstError = "Connection refused",
+            discoveredPort = 39811,
+            retryError = "Expected CNXN after TLS upgrade",
+            mdnsError = null
+        )
+        assertTrue(detailed.contains("41235"))
+        assertTrue(detailed.contains("Connection refused"))
+        assertTrue(detailed.contains("39811"))
+        assertTrue(detailed.contains("Expected CNXN after TLS upgrade"))
+
+        val mdnsOnly = LocalAdbEngine.formatConnectErrorMessage(0, null, 0, null, "mDNS discovery failed to start (code 3).")
+        assertTrue(mdnsOnly.contains("code 3"))
+
+        val fallback = LocalAdbEngine.formatConnectErrorMessage(0, null, 0, null, null)
+        assertTrue(fallback.contains("Wireless Debugging is ON"))
+    }
+
+    @Test
+    fun adbPairingService_foregroundGateMatchesApi33NotificationRule() {
+        assertTrue(AdbPairingService.shouldUseForegroundService(31, hasPostNotifications = false))
+        assertTrue(AdbPairingService.shouldUseForegroundService(32, hasPostNotifications = false))
+        assertFalse(AdbPairingService.shouldUseForegroundService(33, hasPostNotifications = false))
+        assertFalse(AdbPairingService.shouldUseForegroundService(34, hasPostNotifications = false))
+        assertFalse(AdbPairingService.shouldUseForegroundService(35, hasPostNotifications = false))
+        assertTrue(AdbPairingService.shouldUseForegroundService(34, hasPostNotifications = true))
+        assertTrue(AdbPairingService.shouldUseForegroundService(35, hasPostNotifications = true))
+    }
+
     private fun ByteArray.indexOf(value: Byte, startIndex: Int): Int {
         for (i in startIndex until size) if (this[i] == value) return i
         return -1

@@ -36,7 +36,9 @@ object FerriteShellDaemon {
     const val HANDSHAKE_TIMEOUT_MS = 2000
     const val MAX_FRAME_PAYLOAD_BYTES = 16 * 1024 * 1024 // 16 MiB cap
     const val STREAM_CHUNK_BYTES = 32 * 1024
-    const val READY_POLL_TIMEOUT_MS = 2000L
+    const val READY_POLL_TIMEOUT_MS = 8_000L
+    const val STARTER_SANITY_WAIT_MS = 250L
+    const val SHUTDOWN_DRAIN_TIMEOUT_MS = 800L
     const val MAX_WORKER_CONCURRENCY = 4
     const val SESSION_READ_TIMEOUT_MS = 5 * 60 * 1000
 
@@ -179,6 +181,26 @@ object FerriteShellDaemon {
 
     fun needsVersionRestart(heartbeatVersionCode: Int, appVersionCode: Int): Boolean {
         return heartbeatVersionCode != appVersionCode
+    }
+
+    /** Accepts the new ownerUid-verified "OK LAUNCHED" contract or legacy "OK <pid>". */
+    fun isStarterSuccessOutput(stdout: String): Boolean {
+        val trimmed = stdout.trim()
+        return trimmed == "OK LAUNCHED" || trimmed.startsWith("OK ")
+    }
+
+    /** Formats actionable starter launch failure text preserving transport/stdout/stderr reasons. */
+    fun formatStarterLaunchFailure(
+        exitCode: Int,
+        stdout: String,
+        stderr: String,
+        transportError: String?
+    ): String {
+        return listOfNotNull(
+            transportError?.takeIf { it.isNotBlank() },
+            stdout.trim().takeIf { it.isNotBlank() },
+            stderr.trim().takeIf { it.isNotBlank() }
+        ).firstOrNull() ?: "Daemon launch failed (exit $exitCode)"
     }
 
     fun encodeFrame(type: Byte, payload: ByteArray = EMPTY_BYTES): ByteArray {
@@ -337,49 +359,27 @@ object FerriteShellDaemon {
                 out.flush()
             }
 
-            // Poll abstract LocalSocket up to 2000ms for readiness and read daemon PID.
-            val deadline = SystemClock.elapsedRealtime() + READY_POLL_TIMEOUT_MS
-            var readyPid = -1
-            while (SystemClock.elapsedRealtime() < deadline) {
-                val info = probeDaemonHeartbeat(socketName, token, timeoutMs = 400)
-                if (info != null) {
-                    readyPid = info.daemonPid
-                    break
+            // Wait briefly for immediate exec/bind failures (missing binary, ClassNotFound, EADDRINUSE).
+            // Do NOT probe the daemon LocalServerSocket from UID 2000 because SO_PEERCRED strictly
+            // enforces peerUid == ownerUid (the app UID). DaemonTransportClient polls readiness as ownerUid.
+            val exitedEarly = child.waitFor(STARTER_SANITY_WAIT_MS, TimeUnit.MILLISECONDS)
+            if (exitedEarly) {
+                val exit = child.exitValue()
+                if (exit != 0) {
+                    println("ERR daemon child exited immediately (code $exit)")
+                    System.out.flush()
+                    System.exit(1)
+                    return
                 }
-                Thread.sleep(50L)
             }
-            if (readyPid > 0) {
-                println("OK $readyPid")
-                System.out.flush()
-                System.exit(0)
-            } else {
-                println("ERR daemon failed readiness check within 2000ms")
-                System.out.flush()
-                System.exit(1)
-            }
+            println("OK LAUNCHED")
+            System.out.flush()
+            System.exit(0)
         } catch (t: Throwable) {
             println("ERR ${t.message ?: t.javaClass.simpleName}")
             System.out.flush()
             System.exit(1)
         }
-    }
-
-    private fun probeDaemonHeartbeat(socketName: String, token: String, timeoutMs: Int): HeartbeatInfo? {
-        return runCatching {
-            LocalSocket().use { sock ->
-                sock.connect(LocalSocketAddress(socketName, LocalSocketAddress.Namespace.ABSTRACT))
-                sock.soTimeout = timeoutMs
-                val out = sock.outputStream
-                val inp = BufferedInputStream(sock.inputStream, 4096)
-                writeFrame(out, FRAME_AUTH_TOKEN, token.toByteArray(Charsets.UTF_8))
-                val auth = readFrame(inp) ?: return@use null
-                if (auth.type != FRAME_AUTH_OK) return@use null
-                writeFrame(out, FRAME_CMD_HEARTBEAT)
-                val hb = readFrame(inp) ?: return@use null
-                if (hb.type != FRAME_HEARTBEAT_REPLY) return@use null
-                parseHeartbeatJson(String(hb.payload, Charsets.UTF_8))
-            }
-        }.getOrNull()
     }
 
     private fun runDaemonServer(socketName: String, ownerUid: Int, token: String) {

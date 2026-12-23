@@ -43,6 +43,7 @@ class DaemonTransportClient(
         Thread(r, "FerriteDaemonTimeout").apply { isDaemon = true }
     }
     private val sessionLock = Any()
+    private val startLock = Any()
 
     @Volatile
     private var activeSession: DaemonSession? = null
@@ -239,68 +240,79 @@ class DaemonTransportClient(
     }
 
     fun startDaemonBlocking(adbEngine: LocalAdbEngine): Result<TransportStatus> {
-        if (!adbEngine.isConnected()) {
-            return Result.failure(IllegalStateException("Connect Wireless ADB first to start the detached daemon."))
-        }
-        // Cleanly stop any previous daemon before spawning a fresh one
-        val prev = activeSession ?: readSessionFile()
-        if (prev != null) {
-            sendShutdown(prev.socketName, prev.token)
-            clearSessionFile()
-            synchronized(sessionLock) {
-                activeSession = null
-                daemonAlive = false
+        return synchronized(startLock) {
+            if (!adbEngine.isConnected()) {
+                return@synchronized Result.failure(IllegalStateException("Connect Wireless ADB first to start the detached daemon."))
             }
+            // Cleanly stop any previous daemon and wait briefly for the abstract socket name to release
+            // so the replacement process does not hit EADDRINUSE.
+            val prev = activeSession ?: readSessionFile()
+            if (prev != null) {
+                sendShutdown(prev.socketName, prev.token)
+                waitForSocketRelease(prev.socketName, prev.token, FerriteShellDaemon.SHUTDOWN_DRAIN_TIMEOUT_MS)
+                clearSessionFile()
+                synchronized(sessionLock) {
+                    activeSession = null
+                    daemonAlive = false
+                }
+            }
+
+            val token = generateTokenHex256()
+            val socketName = FerriteShellDaemon.socketNameForPackage(appContext.packageName)
+            val sourceDir = appContext.applicationInfo.sourceDir
+            val ownerUid = AndroidProcess.myUid()
+            val launchCmd = FerriteShellDaemon.buildStarterCommand(sourceDir, appContext.packageName, ownerUid)
+
+            val outBuf = ByteArrayOutputStream()
+            val errBuf = ByteArrayOutputStream()
+            val stdinBytes = (token + "\n").toByteArray(Charsets.UTF_8)
+            val res = adbEngine.executeShellV2Raw(
+                command = launchCmd,
+                stdinStream = ByteArrayInputStream(stdinBytes),
+                closeStdinWhenDone = true,
+                onStdout = { chunk -> synchronized(outBuf) { outBuf.write(chunk) } },
+                onStderr = { chunk -> synchronized(errBuf) { errBuf.write(chunk) } },
+                timeoutMs = 12_000L
+            )
+            val outText = outBuf.toString(Charsets.UTF_8.name()).trim()
+            val errText = errBuf.toString(Charsets.UTF_8.name()).trim()
+
+            if (res.errorMessage != null || res.exitCode != 0 || !FerriteShellDaemon.isStarterSuccessOutput(outText)) {
+                val reason = FerriteShellDaemon.formatStarterLaunchFailure(
+                    exitCode = res.exitCode,
+                    stdout = outText,
+                    stderr = errText,
+                    transportError = res.errorMessage
+                )
+                return@synchronized Result.failure(IOException(reason))
+            }
+
+            // Poll readiness directly from FERRITE's own process (ownerUid) so SO_PEERCRED stays strictly locked.
+            val (hb, hbError) = awaitDaemonHeartbeat(socketName, token, FerriteShellDaemon.READY_POLL_TIMEOUT_MS)
+            if (hb == null) {
+                val detail = hbError?.let { " ($it)" }.orEmpty()
+                return@synchronized Result.failure(
+                    IOException("Daemon launched but heartbeat failed within ${FerriteShellDaemon.READY_POLL_TIMEOUT_MS}ms$detail.")
+                )
+            }
+
+            val session = DaemonSession(
+                token = token,
+                socketName = socketName,
+                daemonPid = hb.daemonPid,
+                startedAtElapsedMs = hb.startedAtElapsedMs,
+                versionCode = hb.versionCode
+            )
+            writeSessionFile(session)
+            prefs.edit().putLong(PREF_LAST_ELAPSED_MS, hb.startedAtElapsedMs).apply()
+            synchronized(sessionLock) {
+                activeSession = session
+                daemonAlive = true
+                rebootDetectedFlag = false
+                pendingVersionRestart = false
+            }
+            Result.success(getCurrentStatus())
         }
-
-        val token = generateTokenHex256()
-        val socketName = FerriteShellDaemon.socketNameForPackage(appContext.packageName)
-        val sourceDir = appContext.applicationInfo.sourceDir
-        val ownerUid = AndroidProcess.myUid()
-        val launchCmd = FerriteShellDaemon.buildStarterCommand(sourceDir, appContext.packageName, ownerUid)
-
-        val outBuf = ByteArrayOutputStream()
-        val errBuf = ByteArrayOutputStream()
-        val stdinBytes = (token + "\n").toByteArray(Charsets.UTF_8)
-        val res = adbEngine.executeShellV2Raw(
-            command = launchCmd,
-            stdinStream = ByteArrayInputStream(stdinBytes),
-            closeStdinWhenDone = true,
-            onStdout = { chunk -> synchronized(outBuf) { outBuf.write(chunk) } },
-            onStderr = { chunk -> synchronized(errBuf) { errBuf.write(chunk) } },
-            timeoutMs = 10_000L
-        )
-        val outText = outBuf.toString(Charsets.UTF_8.name()).trim()
-        val errText = errBuf.toString(Charsets.UTF_8.name()).trim()
-
-        if (res.errorMessage != null || res.exitCode != 0 || !outText.startsWith("OK ")) {
-            val reason = listOfNotNull(
-                res.errorMessage,
-                outText.takeIf { it.isNotBlank() },
-                errText.takeIf { it.isNotBlank() }
-            ).firstOrNull() ?: "Daemon launch failed (exit ${res.exitCode})"
-            return Result.failure(IOException(reason))
-        }
-
-        val hb = sendHeartbeat(socketName, token, timeoutMs = 2000)
-            ?: return Result.failure(IOException("Daemon started but heartbeat check failed."))
-
-        val session = DaemonSession(
-            token = token,
-            socketName = socketName,
-            daemonPid = hb.daemonPid,
-            startedAtElapsedMs = hb.startedAtElapsedMs,
-            versionCode = hb.versionCode
-        )
-        writeSessionFile(session)
-        prefs.edit().putLong(PREF_LAST_ELAPSED_MS, hb.startedAtElapsedMs).apply()
-        synchronized(sessionLock) {
-            activeSession = session
-            daemonAlive = true
-            rebootDetectedFlag = false
-            pendingVersionRestart = false
-        }
-        return Result.success(getCurrentStatus())
     }
 
     /** Explicitly shuts down the detached daemon and wipes daemon_session.json. */
@@ -630,22 +642,72 @@ class DaemonTransportClient(
         }
     }
 
-    private fun sendHeartbeat(socketName: String, token: String, timeoutMs: Int): FerriteShellDaemon.HeartbeatInfo? {
-        return runCatching {
+    private fun waitForSocketRelease(socketName: String, token: String, timeoutMs: Long) {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs.coerceAtLeast(100L)
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val (hb, _) = sendHeartbeatDetailed(socketName, token, timeoutMs = 200)
+            if (hb == null) return
+            try {
+                Thread.sleep(50L)
+            } catch (_: InterruptedException) {
+                return
+            }
+        }
+    }
+
+    private fun awaitDaemonHeartbeat(
+        socketName: String,
+        token: String,
+        totalTimeoutMs: Long
+    ): Pair<FerriteShellDaemon.HeartbeatInfo?, String?> {
+        val deadline = SystemClock.elapsedRealtime() + totalTimeoutMs.coerceAtLeast(500L)
+        var lastError: String? = null
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val (hb, err) = sendHeartbeatDetailed(socketName, token, timeoutMs = 450)
+            if (hb != null) return hb to null
+            if (!err.isNullOrBlank()) lastError = err
+            try {
+                Thread.sleep(100L)
+            } catch (_: InterruptedException) {
+                return null to "Interrupted while waiting for daemon heartbeat"
+            }
+        }
+        return null to lastError
+    }
+
+    private fun sendHeartbeat(socketName: String, token: String, timeoutMs: Int): FerriteShellDaemon.HeartbeatInfo? =
+        sendHeartbeatDetailed(socketName, token, timeoutMs).first
+
+    private fun sendHeartbeatDetailed(
+        socketName: String,
+        token: String,
+        timeoutMs: Int
+    ): Pair<FerriteShellDaemon.HeartbeatInfo?, String?> {
+        return try {
             LocalSocket().use { sock ->
                 sock.connect(LocalSocketAddress(socketName, LocalSocketAddress.Namespace.ABSTRACT))
                 sock.soTimeout = timeoutMs
                 val out = sock.outputStream
                 val inp = BufferedInputStream(sock.inputStream, 4096)
                 FerriteShellDaemon.writeFrame(out, FerriteShellDaemon.FRAME_AUTH_TOKEN, token.toByteArray(Charsets.UTF_8))
-                val auth = FerriteShellDaemon.readFrame(inp, maxPayload = 256) ?: return@use null
-                if (auth.type != FerriteShellDaemon.FRAME_AUTH_OK) return@use null
+                val auth = FerriteShellDaemon.readFrame(inp, maxPayload = 256)
+                    ?: return@use null to "EOF during daemon auth"
+                if (auth.type != FerriteShellDaemon.FRAME_AUTH_OK) {
+                    val msg = String(auth.payload, Charsets.UTF_8).trim().ifBlank { "auth rejected" }
+                    return@use null to "Daemon auth rejected: $msg"
+                }
                 FerriteShellDaemon.writeFrame(out, FerriteShellDaemon.FRAME_CMD_HEARTBEAT)
-                val hb = FerriteShellDaemon.readFrame(inp, maxPayload = 4096) ?: return@use null
-                if (hb.type != FerriteShellDaemon.FRAME_HEARTBEAT_REPLY) return@use null
-                FerriteShellDaemon.parseHeartbeatJson(String(hb.payload, Charsets.UTF_8))
+                val hb = FerriteShellDaemon.readFrame(inp, maxPayload = 4096)
+                    ?: return@use null to "EOF reading heartbeat"
+                if (hb.type != FerriteShellDaemon.FRAME_HEARTBEAT_REPLY) {
+                    return@use null to "Unexpected heartbeat frame: ${hb.type}"
+                }
+                val parsed = FerriteShellDaemon.parseHeartbeatJson(String(hb.payload, Charsets.UTF_8))
+                if (parsed == null) null to "Invalid heartbeat JSON" else parsed to null
             }
-        }.getOrNull()
+        } catch (t: Throwable) {
+            null to (t.message ?: t.javaClass.simpleName)
+        }
     }
 
     private fun sendShutdown(socketName: String, token: String) {

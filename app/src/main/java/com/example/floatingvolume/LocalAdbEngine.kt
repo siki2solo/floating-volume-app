@@ -48,6 +48,7 @@ class LocalAdbEngine(
         runCatching { appContext.getSystemService(Context.NSD_SERVICE) as? NsdManager }.getOrNull()
 
     private val stateLock = Any()
+    private val streamIoLock = Any()
     private val streamIdGen = AtomicInteger(1)
 
     @Volatile
@@ -291,15 +292,15 @@ class LocalAdbEngine(
     }
 
     /** Starts mDNS discovery for Wireless Debugging pairing service (_adb-tls-pairing._tcp). */
-    fun startPairingDiscovery(onFound: (DiscoveredService) -> Unit) {
+    fun startPairingDiscovery(onFound: (DiscoveredService) -> Unit, onError: ((String) -> Unit)? = null) {
         stopPairingDiscovery()
-        pairingDiscoveryListener = startMdnsDiscovery(SERVICE_TYPE_PAIRING, onFound)
+        pairingDiscoveryListener = startMdnsDiscovery(SERVICE_TYPE_PAIRING, onFound, onError = onError)
     }
 
     /** Starts mDNS discovery for Wireless Debugging connect service (_adb-tls-connect._tcp). */
-    fun startConnectDiscovery(onFound: (DiscoveredService) -> Unit) {
+    fun startConnectDiscovery(onFound: (DiscoveredService) -> Unit, onError: ((String) -> Unit)? = null) {
         stopConnectDiscovery()
-        connectDiscoveryListener = startMdnsDiscovery(SERVICE_TYPE_CONNECT, onFound)
+        connectDiscoveryListener = startMdnsDiscovery(SERVICE_TYPE_CONNECT, onFound, onError = onError)
     }
 
     fun stopPairingDiscovery() {
@@ -415,9 +416,6 @@ class LocalAdbEngine(
         } catch (_: javax.crypto.AEADBadTagException) {
             connectionState = ConnectionState.DISCONNECTED
             PairingResult.Error("Pairing key mismatch (wrong 6-digit code or expired dialog). Open 'Pair device with pairing code' again and retry.")
-        } catch (_: javax.crypto.AEADBadTagException) {
-            connectionState = ConnectionState.DISCONNECTED
-            PairingResult.Error("Pairing key mismatch (wrong 6-digit code or expired dialog). Open 'Pair device with pairing code' again and retry.")
         } catch (se: SecurityException) {
             connectionState = ConnectionState.DISCONNECTED
             PairingResult.Error("Pairing authentication failed: ${se.message ?: "wrong code or invalid share"}")
@@ -459,16 +457,20 @@ class LocalAdbEngine(
         val candidateHost = preferredHost?.trim()?.takeIf { it.isNotEmpty() } ?: getRememberedHost()
         val candidatePort = preferredPort?.takeIf { it in 1..65535 } ?: getRememberedPort()
 
+        var firstErr: String? = null
         if (candidatePort in 1..65535) {
             val firstTry = openStlsSession(candidateHost, candidatePort)
             if (firstTry is ConnectResult.Connected) {
                 saveRememberedEndpoint(candidateHost, candidatePort)
                 return firstTry
+            } else if (firstTry is ConnectResult.Error) {
+                firstErr = firstTry.message
             }
         }
 
         // Smart reconnect fallback: discover active _adb-tls-connect._tcp port on loopback/LAN
         val discovered = discoverFirstServiceBlocking(SERVICE_TYPE_CONNECT, MDNS_FALLBACK_TIMEOUT_MS)
+        var retryErr: String? = null
         if (discovered != null) {
             val fallbackHosts = listOf(LOOPBACK_HOST, discovered.host).distinct()
             for (h in fallbackHosts) {
@@ -476,13 +478,21 @@ class LocalAdbEngine(
                 if (retry is ConnectResult.Connected) {
                     saveRememberedEndpoint(h, discovered.port)
                     return retry
+                } else if (retry is ConnectResult.Error) {
+                    retryErr = retry.message
                 }
             }
         }
 
         connectionState = ConnectionState.DISCONNECTED
         return ConnectResult.Error(
-            "Could not reach Wireless Debugging. Confirm Wireless Debugging is ON and enter the current port."
+            formatConnectErrorMessage(
+                candidatePort = candidatePort,
+                firstError = firstErr,
+                discoveredPort = discovered?.port ?: 0,
+                retryError = retryErr,
+                mdnsError = lastMdnsError.takeIf { it.isNotBlank() }
+            )
         )
     }
 
@@ -625,126 +635,144 @@ class LocalAdbEngine(
         timeoutMs: Long,
         cancelledFlag: AtomicBoolean
     ): RawStreamResult {
-        val socketSnapshot: Socket
-        val outSnapshot: OutputStream
-        val maxDataSnapshot: Int
-        synchronized(stateLock) {
-            socketSnapshot = activeSocket ?: return RawStreamResult(-1, 0L, 0L, false, false, "Not connected to Wireless Debugging.")
-            outSnapshot = activeOutput ?: return RawStreamResult(-1, 0L, 0L, false, false, "ADB stream unavailable.")
-            maxDataSnapshot = activeMaxData
-        }
+        synchronized(streamIoLock) {
+            val socketSnapshot: Socket
+            val outSnapshot: OutputStream
+            val maxDataSnapshot: Int
+            synchronized(stateLock) {
+                socketSnapshot = activeSocket ?: return RawStreamResult(-1, 0L, 0L, false, false, "Not connected to Wireless Debugging.")
+                outSnapshot = activeOutput ?: return RawStreamResult(-1, 0L, 0L, false, false, "ADB stream unavailable.")
+                maxDataSnapshot = activeMaxData
+            }
 
-        val localId = streamIdGen.getAndIncrement()
-        val carryBuf = ByteArrayOutputStream()
-        var exitCode = -1
-        var stdoutBytes = 0L
-        var stderrBytes = 0L
-        var timedOut = false
-        var remoteId = -1
-        val deadlineMs = System.currentTimeMillis() + timeoutMs.coerceAtLeast(1000L)
+            val localId = streamIdGen.getAndIncrement()
+            val carryBuf = ByteArrayOutputStream()
+            var exitCode = -1
+            var stdoutBytes = 0L
+            var stderrBytes = 0L
+            var timedOut = false
+            var eofDropped = false
+            var remoteId = -1
+            val deadlineMs = System.currentTimeMillis() + timeoutMs.coerceAtLeast(1000L)
+            val maxChunk = (maxDataSnapshot - SHELL_V2_HEADER_BYTES).coerceIn(1024, 32 * 1024)
+            val stdinPacer = ShellV2StdinPacer(
+                maxChunkBytes = maxChunk,
+                closeWhenDone = closeStdinWhenDone,
+                hasStdin = stdinStream != null
+            )
+            var stdinBytesSent = 0L
 
-        return try {
-            val prevTimeout = socketSnapshot.soTimeout
-            socketSnapshot.soTimeout = 1000
-            try {
-                val input = DataInputStream(socketSnapshot.inputStream)
-                val dest = buildShellV2ServiceTarget(command, rawMode).toByteArray(Charsets.UTF_8)
-                writeAdbMessage(outSnapshot, AdbMessage(A_OPEN, localId, 0, dest))
+            return try {
+                val prevTimeout = socketSnapshot.soTimeout
+                socketSnapshot.soTimeout = 1000
+                try {
+                    val input = DataInputStream(socketSnapshot.inputStream)
+                    val dest = buildShellV2ServiceTarget(command, rawMode).toByteArray(Charsets.UTF_8)
+                    writeAdbMessage(outSnapshot, AdbMessage(A_OPEN, localId, 0, dest))
 
-                var stdinSent = stdinStream == null
-                var closeStdinSent = false
-                while (!cancelledFlag.get()) {
-                    if (System.currentTimeMillis() > deadlineMs) {
-                        timedOut = true
-                        break
-                    }
-                    val msg = try {
-                        AdbMessage.readFrom(input, maxDataSnapshot)
-                    } catch (_: java.net.SocketTimeoutException) {
-                        continue
-                    } catch (_: EOFException) {
-                        break
-                    }
+                    while (!cancelledFlag.get()) {
+                        if (System.currentTimeMillis() > deadlineMs) {
+                            timedOut = true
+                            break
+                        }
+                        val msg = try {
+                            AdbMessage.readFrom(input, maxDataSnapshot)
+                        } catch (_: java.net.SocketTimeoutException) {
+                            continue
+                        } catch (_: EOFException) {
+                            eofDropped = true
+                            disconnectIfSameSocket(socketSnapshot)
+                            break
+                        }
 
-                    when (msg.command) {
-                        A_OKAY -> {
-                            if (msg.arg1 == localId) {
-                                remoteId = msg.arg0
-                                if (!stdinSent && stdinStream != null) {
-                                    pipeStdinChunks(outSnapshot, localId, remoteId, stdinStream, maxDataSnapshot, cancelledFlag, onProgressBytes)
-                                    stdinSent = true
-                                }
-                                if (closeStdinWhenDone && remoteId > 0 && stdinSent && !closeStdinSent) {
-                                    sendShellV2SubPacket(outSnapshot, localId, remoteId, SHELL_V2_CLOSE_STDIN, ByteArray(0))
-                                    closeStdinSent = true
+                        when (msg.command) {
+                            A_OKAY -> {
+                                if (msg.arg1 == localId) {
+                                    remoteId = msg.arg0
+                                    stdinPacer.onAckReceived()
+                                    if (!cancelledFlag.get()) {
+                                        when (val action = stdinPacer.nextAction(stdinStream)) {
+                                            is ShellV2StdinAction.SendChunk -> {
+                                                sendShellV2SubPacket(outSnapshot, localId, remoteId, SHELL_V2_STDIN, action.data)
+                                                stdinBytesSent += action.data.size
+                                                onProgressBytes?.invoke(stdinBytesSent)
+                                            }
+                                            ShellV2StdinAction.CloseStdin -> {
+                                                sendShellV2SubPacket(outSnapshot, localId, remoteId, SHELL_V2_CLOSE_STDIN, ByteArray(0))
+                                            }
+                                            ShellV2StdinAction.Wait, ShellV2StdinAction.Done -> Unit
+                                        }
+                                    }
                                 }
                             }
-                        }
-                        A_WRTE -> {
-                            if (msg.arg1 == localId) {
-                                remoteId = msg.arg0
-                                val combined = if (carryBuf.size() > 0) {
-                                    val prev = carryBuf.toByteArray()
-                                    carryBuf.reset()
-                                    ByteArray(prev.size + msg.payload.size).also {
-                                        System.arraycopy(prev, 0, it, 0, prev.size)
-                                        System.arraycopy(msg.payload, 0, it, prev.size, msg.payload.size)
+                            A_WRTE -> {
+                                if (msg.arg1 == localId) {
+                                    remoteId = msg.arg0
+                                    val combined = if (carryBuf.size() > 0) {
+                                        val prev = carryBuf.toByteArray()
+                                        carryBuf.reset()
+                                        ByteArray(prev.size + msg.payload.size).also {
+                                            System.arraycopy(prev, 0, it, 0, prev.size)
+                                            System.arraycopy(msg.payload, 0, it, prev.size, msg.payload.size)
+                                        }
+                                    } else {
+                                        msg.payload
                                     }
-                                } else {
-                                    msg.payload
-                                }
-                                val subPackets = ShellV2Packet.parseAll(combined, carryBuf)
-                                for (sub in subPackets) {
-                                    when (sub.id) {
-                                        SHELL_V2_STDOUT -> {
-                                            stdoutBytes += sub.payload.size
-                                            onStdout?.invoke(sub.payload)
-                                        }
-                                        SHELL_V2_STDERR -> {
-                                            stderrBytes += sub.payload.size
-                                            onStderr?.invoke(sub.payload)
-                                        }
-                                        SHELL_V2_EXIT -> {
-                                            if (sub.payload.isNotEmpty()) {
-                                                exitCode = sub.payload[0].toInt() and 0xFF
+                                    val subPackets = ShellV2Packet.parseAll(combined, carryBuf)
+                                    for (sub in subPackets) {
+                                        when (sub.id) {
+                                            SHELL_V2_STDOUT -> {
+                                                stdoutBytes += sub.payload.size
+                                                onStdout?.invoke(sub.payload)
+                                            }
+                                            SHELL_V2_STDERR -> {
+                                                stderrBytes += sub.payload.size
+                                                onStderr?.invoke(sub.payload)
+                                            }
+                                            SHELL_V2_EXIT -> {
+                                                if (sub.payload.isNotEmpty()) {
+                                                    exitCode = sub.payload[0].toInt() and 0xFF
+                                                }
                                             }
                                         }
                                     }
+                                    writeAdbMessage(outSnapshot, AdbMessage(A_OKAY, localId, remoteId))
                                 }
-                                writeAdbMessage(outSnapshot, AdbMessage(A_OKAY, localId, remoteId))
                             }
-                        }
-                        A_CLSE -> {
-                            if (msg.arg1 == localId) {
-                                writeAdbMessage(outSnapshot, AdbMessage(A_CLSE, localId, msg.arg0))
-                                break
+                            A_CLSE -> {
+                                if (msg.arg1 == localId) {
+                                    writeAdbMessage(outSnapshot, AdbMessage(A_CLSE, localId, msg.arg0))
+                                    break
+                                }
                             }
                         }
                     }
+                    if ((cancelledFlag.get() || timedOut) && remoteId > 0) {
+                        runCatching { writeAdbMessage(outSnapshot, AdbMessage(A_CLSE, localId, remoteId)) }
+                    }
+                } finally {
+                    runCatching { socketSnapshot.soTimeout = prevTimeout }
                 }
-                if ((cancelledFlag.get() || timedOut) && remoteId > 0) {
-                    runCatching { writeAdbMessage(outSnapshot, AdbMessage(A_CLSE, localId, remoteId)) }
-                }
-            } finally {
-                runCatching { socketSnapshot.soTimeout = prevTimeout }
-            }
 
-            RawStreamResult(
-                exitCode = exitCode,
-                stdoutBytes = stdoutBytes,
-                stderrBytes = stderrBytes,
-                cancelled = cancelledFlag.get(),
-                timedOut = timedOut
-            )
-        } catch (e: Throwable) {
-            RawStreamResult(
-                exitCode = -1,
-                stdoutBytes = stdoutBytes,
-                stderrBytes = stderrBytes,
-                cancelled = cancelledFlag.get(),
-                timedOut = timedOut,
-                errorMessage = e.message ?: e.javaClass.simpleName
-            )
+                RawStreamResult(
+                    exitCode = exitCode,
+                    stdoutBytes = stdoutBytes,
+                    stderrBytes = stderrBytes,
+                    cancelled = cancelledFlag.get(),
+                    timedOut = timedOut,
+                    errorMessage = if (eofDropped && exitCode == -1) "ADB connection closed by remote daemon (EOF)." else null
+                )
+            } catch (e: Throwable) {
+                disconnectIfSameSocket(socketSnapshot)
+                RawStreamResult(
+                    exitCode = -1,
+                    stdoutBytes = stdoutBytes,
+                    stderrBytes = stderrBytes,
+                    cancelled = cancelledFlag.get(),
+                    timedOut = timedOut,
+                    errorMessage = e.message ?: e.javaClass.simpleName
+                )
+            }
         }
     }
 
@@ -760,33 +788,20 @@ class LocalAdbEngine(
         // Shared FerriteExecutors.adbPool is process-scoped; do not shut it down here.
     }
 
+    private fun disconnectIfSameSocket(socket: Socket) {
+        synchronized(stateLock) {
+            if (activeSocket === socket) {
+                disconnectLocked()
+            }
+        }
+    }
+
     private fun disconnectLocked() {
         runCatching { activeSocket?.close() }
         activeSocket = null
         activeOutput = null
         connectedEndpoint = null
         connectionState = ConnectionState.DISCONNECTED
-    }
-
-    private fun pipeStdinChunks(
-        out: OutputStream,
-        localId: Int,
-        remoteId: Int,
-        stream: InputStream,
-        maxData: Int,
-        cancelledFlag: AtomicBoolean,
-        onProgressBytes: ((Long) -> Unit)? = null
-    ) {
-        val maxChunk = (maxData - SHELL_V2_HEADER_BYTES).coerceIn(1024, 32 * 1024)
-        val buf = ByteArray(maxChunk)
-        var sent = 0L
-        var read = stream.read(buf)
-        while (read > 0 && !cancelledFlag.get()) {
-            sendShellV2SubPacket(out, localId, remoteId, SHELL_V2_STDIN, buf.copyOf(read))
-            sent += read
-            onProgressBytes?.invoke(sent)
-            read = stream.read(buf)
-        }
     }
 
     private fun sendShellV2SubPacket(out: OutputStream, localId: Int, remoteId: Int, subId: Int, payload: ByteArray) {
@@ -826,35 +841,62 @@ class LocalAdbEngine(
 
     private fun startMdnsDiscovery(
         serviceType: String,
-        onFound: (DiscoveredService) -> Unit
+        onFound: (DiscoveredService) -> Unit,
+        scopedCallbacks: MutableList<NsdManager.ServiceInfoCallback>? = null,
+        onError: ((String) -> Unit)? = null
     ): NsdManager.DiscoveryListener? {
-        val mgr = nsdManager ?: return null
+        val mgr = nsdManager ?: run {
+            val err = "NSD service unavailable on this device."
+            lastMdnsError = err
+            appendDiscoveryLog(err)
+            onError?.invoke(err)
+            return null
+        }
         val listener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(regType: String?) = Unit
             override fun onServiceFound(service: NsdServiceInfo?) {
                 if (service == null) return
-                resolveServiceCompat(mgr, service, onFound)
+                resolveServiceCompat(mgr, service, onFound, scopedCallbacks, onError)
             }
             override fun onServiceLost(service: NsdServiceInfo?) = Unit
             override fun onDiscoveryStopped(serviceType: String?) = Unit
-            override fun onStartDiscoveryFailed(serviceType: String?, errorCode: Int) = Unit
+            override fun onStartDiscoveryFailed(serviceType: String?, errorCode: Int) {
+                val err = "mDNS discovery failed to start (code $errorCode) for ${serviceType.orEmpty()}."
+                lastMdnsError = err
+                appendDiscoveryLog(err)
+                onError?.invoke(err)
+            }
             override fun onStopDiscoveryFailed(serviceType: String?, errorCode: Int) = Unit
         }
         return runCatching {
             mgr.discoverServices(serviceType, NsdManager.PROTOCOL_DNS_SD, listener)
             listener
+        }.onFailure { t ->
+            val err = "mDNS discoverServices error: ${t.message ?: t.javaClass.simpleName}"
+            lastMdnsError = err
+            appendDiscoveryLog(err)
+            onError?.invoke(err)
         }.getOrNull()
     }
 
     private fun resolveServiceCompat(
         mgr: NsdManager,
         service: NsdServiceInfo,
-        onFound: (DiscoveredService) -> Unit
+        onFound: (DiscoveredService) -> Unit,
+        scopedCallbacks: MutableList<NsdManager.ServiceInfoCallback>? = null,
+        onError: ((String) -> Unit)? = null
     ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val exec = Executor { r -> ioExecutor.execute(r) }
             val callback = object : NsdManager.ServiceInfoCallback {
-                override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) = Unit
+                override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
+                    synchronized(api34Callbacks) { api34Callbacks.remove(this) }
+                    scopedCallbacks?.let { list -> synchronized(list) { list.remove(this) } }
+                    val err = "mDNS service callback registration failed (code $errorCode)."
+                    lastMdnsError = err
+                    appendDiscoveryLog(err)
+                    onError?.invoke(err)
+                }
                 override fun onServiceUpdated(info: NsdServiceInfo) {
                     val host = info.hostAddresses.firstOrNull { it is Inet4Address }?.hostAddress
                         ?: info.hostAddresses.firstOrNull()?.hostAddress
@@ -867,15 +909,21 @@ class LocalAdbEngine(
                 override fun onServiceInfoCallbackUnregistered() = Unit
             }
             synchronized(api34Callbacks) { api34Callbacks.add(callback) }
+            scopedCallbacks?.let { list -> synchronized(list) { list.add(callback) } }
             try {
                 mgr.registerServiceInfoCallback(service, exec, callback)
             } catch (se: SecurityException) {
                 synchronized(api34Callbacks) { api34Callbacks.remove(callback) }
+                scopedCallbacks?.let { list -> synchronized(list) { list.remove(callback) } }
                 lastMdnsError = "Local network permission required on Android 16/17 for wireless ADB mDNS discovery (${se.message ?: "SecurityException"}). Enter host:port manually or grant Local Network access."
                 appendDiscoveryLog(lastMdnsError)
+                onError?.invoke(lastMdnsError)
             } catch (t: Throwable) {
                 synchronized(api34Callbacks) { api34Callbacks.remove(callback) }
+                scopedCallbacks?.let { list -> synchronized(list) { list.remove(callback) } }
                 lastMdnsError = "mDNS service callback failed: ${t.message ?: t.javaClass.simpleName}"
+                appendDiscoveryLog(lastMdnsError)
+                onError?.invoke(lastMdnsError)
             }
         } else {
             // API 31–33: serialize resolveService() to prevent FAILURE_ALREADY_ACTIVE
@@ -919,14 +967,75 @@ class LocalAdbEngine(
     private fun discoverFirstServiceBlocking(serviceType: String, timeoutMs: Long): DiscoveredService? {
         val latch = CountDownLatch(1)
         val foundRef = AtomicReference<DiscoveredService?>(null)
-        val listener = startMdnsDiscovery(serviceType) { svc ->
-            if (foundRef.compareAndSet(null, svc)) latch.countDown()
-        } ?: return null
+        val scopedCallbacks = mutableListOf<NsdManager.ServiceInfoCallback>()
+        val listener = startMdnsDiscovery(
+            serviceType = serviceType,
+            onFound = { svc ->
+                if (foundRef.compareAndSet(null, svc)) latch.countDown()
+            },
+            scopedCallbacks = scopedCallbacks
+        ) ?: return null
         return try {
             latch.await(timeoutMs, TimeUnit.MILLISECONDS)
             foundRef.get()
         } finally {
             runCatching { nsdManager?.stopServiceDiscovery(listener) }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val snapshot = synchronized(scopedCallbacks) {
+                    scopedCallbacks.toList().also { scopedCallbacks.clear() }
+                }
+                snapshot.forEach { cb ->
+                    runCatching { nsdManager?.unregisterServiceInfoCallback(cb) }
+                }
+                synchronized(api34Callbacks) { api34Callbacks.removeAll(snapshot.toSet()) }
+            }
+        }
+    }
+
+    /** Pure-JVM action emitted by [ShellV2StdinPacer] enforcing 1 in-flight A_WRTE per stream. */
+    sealed class ShellV2StdinAction {
+        data class SendChunk(val data: ByteArray) : ShellV2StdinAction()
+        object CloseStdin : ShellV2StdinAction()
+        object Wait : ShellV2StdinAction()
+        object Done : ShellV2StdinAction()
+    }
+
+    /**
+     * Strict AOSP ADB transport flow-control pacer: emits at most ONE A_WRTE (stdin chunk
+     * or CLOSE_STDIN) until an intervening A_OKAY acknowledges the previous A_WRTE.
+     */
+    class ShellV2StdinPacer(
+        private val maxChunkBytes: Int,
+        private val closeWhenDone: Boolean,
+        hasStdin: Boolean
+    ) {
+        private var awaitingAck = false
+        private var stdinExhausted = !hasStdin
+        private var closeSent = false
+
+        fun isAwaitingAck(): Boolean = awaitingAck
+
+        fun onAckReceived() {
+            awaitingAck = false
+        }
+
+        fun nextAction(stream: InputStream?): ShellV2StdinAction {
+            if (awaitingAck) return ShellV2StdinAction.Wait
+            if (!stdinExhausted && stream != null) {
+                val buf = ByteArray(maxChunkBytes.coerceAtLeast(1))
+                val read = stream.read(buf)
+                if (read > 0) {
+                    awaitingAck = true
+                    return ShellV2StdinAction.SendChunk(buf.copyOf(read))
+                }
+                stdinExhausted = true
+            }
+            if (stdinExhausted && closeWhenDone && !closeSent) {
+                closeSent = true
+                awaitingAck = true
+                return ShellV2StdinAction.CloseStdin
+            }
+            return ShellV2StdinAction.Done
         }
     }
 
@@ -982,6 +1091,30 @@ class LocalAdbEngine(
         /** Builds the AOSP ADB service string for shell,v2 (PTY) or shell,v2,raw (binary-safe pipe). */
         fun buildShellV2ServiceTarget(command: String, rawMode: Boolean): String =
             if (rawMode) "shell,v2,raw:$command\u0000" else "shell,v2:$command\u0000"
+
+        /** Preserves underlying STLS/TLS/mDNS failure reasons instead of returning a generic message. */
+        fun formatConnectErrorMessage(
+            candidatePort: Int,
+            firstError: String?,
+            discoveredPort: Int,
+            retryError: String?,
+            mdnsError: String?
+        ): String {
+            val parts = mutableListOf<String>()
+            if (candidatePort in 1..65535 && !firstError.isNullOrBlank()) {
+                parts.add("port $candidatePort: $firstError")
+            }
+            if (discoveredPort in 1..65535 && !retryError.isNullOrBlank()) {
+                parts.add("mDNS :$discoveredPort: $retryError")
+            } else if (discoveredPort !in 1..65535 && !mdnsError.isNullOrBlank()) {
+                parts.add(mdnsError)
+            }
+            return if (parts.isNotEmpty()) {
+                "Wireless Debugging connection failed (${parts.joinToString(" | ")})."
+            } else {
+                "Could not reach Wireless Debugging. Confirm Wireless Debugging is ON and enter the current port."
+            }
+        }
 
         private val PAIRING_CODE_REGEX = Regex("^\\d{6}$")
         private val PACKAGE_NAME_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+$")

@@ -3202,7 +3202,7 @@ class SystemToolsController(
         if (!daemonAutoStartInFlight.compareAndSet(false, true)) return
         val launchDaemonNow: () -> Unit = {
             if (client.isDetachedModeEnabled()) {
-                lastAdbNotice = if (isRestart) "Restarting Detached Daemon…" else "Starting Detached Daemon…"
+                lastAdbNotice = if (isRestart) "Restarting UID 2000 daemon…" else "Launching UID 2000 daemon…"
                 updateAdbHeaderUi()
                 client.startOrRestartDaemon(engine) { result ->
                     daemonAutoStartInFlight.set(false)
@@ -3210,12 +3210,15 @@ class SystemToolsController(
                         if (isDetached.get()) return@post
                         result.onSuccess { st ->
                             lastAdbNotice = "Detached Daemon running (PID ${st.daemonPid})."
-                            runCatching { AdbPairingService.startKeepalive(activity, "Detached Daemon · UID 2000 · PID ${st.daemonPid}") }
+                            if (AdbPairingService.hasPostNotifications(activity)) {
+                                runCatching { AdbPairingService.startKeepalive(activity, "Detached Daemon · UID 2000 · PID ${st.daemonPid}") }
+                            }
                             Toast.makeText(activity, "Detached Daemon · UID 2000", Toast.LENGTH_SHORT).show()
                             refresh()
                             if (activeMode == MODE_APPS) loadInstalledApps()
                         }.onFailure { err ->
-                            lastAdbNotice = "Daemon launch failed: ${err.message ?: err.javaClass.simpleName} (Wireless ADB active)."
+                            val adbSuffix = if (engine.isConnected()) "Wireless ADB still active" else "Wireless ADB disconnected"
+                            lastAdbNotice = "Daemon launch failed: ${err.message ?: err.javaClass.simpleName} ($adbSuffix)."
                             refresh()
                         }
                     }

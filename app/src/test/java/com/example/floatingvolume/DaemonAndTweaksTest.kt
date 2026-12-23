@@ -159,6 +159,42 @@ class DaemonAndTweaksTest {
     }
 
     @Test
+    fun daemonAuth_rejectsUid2000WhenOwnerUidIsAppUidAndAcceptsOwnerUidOnly() {
+        val token = "0123456789abcdef".repeat(4)
+        val appUid = 10342
+        assertFalse(FerriteShellDaemon.verifyPeerAuth(peerUid = 2000, expectedOwnerUid = appUid, token, token))
+        assertTrue(FerriteShellDaemon.verifyPeerAuth(peerUid = appUid, expectedOwnerUid = appUid, token, token))
+        assertFalse(FerriteShellDaemon.verifyPeerAuth(peerUid = appUid, expectedOwnerUid = appUid, token, "ff".repeat(32)))
+    }
+
+    @Test
+    fun starterOutputAndFailureFormatting_acceptsOkLaunchedAndPreservesReason() {
+        assertTrue(FerriteShellDaemon.isStarterSuccessOutput("OK LAUNCHED"))
+        assertTrue(FerriteShellDaemon.isStarterSuccessOutput("OK LAUNCHED\n"))
+        assertTrue(FerriteShellDaemon.isStarterSuccessOutput("OK 12345"))
+        assertFalse(FerriteShellDaemon.isStarterSuccessOutput("ERR missing CLASSPATH"))
+        assertFalse(FerriteShellDaemon.isStarterSuccessOutput(""))
+        assertTrue(FerriteShellDaemon.READY_POLL_TIMEOUT_MS >= 8_000L)
+
+        assertEquals(
+            "ADB connection closed by remote daemon (EOF).",
+            FerriteShellDaemon.formatStarterLaunchFailure(-1, "OK LAUNCHED", "", "ADB connection closed by remote daemon (EOF).")
+        )
+        assertEquals(
+            "ERR daemon child exited immediately (code 3)",
+            FerriteShellDaemon.formatStarterLaunchFailure(1, "ERR daemon child exited immediately (code 3)", "", null)
+        )
+        assertEquals(
+            "ClassNotFoundException",
+            FerriteShellDaemon.formatStarterLaunchFailure(1, "", "ClassNotFoundException", null)
+        )
+        assertEquals(
+            "Daemon launch failed (exit 2)",
+            FerriteShellDaemon.formatStarterLaunchFailure(2, "", "", null)
+        )
+    }
+
+    @Test
     fun cacheCleanerNodeMatching_honorsHardDenylistDisabledSkipAndSafeConfirm() {
         // Positive OEM storage row matching (AOSP / MIUI / HyperOS / OneUI)
         assertTrue(CacheCleanerController.isStorageEntryNode("Storage & cache", null, null))
