@@ -6365,9 +6365,9 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val STREAM_ALARM = "alarm"
         const val STREAM_VOICE = "voice"
         const val DEFAULT_STREAM = "music"
-        const val DEFAULT_DISPLAY_MODE = "percent_badge"
-        const val DEFAULT_SINGLE_TAP_BEHAVIOR = "open_panel"
-        const val DEFAULT_HANDLE_ICON_STYLE = "arrows"
+        const val DEFAULT_DISPLAY_MODE = "minimal"
+        const val DEFAULT_SINGLE_TAP_BEHAVIOR = "step_volume"
+        const val DEFAULT_HANDLE_ICON_STYLE = "bars"
         const val DEFAULT_AVOID_SAFE_ZONES = true
         const val DEFAULT_PAUSE_IN_PROTECTED_APPS = true
         const val DEFAULT_HAPTIC_STRENGTH = "medium"
@@ -6390,9 +6390,9 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val DEFAULT_BT_DEVICE_RULES_ENABLED = true
         const val DEFAULT_CLIPBOARD_VAULT_ENABLED = true
 
-        const val DEFAULT_WIDTH_DP = 17
-        const val DEFAULT_HEIGHT_DP = 148
-        const val DEFAULT_TRANSPARENCY_PCT = 85
+        const val DEFAULT_WIDTH_DP = 44
+        const val DEFAULT_HEIGHT_DP = 96
+        const val DEFAULT_TRANSPARENCY_PCT = 55
         const val DEFAULT_AUTO_DIM_SEC = 5
         const val DEFAULT_DIM_OPACITY_PCT = 15
         const val DEFAULT_VOLUME_STEP = 1

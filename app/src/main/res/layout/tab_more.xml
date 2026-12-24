@@ -1287,7 +1287,7 @@
                         android:minHeight="48dp"
                         android:paddingTop="8dp"
                         android:paddingBottom="8dp"
-                        android:checked="false"
+                        android:checked="true"
                         android:text="Swipe Up/Down to Scrub Volume Smoothly"
                         android:textColor="@color/text_primary"
                         android:textSize="13sp" />
@@ -1299,7 +1299,7 @@
                         android:minHeight="48dp"
                         android:paddingTop="8dp"
                         android:paddingBottom="8dp"
-                        android:checked="true"
+                        android:checked="false"
                         android:text="Single-Tap Opens Tool Hub Panel (Else Step Volume +/-)"
                         android:textColor="@color/text_primary"
                         android:textSize="13sp" />

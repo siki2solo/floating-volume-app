@@ -4897,7 +4897,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         )
         val opensPanelOnTap = singleTapBehavior == FloatingVolumeService.SINGLE_TAP_OPEN_PANEL
         switchSwipeScrub.isChecked =
-            prefs.getBoolean(FloatingVolumeService.KEY_SWIPE_SCRUB, false)
+            prefs.getBoolean(FloatingVolumeService.KEY_SWIPE_SCRUB, true)
         switchSingleTapSlider.isChecked = opensPanelOnTap
         switchSmoothFade.isChecked =
             prefs.getBoolean(FloatingVolumeService.KEY_SMOOTH_FADE, true)

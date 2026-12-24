@@ -4148,7 +4148,7 @@ class ZArchiverController(
                             updateCfg(filesSettings.copy(sortBy = vs[(filesSettings.sortBy.ordinal + 1) % vs.size]))
                         }
                         addToggleRow("Ascending order", if (filesSettings.sortAscending) "A -> Z / smallest first" else "Z -> A / largest first", filesSettings.sortAscending) { updateCfg(filesSettings.copy(sortAscending = it)) }
-                        addToggleRow("Show ".." parent row", "Display clickable parent navigation row", filesSettings.showParentRow) { updateCfg(filesSettings.copy(showParentRow = it)) }
+                        addToggleRow("Show '..' parent row", "Display clickable parent navigation row", filesSettings.showParentRow) { updateCfg(filesSettings.copy(showParentRow = it)) }
                         addToggleRow("Show hidden files", "Include dotfiles starting with '.'", filesSettings.showHiddenFiles) { updateCfg(filesSettings.copy(showHiddenFiles = it)) }
                         addActionRow("List mode", filesSettings.listMode.label) {
                             val vs = FilesSettingsConfig.ListModeOption.values()

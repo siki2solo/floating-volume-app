@@ -595,7 +595,7 @@ class SketchMiniActivity : AppCompatActivity() {
     }
 
     private fun applyAppLockWindowSecurity() {
-        val secure = runCatching { AppLockManager.getInstance(this).isScreenshotProtectionRequired() }.getOrDefault(false)
+        val secure = runCatching { AppLockManager.getInstance(this).shouldUseFlagSecure() }.getOrDefault(false)
         if (secure) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
     }
@@ -606,7 +606,7 @@ class SketchMiniActivity : AppCompatActivity() {
         val d = Dialog(this)
         d.requestWindowFeature(Window.FEATURE_NO_TITLE)
         d.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-        val secure = runCatching { AppLockManager.getInstance(this).isScreenshotProtectionRequired() }.getOrDefault(false)
+        val secure = runCatching { AppLockManager.getInstance(this).shouldUseFlagSecure() }.getOrDefault(false)
         if (secure) d.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
 
         val bg = Color.parseColor(if (isDarkTheme) "#0E0E12" else "#FFFFFF")
