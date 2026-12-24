@@ -31,6 +31,10 @@
 -keep class com.example.floatingvolume.SlimeOrbCanvasView$SlimeMood { *; }
 -keep class com.example.floatingvolume.SettingsBackupManager$BackupValidationResult$* { *; }
 
+# Keep Ferrite Game Hub & Sketch Activity class names targeted (manifest-registered, no wildcard member keep)
+-keep class com.example.floatingvolume.gamehub.GameHubActivity
+-keep class com.example.floatingvolume.sketch.SketchMiniActivity
+
 # Keep LiteRT-LM, MediaPipe UniversalEmbedder, and ML Kit Text Recognition reflection/native bindings (full flavor)
 -keep class com.google.ai.edge.litertlm.** { *; }
 -keep class com.google.mediapipe.** { *; }

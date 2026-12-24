@@ -666,13 +666,18 @@ object PureArchiveEngine {
         sources: List<ArchiveSourceItem>,
         outputStream: OutputStream,
         cancelFlag: AtomicBoolean = AtomicBoolean(false),
+        compressionLevel: Int = 6,
+        charsetName: String = "UTF-8",
         onProgress: (entryCount: Int, bytesProcessed: Long, currentName: String) -> Unit = { _, _, _ -> }
     ): ArchiveOperationResult {
         var count = 0
         var totalBytes = 0L
         val buf = ByteArray(IO_BUFFER_BYTES)
+        val safeCharset = runCatching { java.nio.charset.Charset.forName(charsetName) }.getOrDefault(Charsets.UTF_8)
         return try {
-            ZipOutputStream(BufferedOutputStream(outputStream, IO_BUFFER_BYTES)).use { zos ->
+            ZipOutputStream(BufferedOutputStream(outputStream, IO_BUFFER_BYTES), safeCharset).apply {
+                setLevel(compressionLevel.coerceIn(0, 9))
+            }.use { zos ->
                 for (src in sources) {
                     if (cancelFlag.get()) throw ArchiveCanceledException()
                     val normalized = normalizeArchiveRelativePath(src.archivePath)
@@ -2305,11 +2310,15 @@ object PureArchiveEngine {
         useParallel: Boolean = true,
         stageDir: File? = null,
         cancelFlag: AtomicBoolean = AtomicBoolean(false),
+        compressionLevel: Int = Deflater.DEFAULT_COMPRESSION,
+        maxThreads: Int = MAX_PARALLEL_THREADS,
         onProgress: (entryCount: Int, bytesProcessed: Long, currentName: String) -> Unit = { _, _, _ -> }
     ): ArchiveOperationResult {
         val usePassword = password?.takeIf { it.isNotEmpty() }
+        val safeLevel = if (compressionLevel in 0..9) compressionLevel else Deflater.DEFAULT_COMPRESSION
+        val safeMaxThreads = maxThreads.coerceIn(1, MAX_PARALLEL_THREADS)
         val poolSize = if (useParallel && sources.count { !it.isDirectory } >= 2) {
-            minOf(Runtime.getRuntime().availableProcessors().coerceAtLeast(1), MAX_PARALLEL_THREADS)
+            minOf(Runtime.getRuntime().availableProcessors().coerceAtLeast(1), safeMaxThreads)
         } else 1
         val executor = if (poolSize > 1) Executors.newFixedThreadPool(poolSize) else null
         val stagedFiles = mutableListOf<File>()
@@ -2327,7 +2336,7 @@ object PureArchiveEngine {
                     if (!src.isDirectory && src.openStream != null && src.sizeBytes in 0L..PARALLEL_COMPRESS_THRESHOLD_BYTES) {
                         futures[i] = executor.submit(Callable {
                             if (cancelFlag.get()) throw ArchiveCanceledException()
-                            prepareZipEntryBytes(src, usePassword, stageDir, stagedFiles)
+                            prepareZipEntryBytes(src, usePassword, stageDir, stagedFiles, safeLevel)
                         })
                     }
                 }
@@ -2346,10 +2355,10 @@ object PureArchiveEngine {
                     !src.isDirectory && src.openStream != null &&
                         usePassword == null &&
                         (src.sizeBytes < 0L || src.sizeBytes > PARALLEL_COMPRESS_THRESHOLD_BYTES) -> {
-                        writeStreamingPlainEntry(trackingOut, src, cancelFlag)
+                        writeStreamingPlainEntry(trackingOut, src, cancelFlag, safeLevel)
                     }
                     else -> {
-                        val prepared = prepareZipEntryBytes(src, usePassword, stageDir, stagedFiles)
+                        val prepared = prepareZipEntryBytes(src, usePassword, stageDir, stagedFiles, safeLevel)
                         val written = writePreparedEntry(trackingOut, src, prepared)
                         prepared.stageFile?.let { runCatching { if (it.exists()) it.delete() } }
                         written
@@ -2385,7 +2394,8 @@ object PureArchiveEngine {
     private fun writeStreamingPlainEntry(
         out: CountingOutputStream,
         src: ArchiveSourceItem,
-        cancelFlag: AtomicBoolean
+        cancelFlag: AtomicBoolean,
+        compressionLevel: Int = Deflater.DEFAULT_COMPRESSION
     ): RawZipCdEntry {
         val normalized = normalizeArchiveRelativePath(src.archivePath)
             ?: throw ArchiveSecurityException("Unsafe source path: ${src.archivePath}")
@@ -2396,7 +2406,7 @@ object PureArchiveEngine {
         writeLocalFileHeader(out, 20, flags, ZIP_METHOD_DEFLATE, dosTime, dosDate, 0L, 0L, 0L, nameBytes, ByteArray(0))
 
         val crc = CRC32()
-        val deflater = Deflater(Deflater.DEFAULT_COMPRESSION, true)
+        val deflater = Deflater(if (compressionLevel in 0..9) compressionLevel else Deflater.DEFAULT_COMPRESSION, true)
         val inBuf = ByteArray(IO_BUFFER_BYTES)
         val defBuf = ByteArray(IO_BUFFER_BYTES)
         var uncompBytes = 0L
@@ -2471,7 +2481,8 @@ object PureArchiveEngine {
         src: ArchiveSourceItem,
         password: String?,
         stageDir: File? = null,
-        stagedFiles: MutableList<File>? = null
+        stagedFiles: MutableList<File>? = null,
+        compressionLevel: Int = Deflater.DEFAULT_COMPRESSION
     ): PreparedZipPayload {
         val normalized = normalizeArchiveRelativePath(src.archivePath)
             ?: throw ArchiveSecurityException("Unsafe source path: ${src.archivePath}")
@@ -2518,7 +2529,7 @@ object PureArchiveEngine {
             )
         }
         val crc = computeCrc32Value(rawPlain)
-        val comp = deflateRawBytes(rawPlain)
+        val comp = deflateRawBytes(rawPlain, compressionLevel)
         val (chosen, method) = if (comp.size < rawPlain.size) comp to ZIP_METHOD_DEFLATE else rawPlain to ZIP_METHOD_STORE
         val stageFile = stageDir?.let { dir ->
             dir.mkdirs()
@@ -2657,8 +2668,8 @@ object PureArchiveEngine {
         out.write(eocd)
     }
 
-    private fun deflateRawBytes(raw: ByteArray): ByteArray {
-        val deflater = Deflater(Deflater.DEFAULT_COMPRESSION, true)
+    private fun deflateRawBytes(raw: ByteArray, compressionLevel: Int = Deflater.DEFAULT_COMPRESSION): ByteArray {
+        val deflater = Deflater(if (compressionLevel in 0..9) compressionLevel else Deflater.DEFAULT_COMPRESSION, true)
         return try {
             deflater.setInput(raw)
             deflater.finish()

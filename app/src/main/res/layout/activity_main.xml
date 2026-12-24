@@ -12,7 +12,7 @@
     android:orientation="vertical"
     android:background="@color/bg_screen">
 
-    <!-- Sticky Compact App Header (<= 84dp height on 360dp screens) -->
+    <!-- Sticky Compact App Header (360dp + 1.3x font-scale safe 2-row right cluster) -->
     <LinearLayout
         android:id="@+id/layoutActivityHeader"
         android:layout_width="match_parent"
@@ -20,145 +20,279 @@
         android:background="@color/bg_screen"
         android:orientation="horizontal"
         android:gravity="center_vertical"
-        android:paddingStart="14dp"
-        android:paddingEnd="10dp"
+        android:paddingStart="10dp"
+        android:paddingEnd="8dp"
         android:paddingTop="4dp"
         android:paddingBottom="4dp">
 
         <ImageView
             android:id="@+id/ivHeaderLogo"
-            android:layout_width="36dp"
-            android:layout_height="36dp"
-            android:layout_marginEnd="10dp"
+            android:layout_width="34dp"
+            android:layout_height="34dp"
+            android:layout_marginEnd="8dp"
             android:scaleType="fitCenter"
             android:src="@drawable/ic_ferrite_logo"
             android:contentDescription="@string/app_name" />
 
         <LinearLayout
-            android:id="@+id/layoutHeaderInfo"
+            android:id="@+id/layoutHeaderRightControls"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:minHeight="48dp"
-            android:paddingEnd="8dp"
-            android:gravity="center_vertical"
-            android:orientation="vertical"
-            android:clickable="true"
-            android:focusable="true">
+            android:orientation="vertical">
 
-            <TextView
-                android:id="@+id/tvTitle"
+            <!-- Row 1: Brand + GAME pill + Standby/RAM telemetry pill + Theme toggle -->
+            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:maxLines="1"
-                android:singleLine="true"
-                android:ellipsize="end"
-                android:text="@string/app_name"
-                android:textColor="@color/text_primary"
-                android:textSize="16sp"
-                android:textStyle="bold" />
+                android:minHeight="34dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
 
-            <TextView
-                android:id="@+id/tvHeaderStatus"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="1dp"
-                android:maxLines="1"
-                android:singleLine="true"
-                android:ellipsize="end"
-                android:text="Overlay Needed · Autostart Tip"
-                android:textColor="@color/text_secondary"
-                android:textSize="11sp" />
-        </LinearLayout>
+                <LinearLayout
+                    android:id="@+id/layoutHeaderInfo"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:minHeight="34dp"
+                    android:paddingEnd="4dp"
+                    android:gravity="center_vertical"
+                    android:orientation="vertical"
+                    android:clickable="true"
+                    android:focusable="true">
 
-        <LinearLayout
-            android:id="@+id/layoutHeaderEnginePill"
-            android:layout_width="wrap_content"
-            android:layout_height="48dp"
-            android:minWidth="48dp"
-            android:gravity="center"
-            android:paddingEnd="6dp"
-            android:clickable="true"
-            android:focusable="true"
-            android:contentDescription="Open Storage Models and live RAM status">
+                    <TextView
+                        android:id="@+id/tvTitle"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:maxLines="1"
+                        android:singleLine="true"
+                        android:ellipsize="end"
+                        android:text="@string/app_name"
+                        android:textColor="@color/text_primary"
+                        android:textSize="15sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
 
-            <TextView
-                android:id="@+id/tvHeaderEnginePill"
-                android:layout_width="wrap_content"
-                android:layout_height="32dp"
-                android:maxWidth="148dp"
-                android:gravity="center"
-                android:paddingStart="10dp"
-                android:paddingEnd="10dp"
-                android:maxLines="1"
-                android:singleLine="true"
-                android:ellipsize="end"
-                android:fontFamily="monospace"
-                android:fontFeatureSettings="tnum"
-                android:background="@drawable/bg_pill_inactive"
-                android:text="Standby"
-                android:textColor="@color/text_secondary"
-                android:textSize="11sp"
-                android:textStyle="bold" />
-        </LinearLayout>
-
-        <LinearLayout
-            android:id="@+id/layoutHeaderRightControls"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:orientation="vertical"
-            android:gravity="center_horizontal">
-
-            <!-- 48dp-wide dedicated hit container wrapping the squeezed horizontal theme pill -->
-            <FrameLayout
-                android:id="@+id/layoutThemeToggleHit"
-                android:layout_width="48dp"
-                android:layout_height="30dp"
-                android:clickable="true"
-                android:focusable="true"
-                android:contentDescription="Dark mode active. Double tap to switch to Light mode">
-
-                <ImageButton
-                    android:id="@+id/btnThemeToggle"
-                    android:layout_width="46dp"
-                    android:layout_height="22dp"
-                    android:layout_gravity="center"
-                    android:paddingStart="5dp"
-                    android:paddingEnd="24dp"
-                    android:paddingTop="3dp"
-                    android:paddingBottom="3dp"
-                    android:scaleType="fitCenter"
-                    android:clickable="false"
-                    android:focusable="false"
-                    android:importantForAccessibility="no"
-                    android:background="@drawable/bg_pill_inactive"
-                    android:src="@drawable/ic_theme_moon" />
-            </FrameLayout>
-
-            <!-- 48dp-wide dedicated hit container wrapping the compact blue padlock button -->
-            <FrameLayout
-                android:id="@+id/layoutAppLockHit"
-                android:layout_width="48dp"
-                android:layout_height="38dp"
-                android:layout_marginTop="4dp"
-                android:clickable="true"
-                android:focusable="true"
-                android:longClickable="true"
-                android:contentDescription="App Lock: Tap to lock, long press for settings">
-
-                <ImageButton
-                    android:id="@+id/btnAppLock"
-                    android:layout_width="36dp"
+                <FrameLayout
+                    android:id="@+id/layoutGameModePillHit"
+                    android:layout_width="wrap_content"
                     android:layout_height="34dp"
-                    android:layout_gravity="center"
-                    android:padding="7dp"
-                    android:scaleType="fitCenter"
-                    android:clickable="false"
-                    android:focusable="false"
-                    android:importantForAccessibility="no"
-                    android:background="@drawable/bg_pill_inactive"
-                    android:src="@drawable/ic_app_lock" />
-            </FrameLayout>
+                    android:minWidth="44dp"
+                    android:paddingEnd="3dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:contentDescription="Toggle Gaming preset">
+
+                    <TextView
+                        android:id="@+id/tvGameModePill"
+                        android:layout_width="wrap_content"
+                        android:layout_height="24dp"
+                        android:layout_gravity="center"
+                        android:gravity="center"
+                        android:paddingStart="7dp"
+                        android:paddingEnd="7dp"
+                        android:maxLines="1"
+                        android:singleLine="true"
+                        android:fontFamily="monospace"
+                        android:fontFeatureSettings="tnum"
+                        android:background="@drawable/bg_pill_inactive"
+                        android:text="GAME"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="10sp"
+                        android:textStyle="bold" />
+                </FrameLayout>
+
+                <LinearLayout
+                    android:id="@+id/layoutHeaderEnginePill"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:minWidth="48dp"
+                    android:gravity="center"
+                    android:paddingEnd="3dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:contentDescription="Open Storage Models and live RAM status">
+
+                    <TextView
+                        android:id="@+id/tvHeaderEnginePill"
+                        android:layout_width="wrap_content"
+                        android:layout_height="24dp"
+                        android:maxWidth="104dp"
+                        android:gravity="center"
+                        android:paddingStart="7dp"
+                        android:paddingEnd="7dp"
+                        android:maxLines="1"
+                        android:singleLine="true"
+                        android:ellipsize="end"
+                        android:fontFamily="monospace"
+                        android:fontFeatureSettings="tnum"
+                        android:background="@drawable/bg_pill_inactive"
+                        android:text="Standby"
+                        android:textColor="@color/text_secondary"
+                        android:textSize="10sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <FrameLayout
+                    android:id="@+id/layoutThemeToggleHit"
+                    android:layout_width="44dp"
+                    android:layout_height="34dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:contentDescription="Dark mode active. Double tap to switch to Light mode">
+
+                    <ImageButton
+                        android:id="@+id/btnThemeToggle"
+                        android:layout_width="42dp"
+                        android:layout_height="22dp"
+                        android:layout_gravity="center"
+                        android:paddingStart="5dp"
+                        android:paddingEnd="22dp"
+                        android:paddingTop="3dp"
+                        android:paddingBottom="3dp"
+                        android:scaleType="fitCenter"
+                        android:clickable="false"
+                        android:focusable="false"
+                        android:importantForAccessibility="no"
+                        android:background="@drawable/bg_pill_inactive"
+                        android:src="@drawable/ic_theme_moon" />
+                </FrameLayout>
+            </LinearLayout>
+
+            <!-- Row 2: Live status + Crosshair + Touch-Lock + Sketch + Game Hub + App Lock (48dp vertical hit height) -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/tvHeaderStatus"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:minHeight="48dp"
+                    android:gravity="center_vertical"
+                    android:paddingEnd="4dp"
+                    android:maxLines="1"
+                    android:singleLine="true"
+                    android:ellipsize="end"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:text="Overlay Needed · Autostart Tip"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="11sp" />
+
+                <FrameLayout
+                    android:id="@+id/layoutCrosshairHit"
+                    android:layout_width="33dp"
+                    android:layout_height="48dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:longClickable="true"
+                    android:contentDescription="Toggle floating crosshair. Long press to customize">
+
+                    <ImageButton
+                        android:id="@+id/btnCrosshair"
+                        android:layout_width="30dp"
+                        android:layout_height="30dp"
+                        android:layout_gravity="center"
+                        android:padding="6dp"
+                        android:scaleType="fitCenter"
+                        android:clickable="false"
+                        android:focusable="false"
+                        android:importantForAccessibility="no"
+                        android:background="@drawable/bg_pill_inactive" />
+                </FrameLayout>
+
+                <FrameLayout
+                    android:id="@+id/layoutTouchLockHit"
+                    android:layout_width="33dp"
+                    android:layout_height="48dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:contentDescription="Toggle touch-lock screen overlay">
+
+                    <ImageButton
+                        android:id="@+id/btnTouchLock"
+                        android:layout_width="30dp"
+                        android:layout_height="30dp"
+                        android:layout_gravity="center"
+                        android:padding="6dp"
+                        android:scaleType="fitCenter"
+                        android:clickable="false"
+                        android:focusable="false"
+                        android:importantForAccessibility="no"
+                        android:background="@drawable/bg_pill_inactive" />
+                </FrameLayout>
+
+                <FrameLayout
+                    android:id="@+id/layoutSketchHit"
+                    android:layout_width="33dp"
+                    android:layout_height="48dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:contentDescription="Open Ferrite Sketch">
+
+                    <ImageButton
+                        android:id="@+id/btnSketch"
+                        android:layout_width="30dp"
+                        android:layout_height="30dp"
+                        android:layout_gravity="center"
+                        android:padding="6dp"
+                        android:scaleType="fitCenter"
+                        android:clickable="false"
+                        android:focusable="false"
+                        android:importantForAccessibility="no"
+                        android:background="@drawable/bg_pill_inactive" />
+                </FrameLayout>
+
+                <FrameLayout
+                    android:id="@+id/layoutGameHubHit"
+                    android:layout_width="33dp"
+                    android:layout_height="48dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:contentDescription="Open Ferrite Game Hub">
+
+                    <ImageButton
+                        android:id="@+id/btnGameHub"
+                        android:layout_width="30dp"
+                        android:layout_height="30dp"
+                        android:layout_gravity="center"
+                        android:padding="5dp"
+                        android:scaleType="fitCenter"
+                        android:clickable="false"
+                        android:focusable="false"
+                        android:importantForAccessibility="no"
+                        android:background="@drawable/bg_pill_inactive" />
+                </FrameLayout>
+
+                <FrameLayout
+                    android:id="@+id/layoutAppLockHit"
+                    android:layout_width="33dp"
+                    android:layout_height="48dp"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:longClickable="true"
+                    android:contentDescription="App Lock: Tap to lock, long press for settings">
+
+                    <ImageButton
+                        android:id="@+id/btnAppLock"
+                        android:layout_width="30dp"
+                        android:layout_height="30dp"
+                        android:layout_gravity="center"
+                        android:padding="6dp"
+                        android:scaleType="fitCenter"
+                        android:clickable="false"
+                        android:focusable="false"
+                        android:importantForAccessibility="no"
+                        android:background="@drawable/bg_pill_inactive"
+                        android:src="@drawable/ic_app_lock" />
+                </FrameLayout>
+            </LinearLayout>
         </LinearLayout>
     </LinearLayout>
 

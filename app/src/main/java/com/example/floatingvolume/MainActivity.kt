@@ -40,6 +40,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
@@ -91,6 +92,8 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import com.example.floatingvolume.gamehub.*
+import com.example.floatingvolume.sketch.*
 
 class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceChangeListener {
 
@@ -102,15 +105,32 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var layoutActivityHeader: LinearLayout
     private lateinit var layoutHeaderInfo: LinearLayout
     private lateinit var tvHeaderStatus: TextView
+    private lateinit var layoutGameModePillHit: FrameLayout
+    private lateinit var tvGameModePill: TextView
     private lateinit var layoutHeaderEnginePill: LinearLayout
     private lateinit var tvHeaderEnginePill: TextView
     private lateinit var layoutThemeToggleHit: FrameLayout
     private lateinit var btnThemeToggle: ImageButton
+    private lateinit var layoutCrosshairHit: FrameLayout
+    private lateinit var btnCrosshair: ImageButton
+    private lateinit var layoutTouchLockHit: FrameLayout
+    private lateinit var btnTouchLock: ImageButton
+    private lateinit var layoutSketchHit: FrameLayout
+    private lateinit var btnSketch: ImageButton
+    private lateinit var layoutGameHubHit: FrameLayout
+    private lateinit var btnGameHub: ImageButton
     private lateinit var layoutAppLockHit: FrameLayout
     private lateinit var btnAppLock: ImageButton
     private lateinit var appLockOverlayContainer: FrameLayout
     private lateinit var headerHairlineDivider: View
     private var headerOrchestratorListener: AsmModelOrchestrator.StateListener? = null
+    private val gameHubOverlayStateListener: () -> Unit = {
+        uiHandler.post {
+            if (!isFinishing && !isDestroyed) {
+                refreshGameHubHeaderUi()
+            }
+        }
+    }
     private var appLockManager: AppLockManager? = null
     private var lockSettingsSheet: LockSettingsSheet? = null
     private var lastSkinnedDarkTheme: Boolean? = null
@@ -123,6 +143,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private val appLockScreenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                GameHubActivity.clearReturnToken()
+                SketchMiniActivity.clearReturnToken()
                 appLockManager?.handleScreenOff()
                 DeviceAppLockOverlay.clearAuthYieldLease()
                 applyFlagSecurePolicy()
@@ -993,7 +1015,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
         headerOrchestratorListener = orchListener
         AsmModelOrchestrator.getInstance(this).addListener(orchListener)
+        CrosshairOverlayController.addStateListener(gameHubOverlayStateListener)
         refreshHeaderTelemetry()
+        refreshGameHubHeaderUi()
         ensureTabInitialized(restoredSlide)
         selectSlide(restoredSlide, animate = false)
         updatePermissionUi()
@@ -1422,7 +1446,12 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         zArchiverController?.refresh()
         guidedSetupController?.refreshIfShowing()
         refreshHeaderTelemetry()
-        appLockManager?.checkAutoRelockOnResume()
+        refreshGameHubHeaderUi()
+        val returningFromGameHub = GameHubActivity.consumeValidReturnToken(SystemClock.elapsedRealtime())
+        val returningFromSketch = SketchMiniActivity.consumeValidReturnToken(SystemClock.elapsedRealtime())
+        if (!returningFromGameHub && !returningFromSketch) {
+            appLockManager?.checkAutoRelockOnResume()
+        }
         applyFlagSecurePolicy()
         refreshAppLockBadge()
         if (appLockManager?.isAppLocked == true) {
@@ -1455,6 +1484,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             FloatingVolumeService.KEY_IS_PROTECTED_APP_HIDDEN,
             KEY_ACTIVE_PRESET_ID -> {
                 updatePresetPriorityStatusRow()
+                refreshGameHubHeaderUi()
             }
             FloatingVolumeService.KEY_EXTRA_DIM_ENABLED -> {
                 if (!syncingViews) {
@@ -1752,10 +1782,20 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         layoutActivityHeader = findViewById(R.id.layoutActivityHeader)
         layoutHeaderInfo = findViewById(R.id.layoutHeaderInfo)
         tvHeaderStatus = findViewById(R.id.tvHeaderStatus)
+        layoutGameModePillHit = findViewById(R.id.layoutGameModePillHit)
+        tvGameModePill = findViewById(R.id.tvGameModePill)
         layoutHeaderEnginePill = findViewById(R.id.layoutHeaderEnginePill)
         tvHeaderEnginePill = findViewById(R.id.tvHeaderEnginePill)
         layoutThemeToggleHit = findViewById(R.id.layoutThemeToggleHit)
         btnThemeToggle = findViewById(R.id.btnThemeToggle)
+        layoutCrosshairHit = findViewById(R.id.layoutCrosshairHit)
+        btnCrosshair = findViewById(R.id.btnCrosshair)
+        layoutTouchLockHit = findViewById(R.id.layoutTouchLockHit)
+        btnTouchLock = findViewById(R.id.btnTouchLock)
+        layoutSketchHit = findViewById(R.id.layoutSketchHit)
+        btnSketch = findViewById(R.id.btnSketch)
+        layoutGameHubHit = findViewById(R.id.layoutGameHubHit)
+        btnGameHub = findViewById(R.id.btnGameHub)
         layoutAppLockHit = findViewById(R.id.layoutAppLockHit)
         btnAppLock = findViewById(R.id.btnAppLock)
         appLockOverlayContainer = findViewById(R.id.appLockOverlayContainer)
@@ -2858,6 +2898,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             radiusDp = 12f
         )
         refreshAppLockBadge()
+        refreshGameHubHeaderUi()
         refreshHeaderTelemetry()
 
         val btnText = Color.parseColor(if (dark) "#E2E8F0" else "#0F172A")
@@ -5106,6 +5147,40 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         btnMoreSettings.setOnClickListener { selectMoreSubTab(0) }
         btnMorePermissions.setOnClickListener { selectMoreSubTab(1) }
         layoutHeaderInfo.setOnClickListener { openMorePermissions() }
+        tvHeaderStatus.setOnClickListener { openMorePermissions() }
+        layoutGameModePillHit.setOnClickListener {
+            GameHubActivity.toggleGamingPreset(this)
+            refreshGameHubHeaderUi()
+            updatePresetPriorityStatusRow()
+        }
+        layoutCrosshairHit.setOnClickListener {
+            if (appLockManager?.duressSessionActive == true) return@setOnClickListener
+            if (!CrosshairOverlayController.isCrosshairActive() && !CrosshairOverlayController.canDrawOverlays(this)) {
+                startActivity(Intent(this, GameHubActivity::class.java).putExtra(GameHubActivity.EXTRA_INITIAL_TAB, 0))
+                return@setOnClickListener
+            }
+            CrosshairOverlayController.toggleCrosshair(this)
+            refreshGameHubHeaderUi()
+        }
+        layoutCrosshairHit.setOnLongClickListener {
+            startActivity(Intent(this, GameHubActivity::class.java).putExtra(GameHubActivity.EXTRA_INITIAL_TAB, 0))
+            true
+        }
+        layoutTouchLockHit.setOnClickListener {
+            if (appLockManager?.duressSessionActive == true) return@setOnClickListener
+            if (!CrosshairOverlayController.isTouchLockActive() && !CrosshairOverlayController.canDrawOverlays(this)) {
+                startActivity(Intent(this, GameHubActivity::class.java).putExtra(GameHubActivity.EXTRA_INITIAL_TAB, 0))
+                return@setOnClickListener
+            }
+            CrosshairOverlayController.toggleTouchLock(this)
+            refreshGameHubHeaderUi()
+        }
+        layoutSketchHit.setOnClickListener {
+            startActivity(Intent(this, SketchMiniActivity::class.java))
+        }
+        layoutGameHubHit.setOnClickListener {
+            startActivity(Intent(this, GameHubActivity::class.java))
+        }
         layoutHeaderEnginePill.setOnClickListener {
             selectSlide(2)
             selectStorageSubTab(0)
@@ -7725,6 +7800,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         runCatching { FerriteAppIconCache.onTrimMemory(level) }
+        runCatching { FilesThumbnailLoader.onTrimMemory(level) }
         runCatching { ZArchiverController.pruneStagingDirs(this, forceAll = false) }
         AsmModelOrchestrator.getInstance(this).onTrimMemory(level)
     }
@@ -8078,6 +8154,65 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         )
     }
 
+    private fun refreshGameHubHeaderUi() {
+        if (!::btnGameHub.isInitialized) return
+        val dark = isDarkModeActive()
+        val gamingActive = GameHubActivity.isGamingPresetActive(this) && appLockManager?.duressSessionActive != true
+        val crosshairActive = CrosshairOverlayController.isCrosshairActive()
+        val touchLockActive = CrosshairOverlayController.isTouchLockActive()
+
+        val inactiveBg = if (dark) "#0E0E12" else "#F1F5F9"
+        val inactiveStroke = if (dark) "#1E1E26" else "#CBD5E1"
+        val activeBg = if (dark) "#071B24" else "#ECFEFF"
+        val cyanHex = if (dark) "#06B6D4" else "#0891B2"
+        val mutedIconHex = if (dark) "#94A3B8" else "#475569"
+
+        tvGameModePill.text = "GAME"
+        tvGameModePill.setTextColor(Color.parseColor(if (gamingActive) cyanHex else mutedIconHex))
+        tvGameModePill.background = makePillDrawable(
+            fillHex = if (gamingActive) activeBg else inactiveBg,
+            strokeHex = if (gamingActive) cyanHex else inactiveStroke,
+            strokeWidthDp = 1,
+            radiusDp = 12f
+        )
+
+        val chColor = Color.parseColor(if (crosshairActive) cyanHex else mutedIconHex)
+        btnCrosshair.setImageDrawable(GameHubIcons.create(GameHubIcons.Kind.CROSSHAIR, chColor))
+        btnCrosshair.background = makePillDrawable(
+            fillHex = if (crosshairActive) activeBg else inactiveBg,
+            strokeHex = if (crosshairActive) cyanHex else inactiveStroke,
+            strokeWidthDp = 1,
+            radiusDp = 10f
+        )
+
+        val tlColor = Color.parseColor(if (touchLockActive) cyanHex else mutedIconHex)
+        btnTouchLock.setImageDrawable(GameHubIcons.create(GameHubIcons.Kind.TOUCH_LOCK, tlColor))
+        btnTouchLock.background = makePillDrawable(
+            fillHex = if (touchLockActive) activeBg else inactiveBg,
+            strokeHex = if (touchLockActive) cyanHex else inactiveStroke,
+            strokeWidthDp = 1,
+            radiusDp = 10f
+        )
+
+        val sketchColor = Color.parseColor(if (dark) "#CBD5E1" else "#334155")
+        btnSketch.setImageDrawable(SketchIcons.create(SketchIcons.Kind.BRUSH, sketchColor))
+        btnSketch.background = makePillDrawable(
+            fillHex = inactiveBg,
+            strokeHex = inactiveStroke,
+            strokeWidthDp = 1,
+            radiusDp = 10f
+        )
+
+        val hubColor = Color.parseColor(if (dark) "#CBD5E1" else "#334155")
+        btnGameHub.setImageDrawable(GameHubIcons.create(GameHubIcons.Kind.GAMEPAD, hubColor))
+        btnGameHub.background = makePillDrawable(
+            fillHex = inactiveBg,
+            strokeHex = inactiveStroke,
+            strokeWidthDp = 1,
+            radiusDp = 10f
+        )
+    }
+
     private fun handleAppLockSingleTap() {
         val mgr = appLockManager ?: return
         if (!mgr.isConfigured()) {
@@ -8383,6 +8518,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         systemToolsController = null
         zArchiverController?.detach()
         zArchiverController = null
+        CrosshairOverlayController.removeStateListener(gameHubOverlayStateListener)
         headerOrchestratorListener?.let { listener ->
             runCatching { AsmModelOrchestrator.getInstance(this).removeListener(listener) }
         }

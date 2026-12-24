@@ -182,6 +182,10 @@ class ZArchiverController(
     private var showHidden: Boolean = false
     private var sortField: SortField = SortField.NAME
     private var sortAscending: Boolean = true
+    private var filesSettings: FilesSettingsConfig = FilesSettingsConfig()
+    private val filesSettingsPrefs by lazy {
+        activity.getSharedPreferences(FilesSettingsConfig.PREFS_NAME, Context.MODE_PRIVATE)
+    }
     private var searchOpen: Boolean = false
     private var searchQuery: String = ""
     private var multiSelectMode: Boolean = false
@@ -217,6 +221,7 @@ class ZArchiverController(
     private lateinit var tvHeaderParent: TextView
     private lateinit var btnHeaderSearch: Button
     private lateinit var btnHeaderViewSort: ImageButton
+    private lateinit var btnHeaderSettings: ImageButton
     private lateinit var btnHeaderMore: Button
     private lateinit var btnSearchClose: Button
     private lateinit var etSearchQuery: EditText
@@ -251,7 +256,8 @@ class ZArchiverController(
         }
         applyTheme(isDark)
         if (currentFrame == null) {
-            openInternalStorageRoot(LocalAdbEngine.INTERNAL_STORAGE_ROOT, "Internal Storage")
+            val startRoot = FilesSettingsConfig.sanitizeFolderPath(filesSettings.homeFolder) ?: LocalAdbEngine.INTERNAL_STORAGE_ROOT
+            openInternalStorageRoot(startRoot, formatRootDisplayLabel(startRoot))
         } else {
             refreshCurrentDirectory()
         }
@@ -320,7 +326,8 @@ class ZArchiverController(
         val textMuted = Color.parseColor(if (dark) "#8A8A98" else "#475569")
 
         hostContainer.setBackgroundColor(Color.parseColor(bg))
-        headerBar.background = makeRoundedBg(if (dark) "#0A0A0D" else "#FFFFFF", cardStroke, 12f)
+        val accentBg = if (dark) filesSettings.headerAccent.darkHex else filesSettings.headerAccent.lightHex
+        headerBar.background = makeRoundedBg(accentBg, cardStroke, 12f)
         headerBar.setPadding(dp(2), dp(2), dp(2), dp(2))
 
         themedCards.forEach { v ->
@@ -350,6 +357,8 @@ class ZArchiverController(
         }
         btnHeaderViewSort.background = ColorDrawable(Color.TRANSPARENT)
         btnHeaderViewSort.imageTintList = ColorStateList.valueOf(textPrimary)
+        btnHeaderSettings.background = ColorDrawable(Color.TRANSPARENT)
+        btnHeaderSettings.setImageDrawable(makeGearIconDrawable(textPrimary))
         etSearchQuery.setTextColor(textPrimary)
         etSearchQuery.setHintTextColor(textMuted)
         btnCancelProgress.background = makeRoundedBg("#991B1B", "#EF4444", 10f)
@@ -515,6 +524,7 @@ class ZArchiverController(
         activeStorageAnalyzer = null
         cleanupAdbStageDir()
         cleanupParallelStageDir()
+        FilesThumbnailLoader.cancelPending()
         runCatching { ioExecutor.shutdownNow() }
     }
 
@@ -594,12 +604,23 @@ class ZArchiverController(
             layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
             setOnClickListener { showViewSortSheet() }
         }
+        btnHeaderSettings = ImageButton(activity).apply {
+            contentDescription = "Files Settings"
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            minimumWidth = dp(48)
+            minimumHeight = dp(48)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = ColorDrawable(Color.TRANSPARENT)
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(48))
+            setOnClickListener { showFilesSettingsSheet() }
+        }
         btnHeaderMore = iconBtn("⋮", "More options") { showOverflowMenu() }
 
         normalHeaderRow.addView(btnHeaderBack)
         normalHeaderRow.addView(headerTitleBtn)
         normalHeaderRow.addView(btnHeaderSearch)
         normalHeaderRow.addView(btnHeaderViewSort)
+        normalHeaderRow.addView(btnHeaderSettings)
         normalHeaderRow.addView(btnHeaderMore)
         headerBar.addView(normalHeaderRow, matchWrap())
 
@@ -1641,8 +1662,8 @@ class ZArchiverController(
             listContainer.addView(noteTv, matchWrap(bottom = dp(6)))
         }
 
-        // Up row ('..') when not at '/'
-        if (canNavigateUp()) {
+        // Up row ('..') when not at '/' and enabled in Files Settings
+        if (filesSettings.showParentRow && canNavigateUp()) {
             val upRow = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -1709,12 +1730,16 @@ class ZArchiverController(
         }
 
         val compact = viewMode == ViewMode.COMPACT
+        val itemSizeCfg = filesSettings.listItemSize
+        val fontCfg = filesSettings.fontSize
+        val rowMinDp = if (compact) (itemSizeCfg.rowMinDp - 8).coerceAtLeast(40) else itemSizeCfg.rowMinDp
+        val badgeDp = if (compact) (itemSizeCfg.badgeDp - 6).coerceAtLeast(24) else itemSizeCfg.badgeDp
         items.forEach { item ->
             val selected = selectedIds.contains(item.id)
             val row = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                minimumHeight = dp(if (compact) 48 else 58)
+                minimumHeight = dp(rowMinDp)
                 setPadding(dp(6), dp(if (compact) 4 else 7), dp(6), dp(if (compact) 4 else 7))
                 if (selected) setBackgroundColor(Color.parseColor(selBg))
                 isClickable = true
@@ -1739,8 +1764,8 @@ class ZArchiverController(
                 row.addView(cb)
             }
 
-            val iconBadge = makeItemBadgeView(item, compact)
-            row.addView(iconBadge, LinearLayout.LayoutParams(dp(if (compact) 30 else 36), dp(if (compact) 30 else 36)).apply {
+            val iconBadge = makeItemBadgeWithThumbnail(item, compact, badgeDp)
+            row.addView(iconBadge, LinearLayout.LayoutParams(dp(badgeDp), dp(badgeDp)).apply {
                 marginEnd = dp(12)
             })
 
@@ -1752,8 +1777,8 @@ class ZArchiverController(
             val star = if (itemPath != null && isFavSet.contains(itemPath)) " ★" else ""
             textCol.addView(TextView(activity).apply {
                 text = item.name + star
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compact) 13.5f else 14.5f)
-                setTypeface(null, if (item.isDirectory) Typeface.NORMAL else Typeface.NORMAL)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compact) (fontCfg.titleSp - 1f).coerceAtLeast(11.5f) else fontCfg.titleSp)
+                setTypeface(null, Typeface.NORMAL)
                 setTextColor(textPrimary)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.MIDDLE
@@ -1764,27 +1789,30 @@ class ZArchiverController(
                     item.isDirectory && item.childCount == 0 -> "Empty"
                     item.isDirectory && item.childCount > 0 -> "${item.childCount} item${if (item.childCount == 1) "" else "s"}"
                     item.isDirectory -> "Folder"
+                    !filesSettings.showSize -> ""
                     item.sizeBytes >= 0L -> formatBytes(item.sizeBytes)
                     else -> "size?"
                 }
                 val subRight = formatCompactDate(item.lastModifiedMs)
-                val metaRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-                metaRow.addView(TextView(activity).apply {
-                    text = subLeft
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                    typeface = Typeface.MONOSPACE
-                    fontFeatureSettings = "tnum"
-                    setTextColor(textMuted)
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                })
-                metaRow.addView(TextView(activity).apply {
-                    text = subRight
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-                    typeface = Typeface.MONOSPACE
-                    fontFeatureSettings = "tnum"
-                    setTextColor(textMuted)
-                })
-                textCol.addView(metaRow)
+                if (subLeft.isNotEmpty() || subRight.isNotEmpty()) {
+                    val metaRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+                    metaRow.addView(TextView(activity).apply {
+                        text = subLeft
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, fontCfg.metaSp)
+                        typeface = Typeface.MONOSPACE
+                        fontFeatureSettings = "tnum"
+                        setTextColor(textMuted)
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    })
+                    metaRow.addView(TextView(activity).apply {
+                        text = subRight
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, (fontCfg.metaSp - 0.5f).coerceAtLeast(9.5f))
+                        typeface = Typeface.MONOSPACE
+                        fontFeatureSettings = "tnum"
+                        setTextColor(textMuted)
+                    })
+                    textCol.addView(metaRow)
+                }
             }
             row.addView(textCol)
             if (compact) {
@@ -1875,7 +1903,12 @@ class ZArchiverController(
                 fgHex = "#38BDF8"
             }
             item.isDirectory -> {
-                val accent = folderAccentColor(item.name, false)
+                val fColor = filesSettings.folderIconColor
+                val accent = if (fColor == FilesSettingsConfig.FolderColor.DEFAULT) {
+                    folderAccentColor(item.name, false)
+                } else {
+                    if (isDark) fColor.darkFg else fColor.lightFg
+                }
                 label = when (item.name.lowercase(Locale.ROOT)) {
                     "android" -> "A"
                     "download", "downloads" -> "↓"
@@ -1886,7 +1919,7 @@ class ZArchiverController(
                     else -> "▭"
                 }
                 fillHex = accent
-                strokeHex = accent
+                strokeHex = if (fColor == FilesSettingsConfig.FolderColor.DEFAULT) accent else fColor.stroke
                 fgHex = "#0B0F17"
             }
             PureArchiveEngine.isInstallablePackageName(item.name) -> {
@@ -1948,6 +1981,17 @@ class ZArchiverController(
         }
         if (item.isDirectory) {
             navigateInto(item)
+            return
+        }
+        val isArc = PureArchiveEngine.isArchiveExtension(item.name)
+        if (isArc && filesSettings.archiveOpenAction == FilesSettingsConfig.ArchiveOpenAction.VIEW_CONTENTS) {
+            showItemActionsDialog(item)
+            return
+        }
+        if (!isArc && isTextLikeFile(item.name) && filesSettings.fileOpenAction == FilesSettingsConfig.FileOpenAction.TEXT_VIEWER) {
+            val tier = item.adbPath?.let { LocalAdbEngine.classifyPathTier(it, hasAllFilesAccess()) }
+                ?: LocalAdbEngine.PathTier.DIRECT_WRITABLE
+            openInTextEditor(item, tier)
             return
         }
         showItemActionsDialog(item)
@@ -3042,9 +3086,11 @@ class ZArchiverController(
                             sources = sources,
                             outputStream = out,
                             password = encryptPassword,
-                            useParallel = true,
+                            useParallel = filesSettings.parallelismThreads > 1,
                             stageDir = parallelStageDir,
                             cancelFlag = cancelOpFlag,
+                            compressionLevel = filesSettings.zipCompressionLevel,
+                            maxThreads = filesSettings.parallelismThreads,
                             onProgress = progress
                         )
                         PureArchiveEngine.CreateFormat.TAR -> PureArchiveEngine.createTar(sources, out, cancelOpFlag, progress)
@@ -3761,9 +3807,13 @@ class ZArchiverController(
             isRestricted0711 = dirPathForWrite != null && isRestricted0711Parent(dirPathForWrite),
             isSafWritable = frame?.mode == SourceMode.SAF_TREE && isCurrentSafWritable()
         )
-        fabCreate.visibility = if (canWrite) View.VISIBLE else View.GONE
-        fabCreate.isEnabled = canWrite && !busy
-        fabCreate.alpha = if (fabCreate.isEnabled) 1f else 0.45f
+        fabCreate.visibility = if (canWrite && filesSettings.showFab) View.VISIBLE else View.GONE
+        fabCreate.isEnabled = canWrite && !busy && filesSettings.showFab
+        fabCreate.alpha = when {
+            !fabCreate.isEnabled -> 0.45f
+            filesSettings.semiTransparentFab -> 0.86f
+            else -> 1f
+        }
     }
 
     private fun updateHeaderText() {
@@ -3791,19 +3841,375 @@ class ZArchiverController(
     }
 
     private fun loadViewSortPrefs() {
-        viewMode = runCatching { ViewMode.valueOf(prefs.getString(PREF_VIEW_MODE, ViewMode.DETAILED.name)!!) }.getOrDefault(ViewMode.DETAILED)
-        showHidden = prefs.getBoolean(PREF_SHOW_HIDDEN, false)
-        sortField = runCatching { SortField.valueOf(prefs.getString(PREF_SORT_FIELD, SortField.NAME.name)!!) }.getOrDefault(SortField.NAME)
-        sortAscending = prefs.getBoolean(PREF_SORT_ASC, true)
+        val legacyView = prefs.getString(PREF_VIEW_MODE, null)
+        val legacySort = prefs.getString(PREF_SORT_FIELD, null)
+        val legacyAsc = if (prefs.contains(PREF_SORT_ASC)) prefs.getBoolean(PREF_SORT_ASC, true) else null
+        val legacyHidden = if (prefs.contains(PREF_SHOW_HIDDEN)) prefs.getBoolean(PREF_SHOW_HIDDEN, false) else null
+
+        val rawMap = mutableMapOf<String, String>()
+        filesSettingsPrefs.all.forEach { (k, v) -> if (v != null) rawMap[k] = v.toString() }
+        filesSettings = FilesSettingsConfig.fromMap(
+            map = rawMap,
+            legacyViewMode = legacyView,
+            legacySortField = legacySort,
+            legacySortAsc = legacyAsc,
+            legacyShowHidden = legacyHidden,
+            availableCores = Runtime.getRuntime().availableProcessors()
+        )
+        viewMode = when (filesSettings.listMode) {
+            FilesSettingsConfig.ListModeOption.DETAILED -> ViewMode.DETAILED
+            FilesSettingsConfig.ListModeOption.COMPACT -> ViewMode.COMPACT
+            FilesSettingsConfig.ListModeOption.GRID -> ViewMode.GRID
+        }
+        sortField = when (filesSettings.sortBy) {
+            FilesSettingsConfig.SortOption.NAME -> SortField.NAME
+            FilesSettingsConfig.SortOption.SIZE -> SortField.SIZE
+            FilesSettingsConfig.SortOption.DATE -> SortField.DATE
+            FilesSettingsConfig.SortOption.TYPE -> SortField.TYPE
+        }
+        sortAscending = filesSettings.sortAscending
+        showHidden = filesSettings.showHiddenFiles
     }
 
     private fun saveViewSortPrefs() {
+        filesSettings = filesSettings.copy(
+            listMode = when (viewMode) {
+                ViewMode.DETAILED -> FilesSettingsConfig.ListModeOption.DETAILED
+                ViewMode.COMPACT -> FilesSettingsConfig.ListModeOption.COMPACT
+                ViewMode.GRID -> FilesSettingsConfig.ListModeOption.GRID
+            },
+            sortBy = when (sortField) {
+                SortField.NAME -> FilesSettingsConfig.SortOption.NAME
+                SortField.SIZE -> FilesSettingsConfig.SortOption.SIZE
+                SortField.DATE -> FilesSettingsConfig.SortOption.DATE
+                SortField.TYPE -> FilesSettingsConfig.SortOption.TYPE
+            },
+            sortAscending = sortAscending,
+            showHiddenFiles = showHidden
+        )
+        persistFilesSettings()
         prefs.edit()
             .putString(PREF_VIEW_MODE, viewMode.name)
             .putBoolean(PREF_SHOW_HIDDEN, showHidden)
             .putString(PREF_SORT_FIELD, sortField.name)
             .putBoolean(PREF_SORT_ASC, sortAscending)
             .apply()
+    }
+
+    private fun persistFilesSettings() {
+        val editor = filesSettingsPrefs.edit()
+        filesSettings.toMap().forEach { (k, v) -> editor.putString(k, v) }
+        editor.apply()
+    }
+
+    private fun makeItemBadgeWithThumbnail(item: BrowserItem, compact: Boolean, sizeDp: Int): View {
+        val localFile = item.localFile
+        if (!item.isDirectory && !item.isSymlink && localFile != null) {
+            val kind = FilesThumbnailLoader.classifyKind(item.name, filesSettings)
+            if (kind != null) {
+                val frame = FrameLayout(activity)
+                val badge = makeItemBadgeView(item, compact)
+                frame.addView(badge, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                val iv = ImageView(activity).apply {
+                    clipToOutline = true
+                }
+                frame.addView(iv, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                FilesThumbnailLoader.bindThumbnail(
+                    context = activity,
+                    imageView = iv,
+                    file = localFile,
+                    kind = kind,
+                    squareCrop = filesSettings.squareThumbnails,
+                    targetPx = dp(sizeDp).coerceIn(64, 160)
+                )
+                return frame
+            }
+        }
+        return makeItemBadgeView(item, compact)
+    }
+
+    private fun makeGearIconDrawable(tintColor: Int): android.graphics.drawable.Drawable =
+        object : android.graphics.drawable.Drawable() {
+            private val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.STROKE
+                color = tintColor
+                strokeCap = android.graphics.Paint.Cap.ROUND
+            }
+            override fun draw(canvas: android.graphics.Canvas) {
+                val s = minOf(bounds.width(), bounds.height()).toFloat()
+                if (s <= 2f) return
+                val cx = bounds.exactCenterX(); val cy = bounds.exactCenterY()
+                p.strokeWidth = (s * 0.10f).coerceAtLeast(1.4f)
+                canvas.drawCircle(cx, cy, s * 0.16f, p)
+                for (i in 0 until 8) {
+                    val a = Math.toRadians(i * 45.0)
+                    canvas.drawLine(
+                        cx + (Math.cos(a) * s * 0.24f).toFloat(),
+                        cy + (Math.sin(a) * s * 0.24f).toFloat(),
+                        cx + (Math.cos(a) * s * 0.36f).toFloat(),
+                        cy + (Math.sin(a) * s * 0.36f).toFloat(),
+                        p
+                    )
+                }
+            }
+            override fun setAlpha(alpha: Int) { p.alpha = alpha; invalidateSelf() }
+            override fun setColorFilter(cf: android.graphics.ColorFilter?) { p.colorFilter = cf; invalidateSelf() }
+            @Deprecated("Deprecated in Java") override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+        }
+
+    private fun showFilesSettingsSheet(initialCategory: String? = null) {
+        if (!isActivitySafe()) return
+        var activeCat: String? = initialCategory
+        var confirmReset = false
+        val (dialog, body, footer, repaintShell) = createBottomSheetShell(
+            title = "Files Settings",
+            subtitle = "5 working categories · live updates"
+        )
+
+        fun renderCategoryContent() {
+            body.removeAllViews()
+            footer.removeAllViews()
+            val textPrimary = Color.parseColor(if (isDark) "#F2F2F5" else "#0F172A")
+            val textMuted = Color.parseColor(if (isDark) "#8A8A98" else "#475569")
+            val cardBg = if (isDark) "#16161D" else "#F1F5F9"
+            val cardStroke = if (isDark) "#262D40" else "#CBD5E1"
+
+            fun addActionRow(title: String, value: String, onTap: () -> Unit) {
+                val row = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = dp(52)
+                    setPadding(dp(12), dp(8), dp(12), dp(8))
+                    background = makeRoundedBg(cardBg, cardStroke, 10f)
+                    isClickable = true; isFocusable = true
+                    setOnClickListener { onTap() }
+                }
+                val col = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                col.addView(TextView(activity).apply {
+                    text = title; setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f); setTextColor(textPrimary)
+                })
+                if (value.isNotEmpty()) {
+                    col.addView(TextView(activity).apply {
+                        text = value; setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                        typeface = Typeface.MONOSPACE; fontFeatureSettings = "tnum"; setTextColor(textMuted)
+                    })
+                }
+                row.addView(col)
+                row.addView(TextView(activity).apply { text = "›"; setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f); setTextColor(textMuted) })
+                body.addView(row, matchWrap(bottom = dp(6)))
+            }
+
+            fun addToggleRow(title: String, desc: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+                val row = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = dp(50)
+                    setPadding(dp(12), dp(6), dp(12), dp(6))
+                    background = makeRoundedBg(cardBg, cardStroke, 10f)
+                }
+                val col = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                col.addView(TextView(activity).apply { text = title; setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f); setTextColor(textPrimary) })
+                if (desc.isNotEmpty()) {
+                    col.addView(TextView(activity).apply { text = desc; setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f); setTextColor(textMuted) })
+                }
+                val cb = CheckBox(activity).apply {
+                    isChecked = checked
+                    setOnCheckedChangeListener { _, isChecked -> onChange(isChecked) }
+                }
+                row.addView(col); row.addView(cb)
+                row.setOnClickListener { cb.isChecked = !cb.isChecked }
+                body.addView(row, matchWrap(bottom = dp(6)))
+            }
+
+            fun updateCfg(next: FilesSettingsConfig) {
+                filesSettings = next.sanitized(Runtime.getRuntime().availableProcessors())
+                persistFilesSettings()
+                viewMode = when (filesSettings.listMode) {
+                    FilesSettingsConfig.ListModeOption.DETAILED -> ViewMode.DETAILED
+                    FilesSettingsConfig.ListModeOption.COMPACT -> ViewMode.COMPACT
+                    FilesSettingsConfig.ListModeOption.GRID -> ViewMode.GRID
+                }
+                sortField = when (filesSettings.sortBy) {
+                    FilesSettingsConfig.SortOption.NAME -> SortField.NAME
+                    FilesSettingsConfig.SortOption.SIZE -> SortField.SIZE
+                    FilesSettingsConfig.SortOption.DATE -> SortField.DATE
+                    FilesSettingsConfig.SortOption.TYPE -> SortField.TYPE
+                }
+                sortAscending = filesSettings.sortAscending
+                showHidden = filesSettings.showHiddenFiles
+                applyTheme(isDark)
+                updateActionStates()
+                renderCategoryContent()
+            }
+
+            if (activeCat == null) {
+                addActionRow("General", "${filesSettings.homeFolder} · ${filesSettings.archiveOpenAction.label}") { activeCat = "General"; renderCategoryContent() }
+                addActionRow("Interface", "${filesSettings.headerAccent.label} · ${filesSettings.listItemSize.label} · FAB ${if (filesSettings.showFab) "ON" else "OFF"}") { activeCat = "Interface"; renderCategoryContent() }
+                addActionRow("File list", "${filesSettings.listMode.label} · Sort ${filesSettings.sortBy.label} · Hidden ${if (filesSettings.showHiddenFiles) "ON" else "OFF"}") { activeCat = "File list"; renderCategoryContent() }
+                addActionRow("Compression", "ZIP ${FilesSettingsConfig.zipLevelLabel(filesSettings.zipCompressionLevel)} · ${filesSettings.zipCharset} · ${filesSettings.parallelismThreads}T") { activeCat = "Compression"; renderCategoryContent() }
+                addActionRow("Elevated Access", "${filesSettings.elevatedMode.label} · Android/data ${if (filesSettings.useElevatedForDataObb) "ON" else "OFF"}") { activeCat = "Elevated Access"; renderCategoryContent() }
+
+                if (!confirmReset) {
+                    addActionRow("Reset Files Settings", "Restore all 5 categories to defaults") {
+                        confirmReset = true; renderCategoryContent()
+                    }
+                } else {
+                    val warn = LinearLayout(activity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(12), dp(10), dp(12), dp(10))
+                        background = makeRoundedBg(if (isDark) "#221810" else "#FEF3C7", "#F59E0B", 10f)
+                    }
+                    warn.addView(TextView(activity).apply {
+                        text = "Reset all Files settings to defaults?"
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                        setTextColor(Color.parseColor(if (isDark) "#FDE68A" else "#92400E"))
+                    })
+                    val btns = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(8), 0, 0) }
+                    btns.addView(Button(activity).apply {
+                        text = "Cancel"; isAllCaps = false
+                        setOnClickListener { confirmReset = false; renderCategoryContent() }
+                    })
+                    btns.addView(Button(activity).apply {
+                        text = "Confirm Reset"; isAllCaps = false
+                        setOnClickListener {
+                            confirmReset = false
+                            FilesThumbnailLoader.clearCache()
+                            updateCfg(FilesSettingsConfig())
+                            Toast.makeText(activity, "Files settings reset", Toast.LENGTH_SHORT).show()
+                        }
+                    })
+                    warn.addView(btns)
+                    body.addView(warn, matchWrap(bottom = dp(6)))
+                }
+            } else {
+                addActionRow("← Back to Categories", activeCat!!) { activeCat = null; renderCategoryContent() }
+                when (activeCat) {
+                    "General" -> {
+                        val homeEt = EditText(activity).apply { setText(filesSettings.homeFolder); hint = "/storage/emulated/0"; setTextColor(textPrimary) }
+                        body.addView(homeEt, matchWrap(bottom = dp(4)))
+                        addActionRow("Save Home Folder", "Current: ${filesSettings.homeFolder}") {
+                            val clean = FilesSettingsConfig.sanitizeFolderPath(homeEt.text.toString())
+                            if (clean == null) Toast.makeText(activity, "Invalid absolute path (no ..)", Toast.LENGTH_SHORT).show()
+                            else updateCfg(filesSettings.copy(homeFolder = clean))
+                        }
+                        addActionRow("Archive opening action", filesSettings.archiveOpenAction.label) {
+                            val vs = FilesSettingsConfig.ArchiveOpenAction.values()
+                            updateCfg(filesSettings.copy(archiveOpenAction = vs[(filesSettings.archiveOpenAction.ordinal + 1) % vs.size]))
+                        }
+                        addActionRow("External archive opening", filesSettings.externalArchiveOpenAction.label) {
+                            val vs = FilesSettingsConfig.ExternalArchiveAction.values()
+                            updateCfg(filesSettings.copy(externalArchiveOpenAction = vs[(filesSettings.externalArchiveOpenAction.ordinal + 1) % vs.size]))
+                        }
+                        addActionRow("File opening action", filesSettings.fileOpenAction.label) {
+                            val vs = FilesSettingsConfig.FileOpenAction.values()
+                            updateCfg(filesSettings.copy(fileOpenAction = vs[(filesSettings.fileOpenAction.ordinal + 1) % vs.size]))
+                        }
+                        addToggleRow("Abort confirmation", "Confirm before canceling active jobs", filesSettings.confirmAbort) { updateCfg(filesSettings.copy(confirmAbort = it)) }
+                        addToggleRow("Overwrite confirmation", "Confirm before replacing existing files", filesSettings.confirmOverwrite) { updateCfg(filesSettings.copy(confirmOverwrite = it)) }
+                        addActionRow("Back button action", filesSettings.backButtonAction.label) {
+                            val vs = FilesSettingsConfig.BackAction.values()
+                            updateCfg(filesSettings.copy(backButtonAction = vs[(filesSettings.backButtonAction.ordinal + 1) % vs.size]))
+                        }
+                        addToggleRow("Delete after compression", "Remove source files after verified archive", filesSettings.deleteAfterCompression) { updateCfg(filesSettings.copy(deleteAfterCompression = it)) }
+                        addToggleRow("Interactive paste", "Keep confirmation bar visible during copy/move", filesSettings.interactivePaste) { updateCfg(filesSettings.copy(interactivePaste = it)) }
+                        addToggleRow("Store new archives in folder", filesSettings.customArchiveFolder, filesSettings.useCustomArchiveFolder) { updateCfg(filesSettings.copy(useCustomArchiveFolder = it)) }
+                    }
+                    "Interface" -> {
+                        addActionRow("Files header accent", filesSettings.headerAccent.label) {
+                            val vs = FilesSettingsConfig.HeaderAccent.values()
+                            updateCfg(filesSettings.copy(headerAccent = vs[(filesSettings.headerAccent.ordinal + 1) % vs.size]))
+                        }
+                        addActionRow("Folder icon color", filesSettings.folderIconColor.label) {
+                            val vs = FilesSettingsConfig.FolderColor.values()
+                            updateCfg(filesSettings.copy(folderIconColor = vs[(filesSettings.folderIconColor.ordinal + 1) % vs.size]))
+                        }
+                        addActionRow("List item size", filesSettings.listItemSize.label) {
+                            val vs = FilesSettingsConfig.ItemSize.values()
+                            updateCfg(filesSettings.copy(listItemSize = vs[(filesSettings.listItemSize.ordinal + 1) % vs.size]))
+                        }
+                        addActionRow("Font size", filesSettings.fontSize.label) {
+                            val vs = FilesSettingsConfig.FontScale.values()
+                            updateCfg(filesSettings.copy(fontSize = vs[(filesSettings.fontSize.ordinal + 1) % vs.size]))
+                        }
+                        addToggleRow("Floating action button", "Show bottom-right + create button", filesSettings.showFab) { updateCfg(filesSettings.copy(showFab = it)) }
+                        addToggleRow("Semi-transparent FAB", "Subtle translucent button while browsing", filesSettings.semiTransparentFab) { updateCfg(filesSettings.copy(semiTransparentFab = it)) }
+                        addToggleRow("Animations", "Short fade transitions", filesSettings.animationsEnabled) { updateCfg(filesSettings.copy(animationsEnabled = it)) }
+                        addToggleRow("Fast scrolling thumb", "Quick-scroll indicator on long lists", filesSettings.fastScrollThumb) { updateCfg(filesSettings.copy(fastScrollThumb = it)) }
+                    }
+                    "File list" -> {
+                        addActionRow("Sort files by", filesSettings.sortBy.label) {
+                            val vs = FilesSettingsConfig.SortOption.values()
+                            updateCfg(filesSettings.copy(sortBy = vs[(filesSettings.sortBy.ordinal + 1) % vs.size]))
+                        }
+                        addToggleRow("Ascending order", if (filesSettings.sortAscending) "A -> Z / smallest first" else "Z -> A / largest first", filesSettings.sortAscending) { updateCfg(filesSettings.copy(sortAscending = it)) }
+                        addToggleRow("Show ".." parent row", "Display clickable parent navigation row", filesSettings.showParentRow) { updateCfg(filesSettings.copy(showParentRow = it)) }
+                        addToggleRow("Show hidden files", "Include dotfiles starting with '.'", filesSettings.showHiddenFiles) { updateCfg(filesSettings.copy(showHiddenFiles = it)) }
+                        addActionRow("List mode", filesSettings.listMode.label) {
+                            val vs = FilesSettingsConfig.ListModeOption.values()
+                            updateCfg(filesSettings.copy(listMode = vs[(filesSettings.listMode.ordinal + 1) % vs.size]))
+                        }
+                        addToggleRow("Show size", "Display file byte sizes", filesSettings.showSize) { updateCfg(filesSettings.copy(showSize = it)) }
+                        addToggleRow("Show date", "Display modified date", filesSettings.showDate) { updateCfg(filesSettings.copy(showDate = it)) }
+                        addToggleRow("Show time", "Display modified clock time", filesSettings.showTime) { updateCfg(filesSettings.copy(showTime = it)) }
+                        addToggleRow("Image thumbnails", "Downsampled async image previews", filesSettings.thumbImages) { updateCfg(filesSettings.copy(thumbImages = it)) }
+                        addToggleRow("Video thumbnails", "Async frame preview via MediaMetadataRetriever", filesSettings.thumbVideos) { updateCfg(filesSettings.copy(thumbVideos = it)) }
+                        addToggleRow("Album art", "Embedded cover art for audio files", filesSettings.thumbAlbumArt) { updateCfg(filesSettings.copy(thumbAlbumArt = it)) }
+                        addToggleRow("PDF thumbnails (opt-in)", "Caution: uses PdfRenderer on first page", filesSettings.thumbPdf) { updateCfg(filesSettings.copy(thumbPdf = it)) }
+                        addToggleRow("APK file icons", "Real package icons cached in memory", filesSettings.thumbApkIcons) { updateCfg(filesSettings.copy(thumbApkIcons = it)) }
+                        addToggleRow("Square thumbnails", "Center-crop thumbnails into crisp squares", filesSettings.squareThumbnails) { updateCfg(filesSettings.copy(squareThumbnails = it)) }
+                    }
+                    "Compression" -> {
+                        addToggleRow("Direct open from archives", "Stream small files directly without saving copy", filesSettings.directOpenFromArchive) { updateCfg(filesSettings.copy(directOpenFromArchive = it)) }
+                        addActionRow("ZIP compression level", FilesSettingsConfig.zipLevelLabel(filesSettings.zipCompressionLevel)) {
+                            val lvls = FilesSettingsConfig.ALLOWED_ZIP_LEVELS
+                            val idx = lvls.indexOf(filesSettings.zipCompressionLevel).let { if (it < 0) 2 else it }
+                            updateCfg(filesSettings.copy(zipCompressionLevel = lvls[(idx + 1) % lvls.size]))
+                        }
+                        addActionRow("Character encoding", filesSettings.zipCharset) {
+                            val cs = FilesSettingsConfig.ALLOWED_CHARSETS
+                            val idx = cs.indexOf(filesSettings.zipCharset).let { if (it < 0) 0 else it }
+                            updateCfg(filesSettings.copy(zipCharset = cs[(idx + 1) % cs.size]))
+                        }
+                        addActionRow("Parallelism (worker threads)", "${filesSettings.parallelismThreads} thread(s)") {
+                            val maxT = Runtime.getRuntime().availableProcessors().coerceIn(1, 4)
+                            val nextT = (filesSettings.parallelismThreads % maxT) + 1
+                            updateCfg(filesSettings.copy(parallelismThreads = nextT))
+                        }
+                        addToggleRow("Combine .tar.gz by pipe", "Stream tar and gzip in a single pass", filesSettings.pipeTarGz) { updateCfg(filesSettings.copy(pipeTarGz = it)) }
+                    }
+                    "Elevated Access" -> {
+                        addActionRow("Preferred access mode", filesSettings.elevatedMode.label) {
+                            val vs = FilesSettingsConfig.ElevatedAccessMode.values()
+                            updateCfg(filesSettings.copy(elevatedMode = vs[(filesSettings.elevatedMode.ordinal + 1) % vs.size]))
+                        }
+                        addToggleRow("Use for Android/[data|obb]", "Prefer UID 2000 elevated access when connected", filesSettings.useElevatedForDataObb) { updateCfg(filesSettings.copy(useElevatedForDataObb = it)) }
+                        addToggleRow("Elevated file operations", "Allow copy/move/delete via Shell Daemon / Wireless ADB", filesSettings.elevatedFileOps) { updateCfg(filesSettings.copy(elevatedFileOps = it)) }
+                    }
+                }
+            }
+
+            footer.addView(Button(activity).apply {
+                text = "Done"
+                isAllCaps = false
+                setTextColor(Color.WHITE)
+                background = makeRoundedBg("#2563EB", "#60A5FA", 10f)
+                setOnClickListener { dialog.dismiss() }
+            }, matchWrap())
+        }
+
+        renderCategoryContent()
+        repaintShell(isDark)
+        dialogRepainters[dialog] = { dark ->
+            repaintShell(dark)
+            renderCategoryContent()
+        }
+        dialog.show()
     }
 
     private fun applyViewSortChange() {
@@ -4209,7 +4615,13 @@ class ZArchiverController(
 
     private fun formatCompactDate(ms: Long): String {
         if (ms <= 0L) return ""
-        return SimpleDateFormat("dd/MM/yy h:mm a", Locale.US).format(Date(ms)).lowercase(Locale.US)
+        val pattern = when {
+            filesSettings.showDate && filesSettings.showTime -> "dd/MM/yy h:mm a"
+            filesSettings.showDate -> "dd/MM/yy"
+            filesSettings.showTime -> "h:mm a"
+            else -> return ""
+        }
+        return SimpleDateFormat(pattern, Locale.US).format(Date(ms)).lowercase(Locale.US)
     }
 
     // =========================================================================

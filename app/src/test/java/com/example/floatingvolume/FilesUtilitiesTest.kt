@@ -639,4 +639,44 @@ class FilesUtilitiesTest {
             cacheRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun filesSettingsConfig_clampsZipLevelCharsetThreads_andRejectsTraversalPaths() {
+        assertEquals(6, FilesSettingsConfig.normalizeZipLevel(4))
+        assertEquals(0, FilesSettingsConfig.normalizeZipLevel(-5))
+        assertEquals(9, FilesSettingsConfig.normalizeZipLevel(99))
+        assertEquals("UTF-8", FilesSettingsConfig.normalizeCharset("invalid-charset"))
+        assertEquals("CP437", FilesSettingsConfig.normalizeCharset("cp437"))
+        assertNull(FilesSettingsConfig.sanitizeFolderPath("/storage/../etc"))
+        assertNull(FilesSettingsConfig.sanitizeFolderPath("relative/path"))
+        assertEquals("/storage/emulated/0/Archives", FilesSettingsConfig.sanitizeFolderPath("/storage//emulated/0/Archives/"))
+
+        val migrated = FilesSettingsConfig.fromMap(
+            map = mapOf(
+                "homeFolder" to "/storage/../secret",
+                "zipCompressionLevel" to "9",
+                "zipCharset" to "Windows-1252",
+                "parallelismThreads" to "16"
+            ),
+            legacyViewMode = "GRID",
+            legacySortField = "SIZE",
+            legacySortAsc = false,
+            legacyShowHidden = true,
+            availableCores = 3
+        )
+        assertEquals(FilesSettingsConfig.DEFAULT_HOME_FOLDER, migrated.homeFolder)
+        assertEquals(FilesSettingsConfig.ListModeOption.GRID, migrated.listMode)
+        assertEquals(FilesSettingsConfig.SortOption.SIZE, migrated.sortBy)
+        assertFalse(migrated.sortAscending)
+        assertTrue(migrated.showHiddenFiles)
+        assertEquals(9, migrated.zipCompressionLevel)
+        assertEquals("Windows-1252", migrated.zipCharset)
+        assertEquals(3, migrated.parallelismThreads)
+        assertFalse(migrated.thumbPdf) // Opt-in default Off
+
+        val roundTrip = FilesSettingsConfig.fromMap(migrated.toMap(), availableCores = 4)
+        assertEquals(migrated.zipCompressionLevel, roundTrip.zipCompressionLevel)
+        assertEquals(migrated.zipCharset, roundTrip.zipCharset)
+        assertEquals(migrated.listMode, roundTrip.listMode)
+    }
 }
