@@ -114,10 +114,12 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var tvHeaderEnginePill: TextView
     private lateinit var layoutThemeToggleHit: FrameLayout
     private lateinit var btnThemeToggle: ImageButton
-    private lateinit var layoutCrosshairHit: FrameLayout
-    private lateinit var btnCrosshair: ImageButton
-    private lateinit var layoutTouchLockHit: FrameLayout
-    private lateinit var btnTouchLock: ImageButton
+    private lateinit var layoutHeaderSearchHit: FrameLayout
+    private lateinit var btnHeaderSearch: ImageButton
+    private var layoutCrosshairHit: FrameLayout? = null
+    private var btnCrosshair: ImageButton? = null
+    private var layoutTouchLockHit: FrameLayout? = null
+    private var btnTouchLock: ImageButton? = null
     private lateinit var layoutSketchHit: FrameLayout
     private lateinit var btnSketch: ImageButton
     private lateinit var layoutGameHubHit: FrameLayout
@@ -126,6 +128,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var btnAppLock: ImageButton
     private lateinit var appLockOverlayContainer: FrameLayout
     private lateinit var headerHairlineDivider: View
+    private var headerSearchSheet: HeaderSearchSheet? = null
     private var headerOrchestratorListener: AsmModelOrchestrator.StateListener? = null
     private val gameHubOverlayStateListener: () -> Unit = {
         uiHandler.post {
@@ -1047,11 +1050,16 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             showSelfLockGate(forSettings = false)
         }
         window.decorView.post {
-            ensureTabInitialized(2)
-            ensureTabInitialized(3)
-            ensureTabInitialized(4)
+            runCatching { ensureTabInitialized(2) }
+            runCatching { ensureTabInitialized(3) }
+            runCatching { ensureTabInitialized(4) }
             if (appLockManager?.isAppLocked != true) {
-                guidedSetupController?.maybeShowOnFirstRun()
+                runCatching { guidedSetupController?.maybeShowOnFirstRun() }
+            }
+            if (AppLockManager.isDuressSessionActive()) {
+                DynamicShortcutCompat.clearForDuress(this)
+            } else {
+                DynamicShortcutCompat.syncShortcuts(this, prefs)
             }
         }
     }
@@ -1818,10 +1826,12 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         tvHeaderEnginePill = findViewById(R.id.tvHeaderEnginePill)
         layoutThemeToggleHit = findViewById(R.id.layoutThemeToggleHit)
         btnThemeToggle = findViewById(R.id.btnThemeToggle)
-        layoutCrosshairHit = findViewById(R.id.layoutCrosshairHit)
-        btnCrosshair = findViewById(R.id.btnCrosshair)
-        layoutTouchLockHit = findViewById(R.id.layoutTouchLockHit)
-        btnTouchLock = findViewById(R.id.btnTouchLock)
+        layoutHeaderSearchHit = findViewById(R.id.layoutHeaderSearchHit)
+        btnHeaderSearch = findViewById(R.id.btnHeaderSearch)
+        layoutCrosshairHit = null
+        btnCrosshair = null
+        layoutTouchLockHit = null
+        btnTouchLock = null
         layoutSketchHit = findViewById(R.id.layoutSketchHit)
         btnSketch = findViewById(R.id.btnSketch)
         layoutGameHubHit = findViewById(R.id.layoutGameHubHit)
@@ -5222,11 +5232,18 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         layoutHeaderInfo.setOnClickListener { openMorePermissions() }
         tvHeaderStatus.setOnClickListener { openMorePermissions() }
         layoutGameModePillHit.setOnClickListener {
+            showQuickPresetSwitcherSheet()
+        }
+        layoutGameModePillHit.setOnLongClickListener {
             GameHubActivity.toggleGamingPreset(this)
             refreshGameHubHeaderUi()
             updatePresetPriorityStatusRow()
+            true
         }
-        layoutCrosshairHit.setOnClickListener {
+        layoutHeaderSearchHit.setOnClickListener {
+            openHeaderSearchSheet()
+        }
+        layoutCrosshairHit?.setOnClickListener {
             if (appLockManager?.duressSessionActive == true) return@setOnClickListener
             if (!CrosshairOverlayController.isCrosshairActive() && !CrosshairOverlayController.canDrawOverlays(this)) {
                 startActivity(Intent(this, GameHubActivity::class.java).putExtra(GameHubActivity.EXTRA_INITIAL_TAB, 0))
@@ -5235,11 +5252,11 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             CrosshairOverlayController.toggleCrosshair(this)
             refreshGameHubHeaderUi()
         }
-        layoutCrosshairHit.setOnLongClickListener {
+        layoutCrosshairHit?.setOnLongClickListener {
             startActivity(Intent(this, GameHubActivity::class.java).putExtra(GameHubActivity.EXTRA_INITIAL_TAB, 0))
             true
         }
-        layoutTouchLockHit.setOnClickListener {
+        layoutTouchLockHit?.setOnClickListener {
             if (appLockManager?.duressSessionActive == true) return@setOnClickListener
             if (!CrosshairOverlayController.isTouchLockActive() && !CrosshairOverlayController.canDrawOverlays(this)) {
                 startActivity(Intent(this, GameHubActivity::class.java).putExtra(GameHubActivity.EXTRA_INITIAL_TAB, 0))
@@ -5267,8 +5284,29 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             }
         }
         layoutHeaderEnginePill.setOnClickListener {
-            selectSlide(2)
-            selectStorageSubTab(0)
+            val sleepRem = SleepTimerActions.getRemainingMs(prefs)
+            if (sleepRem > 0L) {
+                showQuickSleepTimerSheet()
+            } else {
+                selectSlide(2)
+                selectStorageSubTab(0)
+            }
+        }
+        layoutHeaderEnginePill.setOnLongClickListener {
+            val sleepRem = SleepTimerActions.getRemainingMs(prefs)
+            if (sleepRem > 0L) {
+                SleepTimerActions.cancel(this)
+                refreshHeaderTelemetry()
+                FerriteBannerHost.show(this, "Sleep timer cancelled", tone = FerriteBannerHost.Tone.INFO, isDark = isDarkModeActive())
+                true
+            } else if (BuildConfig.IS_FULL_EDITION && MemoryCoordinator.idleAiModelRamGb(this) > 0f) {
+                AsmModelOrchestrator.getInstance(this).onTrimMemory(TrimMemoryCompat.LEVEL_COMPLETE)
+                refreshHeaderTelemetry()
+                FerriteBannerHost.show(this, "Unloading idle AI model", tone = FerriteBannerHost.Tone.INFO, isDark = isDarkModeActive())
+                true
+            } else {
+                false
+            }
         }
 
         // Progressive Disclosure: Thumb-Zone Bottom Sheets (All 7 Secondary Sections)
@@ -5346,10 +5384,31 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
         layoutThemeToggleHit.setOnClickListener {
             val nextDark = !isDarkModeActive()
-            prefs.edit().putBoolean(FloatingVolumeService.KEY_DARK_THEME, nextDark).apply()
+            prefs.edit().putBoolean("theme_follow_system", false).putBoolean(FloatingVolumeService.KEY_DARK_THEME, nextDark).apply()
             // Instant in-place theme switch — never call AppCompatDelegate.setDefaultNightMode() here (avoids Activity recreate lag).
             applyThemeAwareButtonSkins(forceSkin = true)
             notifyServiceRefreshAppearance()
+        }
+        layoutThemeToggleHit.setOnLongClickListener {
+            val followSystem = prefs.getBoolean("theme_follow_system", false)
+            val isDark = isDarkModeActive()
+            val label: String
+            if (followSystem) {
+                prefs.edit().putBoolean("theme_follow_system", false).putBoolean(FloatingVolumeService.KEY_DARK_THEME, true).apply()
+                label = "AMOLED Dark"
+            } else if (isDark) {
+                prefs.edit().putBoolean("theme_follow_system", false).putBoolean(FloatingVolumeService.KEY_DARK_THEME, false).apply()
+                label = "Light"
+            } else {
+                val nightMask = resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK
+                val sysDark = nightMask == android.content.res.Configuration.UI_MODE_NIGHT_YES
+                prefs.edit().putBoolean("theme_follow_system", true).putBoolean(FloatingVolumeService.KEY_DARK_THEME, sysDark).apply()
+                label = "System Auto"
+            }
+            applyThemeAwareButtonSkins(forceSkin = true)
+            notifyServiceRefreshAppearance()
+            FerriteBannerHost.show(this, "Theme: $label", tone = FerriteBannerHost.Tone.INFO, isDark = isDarkModeActive())
+            true
         }
 
         layoutAppLockHit.setOnClickListener {
@@ -7695,6 +7754,26 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             asmPanelController?.handleOcrImageUri(parsedUri)
             return
         }
+        val shortcutPresetId = safeIntent.getStringExtra(DynamicShortcutCompat.EXTRA_SHORTCUT_PRESET_ID)
+        if (!shortcutPresetId.isNullOrBlank()) {
+            safeIntent.removeExtra(DynamicShortcutCompat.EXTRA_SHORTCUT_PRESET_ID)
+            if (!AppLockManager.isDuressSessionActive()) {
+                val rawPresets = prefs.getString(FloatingVolumeService.KEY_PRESETS_JSON, "[]") ?: "[]"
+                val arr = runCatching { JSONArray(rawPresets) }.getOrNull()
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        if (obj.optString("id") == shortcutPresetId) {
+                            applyPresetObject(obj)
+                            refreshGameHubHeaderUi()
+                            updatePresetPriorityStatusRow()
+                            break
+                        }
+                    }
+                }
+            }
+            return
+        }
         if (safeIntent.getBooleanExtra(FloatingVolumeWidgetProvider.EXTRA_WIDGET_START_OVERLAY, false)) {
             safeIntent.removeExtra(FloatingVolumeWidgetProvider.EXTRA_WIDGET_START_OVERLAY)
             if (Settings.canDrawOverlays(this)) {
@@ -7777,23 +7856,35 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         val usageOk = isUsageAccessGranted()
         val accOk = isAccessibilityServiceEnabled()
 
-        val overlayPart = if (overlayOk) "Overlay OK" else "Overlay Needed"
-        val autoPart = if (autostartOk) "Autostart OK" else "Autostart Tip"
-        val ssb = SpannableStringBuilder("$overlayPart · $autoPart")
-        ssb.setSpan(
-            ForegroundColorSpan(Color.parseColor(if (overlayOk) "#10B981" else "#F59E0B")),
-            0,
-            overlayPart.length,
-            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-        )
-        val autoStartIdx = overlayPart.length + 3
-        ssb.setSpan(
-            ForegroundColorSpan(Color.parseColor(if (autostartOk) "#10B981" else if (isDarkModeActive()) "#94A3B8" else "#64748B")),
-            autoStartIdx,
-            ssb.length,
-            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-        )
-        tvHeaderStatus.text = ssb
+        val bootWarn = BootRecoveryState.warningBannerText(prefs)
+        if (bootWarn != null) {
+            val warnSsb = SpannableStringBuilder(bootWarn)
+            warnSsb.setSpan(
+                ForegroundColorSpan(Color.parseColor("#F59E0B")),
+                0,
+                warnSsb.length,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            tvHeaderStatus.text = warnSsb
+        } else {
+            val overlayPart = if (overlayOk) "Overlay OK" else "Overlay Needed"
+            val autoPart = if (autostartOk) "Autostart OK" else "Autostart Tip"
+            val ssb = SpannableStringBuilder("$overlayPart · $autoPart")
+            ssb.setSpan(
+                ForegroundColorSpan(Color.parseColor(if (overlayOk) "#10B981" else "#F59E0B")),
+                0,
+                overlayPart.length,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            val autoStartIdx = overlayPart.length + 3
+            ssb.setSpan(
+                ForegroundColorSpan(Color.parseColor(if (autostartOk) "#10B981" else if (isDarkModeActive()) "#94A3B8" else "#64748B")),
+                autoStartIdx,
+                ssb.length,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            tvHeaderStatus.text = ssb
+        }
         refreshHeaderTelemetry()
 
         tvPermissionStatus.text = if (overlayOk) {
@@ -8106,8 +8197,22 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         val dark = isDarkModeActive()
         val freeLabel = queryFreeOsRamLabel()
 
+        val sleepRemMs = if (AppLockManager.isDuressSessionActive()) 0L else SleepTimerActions.getRemainingMs(prefs)
+        if (sleepRemMs > 0L) {
+            tvHeaderEnginePill.text = "⏱ ${SleepTimerActions.formatCompact(sleepRemMs)}"
+            val strokeHex = if (dark) "#F59E0B" else "#D97706"
+            tvHeaderEnginePill.background = makePillDrawable(
+                fillHex = if (dark) "#1C1406" else "#FFFBEB",
+                strokeHex = strokeHex,
+                strokeWidthDp = 1,
+                radiusDp = 12f
+            )
+            tvHeaderEnginePill.setTextColor(Color.parseColor(strokeHex))
+            return
+        }
+
         if (!BuildConfig.IS_FULL_EDITION) {
-            tvHeaderEnginePill.text = "Core · $freeLabel"
+            tvHeaderEnginePill.text = "READY"
             tvHeaderEnginePill.background = makePillDrawable(
                 fillHex = if (dark) "#0E0E12" else "#F1F5F9",
                 strokeHex = if (dark) "#1E1E26" else "#CBD5E1",
@@ -8537,18 +8642,37 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         val cyanHex = if (dark) "#06B6D4" else "#0891B2"
         val mutedIconHex = if (dark) "#94A3B8" else "#475569"
 
-        tvGameModePill.text = "GAME"
-        tvGameModePill.setTextColor(Color.parseColor(if (gamingActive) cyanHex else mutedIconHex))
+        val activePresetId = if (appLockManager?.duressSessionActive == true) {
+            ""
+        } else {
+            prefs.getString(KEY_ACTIVE_PRESET_ID, "") ?: ""
+        }
+        val resolvedLabel = resolveHeaderPresetShortLabel(activePresetId)
+        tvGameModePill.text = resolvedLabel
+        val presetHighlighted = gamingActive || (activePresetId.isNotEmpty() && activePresetId != "custom")
+        tvGameModePill.setTextColor(Color.parseColor(if (presetHighlighted) cyanHex else mutedIconHex))
         tvGameModePill.background = makePillDrawable(
-            fillHex = if (gamingActive) activeBg else inactiveBg,
-            strokeHex = if (gamingActive) cyanHex else inactiveStroke,
+            fillHex = if (presetHighlighted) activeBg else inactiveBg,
+            strokeHex = if (presetHighlighted) cyanHex else inactiveStroke,
             strokeWidthDp = 1,
             radiusDp = 12f
         )
 
+        if (::btnHeaderSearch.isInitialized) {
+            btnHeaderSearch.imageTintList = ColorStateList.valueOf(
+                Color.parseColor(if (dark) "#CBD5E1" else "#334155")
+            )
+            btnHeaderSearch.background = makePillDrawable(
+                fillHex = inactiveBg,
+                strokeHex = inactiveStroke,
+                strokeWidthDp = 1,
+                radiusDp = 10f
+            )
+        }
+
         val chColor = Color.parseColor(if (crosshairActive) cyanHex else mutedIconHex)
-        btnCrosshair.setImageDrawable(GameHubIcons.create(GameHubIcons.Kind.CROSSHAIR, chColor))
-        btnCrosshair.background = makePillDrawable(
+        btnCrosshair?.setImageDrawable(GameHubIcons.create(GameHubIcons.Kind.CROSSHAIR, chColor))
+        btnCrosshair?.background = makePillDrawable(
             fillHex = if (crosshairActive) activeBg else inactiveBg,
             strokeHex = if (crosshairActive) cyanHex else inactiveStroke,
             strokeWidthDp = 1,
@@ -8556,8 +8680,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         )
 
         val tlColor = Color.parseColor(if (touchLockActive) cyanHex else mutedIconHex)
-        btnTouchLock.setImageDrawable(GameHubIcons.create(GameHubIcons.Kind.TOUCH_LOCK, tlColor))
-        btnTouchLock.background = makePillDrawable(
+        btnTouchLock?.setImageDrawable(GameHubIcons.create(GameHubIcons.Kind.TOUCH_LOCK, tlColor))
+        btnTouchLock?.background = makePillDrawable(
             fillHex = if (touchLockActive) activeBg else inactiveBg,
             strokeHex = if (touchLockActive) cyanHex else inactiveStroke,
             strokeWidthDp = 1,
@@ -8581,6 +8705,383 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             strokeWidthDp = 1,
             radiusDp = 10f
         )
+    }
+
+    private fun resolveHeaderPresetShortLabel(activePresetId: String): String {
+        if (activePresetId.isBlank() || activePresetId == "custom") return "AUTO"
+        val raw = prefs.getString(FloatingVolumeService.KEY_PRESETS_JSON, "[]") ?: "[]"
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return PresetPriorityResolver.abbreviateForHeader(activePresetId)
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            if (obj.optString("id") == activePresetId) {
+                return PresetPriorityResolver.abbreviateForHeader(obj.optString("name", activePresetId))
+            }
+        }
+        return PresetPriorityResolver.abbreviateForHeader(activePresetId)
+    }
+
+    private fun openHeaderSearchSheet() {
+        val pairs = mutableListOf<Pair<String, String>>()
+        if (!AppLockManager.isDuressSessionActive()) {
+            val raw = prefs.getString(FloatingVolumeService.KEY_PRESETS_JSON, "[]") ?: "[]"
+            val arr = runCatching { JSONArray(raw) }.getOrNull()
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id", "").trim()
+                    val name = obj.optString("name", id).trim()
+                    if (id.isNotEmpty() && name.isNotEmpty()) pairs.add(id to name)
+                }
+            }
+        }
+        val sheet = headerSearchSheet ?: HeaderSearchSheet(
+            activity = this,
+            prefs = prefs,
+            isDarkProvider = { isDarkModeActive() },
+            presetPairsProvider = { pairs },
+            onSelectHit = { entry -> handleHeaderSearchNavigation(entry) }
+        ).also { headerSearchSheet = it }
+        sheet.show()
+    }
+
+    private fun handleHeaderSearchNavigation(entry: HeaderSearchIndex.SearchEntry) {
+        when (entry.targetType) {
+            "tab" -> {
+                val parts = entry.targetId.split(":")
+                val tabIdx = parts.getOrNull(0)?.toIntOrNull() ?: 0
+                selectSlide(tabIdx)
+                val sub = parts.getOrNull(1)?.toIntOrNull()
+                if (sub != null) {
+                    when (tabIdx) {
+                        2 -> selectStorageSubTab(sub)
+                        4 -> selectMoreSubTab(sub)
+                    }
+                }
+            }
+            "sheet" -> {
+                when (entry.targetId) {
+                    "sleep" -> showQuickSleepTimerSheet()
+                    "extradim" -> {
+                        ExtraDimActions.toggle(this)
+                        FerriteBannerHost.show(this, "Extra Dim toggled", tone = FerriteBannerHost.Tone.INFO, isDark = isDarkModeActive())
+                    }
+                    "eq" -> openSectionBottomSheet("5-Band Equalizer & Bass Boost", "Lazy hardware EQ", sheetContentEq)
+                    "bt" -> openSectionBottomSheet("Bluetooth Device Rules", "Per-headset volume & presets", sheetContentBtRules)
+                    "perapp" -> openSectionBottomSheet("App Exclusions & Per-App Rules", "Auto-hide or switch presets", sheetContentPerAppRules)
+                    "handle" -> openSectionBottomSheet("Advanced Handle & Edge Controls", "Idle Auto-Dim & OLED shift", sheetContentAdvHandle)
+                    "backup" -> {
+                        refreshBackupRollbackUi()
+                        openSectionBottomSheet("Backup & Restore JSON", "Export, validate & restore", sheetContentBackup)
+                    }
+                    else -> selectSlide(0)
+                }
+            }
+            "activity" -> {
+                if (entry.targetId == "sketch") {
+                    guardModuleAccess(AppLockManager.MOD_SKETCH) { startActivity(Intent(this, SketchMiniActivity::class.java)) }
+                } else if (entry.targetId == "gamehub") {
+                    guardModuleAccess(AppLockManager.MOD_GAME_HUB) { startActivity(Intent(this, GameHubActivity::class.java)) }
+                }
+            }
+            "preset" -> {
+                val raw = prefs.getString(FloatingVolumeService.KEY_PRESETS_JSON, "[]") ?: "[]"
+                val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    if (obj.optString("id") == entry.targetId) {
+                        applyPresetObject(obj)
+                        refreshGameHubHeaderUi()
+                        updatePresetPriorityStatusRow()
+                        FerriteBannerHost.show(this, "Applied ${obj.optString("name", entry.title)}", tone = FerriteBannerHost.Tone.INFO, isDark = isDarkModeActive())
+                        return
+                    }
+                }
+            }
+            "action" -> {
+                if (entry.targetId == "theme") layoutThemeToggleHit.performClick()
+            }
+        }
+    }
+
+    private fun showQuickSleepTimerSheet() {
+        val dark = isDarkModeActive()
+        val dlg = android.app.Dialog(this)
+        dlg.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        dlg.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpI(18), dpI(18), dpI(18), dpI(18))
+            background = makePillDrawable(if (dark) "#0E0E12" else "#FFFFFF", if (dark) "#262D40" else "#E2E8F0", 1, 18f)
+        }
+        val rem = SleepTimerActions.getRemainingMs(prefs)
+        root.addView(TextView(this).apply {
+            text = if (rem > 0L) "Sleep Timer · ${SleepTimerActions.formatCompact(rem)} left" else "Sleep Timer"
+            setTextColor(Color.parseColor(if (dark) "#F2F2F5" else "#0F172A"))
+            textSize = 15f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setPadding(0, 0, 0, dpI(12))
+        })
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf("+5m" to 5, "+15m" to 15, "+30m" to 30).forEach { (label, mins) ->
+            val btn = TextView(this).apply {
+                text = label
+                gravity = android.view.Gravity.CENTER
+                setPadding(dpI(14), dpI(10), dpI(14), dpI(10))
+                setTextColor(Color.parseColor(if (dark) "#06B6D4" else "#0891B2"))
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                background = makePillDrawable(if (dark) "#071B24" else "#ECFEFF", if (dark) "#06B6D4" else "#0891B2", 1, 12f)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dpI(6) }
+                setOnClickListener {
+                    SleepTimerActions.extend(this@MainActivity, mins)
+                    refreshHeaderTelemetry()
+                    dlg.dismiss()
+                }
+            }
+            row.addView(btn)
+        }
+        root.addView(row)
+        if (rem > 0L) {
+            root.addView(TextView(this).apply {
+                text = "Cancel Sleep Timer"
+                gravity = android.view.Gravity.CENTER
+                setPadding(dpI(14), dpI(11), dpI(14), dpI(11))
+                setTextColor(Color.parseColor("#FF5A5F"))
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dpI(10) }
+                setOnClickListener {
+                    SleepTimerActions.cancel(this@MainActivity)
+                    refreshHeaderTelemetry()
+                    dlg.dismiss()
+                }
+            })
+        }
+        dlg.setContentView(root)
+        dlg.show()
+    }
+
+    private fun showQuickPresetSwitcherSheet() {
+        val dark = isDarkModeActive()
+        val duress = AppLockManager.isDuressSessionActive()
+        val dlg = android.app.Dialog(this)
+        dlg.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        dlg.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpI(18), dpI(18), dpI(18), dpI(18))
+            background = makePillDrawable(if (dark) "#0E0E12" else "#FFFFFF", if (dark) "#262D40" else "#E2E8F0", 1, 18f)
+        }
+        val activeId = if (duress) "" else (prefs.getString(KEY_ACTIVE_PRESET_ID, "custom") ?: "custom")
+        val manual = !duress && prefs.getBoolean(FloatingVolumeService.KEY_MANUAL_OVERRIDE, false)
+        val expMs = prefs.getLong(PresetPriorityResolver.KEY_OVERRIDE_EXPIRES_MS, 0L)
+        val btDisc = prefs.getBoolean(PresetPriorityResolver.KEY_OVERRIDE_UNTIL_BT_DISCONNECT, false)
+        val safetyOn = prefs.getBoolean("headphone_safety_enabled", false)
+        val safetyMax = prefs.getInt("headphone_max_pct", 100)
+        val activeCandidate = PresetRuleCandidate(
+            activeId,
+            resolveHeaderPresetShortLabel(activeId),
+            if (manual) "Manual Override" else "Active"
+        )
+        val resolved = PresetPriorityResolver.resolve(
+            PresetPriorityInput(
+                nowMs = System.currentTimeMillis(),
+                defaultPresetId = "custom",
+                defaultPresetName = "Default",
+                safetyCapEnabled = safetyOn,
+                safetyCapMaxVolumePct = safetyMax,
+                requestedVolumePct = 100,
+                manualOverride = if (manual) activeCandidate else null,
+                manualOverrideExpiresAtMs = expMs,
+                manualOverrideUntilBtDisconnect = btDisc,
+                btConnected = true
+            )
+        )
+        root.addView(TextView(this).apply {
+            text = "Active Preset · ${resolved.presetName}"
+            setTextColor(Color.parseColor(if (dark) "#F2F2F5" else "#0F172A"))
+            textSize = 15.5f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+        })
+        root.addView(TextView(this).apply {
+            text = if (resolved.suppressedReasons.isEmpty()) resolved.reasonLabel else "${resolved.reasonLabel} · Suppressed: ${resolved.suppressedReasons.joinToString(", ")}"
+            setTextColor(Color.parseColor(if (dark) "#94A3B8" else "#64748B"))
+            textSize = 11.5f
+            setPadding(0, dpI(2), 0, dpI(10))
+        })
+
+        // Override duration chips
+        val durRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, dpI(10))
+        }
+        val btn1Hr = TextView(this).apply {
+            text = "For 1 hr"
+            gravity = android.view.Gravity.CENTER
+            setPadding(dpI(10), dpI(8), dpI(10), dpI(8))
+            setTextColor(Color.parseColor(if (dark) "#06B6D4" else "#0891B2"))
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            background = makePillDrawable(if (dark) "#071B24" else "#ECFEFF", if (dark) "#06B6D4" else "#0891B2", 1, 10f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dpI(6) }
+            setOnClickListener {
+                prefs.edit()
+                    .putBoolean(FloatingVolumeService.KEY_MANUAL_OVERRIDE, true)
+                    .putLong(PresetPriorityResolver.KEY_OVERRIDE_EXPIRES_MS, System.currentTimeMillis() + 3600_000L)
+                    .putBoolean(PresetPriorityResolver.KEY_OVERRIDE_UNTIL_BT_DISCONNECT, false)
+                    .apply()
+                FerriteBannerHost.show(this@MainActivity, "Manual override active for 1 hour", tone = FerriteBannerHost.Tone.INFO, isDark = dark)
+                dlg.dismiss()
+            }
+        }
+        val btnBt = TextView(this).apply {
+            text = "Until BT drop"
+            gravity = android.view.Gravity.CENTER
+            setPadding(dpI(10), dpI(8), dpI(10), dpI(8))
+            setTextColor(Color.parseColor(if (dark) "#CBD5E1" else "#334155"))
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            background = makePillDrawable(if (dark) "#000000" else "#F8FAFC", if (dark) "#262D40" else "#CBD5E1", 1, 10f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dpI(6) }
+            setOnClickListener {
+                prefs.edit()
+                    .putBoolean(FloatingVolumeService.KEY_MANUAL_OVERRIDE, true)
+                    .putLong(PresetPriorityResolver.KEY_OVERRIDE_EXPIRES_MS, 0L)
+                    .putBoolean(PresetPriorityResolver.KEY_OVERRIDE_UNTIL_BT_DISCONNECT, true)
+                    .apply()
+                FerriteBannerHost.show(this@MainActivity, "Override active until BT disconnect", tone = FerriteBannerHost.Tone.INFO, isDark = dark)
+                dlg.dismiss()
+            }
+        }
+        val btnClear = TextView(this).apply {
+            text = "Auto"
+            gravity = android.view.Gravity.CENTER
+            setPadding(dpI(10), dpI(8), dpI(10), dpI(8))
+            setTextColor(Color.parseColor(if (dark) "#94A3B8" else "#475569"))
+            background = makePillDrawable(if (dark) "#000000" else "#F8FAFC", if (dark) "#262D40" else "#CBD5E1", 1, 10f)
+            setOnClickListener {
+                prefs.edit()
+                    .putBoolean(FloatingVolumeService.KEY_MANUAL_OVERRIDE, false)
+                    .putLong(PresetPriorityResolver.KEY_OVERRIDE_EXPIRES_MS, 0L)
+                    .putBoolean(PresetPriorityResolver.KEY_OVERRIDE_UNTIL_BT_DISCONNECT, false)
+                    .apply()
+                refreshGameHubHeaderUi()
+                updatePresetPriorityStatusRow()
+                dlg.dismiss()
+            }
+        }
+        durRow.addView(btn1Hr)
+        durRow.addView(btnBt)
+        durRow.addView(btnClear)
+        root.addView(durRow)
+
+        if (!duress) {
+            val raw = prefs.getString(FloatingVolumeService.KEY_PRESETS_JSON, "[]") ?: "[]"
+            val arr = runCatching { JSONArray(raw) }.getOrNull() ?: JSONArray()
+            val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val pid = obj.optString("id", "").trim()
+                val pname = obj.optString("name", pid).trim()
+                if (pid.isEmpty()) continue
+                val isAct = pid == activeId
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = android.view.Gravity.CENTER_VERTICAL
+                    setPadding(dpI(10), dpI(9), dpI(10), dpI(9))
+                    background = makePillDrawable(
+                        if (isAct) (if (dark) "#071B24" else "#ECFEFF") else (if (dark) "#000000" else "#F8FAFC"),
+                        if (isAct) (if (dark) "#06B6D4" else "#0891B2") else (if (dark) "#1E1E26" else "#E2E8F0"),
+                        1,
+                        10f
+                    )
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dpI(6) }
+                    setOnClickListener {
+                        applyPresetObject(obj)
+                        DynamicShortcutCompat.syncShortcuts(this@MainActivity, prefs)
+                        refreshGameHubHeaderUi()
+                        updatePresetPriorityStatusRow()
+                        dlg.dismiss()
+                    }
+                }
+                row.addView(TextView(this).apply {
+                    text = if (isAct) "● $pname" else pname
+                    setTextColor(Color.parseColor(if (isAct) (if (dark) "#06B6D4" else "#0891B2") else (if (dark) "#F2F2F5" else "#0F172A")))
+                    setTypeface(null, if (isAct) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                row.addView(TextView(this).apply {
+                    text = "Export"
+                    textSize = 11f
+                    setTextColor(Color.parseColor(if (dark) "#94A3B8" else "#475569"))
+                    setPadding(dpI(8), dpI(4), dpI(4), dpI(4))
+                    setOnClickListener {
+                        val json = SinglePresetCodec.exportPreset(obj)
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                        cm?.setPrimaryClip(android.content.ClipData.newPlainText("Ferrite Preset", json))
+                        FerriteBannerHost.show(this@MainActivity, "Copied $pname JSON (safety cap excluded)", tone = FerriteBannerHost.Tone.INFO, isDark = dark)
+                    }
+                })
+                listBox.addView(row)
+            }
+            val scroll = ScrollView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dpI(220))
+                addView(listBox)
+            }
+            root.addView(scroll)
+        }
+
+        val footer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dpI(8), 0, 0)
+        }
+        if (!duress) {
+            footer.addView(TextView(this).apply {
+                text = "Import JSON"
+                gravity = android.view.Gravity.CENTER
+                setPadding(dpI(12), dpI(9), dpI(12), dpI(9))
+                setTextColor(Color.parseColor(if (dark) "#06B6D4" else "#0891B2"))
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setOnClickListener {
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                    val clip = cm?.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+                    val res = SinglePresetCodec.importPreset(clip)
+                    if (res.isSuccess) {
+                        val imported = res.getOrThrow()
+                        val raw = prefs.getString(FloatingVolumeService.KEY_PRESETS_JSON, "[]") ?: "[]"
+                        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: JSONArray()
+                        arr.put(imported)
+                        prefs.edit().putString(FloatingVolumeService.KEY_PRESETS_JSON, arr.toString()).apply()
+                        DynamicShortcutCompat.syncShortcuts(this@MainActivity, prefs)
+                        FerriteBannerHost.show(this@MainActivity, "Imported ${imported.optString("name")} (safety cap kept)", tone = FerriteBannerHost.Tone.INFO, isDark = dark)
+                        dlg.dismiss()
+                    } else {
+                        FerriteBannerHost.show(this@MainActivity, "Clipboard has no valid single-preset JSON", tone = FerriteBannerHost.Tone.WARNING, isDark = dark)
+                    }
+                }
+            })
+        }
+        footer.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        })
+        footer.addView(TextView(this).apply {
+            text = "Close"
+            setPadding(dpI(12), dpI(9), dpI(4), dpI(9))
+            setTextColor(Color.parseColor(if (dark) "#94A3B8" else "#64748B"))
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setOnClickListener { dlg.dismiss() }
+        })
+        root.addView(footer)
+        dlg.setContentView(root)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val cb = android.window.OnBackInvokedCallback { dlg.dismiss() }
+            dlg.setOnDismissListener {
+                runCatching { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(cb) }
+            }
+            runCatching {
+                onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_OVERLAY,
+                    cb
+                )
+            }
+        }
+        dlg.show()
     }
 
     private fun handleAppLockSingleTap() {
@@ -9055,6 +9556,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         asmPanelController = null
         appStorageManagerController?.detach()
         appStorageManagerController = null
+        headerSearchSheet?.dismiss()
+        headerSearchSheet = null
         storageHubController = null
         super.onDestroy()
     }

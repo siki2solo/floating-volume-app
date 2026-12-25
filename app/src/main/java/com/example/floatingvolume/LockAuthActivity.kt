@@ -234,7 +234,12 @@ class LockAuthActivity : Activity() {
         DeviceAppLockOverlay.clearAuthYieldLease()
         DeviceAppLockOverlay.onExternalAuthResult(targetPkg, isAntiTamper, success = true, requestMasterFallback = false)
         finish()
-        overridePendingTransition(0, 0)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+        } else {
+            @Suppress("DEPRECATION")
+            overridePendingTransition(0, 0)
+        }
     }
 
     private fun finishWithFailure(requestMasterFallback: Boolean) {
@@ -243,7 +248,12 @@ class LockAuthActivity : Activity() {
         DeviceAppLockOverlay.clearAuthYieldLease()
         DeviceAppLockOverlay.onExternalAuthResult(targetPkg, isAntiTamper, success = false, requestMasterFallback = requestMasterFallback)
         finish()
-        overridePendingTransition(0, 0)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+        } else {
+            @Suppress("DEPRECATION")
+            overridePendingTransition(0, 0)
+        }
     }
 
     override fun onDestroy() {

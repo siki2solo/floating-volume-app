@@ -238,31 +238,9 @@ class AutomationActionReceiver : BroadcastReceiver() {
             ).coerceIn(1, 240)
         }
         if (mins <= 0) {
-            if (FloatingVolumeService.isInstanceRunning) {
-                runCatching {
-                    context.startService(
-                        Intent(context, FloatingVolumeService::class.java).apply {
-                            action = FloatingVolumeService.ACTION_CANCEL_SLEEP_TIMER
-                        }
-                    )
-                }
-            } else {
-                prefs.edit().putLong(FloatingVolumeService.KEY_SLEEP_TIMER_END_MS, 0L).apply()
-            }
+            SleepTimerActions.cancel(context)
         } else {
-            prefs.edit().putInt(FloatingVolumeService.KEY_SLEEP_TIMER_MINUTES, mins).apply()
-            if (FloatingVolumeService.isInstanceRunning) {
-                runCatching {
-                    context.startService(
-                        Intent(context, FloatingVolumeService::class.java).apply {
-                            action = FloatingVolumeService.ACTION_START_SLEEP_TIMER
-                        }
-                    )
-                }
-            } else {
-                val nextEnd = System.currentTimeMillis() + mins * 60_000L
-                prefs.edit().putLong(FloatingVolumeService.KEY_SLEEP_TIMER_END_MS, nextEnd).apply()
-            }
+            SleepTimerActions.start(context, mins)
         }
     }
 
@@ -271,22 +249,13 @@ class AutomationActionReceiver : BroadcastReceiver() {
         prefs: android.content.SharedPreferences,
         intent: Intent
     ) {
-        val current = prefs.getBoolean(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED, false)
+        val current = ExtraDimActions.isEnabled(context)
         val next = if (intent.hasExtra(EXTRA_ENABLED)) {
             intent.getBooleanExtra(EXTRA_ENABLED, !current)
         } else {
             !current
         }
-        prefs.edit().putBoolean(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED, next).apply()
-        if (FloatingVolumeService.isInstanceRunning) {
-            runCatching {
-                context.startService(
-                    Intent(context, FloatingVolumeService::class.java).apply {
-                        action = FloatingVolumeService.ACTION_REFRESH_APPEARANCE
-                    }
-                )
-            }
-        }
+        ExtraDimActions.setEnabled(context, next)
     }
 
     companion object {

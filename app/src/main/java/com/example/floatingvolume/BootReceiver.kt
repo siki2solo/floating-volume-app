@@ -32,22 +32,53 @@ class BootReceiver : BroadcastReceiver() {
             return
         }
 
+        if (action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            val nowMs = System.currentTimeMillis()
+            val endMs = prefs.getLong(FloatingVolumeService.KEY_SLEEP_TIMER_END_MS, 0L)
+            if (BootRecoveryState.shouldClearStaleSleepTimer(endMs, nowMs)) {
+                prefs.edit().putLong(FloatingVolumeService.KEY_SLEEP_TIMER_END_MS, 0L).apply()
+            }
+            prefs.edit().putLong(BootRecoveryState.KEY_LAST_PKG_REPLACED_MS, nowMs).apply()
+            runCatching { ScheduleRuleEngine.scheduleNextInexactWindow(context, prefs) }
+            runCatching { TileRefreshCompat.requestAllTiles(context) }
+            return
+        }
+
         if (action != Intent.ACTION_BOOT_COMPLETED) return
+
+        val nowMs = System.currentTimeMillis()
+        val staleEndMs = prefs.getLong(FloatingVolumeService.KEY_SLEEP_TIMER_END_MS, 0L)
+        if (staleEndMs > 0L) {
+            // Clear stale sleep timers across device reboots so the pill never shows ghost countdowns.
+            prefs.edit().putLong(FloatingVolumeService.KEY_SLEEP_TIMER_END_MS, 0L).apply()
+        }
 
         ScheduleRuleEngine.scheduleNextInexactWindow(context, prefs)
         val autoStart = prefs.getBoolean(FloatingVolumeService.KEY_AUTO_BOOT, false)
+        if (!autoStart) {
+            runCatching { TileRefreshCompat.requestAllTiles(context) }
+            return
+        }
 
-        if (autoStart && Settings.canDrawOverlays(context)) {
-            val serviceIntent = Intent(context, FloatingVolumeService::class.java)
-            try {
-                ContextCompat.startForegroundService(context, serviceIntent)
-            } catch (e: SecurityException) {
-                prefs.edit().putLong("last_boot_fgs_blocked_ms", System.currentTimeMillis()).apply()
-            } catch (e: Exception) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
-                    prefs.edit().putLong("last_boot_fgs_blocked_ms", System.currentTimeMillis()).apply()
-                }
+        if (!Settings.canDrawOverlays(context)) {
+            BootRecoveryState.recordBootBlock(prefs, BootRecoveryState.REASON_OVERLAY_REVOKED, nowMs)
+            runCatching { TileRefreshCompat.requestAllTiles(context) }
+            return
+        }
+
+        val serviceIntent = Intent(context, FloatingVolumeService::class.java)
+        try {
+            ContextCompat.startForegroundService(context, serviceIntent)
+            BootRecoveryState.clearBootBlock(prefs)
+        } catch (e: SecurityException) {
+            BootRecoveryState.recordBootBlock(prefs, BootRecoveryState.REASON_SECURITY_EXCEPTION, nowMs)
+        } catch (e: Exception) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
+                BootRecoveryState.recordBootBlock(prefs, BootRecoveryState.REASON_FGS_NOT_ALLOWED, nowMs)
+            } else {
+                BootRecoveryState.recordBootBlock(prefs, BootRecoveryState.REASON_SECURITY_EXCEPTION, nowMs)
             }
         }
+        runCatching { TileRefreshCompat.requestAllTiles(context) }
     }
 }

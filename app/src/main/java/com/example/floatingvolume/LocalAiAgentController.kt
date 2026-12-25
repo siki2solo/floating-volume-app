@@ -717,7 +717,7 @@ class LocalAiAgentController(
     }
 
     fun onLowMemoryTrim() {
-        sharedOrchestrator.onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+        sharedOrchestrator.onTrimMemory(TrimMemoryCompat.LEVEL_COMPLETE)
         orbView?.setMood(SlimeOrbCanvasView.SlimeMood.DIZZY_ERROR)
         cardAvatarView?.setMood(SlimeOrbCanvasView.SlimeMood.DIZZY_ERROR)
         refreshHeaderStatus()

@@ -885,7 +885,12 @@ class SketchEngine(
             close()
         }
         val b = RectF()
-        path.computeBounds(b, true)
+        if (android.os.Build.VERSION.SDK_INT >= 35) {
+            path.computeBounds(b)
+        } else {
+            @Suppress("DEPRECATION")
+            path.computeBounds(b, true)
+        }
         val rect = SketchUndoPolicy.clampRect(b.left.toInt() - 4, b.top.toInt() - 4, b.right.toInt() + 4, b.bottom.toInt() + 4, canvasWidth, canvasHeight)
         if (rect != null) ensureTilesBackedUp(rect, layer)
         val paint = Paint(if (pixelArtMode && !pixelArtAntiAlias) 0 else Paint.ANTI_ALIAS_FLAG).apply {

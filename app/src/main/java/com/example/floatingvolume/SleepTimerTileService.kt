@@ -22,40 +22,34 @@ class SleepTimerTileService : TileService() {
             openAppSettingsScreen()
             return
         }
-        val prefs = getSharedPreferences(FloatingVolumeService.PREFS_NAME, Context.MODE_PRIVATE)
+        if (AppLockManager.isDuressSessionActive()) {
+            refreshTileState()
+            return
+        }
+        val prefs = FloatingVolumeService.openCanonicalPrefs(this)
         val now = System.currentTimeMillis()
         val endMs = prefs.getLong(FloatingVolumeService.KEY_SLEEP_TIMER_END_MS, 0L)
         if (endMs > now) {
-            prefs.edit().putLong(FloatingVolumeService.KEY_SLEEP_TIMER_END_MS, 0L).apply()
-            if (FloatingVolumeService.isInstanceRunning) {
-                val svcIntent = Intent(this, FloatingVolumeService::class.java).apply {
-                    action = FloatingVolumeService.ACTION_CANCEL_SLEEP_TIMER
-                }
-                try { ContextCompat.startForegroundService(this, svcIntent) } catch (_: Exception) {}
-            }
+            SleepTimerActions.cancel(this)
         } else {
             val mins = prefs.getInt(
                 FloatingVolumeService.KEY_SLEEP_TIMER_MINUTES,
                 FloatingVolumeService.DEFAULT_SLEEP_TIMER_MINUTES
             ).coerceAtLeast(1)
-            prefs.edit().putLong(FloatingVolumeService.KEY_SLEEP_TIMER_END_MS, now + mins * 60_000L).apply()
-            val svcIntent = Intent(this, FloatingVolumeService::class.java).apply {
-                action = FloatingVolumeService.ACTION_START_SLEEP_TIMER
-            }
-            try { ContextCompat.startForegroundService(this, svcIntent) } catch (_: Exception) {}
+            SleepTimerActions.start(this, mins, now)
         }
         refreshTileState()
     }
 
     private fun refreshTileState() {
-        val prefs = getSharedPreferences(FloatingVolumeService.PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = FloatingVolumeService.openCanonicalPrefs(this)
         val now = System.currentTimeMillis()
         val endMs = prefs.getLong(FloatingVolumeService.KEY_SLEEP_TIMER_END_MS, 0L)
         val mins = prefs.getInt(
             FloatingVolumeService.KEY_SLEEP_TIMER_MINUTES,
             FloatingVolumeService.DEFAULT_SLEEP_TIMER_MINUTES
         ).coerceAtLeast(1)
-        val active = endMs > now
+        val active = !AppLockManager.isDuressSessionActive() && endMs > now
         val tile = qsTile ?: return
         tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

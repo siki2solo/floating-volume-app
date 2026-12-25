@@ -913,23 +913,8 @@ class HomeDashboardController(
                     if (idx > 0) marginStart = dp(8)
                 }
                 setOnClickListener {
-                    val endMs = System.currentTimeMillis() + mins * 60_000L
-                    prefs.edit()
-                        .putInt(FloatingVolumeService.KEY_SLEEP_TIMER_MINUTES, mins)
-                        .putLong(FloatingVolumeService.KEY_SLEEP_TIMER_END_MS, endMs)
-                        .apply()
-                    if (FloatingVolumeService.isInstanceRunning) {
-                        Tier0CommandRouter.executeToolWithSnapshot(
-                            activity,
-                            prefs,
-                            "set_sleep_timer",
-                            mapOf("minutes" to mins.toString()),
-                            "Sleep Timer: ${mins}m"
-                        )
-                    }
+                    SleepTimerActions.start(activity, mins)
                     Toast.makeText(activity, "Sleep Timer set for ${mins}m", Toast.LENGTH_SHORT).show()
-                    FloatingVolumeWidgetProvider.requestRefresh(activity)
-                    FloatingSleepTimerWidgetProvider.requestRefresh(activity)
                     dialog.dismiss()
                     refresh()
                 }
@@ -958,19 +943,8 @@ class HomeDashboardController(
                     dp(48)
                 ).apply { topMargin = dp(10) }
                 setOnClickListener {
-                    prefs.edit().putLong(FloatingVolumeService.KEY_SLEEP_TIMER_END_MS, 0L).apply()
-                    if (FloatingVolumeService.isInstanceRunning) {
-                        Tier0CommandRouter.executeToolWithSnapshot(
-                            activity,
-                            prefs,
-                            "set_sleep_timer",
-                            mapOf("minutes" to "0"),
-                            "Sleep Timer cancelled"
-                        )
-                    }
+                    SleepTimerActions.cancel(activity)
                     Toast.makeText(activity, "Sleep Timer cancelled", Toast.LENGTH_SHORT).show()
-                    FloatingVolumeWidgetProvider.requestRefresh(activity)
-                    FloatingSleepTimerWidgetProvider.requestRefresh(activity)
                     dialog.dismiss()
                     refresh()
                 }

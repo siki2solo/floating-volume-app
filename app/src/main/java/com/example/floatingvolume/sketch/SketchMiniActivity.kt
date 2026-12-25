@@ -1,6 +1,8 @@
 package com.example.floatingvolume.sketch
 
 import com.example.floatingvolume.AppLockManager
+import com.example.floatingvolume.MemoryCoordinator
+import com.example.floatingvolume.TrimMemoryCompat
 import com.example.floatingvolume.BuildConfig
 import com.example.floatingvolume.MainActivity
 import android.annotation.SuppressLint
@@ -165,6 +167,9 @@ class SketchMiniActivity : AppCompatActivity() {
         }
 
         memoryManager = SketchMemoryManager(this)
+        MemoryCoordinator.registerParticipant("sketch_mini") {
+            mainHandler.post { runCatching { memoryManager.releaseCaches() } }
+        }
         engine = SketchEngine(cacheDir, memoryManager, initW, initH).apply {
             backgroundExecutor = worker
             onLayerLockedWarning = {
@@ -459,7 +464,8 @@ class SketchMiniActivity : AppCompatActivity() {
                     engine.polyLassoPoints.drop(1).forEach { lineTo(it.first, it.second) }
                     close()
                 }
-                val b = android.graphics.RectF(); p.computeBounds(b, true)
+                val b = android.graphics.RectF()
+                if (Build.VERSION.SDK_INT >= 35) p.computeBounds(b) else { @Suppress("DEPRECATION") p.computeBounds(b, true) }
                 engine.captureSelection(b, p)
                 engine.polyLassoPoints.clear()
                 polyActionsRow.visibility = View.GONE
@@ -1942,12 +1948,13 @@ class SketchMiniActivity : AppCompatActivity() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= TRIM_MEMORY_BACKGROUND || level >= TRIM_MEMORY_RUNNING_LOW) {
+        if (TrimMemoryCompat.shouldTrimBackgroundCaches(level)) {
             memoryManager.releaseCaches()
         }
     }
 
     override fun onDestroy() {
+        MemoryCoordinator.unregisterParticipant("sketch_mini")
         exportSpeedpaintCancel.set(true)
         pendingHoldUndoRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingHoldRedoRunnable?.let { mainHandler.removeCallbacks(it) }

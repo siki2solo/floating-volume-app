@@ -22,22 +22,19 @@ class ExtraDimTileService : TileService() {
             openAppSettingsScreen()
             return
         }
-        val prefs = getSharedPreferences(FloatingVolumeService.PREFS_NAME, Context.MODE_PRIVATE)
-        val next = !prefs.getBoolean(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED, false)
-        prefs.edit().putBoolean(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED, next).apply()
-
-        if (!FloatingVolumeService.isInstanceRunning && next) {
-            val svcIntent = Intent(this, FloatingVolumeService::class.java)
-            try {
-                ContextCompat.startForegroundService(this, svcIntent)
-            } catch (_: Exception) {}
+        if (AppLockManager.isDuressSessionActive()) {
+            refreshTileState()
+            return
         }
+        ExtraDimActions.toggle(this)
         refreshTileState()
     }
 
     private fun refreshTileState() {
-        val prefs = getSharedPreferences(FloatingVolumeService.PREFS_NAME, Context.MODE_PRIVATE)
-        val enabled = prefs.getBoolean(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED, false) && Settings.canDrawOverlays(this)
+        val prefs = FloatingVolumeService.openCanonicalPrefs(this)
+        val enabled = !AppLockManager.isDuressSessionActive() &&
+            prefs.getBoolean(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED, false) &&
+            Settings.canDrawOverlays(this)
         val opacity = prefs.getInt(
             FloatingVolumeService.KEY_EXTRA_DIM_OPACITY_PCT,
             FloatingVolumeService.DEFAULT_EXTRA_DIM_OPACITY_PCT

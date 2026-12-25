@@ -218,7 +218,9 @@ class GameHubActivity : AppCompatActivity() {
     }
 
     private fun applySystemBarAppearance() {
+        @Suppress("DEPRECATION")
         window.statusBarColor = Color.parseColor(bgScreenHex())
+        @Suppress("DEPRECATION")
         window.navigationBarColor = Color.parseColor(bgScreenHex())
         val controller = WindowInsetsControllerCompat(window, window.decorView)
         controller.isAppearanceLightStatusBars = !darkMode

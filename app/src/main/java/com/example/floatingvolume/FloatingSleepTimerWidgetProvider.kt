@@ -30,11 +30,13 @@ class FloatingSleepTimerWidgetProvider : AppWidgetProvider() {
                 refreshAllWidgets(context)
             }
             ACTION_SLEEP_WIDGET_TOGGLE -> {
+                if (AppLockManager.isDuressSessionActive()) return
                 handleToggleSleepTimer(context, prefs)
                 refreshAllWidgets(context)
                 FloatingVolumeWidgetProvider.requestRefresh(context)
             }
             ACTION_SLEEP_WIDGET_EXTEND_15M -> {
+                if (AppLockManager.isDuressSessionActive()) return
                 handleExtendSleepTimer(context, prefs)
                 refreshAllWidgets(context)
                 FloatingVolumeWidgetProvider.requestRefresh(context)
@@ -63,37 +65,21 @@ class FloatingSleepTimerWidgetProvider : AppWidgetProvider() {
         }
 
         if (activeNow) {
-            prefs.edit().putLong(FloatingVolumeService.KEY_SLEEP_TIMER_END_MS, 0L).apply()
+            SleepTimerActions.cancel(context)
             Toast.makeText(context, "Sleep timer cancelled", Toast.LENGTH_SHORT).show()
         } else {
             val mins = prefs.getInt(
                 FloatingVolumeService.KEY_SLEEP_TIMER_MINUTES,
                 FloatingVolumeService.DEFAULT_SLEEP_TIMER_MINUTES
             ).coerceIn(1, 240)
-            val nextEnd = now + mins * 60_000L
-            prefs.edit().putLong(FloatingVolumeService.KEY_SLEEP_TIMER_END_MS, nextEnd).apply()
+            SleepTimerActions.start(context, mins, now)
             Toast.makeText(context, "Sleep timer started (${mins}m)", Toast.LENGTH_SHORT).show()
         }
     }
 
     private fun handleExtendSleepTimer(context: Context, prefs: android.content.SharedPreferences) {
-        if (FloatingVolumeService.isInstanceRunning) {
-            val sent = runCatching {
-                context.startService(
-                    Intent(context, FloatingVolumeService::class.java).apply {
-                        action = FloatingVolumeService.ACTION_EXTEND_SLEEP_TIMER_15M
-                    }
-                )
-            }.isSuccess
-            if (sent) return
-        }
-
-        val now = System.currentTimeMillis()
-        val curEnd = prefs.getLong(FloatingVolumeService.KEY_SLEEP_TIMER_END_MS, 0L)
-        val base = if (curEnd > now) curEnd else now
-        val nextEnd = (base + 15 * 60_000L).coerceAtMost(now + 240 * 60_000L)
-        val totalMins = (((nextEnd - now) + 59_999L) / 60_000L).toInt().coerceAtLeast(1)
-        prefs.edit().putLong(FloatingVolumeService.KEY_SLEEP_TIMER_END_MS, nextEnd).apply()
+        val remMs = SleepTimerActions.extend(context, 15)
+        val totalMins = ((remMs + 59_999L) / 60_000L).toInt().coerceAtLeast(1)
         Toast.makeText(context, "Sleep timer extended (${totalMins}m left)", Toast.LENGTH_SHORT).show()
     }
 

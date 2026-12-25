@@ -1117,7 +1117,8 @@ class SketchCanvasView(
                                     lassoPoints.drop(1).forEach { lineTo(it.first, it.second) }
                                     close()
                                 }
-                                val b = RectF(); p.computeBounds(b, true)
+                                val b = RectF()
+                                if (Build.VERSION.SDK_INT >= 35) p.computeBounds(b) else { @Suppress("DEPRECATION") p.computeBounds(b, true) }
                                 engine.captureSelection(b, p)
                                 lassoPoints.clear()
                             }

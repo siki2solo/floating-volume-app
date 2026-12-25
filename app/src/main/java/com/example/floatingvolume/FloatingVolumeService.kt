@@ -126,6 +126,13 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             }
         }
     }
+    private val captureHideListener: (Boolean) -> Unit = { _ ->
+        mainHandler.post {
+            if (isInstanceRunning) {
+                updateOverlayVisibilityState()
+            }
+        }
+    }
     private var drawerTab: String = "vol"
     private var sleepFadeInitialVol: Int? = null
     private var sleepFadeStream: Int? = null
@@ -614,6 +621,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         aiAgentController?.applyThemePalette(initialDark)
         aiAgentController?.syncVisibility(isOverlayCurrentlyHidden())
         DeviceAppLockOverlay.addShieldVisibilityListener(appLockShieldListener)
+        OverlayCoordinator.addCaptureHideListener(captureHideListener)
         syncSleepTimerLoop()
         syncOledShiftState()
         scheduleAutoDim()
@@ -661,6 +669,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             stopSelf()
             return START_NOT_STICKY
         }
+        BootRecoveryState.clearBootBlock(prefs)
         when (intent?.action) {
             ACTION_VOL_UP -> {
                 wakeFromIdleAndScheduleDim()
@@ -697,8 +706,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 showMiniSlider("assist")
             }
             ACTION_TOGGLE_EXTRA_DIM -> {
-                val next = !prefs.getBoolean(KEY_EXTRA_DIM_ENABLED, false)
-                prefs.edit().putBoolean(KEY_EXTRA_DIM_ENABLED, next).apply()
+                ExtraDimActions.toggle(this)
                 syncExtraDimOverlay()
                 syncMiniSliderCallback?.invoke()
                 requestTileRefresh()
@@ -906,6 +914,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         removeBrightnessOverlay()
         removeExtraDimOverlay()
         DeviceAppLockOverlay.removeShieldVisibilityListener(appLockShieldListener)
+        OverlayCoordinator.removeCaptureHideListener(captureHideListener)
         FeedMemoryCatcher.destroy()
         aiAgentController?.destroy()
         aiAgentController = null
@@ -925,7 +934,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         runCatching { FerriteAppIconCache.onTrimMemory(level) }
-        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+        if (TrimMemoryCompat.shouldTrimBackgroundCaches(level)) {
             runCatching { ZArchiverController.pruneStagingDirs(this, forceAll = false) }
             aiAgentController?.onLowMemoryTrim()
             AsmModelOrchestrator.getInstance(this).onTrimMemory(level)
@@ -2161,6 +2170,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             isCustomRuleHidden ||
             isTempPaused() ||
             isSmartCaptureHidingOverlays ||
+            OverlayCoordinator.isHiddenForCapture() ||
             DeviceAppLockOverlay.isShieldOrAudioGuardActive() ||
             AppLockManager.isDuressSessionActive()
     }

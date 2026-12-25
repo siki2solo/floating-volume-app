@@ -1374,10 +1374,15 @@ class SystemToolsController(
             themedPrimaryTexts.add(this)
         })
         tvConnDiagSummary = TextView(activity).apply {
-            val wifiMgr = runCatching { activity.applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager }.getOrNull()
-            val wifiOk = wifiMgr?.isWifiEnabled == true
+            val wifiOk = runCatching {
+                val cm = activity.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+                val net = cm?.activeNetwork
+                val caps = if (net != null) cm.getNetworkCapabilities(net) else null
+                caps?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true
+            }.getOrDefault(false)
             val devOk = runCatching { Settings.Global.getInt(activity.contentResolver, Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 0) == 1 }.getOrDefault(false)
-            text = "Checklist: Wi-Fi=${if (wifiOk) "ON" else "OFF"} · DevOpts=${if (devOk) "ON" else "Check"} · Battery=${if ((activity.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager)?.isIgnoringBatteryOptimizations(activity.packageName) == true) "Unrestricted" else "Restricted"}\nIf pairing drops, keep Wireless Debugging open and tap 1-Tap Reconnect."
+            val batOk = runCatching { (activity.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager)?.isIgnoringBatteryOptimizations(activity.packageName) == true }.getOrDefault(false)
+            text = "Checklist: Wi-Fi=${if (wifiOk) "ON" else "OFF"} · DevOpts=${if (devOk) "ON" else "Check"} · Battery=${if (batOk) "Unrestricted" else "Restricted"}\nIf pairing drops, keep Wireless Debugging open and tap 1-Tap Reconnect."
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.MONOSPACE
             fontFeatureSettings = "tnum"

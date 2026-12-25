@@ -82,7 +82,7 @@
                     android:paddingEnd="3dp"
                     android:clickable="true"
                     android:focusable="true"
-                    android:contentDescription="Toggle Gaming preset">
+                    android:contentDescription="Active Preset. Tap to switch preset or manage overrides; long press to toggle Gaming preset">
 
                     <TextView
                         android:id="@+id/tvGameModePill"
@@ -97,7 +97,7 @@
                         android:fontFamily="monospace"
                         android:fontFeatureSettings="tnum"
                         android:background="@drawable/bg_pill_inactive"
-                        android:text="GAME"
+                        android:text="AUTO"
                         android:textColor="@color/text_secondary"
                         android:textSize="10sp"
                         android:textStyle="bold" />
@@ -112,7 +112,8 @@
                     android:paddingEnd="3dp"
                     android:clickable="true"
                     android:focusable="true"
-                    android:contentDescription="Open Storage Models and live RAM status">
+                    android:longClickable="true"
+                    android:contentDescription="Smart context pill showing Sleep Timer, loaded AI model, or standby RAM">
 
                     <TextView
                         android:id="@+id/tvHeaderEnginePill"
@@ -128,7 +129,7 @@
                         android:fontFamily="monospace"
                         android:fontFeatureSettings="tnum"
                         android:background="@drawable/bg_pill_inactive"
-                        android:text="Standby"
+                        android:text="READY"
                         android:textColor="@color/text_secondary"
                         android:textSize="10sp"
                         android:textStyle="bold" />
@@ -140,7 +141,8 @@
                     android:layout_height="34dp"
                     android:clickable="true"
                     android:focusable="true"
-                    android:contentDescription="Dark mode active. Double tap to switch to Light mode">
+                    android:longClickable="true"
+                    android:contentDescription="Theme toggle. Tap for Dark or Light, long press to cycle System Auto">
 
                     <ImageButton
                         android:id="@+id/btnThemeToggle"
@@ -160,21 +162,22 @@
                 </FrameLayout>
             </LinearLayout>
 
-            <!-- Row 2: Full-width live status without cramped crowding -->
+            <!-- Row 2: Generous status line + 5 action slots (Search | Reserved Slot 2 | Draw | Game | Lock) -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:minHeight="32dp"
+                android:minHeight="44dp"
                 android:gravity="center_vertical"
                 android:orientation="horizontal">
 
                 <TextView
                     android:id="@+id/tvHeaderStatus"
-                    android:layout_width="match_parent"
+                    android:layout_width="0dp"
                     android:layout_height="wrap_content"
-                    android:minHeight="32dp"
+                    android:layout_weight="1"
+                    android:minHeight="40dp"
                     android:gravity="center_vertical"
-                    android:paddingEnd="4dp"
+                    android:paddingEnd="6dp"
                     android:maxLines="1"
                     android:singleLine="true"
                     android:ellipsize="end"
@@ -183,73 +186,54 @@
                     android:text="Overlay Needed · Autostart Tip"
                     android:textColor="@color/text_secondary"
                     android:textSize="11sp" />
-            </LinearLayout>
 
-            <!-- Row 3: Clean 44dp x 48dp Quick Action Strip (Crosshair + Touch-Lock + Sketch + Game Hub + App Lock) -->
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:minHeight="48dp"
-                android:gravity="end|center_vertical"
-                android:orientation="horizontal">
-
+                <!-- Slot 1: Global Search -->
                 <FrameLayout
-                    android:id="@+id/layoutCrosshairHit"
-                    android:layout_width="44dp"
-                    android:layout_height="48dp"
+                    android:id="@+id/layoutHeaderSearchHit"
+                    android:layout_width="38dp"
+                    android:layout_height="44dp"
                     android:clickable="true"
                     android:focusable="true"
-                    android:longClickable="true"
-                    android:contentDescription="Toggle floating crosshair. Long press to customize">
+                    android:contentDescription="Search settings, presets, library, files, and AI">
 
                     <ImageButton
-                        android:id="@+id/btnCrosshair"
-                        android:layout_width="34dp"
-                        android:layout_height="34dp"
+                        android:id="@+id/btnHeaderSearch"
+                        android:layout_width="32dp"
+                        android:layout_height="32dp"
                         android:layout_gravity="center"
                         android:padding="7dp"
                         android:scaleType="fitCenter"
                         android:clickable="false"
                         android:focusable="false"
                         android:importantForAccessibility="no"
-                        android:background="@drawable/bg_pill_inactive" />
+                        android:background="@drawable/bg_pill_inactive"
+                        android:src="@android:drawable/ic_menu_search" />
                 </FrameLayout>
 
+                <!-- Slot 2: Intentionally empty & reserved for future tool drop-in -->
                 <FrameLayout
-                    android:id="@+id/layoutTouchLockHit"
-                    android:layout_width="44dp"
-                    android:layout_height="48dp"
-                    android:layout_marginStart="4dp"
-                    android:clickable="true"
-                    android:focusable="true"
-                    android:contentDescription="Toggle touch-lock screen overlay">
+                    android:id="@+id/layoutHeaderSlot2Reserved"
+                    android:layout_width="18dp"
+                    android:layout_height="44dp"
+                    android:visibility="invisible"
+                    android:clickable="false"
+                    android:focusable="false"
+                    android:importantForAccessibility="no" />
 
-                    <ImageButton
-                        android:id="@+id/btnTouchLock"
-                        android:layout_width="34dp"
-                        android:layout_height="34dp"
-                        android:layout_gravity="center"
-                        android:padding="7dp"
-                        android:scaleType="fitCenter"
-                        android:clickable="false"
-                        android:focusable="false"
-                        android:importantForAccessibility="no"
-                        android:background="@drawable/bg_pill_inactive" />
-                </FrameLayout>
-
+                <!-- Slot 3: Draw (Ferrite Sketch) -->
                 <FrameLayout
                     android:id="@+id/layoutSketchHit"
-                    android:layout_width="44dp"
-                    android:layout_height="48dp"
-                    android:layout_marginStart="4dp"
+                    android:layout_width="38dp"
+                    android:layout_height="44dp"
+                    android:layout_marginStart="2dp"
                     android:clickable="true"
                     android:focusable="true"
                     android:contentDescription="Open Ferrite Sketch">
 
                     <ImageButton
                         android:id="@+id/btnSketch"
-                        android:layout_width="34dp"
-                        android:layout_height="34dp"
+                        android:layout_width="32dp"
+                        android:layout_height="32dp"
                         android:layout_gravity="center"
                         android:padding="7dp"
                         android:scaleType="fitCenter"
@@ -259,19 +243,20 @@
                         android:background="@drawable/bg_pill_inactive" />
                 </FrameLayout>
 
+                <!-- Slot 4: Game Hub -->
                 <FrameLayout
                     android:id="@+id/layoutGameHubHit"
-                    android:layout_width="44dp"
-                    android:layout_height="48dp"
-                    android:layout_marginStart="4dp"
+                    android:layout_width="38dp"
+                    android:layout_height="44dp"
+                    android:layout_marginStart="2dp"
                     android:clickable="true"
                     android:focusable="true"
                     android:contentDescription="Open Ferrite Game Hub">
 
                     <ImageButton
                         android:id="@+id/btnGameHub"
-                        android:layout_width="34dp"
-                        android:layout_height="34dp"
+                        android:layout_width="32dp"
+                        android:layout_height="32dp"
                         android:layout_gravity="center"
                         android:padding="6dp"
                         android:scaleType="fitCenter"
@@ -281,11 +266,12 @@
                         android:background="@drawable/bg_pill_inactive" />
                 </FrameLayout>
 
+                <!-- Slot 5: App Lock -->
                 <FrameLayout
                     android:id="@+id/layoutAppLockHit"
-                    android:layout_width="44dp"
-                    android:layout_height="48dp"
-                    android:layout_marginStart="4dp"
+                    android:layout_width="38dp"
+                    android:layout_height="44dp"
+                    android:layout_marginStart="2dp"
                     android:clickable="true"
                     android:focusable="true"
                     android:longClickable="true"
@@ -293,8 +279,8 @@
 
                     <ImageButton
                         android:id="@+id/btnAppLock"
-                        android:layout_width="34dp"
-                        android:layout_height="34dp"
+                        android:layout_width="32dp"
+                        android:layout_height="32dp"
                         android:layout_gravity="center"
                         android:padding="7dp"
                         android:scaleType="fitCenter"

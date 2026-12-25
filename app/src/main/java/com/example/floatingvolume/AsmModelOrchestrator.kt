@@ -472,6 +472,7 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
         onDone: ((Result<Unit>) -> Unit)? = null
     ) {
         worker.execute {
+            runCatching { MemoryCoordinator.prepareForHeavyWorkload("model_load") }
             val res = loadModelBlocking(spec, modelFile, mmprojFile)
             if (onDone != null) {
                 mainHandler.post { onDone(res) }
@@ -1142,7 +1143,7 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
     }
 
     fun onTrimMemory(level: Int) {
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL && isModelLoaded()) {
+        if (TrimMemoryCompat.shouldUnloadHeavyModels(level) && isModelLoaded()) {
             evictedOrOomFlag.set(true)
             unloadModelAsync("Evicted weights under Android memory pressure (level=$level)")
         }

@@ -35,7 +35,9 @@ import android.widget.TextView
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import com.example.floatingvolume.AppLockManager
+import android.media.AudioManager
 import com.example.floatingvolume.DeviceAppLockOverlay
+import com.example.floatingvolume.OverlayCoordinator
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -143,11 +145,20 @@ object CrosshairOverlayController {
     private var shieldListenerRegistered = false
     private var screenOffReceiverRegistered = false
     private var hiddenForShield = false
+    private var hiddenForCapture = false
+    private var captureListenerRegistered = false
     private var oledDimEnabled = false
 
     private val shieldVisibilityListener: (Boolean) -> Unit = { active ->
         mainHandler.post {
             hiddenForShield = active
+            applyOverlayVisibilityForShield()
+        }
+    }
+
+    private val captureHideListener: (Boolean) -> Unit = { hiding ->
+        mainHandler.post {
+            hiddenForCapture = hiding
             applyOverlayVisibilityForShield()
         }
     }
@@ -328,7 +339,14 @@ object CrosshairOverlayController {
         val appCtx = context.applicationContext
         appContextRef = appCtx
         if (AppLockManager.isDuressSessionActive()) return false
-        if (!canDrawOverlays(appCtx)) return false
+        val audioMgr = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val pauseReason = OverlayCoordinator.shouldAutoPauseTouchLock(
+            isAuthOrShieldActive = DeviceAppLockOverlay.isShieldOrAudioGuardActive(),
+            isScreenOff = false,
+            audioMode = audioMgr?.mode ?: AudioManager.MODE_NORMAL,
+            canDrawOverlays = canDrawOverlays(appCtx)
+        )
+        if (pauseReason != null) return false
 
         oledDimEnabled = dimOverride ?: isOledDimEnabled(appCtx)
         ensureMain {
@@ -409,7 +427,7 @@ object CrosshairOverlayController {
     }
 
     private fun applyOverlayVisibilityForShield() {
-        val vis = if (hiddenForShield) View.GONE else View.VISIBLE
+        val vis = if (hiddenForShield || hiddenForCapture) View.GONE else View.VISIBLE
         crosshairView?.visibility = vis
         touchLockView?.visibility = vis
     }
@@ -456,6 +474,10 @@ object CrosshairOverlayController {
             DeviceAppLockOverlay.addShieldVisibilityListener(shieldVisibilityListener)
             shieldListenerRegistered = true
         }
+        if (!captureListenerRegistered) {
+            OverlayCoordinator.addCaptureHideListener(captureHideListener)
+            captureListenerRegistered = true
+        }
     }
 
     private fun releaseObserversIfIdle() {
@@ -468,6 +490,10 @@ object CrosshairOverlayController {
         if (shieldListenerRegistered) {
             DeviceAppLockOverlay.removeShieldVisibilityListener(shieldVisibilityListener)
             shieldListenerRegistered = false
+        }
+        if (captureListenerRegistered) {
+            OverlayCoordinator.removeCaptureHideListener(captureHideListener)
+            captureListenerRegistered = false
         }
     }
 

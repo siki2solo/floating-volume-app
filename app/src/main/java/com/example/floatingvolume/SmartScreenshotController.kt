@@ -514,6 +514,7 @@ class SmartScreenshotController(
         removeToolbarOnly()
         removeOrbOnly()
         updatePinnedWindowsVisibility(true)
+        OverlayCoordinator.beginCaptureHide()
         onHideServiceOverlays(true)
         onEnsureMediaProjectionForeground(true)
         // Wait 420ms so the system MediaProjection consent popup finishes fading out over the outside app
@@ -872,6 +873,7 @@ class SmartScreenshotController(
         removeToolbarOnly()
         removeOrbOnly()
         updatePinnedWindowsVisibility(true)
+        OverlayCoordinator.beginCaptureHide()
         onHideServiceOverlays(true)
 
         handler.postDelayed({
@@ -1013,6 +1015,7 @@ class SmartScreenshotController(
         } else {
             onEnsureMediaProjectionForeground(false)
         }
+        OverlayCoordinator.endCaptureRestore()
         onHideServiceOverlays(false)
         clearPendingAgentCallbacksWithNull()
         if (toastMsg != null) {
@@ -1064,6 +1067,7 @@ class SmartScreenshotController(
         if (!startedDirectly) {
             isCapturing = false
             postCaptureFallbackNotification(pendingIntent)
+            OverlayCoordinator.endCaptureRestore()
             onHideServiceOverlays(false)
             return
         }
@@ -1073,6 +1077,7 @@ class SmartScreenshotController(
             if (!consentActivityOpened && selectionRoot == null && previewRoot == null) {
                 isCapturing = false
                 postCaptureFallbackNotification(pendingIntent)
+                OverlayCoordinator.endCaptureRestore()
                 onHideServiceOverlays(false)
             }
         }
@@ -1261,6 +1266,15 @@ class SmartScreenshotController(
                 }
             }
 
+            override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
+                handler.post {
+                    if (mediaProjection === projection && !isVisible && pendingProjectionCaptureMode != null) {
+                        pendingProjectionCaptureMode = null
+                        abortCaptureAndRestore("Captured content is hidden or locked", releaseProjection = false)
+                    }
+                }
+            }
+
             override fun onStop() {
                 handler.post {
                     if (mediaProjection === projection) {
@@ -1352,6 +1366,7 @@ class SmartScreenshotController(
             } else {
                 onEnsureMediaProjectionForeground(false)
             }
+            OverlayCoordinator.endCaptureRestore()
             onHideServiceOverlays(false)
             fullScreenCb?.invoke(bitmap) ?: safeRecycleDeferred(bitmap)
             return
@@ -3060,6 +3075,7 @@ class SmartScreenshotController(
         } else {
             onEnsureMediaProjectionForeground(false)
         }
+        OverlayCoordinator.endCaptureRestore()
         onHideServiceOverlays(false)
         clearPendingAgentCallbacksWithNull()
     }

@@ -36,14 +36,17 @@ class FloatingVolumeWidgetProvider : AppWidgetProvider() {
                 refreshAllWidgets(context)
             }
             ACTION_WIDGET_TOGGLE_OVERLAY -> {
+                if (AppLockManager.isDuressSessionActive()) return
                 handleToggleOverlay(context, prefs)
                 refreshAllWidgets(context)
             }
             ACTION_WIDGET_CYCLE_PRESET -> {
+                if (AppLockManager.isDuressSessionActive()) return
                 handleCyclePreset(context, prefs)
                 refreshAllWidgets(context)
             }
             ACTION_WIDGET_TOGGLE_TIMER -> {
+                if (AppLockManager.isDuressSessionActive()) return
                 handleToggleSleepTimer(context, prefs)
                 refreshAllWidgets(context)
             }

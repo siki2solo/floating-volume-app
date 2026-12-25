@@ -23,7 +23,11 @@ class FloatingVolumeTileService : TileService() {
             return
         }
 
-        val prefs = getSharedPreferences(FloatingVolumeService.PREFS_NAME, Context.MODE_PRIVATE)
+        if (AppLockManager.isDuressSessionActive()) {
+            updateTile(isActive = false)
+            return
+        }
+        val prefs = FloatingVolumeService.openCanonicalPrefs(this)
         val running = FloatingVolumeService.isInstanceRunning
         if (prefs.getBoolean(FloatingVolumeService.KEY_IS_SERVICE_RUNNING, false) != running) {
             prefs.edit().putBoolean(FloatingVolumeService.KEY_IS_SERVICE_RUNNING, running).apply()
@@ -45,12 +49,12 @@ class FloatingVolumeTileService : TileService() {
     }
 
     private fun refreshTileState() {
-        val prefs = getSharedPreferences(FloatingVolumeService.PREFS_NAME, Context.MODE_PRIVATE)
+        val prefs = FloatingVolumeService.openCanonicalPrefs(this)
         val running = FloatingVolumeService.isInstanceRunning
         if (prefs.getBoolean(FloatingVolumeService.KEY_IS_SERVICE_RUNNING, false) != running) {
             prefs.edit().putBoolean(FloatingVolumeService.KEY_IS_SERVICE_RUNNING, running).apply()
         }
-        updateTile(isActive = running && Settings.canDrawOverlays(this))
+        updateTile(isActive = !AppLockManager.isDuressSessionActive() && running && Settings.canDrawOverlays(this))
     }
 
     private fun updateTile(isActive: Boolean) {
