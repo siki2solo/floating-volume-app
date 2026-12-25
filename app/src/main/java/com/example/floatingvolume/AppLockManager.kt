@@ -1354,7 +1354,7 @@ class AppLockManager(
 
         /**
          * Reboot-safe monotonic lockout calculation:
-         * clears lockout if elapsedRealtime went backward (device reboot) and clamps max to 5 min.
+         * clears lockout if elapsedRealtime went backward (device reboot) and clamps max to 10 min.
          */
         fun computeRemainingLockoutMs(
             nowElapsedMs: Long,

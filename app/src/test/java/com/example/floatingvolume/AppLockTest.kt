@@ -49,14 +49,14 @@ class AppLockTest {
         assertEquals(0L, AppLockManager.computeLockoutDurationMs(4))
         assertEquals(30_000L, AppLockManager.computeLockoutDurationMs(5))
         assertEquals(120_000L, AppLockManager.computeLockoutDurationMs(10))
-        assertEquals(300_000L, AppLockManager.computeLockoutDurationMs(15))
-        assertEquals(300_000L, AppLockManager.computeLockoutDurationMs(22))
+        assertEquals(600_000L, AppLockManager.computeLockoutDurationMs(15))
+        assertEquals(600_000L, AppLockManager.computeLockoutDurationMs(22))
 
         // Normal countdown
         assertEquals(20_000L, AppLockManager.computeRemainingLockoutMs(110_000L, 100_000L, 130_000L))
         // Reboot occurred (elapsedRealtime jumped backward below lockoutSetElapsedMs) -> clears cleanly
         assertEquals(0L, AppLockManager.computeRemainingLockoutMs(5_000L, 500_000L, 530_000L))
-        // Corrupt oversized duration -> clamped strictly to 5 min max
+        // Corrupt oversized duration -> clamped strictly to 10 min max
         assertEquals(AppLockManager.MAX_LOCKOUT_MS, AppLockManager.computeRemainingLockoutMs(1_000L, 1_000L, 999_999_999L))
         // Expired
         assertEquals(0L, AppLockManager.computeRemainingLockoutMs(200_000L, 100_000L, 130_000L))

@@ -112,7 +112,7 @@ object ArchiveInspectorSheet {
 
     fun computeSplitVolumeCount(totalBytes: Long, partSizeBytes: Long): Int {
         if (totalBytes <= 0L) return 1
-        val safePart = partSizeBytes.coerceAtLeast(64L * 1024L)
+        val safePart = partSizeBytes.coerceAtLeast(1L)
         return (((totalBytes - 1L) / safePart) + 1L).toInt().coerceAtLeast(1)
     }
 

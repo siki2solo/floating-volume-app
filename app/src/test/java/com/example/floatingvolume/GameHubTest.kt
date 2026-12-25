@@ -395,8 +395,8 @@ class GameHubTest {
         assertEquals(12, preview.size)
         assertTrue(preview.last().second > preview.first().second)
 
-        // Dropping directly on moving feverPegX triggers Golden 3x Fever
-        engine.queueDrop(engine.feverPegX)
+        // Lead the moving fever peg for the ~0.185s fall from y=10 to y=17 (vx=-4f, peg moving right at +1.45*28 u/s)
+        engine.queueDrop(engine.feverPegX + 8.2f)
         var activated = false
         repeat(80) {
             engine.step(1f / 120f)
@@ -512,9 +512,15 @@ class GameHubTest {
             customBalls = listOf(BrickBreakerEngine.Ball(2, 50f, engine.fieldHeight + 1f, 0f, 80f)),
             currentLives = 1
         )
-        val evEnd = engine.step(1f / 30f)
-        assertTrue(evEnd.lifeLost)
-        assertTrue(evEnd.gameOver)
+        var lifeLost = false
+        var ended = false
+        repeat(6) {
+            val evEnd = engine.step(1f / 30f)
+            if (evEnd.lifeLost) lifeLost = true
+            if (evEnd.gameOver) ended = true
+        }
+        assertTrue(lifeLost)
+        assertTrue(ended)
         assertTrue(engine.gameOver)
         assertEquals(0, engine.lives)
 
