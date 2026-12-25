@@ -2,6 +2,7 @@ package com.example.floatingvolume.sketch
 
 import com.example.floatingvolume.AppLockManager
 import com.example.floatingvolume.BuildConfig
+import com.example.floatingvolume.MainActivity
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Dialog
@@ -9,9 +10,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
@@ -21,6 +22,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.DocumentsContract
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
@@ -37,29 +39,31 @@ import android.widget.HorizontalScrollView
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
-import android.widget.VideoView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipInputStream
+import kotlin.math.cos
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
- * Ferrite Sketch: 100% self-contained, ultra-lightweight original raster drawing mini-app.
- * - Zero XML layout inflation bloat (all programmatic Views + Canvas-drawn vector icons).
- * - 0 MB standby RAM (allocates bitmaps/caches only while open; full recycle onDestroy()).
- * - Zero added permissions (MediaStore + SAF documents only).
- * - Full AMOLED Dark + Light Mode parity synced with Ferrite preferences.
+ * Ferrite Sketch Studio Activity:
+ * - Zero XML inflation bloat, 0 MB standby RAM on close, duress-guarded, and zero added permissions.
+ * - Features Context-Sensitive Tool Options Bar, Quick Layers/BG/Grid Popover, Radial Color Bubble Palette,
+ *   Independent Top/Bottom Tool Strip & Multi-Row Palette Ribbon, Live Transform Action Bar,
+ *   Brush Tip Studio, HSV Color Picker, Visual Gallery, 3x3 Resize Sheet, Speedpaint Scrubber,
+ *   and real Ferrite Smart Screenshot -> Chat OCR workflow integration.
  */
 class SketchMiniActivity : AppCompatActivity() {
-
-    enum class ButtonShape { CIRCLE, SQUARE, SQUIRCLE }
 
     private val PREFS = "ferrite_sketch_prefs"
     private val REQ_IMPORT_IMAGE = 7101
@@ -68,26 +72,40 @@ class SketchMiniActivity : AppCompatActivity() {
     private val REQ_IMPORT_FONT = 7104
     private val REQ_IMPORT_TIP = 7105
     private val REQ_IMPORT_SETTINGS = 7106
+    private val REQ_IMPORT_REF = 7107
+    private val REQ_PICK_SAF_MIRROR_TREE = 7108
     private val REQ_EXPORT_ZIP = 7201
     private val REQ_EXPORT_BATCH_ZIP = 7202
     private val REQ_EXPORT_ORA = 7203
     private val REQ_EXPORT_PDF = 7204
     private val REQ_EXPORT_TIP = 7205
     private val REQ_EXPORT_SETTINGS = 7206
+    private val REQ_EXPORT_SAF_RASTER = 7207
 
     private lateinit var memoryManager: SketchMemoryManager
     private lateinit var engine: SketchEngine
     private lateinit var canvasView: SketchCanvasView
     private lateinit var rootFrame: FrameLayout
+    private lateinit var mainColumn: LinearLayout
     private lateinit var topBar: LinearLayout
     private lateinit var statusTv: TextView
+    private lateinit var toolOptionsScroll: HorizontalScrollView
+    private lateinit var toolOptionsRow: LinearLayout
     private lateinit var paletteRibbon: LinearLayout
     private lateinit var toolbarScroll: HorizontalScrollView
     private lateinit var toolbarRow: LinearLayout
+    private lateinit var canvasHost: FrameLayout
     private lateinit var floatingToolPanel: LinearLayout
     private lateinit var floatingColorPanel: LinearLayout
+    private lateinit var quickLayersPopover: LinearLayout
+    private lateinit var transformActionBar: LinearLayout
+    private lateinit var zoomBadgeBtn: Button
+    private lateinit var layersQuickBtn: ImageButton
+    private lateinit var paletteFab: Button
     private lateinit var offsetDrawBtn: Button
     private lateinit var polyActionsRow: LinearLayout
+    private val radialBubbles = mutableListOf<View>()
+    private var radialExpanded = false
 
     private val worker = Executors.newSingleThreadExecutor { r ->
         Thread(r, "ferrite-sketch-io").apply { isDaemon = true }
@@ -96,29 +114,35 @@ class SketchMiniActivity : AppCompatActivity() {
     private var activeProjectId: String? = null
     private var activeProjectName: String = "Untitled Sketch"
     private var isDarkTheme = true
-    private var buttonShape = ButtonShape.SQUIRCLE
-    private var hwAccelEnabled = true
-    private var keepScreenOn = false
-    private var maxBrightness = false
-    private var backKeyUndo = false
-    private var volumeShortcuts = true
-    private var hapticsEnabled = true
-    private var paletteRows = 1 // 1 or 3
-    private var paletteAtTop = false
-    private var autosaveCount = 6
-    private var autoOpenLast = false
+    private var duressDecoy = false
+    private val settings = SketchSettingsSheet.SettingsState()
+
     private var lastColorSwatches = mutableListOf(
         Color.parseColor("#FFFFFF"), Color.parseColor("#0F172A"), Color.parseColor("#EF4444"),
         Color.parseColor("#F59E0B"), Color.parseColor("#22C55E"), Color.parseColor("#06B6D4"),
         Color.parseColor("#38BDF8"), Color.parseColor("#3B82F6"), Color.parseColor("#A855F7"),
         Color.parseColor("#EC4899"), Color.parseColor("#94A3B8"), Color.TRANSPARENT
     )
+    private val customPaletteSwatches = mutableListOf<Int>()
+    private val favoriteTipIds = mutableSetOf<String>()
+    private val toolbarConfigs = mutableListOf<SketchStudioSheets.ToolbarItemConfig>()
+
     private var volUpDown = false
     private var volDownDown = false
     private var pendingHoldUndoRunnable: Runnable? = null
     private var pendingHoldRedoRunnable: Runnable? = null
-    private var exportSpeedpaintCancel: AtomicBoolean? = null
+    private var exportSpeedpaintCancel = AtomicBoolean(false)
+    private var pendingSafExport: SafExportRequest? = null
+    private var pendingZipIncludeHistory: Boolean = true
     private val activeDialogs = mutableListOf<Dialog>()
+
+    private data class SafExportRequest(
+        val asJpeg: Boolean,
+        val transparentPng: Boolean,
+        val jpegQuality: Int,
+        val pixelScale: Int,
+        val cropToSelection: Boolean
+    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -129,25 +153,46 @@ class SketchMiniActivity : AppCompatActivity() {
 
         val mainPrefs = getSharedPreferences("floating_volume_prefs", Context.MODE_PRIVATE)
         isDarkTheme = mainPrefs.getBoolean("dark_mode", true)
+        duressDecoy = runCatching { AppLockManager.getInstance(this).isDuressSessionActive() }.getOrDefault(false)
         loadSketchPrefs()
+        initToolbarConfigs()
+
+        val dm = resources.displayMetrics
+        val (initW, initH) = when (settings.newCanvasPreset) {
+            "AUTO" -> Pair(dm.widthPixels.coerceIn(512, 2048), dm.heightPixels.coerceIn(512, 2048))
+            "AUTO_REDUCED" -> Pair((dm.widthPixels * 0.75f).toInt().coerceIn(480, 1600), (dm.heightPixels * 0.75f).toInt().coerceIn(480, 1600))
+            else -> Pair(1080, 1080)
+        }
 
         memoryManager = SketchMemoryManager(this)
-        engine = SketchEngine(cacheDir, memoryManager, 1080, 1080)
+        engine = SketchEngine(cacheDir, memoryManager, initW, initH).apply {
+            backgroundExecutor = worker
+            onLayerLockedWarning = {
+                mainHandler.post { Toast.makeText(this@SketchMiniActivity, "Active layer is locked", Toast.LENGTH_SHORT).show() }
+            }
+        }
         canvasView = SketchCanvasView(this, engine).apply {
             isDarkTheme = this@SketchMiniActivity.isDarkTheme
-            setHardwareAccelerationEnabled(hwAccelEnabled)
+            setHardwareAccelerationEnabled(settings.hwAccelEnabled)
         }
 
         applyAppLockWindowSecurity()
         buildUi()
         wireCanvasCallbacks()
+        syncSettingsToRuntime()
         applyTheme()
-        applyWindowOptions()
 
-        // Predictive back support
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (backKeyUndo && engine.undoStore.canUndo()) {
+                if (radialExpanded) {
+                    toggleRadialPalette(false)
+                    return
+                }
+                if (quickLayersPopover.visibility == View.VISIBLE) {
+                    quickLayersPopover.visibility = View.GONE
+                    return
+                }
+                if (settings.backKeyUndo && engine.undoStore.canUndo()) {
                     performUndo()
                     return
                 }
@@ -156,18 +201,31 @@ class SketchMiniActivity : AppCompatActivity() {
             }
         })
 
-        // Optional Ferrite screenshot URI annotation handoff
-        val incomingUri = intent?.getStringExtra(EXTRA_SOURCE_URI)?.let { runCatching { Uri.parse(it) }.getOrNull() }
-            ?: intent?.data
+        // Handle Ferrite Smart Screenshot annotation handoff (strictly disabled during duress session)
+        val incomingUri = if (!duressDecoy) {
+            intent?.getStringExtra(EXTRA_SOURCE_URI)?.let { runCatching { Uri.parse(it) }.getOrNull() } ?: intent?.data
+        } else null
+
         if (incomingUri != null) {
             worker.execute {
-                val ok = engine.insertImageFromUri(this, incomingUri, cropToFill = false, roundedCorners = false, removeBg = false)
+                val bmp = engine.decodeSampledBitmapFromUri(this, incomingUri, 2048)
                 mainHandler.post {
-                    canvasView.invalidate()
-                    statusTv.text = if (ok) "Loaded screenshot" else "Could not open image"
+                    if (bmp != null) {
+                        engine.pendingImage = SketchEngine.PendingImageOverlay(
+                            bitmap = bmp,
+                            centerX = engine.canvasWidth / 2f,
+                            centerY = engine.canvasHeight / 2f,
+                            scale = minOf(engine.canvasWidth.toFloat() / bmp.width, engine.canvasHeight.toFloat() / bmp.height).coerceAtMost(1f)
+                        )
+                        updateTransformActionBar()
+                        canvasView.invalidate()
+                        statusTv.text = "Loaded image (position or Apply ✓)"
+                    } else {
+                        statusTv.text = "Could not open image"
+                    }
                 }
             }
-        } else if (autoOpenLast) {
+        } else if (!duressDecoy && settings.autoOpenLast) {
             val latest = SketchStorage.listProjects(this, includeAutosaves = true).firstOrNull()
             if (latest != null) {
                 worker.execute {
@@ -186,11 +244,47 @@ class SketchMiniActivity : AppCompatActivity() {
         }
     }
 
+    private fun initToolbarConfigs() {
+        if (toolbarConfigs.isNotEmpty()) return
+        val defaults = listOf(
+            "brush" to "Brush",
+            "recolor" to "Recolor",
+            "eraser" to "Eraser",
+            "offset_brush" to "Offset Brush",
+            "eyedropper" to "Eyedropper",
+            "pan" to "Pan / Zoom",
+            "fill" to "Flood Fill",
+            "lasso_fill" to "Lasso Fill",
+            "line" to "Line",
+            "bezier" to "Bezier Curve",
+            "arrow" to "Arrow",
+            "shape" to "Shapes",
+            "selection" to "Selection",
+            "text" to "Text",
+            "image" to "Insert Image",
+            "blur" to "Blur",
+            "liquify" to "Liquify",
+            "mosaic" to "Mosaic",
+            "layers" to "Layers",
+            "tips" to "Brush Studio",
+            "symmetry" to "Symmetry",
+            "grid" to "Grid / Mode",
+            "resize" to "Resize Canvas",
+            "saves" to "Gallery / Saves",
+            "export" to "Export",
+            "speedpaint" to "Timelapse",
+            "clear" to "Clear Layer"
+        )
+        defaults.forEach { (id, lbl) ->
+            toolbarConfigs.add(SketchStudioSheets.ToolbarItemConfig(id, lbl, visible = true, pinned = true))
+        }
+    }
+
     private fun buildUi() {
         rootFrame = FrameLayout(this)
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        mainColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-        // Top Bar (48dp+ touch targets)
+        // Top Bar (48dp touch targets)
         topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -212,7 +306,7 @@ class SketchMiniActivity : AppCompatActivity() {
             maxLines = 1
         }
         statusTv = TextView(this).apply {
-            text = "1080x1080 · 100%"
+            text = "${engine.canvasWidth}x${engine.canvasHeight} · 100%"
             textSize = 10.5f
             typeface = Typeface.MONOSPACE
             fontFeatureSettings = "tnum"
@@ -221,13 +315,13 @@ class SketchMiniActivity : AppCompatActivity() {
         titleCol.addView(titleTv)
         titleCol.addView(statusTv)
 
-        val undoBtn = makeIconBtn(SketchIcons.Kind.UNDO, "Undo (hold for multi-step)") { performUndo() }
+        val undoBtn = makeIconBtn(SketchIcons.Kind.UNDO, "Undo (hold for repeat)") { performUndo() }
         attachHoldRepeat(undoBtn, true)
-        val redoBtn = makeIconBtn(SketchIcons.Kind.REDO, "Redo (hold for multi-step)") { performRedo() }
+        val redoBtn = makeIconBtn(SketchIcons.Kind.REDO, "Redo (hold for repeat)") { performRedo() }
         attachHoldRepeat(redoBtn, false)
         val ramBtn = makeIconBtn(SketchIcons.Kind.MEMORY, "RAM breakdown") { showRamModal() }
         val bannerBtn = makeIconBtn(SketchIcons.Kind.BANNER, "Read-only Banner mode") { toggleBannerMode() }
-        val menuBtn = makeIconBtn(SketchIcons.Kind.SETTINGS, "Sketch menu") { showMainMenuSheet() }
+        val settingsBtn = makeIconBtn(SketchIcons.Kind.SETTINGS, "Sketch Settings") { openSettingsSheet() }
 
         topBar.addView(backBtn)
         topBar.addView(titleCol)
@@ -235,22 +329,89 @@ class SketchMiniActivity : AppCompatActivity() {
         topBar.addView(redoBtn)
         topBar.addView(ramBtn)
         topBar.addView(bannerBtn)
-        topBar.addView(menuBtn)
+        topBar.addView(settingsBtn)
 
-        // Customizable Palette Ribbon
+        // Context-Sensitive Tool Options Bar
+        toolOptionsScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        toolOptionsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), dp(3), dp(6), dp(3))
+        }
+        toolOptionsScroll.addView(toolOptionsRow)
+
+        // Customizable Multi-Row Palette Ribbon
         paletteRibbon = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(6), dp(2), dp(6), dp(2))
         }
         rebuildPaletteRibbon()
 
-        // Canvas host
-        val canvasHost = FrameLayout(this).apply {
+        // Canvas Host + Overlays
+        canvasHost = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
         canvasHost.addView(canvasView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
-        // Floating Offset-Cursor Draw trigger
+        // Top-Left Zoom % Badge (tap to reset 1:1, long-press Fit)
+        zoomBadgeBtn = Button(this).apply {
+            text = "100%"
+            isAllCaps = false
+            textSize = 10.5f
+            typeface = Typeface.MONOSPACE
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            setOnClickListener { canvasView.resetView(oneToOne = true); updateStatus() }
+            setOnLongClickListener { canvasView.resetView(oneToOne = false); updateStatus(); true }
+        }
+        canvasHost.addView(zoomBadgeBtn, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)).apply {
+            gravity = Gravity.TOP or Gravity.START
+            setMargins(dp(10), dp(10), 0, 0)
+        })
+
+        // Top-Right Floating Quick Layers Button
+        layersQuickBtn = makeIconBtn(SketchIcons.Kind.LAYERS, "Quick Layers & Grid Popover") {
+            toggleQuickLayersPopover()
+        }
+        canvasHost.addView(layersQuickBtn, FrameLayout.LayoutParams(dp(44), dp(44)).apply {
+            gravity = Gravity.TOP or Gravity.END
+            setMargins(0, dp(8), dp(10), 0)
+        })
+
+        // Quick On-Canvas Layers + Background + Grid Popover
+        quickLayersPopover = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        canvasHost.addView(quickLayersPopover, FrameLayout.LayoutParams(dp(278), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            gravity = Gravity.TOP or Gravity.END
+            setMargins(0, dp(58), dp(10), 0)
+        })
+
+        // Bottom-Left Radial Palette FAB
+        paletteFab = Button(this).apply {
+            text = ""
+            setOnClickListener { toggleRadialPalette(!radialExpanded) }
+            setOnLongClickListener { toggleRadialPalette(false); openFullColorPicker(); true }
+        }
+        canvasHost.addView(paletteFab, FrameLayout.LayoutParams(dp(46), dp(46)).apply {
+            gravity = Gravity.BOTTOM or Gravity.START
+            setMargins(dp(12), 0, 0, dp(12))
+        })
+
+        // Floating Transform Action Bar (for Selection / Text / Image)
+        transformActionBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+        }
+        canvasHost.addView(transformActionBar, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            setMargins(0, 0, 0, dp(12))
+        })
+
+        // Floating Offset-Cursor Hold trigger
         offsetDrawBtn = Button(this).apply {
             text = "HOLD TO DRAW"
             textSize = 11f
@@ -284,13 +445,12 @@ class SketchMiniActivity : AppCompatActivity() {
             visibility = View.GONE
             setPadding(dp(6), dp(4), dp(6), dp(4))
         }
-        polyActionsRow.addView(makeSmallPillBtn("Undo Point") {
+        polyActionsRow.addView(makeSmallPillBtn("Undo Pt") {
             if (engine.polyLassoPoints.isNotEmpty()) engine.polyLassoPoints.removeAt(engine.polyLassoPoints.lastIndex)
             canvasView.invalidate()
         })
         polyActionsRow.addView(makeSmallPillBtn("Reset") {
-            engine.polyLassoPoints.clear()
-            canvasView.invalidate()
+            engine.polyLassoPoints.clear(); canvasView.invalidate()
         })
         polyActionsRow.addView(makeSmallPillBtn("Capture") {
             if (engine.polyLassoPoints.size >= 3) {
@@ -303,6 +463,7 @@ class SketchMiniActivity : AppCompatActivity() {
                 engine.captureSelection(b, p)
                 engine.polyLassoPoints.clear()
                 polyActionsRow.visibility = View.GONE
+                updateTransformActionBar()
                 canvasView.invalidate()
             }
         })
@@ -311,39 +472,359 @@ class SketchMiniActivity : AppCompatActivity() {
             setMargins(0, dp(8), 0, 0)
         })
 
-        // Bottom customizable toolbar strip
+        // Customizable Tool Strip
         toolbarScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         toolbarRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(6), dp(4), dp(6), dp(6))
         }
-        rebuildToolbar()
         toolbarScroll.addView(toolbarRow)
 
-        col.addView(topBar)
-        if (paletteAtTop) col.addView(paletteRibbon)
-        col.addView(canvasHost)
-        if (!paletteAtTop) col.addView(paletteRibbon)
-        col.addView(toolbarScroll)
+        rebuildToolOptionsBar()
+        rebuildToolbar()
+        reparentBars()
 
-        rootFrame.addView(col, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        rootFrame.addView(mainColumn, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
         // Floating movable quick tool & color selector panels
         floatingToolPanel = buildFloatingQuickPanel("TOOLS", isToolPanel = true)
         floatingColorPanel = buildFloatingQuickPanel("COLOR", isToolPanel = false)
-        floatingToolPanel.visibility = View.GONE
-        floatingColorPanel.visibility = View.GONE
-        rootFrame.addView(floatingToolPanel, FrameLayout.LayoutParams(dp(180), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+        floatingToolPanel.visibility = if (settings.showFloatingToolSelector) View.VISIBLE else View.GONE
+        floatingColorPanel.visibility = if (settings.showFloatingColorSelector) View.VISIBLE else View.GONE
+        rootFrame.addView(floatingToolPanel, FrameLayout.LayoutParams(dp(186), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             gravity = Gravity.TOP or Gravity.START
-            setMargins(dp(10), dp(72), 0, 0)
+            setMargins(dp(10), dp(104), 0, 0)
         })
         rootFrame.addView(floatingColorPanel, FrameLayout.LayoutParams(dp(210), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             gravity = Gravity.TOP or Gravity.END
-            setMargins(0, dp(72), dp(10), 0)
+            setMargins(0, dp(104), dp(10), 0)
         })
 
         setContentView(rootFrame)
+    }
+
+    private fun reparentBars() {
+        mainColumn.removeAllViews()
+        mainColumn.addView(topBar)
+        if (settings.placeToolStripAtTop) {
+            mainColumn.addView(toolbarScroll)
+            mainColumn.addView(toolOptionsScroll)
+        } else {
+            mainColumn.addView(toolOptionsScroll)
+        }
+        if (settings.paletteAtTop) mainColumn.addView(paletteRibbon)
+        mainColumn.addView(canvasHost)
+        if (!settings.paletteAtTop) mainColumn.addView(paletteRibbon)
+        if (!settings.placeToolStripAtTop) mainColumn.addView(toolbarScroll)
+
+        toolbarScroll.visibility = if (settings.showToolStrip && !canvasView.readOnlyBannerMode) View.VISIBLE else View.GONE
+        paletteRibbon.visibility = if (settings.showPaletteRibbon && !canvasView.readOnlyBannerMode) View.VISIBLE else View.GONE
+        layersQuickBtn.visibility = if (settings.showLayersBtn && !canvasView.readOnlyBannerMode) View.VISIBLE else View.GONE
+    }
+
+    private fun toggleRadialPalette(expand: Boolean) {
+        radialBubbles.forEach { canvasHost.removeView(it) }
+        radialBubbles.clear()
+        radialExpanded = expand
+        if (!expand) return
+
+        val choices = lastColorSwatches.take(6) + listOf(Color.TRANSPARENT)
+        val radius = dp(82).toFloat()
+        val count = choices.size
+        choices.forEachIndexed { idx, col ->
+            val angleDeg = 90.0 * (idx.toDouble() / (count - 1).coerceAtLeast(1).toDouble())
+            val rad = Math.toRadians(angleDeg)
+            val dx = (cos(rad) * radius).roundToInt()
+            val dy = (sin(rad) * radius).roundToInt()
+            val bubble = View(this).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(if (Color.alpha(col) == 0) Color.parseColor("#1E293B") else col)
+                    setStroke(dp(2), if (col == engine.activeColor) Color.parseColor("#06B6D4") else Color.WHITE)
+                }
+                setOnClickListener {
+                    engine.activeColor = col
+                    if (!lastColorSwatches.contains(col)) lastColorSwatches.add(0, col)
+                    hapticTick()
+                    toggleRadialPalette(false)
+                    rebuildPaletteRibbon()
+                    updatePaletteFab()
+                    updateStatus()
+                }
+                setOnLongClickListener {
+                    engine.backgroundColor = col
+                    engine.backgroundOpacity = if (Color.alpha(col) == 0) 0 else 255
+                    canvasView.invalidate()
+                    toggleRadialPalette(false)
+                    true
+                }
+            }
+            val lp = FrameLayout.LayoutParams(dp(34), dp(34)).apply {
+                gravity = Gravity.BOTTOM or Gravity.START
+                setMargins(dp(18) + dx, 0, 0, dp(18) + dy)
+            }
+            bubble.alpha = 0f; bubble.scaleX = 0.4f; bubble.scaleY = 0.4f
+            canvasHost.addView(bubble, lp)
+            radialBubbles.add(bubble)
+            bubble.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(150L).start()
+        }
+    }
+
+    private fun toggleQuickLayersPopover() {
+        if (quickLayersPopover.visibility == View.VISIBLE) {
+            quickLayersPopover.visibility = View.GONE
+            return
+        }
+        rebuildQuickLayersPopover()
+        quickLayersPopover.visibility = View.VISIBLE
+    }
+
+    private fun rebuildQuickLayersPopover() {
+        quickLayersPopover.removeAllViews()
+        val fg = Color.parseColor(if (isDarkTheme) "#F8FAFC" else "#0F172A")
+        val muted = Color.parseColor(if (isDarkTheme) "#94A3B8" else "#475569")
+        val layer = engine.activeLayer
+
+        val hdr = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val thumb = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            engine.renderLayerThumbnail(engine.activeLayerIndex, 72)?.let { setImageBitmap(it) }
+        }
+        hdr.addView(thumb, LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(8) })
+        hdr.addView(TextView(this).apply {
+            text = "${layer.name} (${engine.layers.size}/16)"
+            textSize = 12.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(fg)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        hdr.addView(makeSmallPillBtn(if (layer.visible) "Eye ON" else "Eye OFF") {
+            engine.toggleLayerVisibility(engine.activeLayerIndex); canvasView.invalidate(); rebuildQuickLayersPopover()
+        })
+        quickLayersPopover.addView(hdr)
+
+        quickLayersPopover.addView(makeSectionLabel("Layer Opacity: ${layer.opacity * 100 / 255}%"))
+        quickLayersPopover.addView(SeekBar(this).apply {
+            max = 255; progress = layer.opacity
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, f: Boolean) {
+                    if (f) { engine.setLayerOpacity(engine.activeLayerIndex, p); canvasView.invalidate() }
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+        })
+
+        val layerBtns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        layerBtns.addView(makeSmallPillBtn("+ Add Layer") {
+            engine.addLayer(); canvasView.invalidate(); rebuildQuickLayersPopover()
+        })
+        layerBtns.addView(makeSmallPillBtn("Palette") { quickLayersPopover.visibility = View.GONE; openFullColorPicker() })
+        layerBtns.addView(makeSmallPillBtn("All Layers ->") { quickLayersPopover.visibility = View.GONE; showLayersSheet() })
+        quickLayersPopover.addView(layerBtns)
+
+        quickLayersPopover.addView(makeSectionLabel("BG Opacity: ${engine.backgroundOpacity * 100 / 255}%"))
+        quickLayersPopover.addView(SeekBar(this).apply {
+            max = 255; progress = engine.backgroundOpacity
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, f: Boolean) {
+                    if (f) { engine.backgroundOpacity = p; canvasView.invalidate() }
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+        })
+
+        quickLayersPopover.addView(makeSectionLabel("Grid Mode"))
+        val gridRow = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        val gridInner = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        SketchEngine.GridMode.values().forEach { gm ->
+            gridInner.addView(makeSmallPillBtn(gm.name.take(4)) {
+                engine.gridMode = gm; canvasView.invalidate()
+            })
+        }
+        gridRow.addView(gridInner)
+        quickLayersPopover.addView(gridRow)
+    }
+
+    private fun updateTransformActionBar() {
+        transformActionBar.removeAllViews()
+        val hasSel = engine.selection != null
+        val hasImg = engine.pendingImage != null
+        val hasTxt = engine.pendingText != null
+        if (!hasSel && !hasImg && !hasTxt) {
+            transformActionBar.visibility = View.GONE
+            return
+        }
+        transformActionBar.visibility = View.VISIBLE
+        if (hasSel) {
+            transformActionBar.addView(makeSmallPillBtn("FlipH") { engine.flipSelection(true); canvasView.invalidate() })
+            transformActionBar.addView(makeSmallPillBtn("FlipV") { engine.flipSelection(false); canvasView.invalidate() })
+            transformActionBar.addView(makeSmallPillBtn("90°") { engine.selection?.let { it.rotationDeg += 90f }; canvasView.invalidate() })
+            transformActionBar.addView(makeSmallPillBtn("Dup") { engine.copySelectionInPlace(); canvasView.invalidate() })
+            transformActionBar.addView(makeSmallPillBtn("RmBG") { engine.removeSelectionBackground(); canvasView.invalidate() })
+        }
+        if (hasImg) {
+            transformActionBar.addView(makeSmallPillBtn("Round") {
+                engine.pendingImage?.let { it.roundedCorners = !it.roundedCorners }
+                Toast.makeText(this, "Rounded clip on apply: ${engine.pendingImage?.roundedCorners}", Toast.LENGTH_SHORT).show()
+            })
+            transformActionBar.addView(makeSmallPillBtn("90°") { engine.pendingImage?.let { it.rotationDeg += 90f }; canvasView.invalidate() })
+        }
+        if (hasTxt) {
+            transformActionBar.addView(makeSmallPillBtn("Edit") {
+                val pt = engine.pendingText ?: return@makeSmallPillBtn
+                showTextInsertSheet(pt.centerX, pt.centerY)
+            })
+            transformActionBar.addView(makeSmallPillBtn("90°") { engine.pendingText?.let { it.rotationDeg += 90f }; canvasView.invalidate() })
+        }
+        transformActionBar.addView(makeSmallPillBtn("✕ Cancel") {
+            engine.discardSelection(); engine.discardPendingImage(); engine.discardPendingText()
+            updateTransformActionBar(); canvasView.invalidate()
+        })
+        transformActionBar.addView(makeSmallPillBtn("✓ Apply") {
+            when {
+                hasSel -> engine.commitSelection()
+                hasImg -> engine.commitPendingImage()
+                hasTxt -> engine.commitPendingText()
+            }
+            updateTransformActionBar(); canvasView.invalidate(); updateStatus()
+        })
+    }
+
+    private fun rebuildToolOptionsBar() {
+        toolOptionsRow.removeAllViews()
+        when (engine.activeTool) {
+            SketchEngine.Tool.BRUSH, SketchEngine.Tool.RECOLOR, SketchEngine.Tool.ERASER, SketchEngine.Tool.OFFSET_BRUSH -> {
+                val sizeLabel = TextView(this).apply { text = "Size ${engine.brushSizePx.toInt()}"; textSize = 10.5f; typeface = Typeface.MONOSPACE; setTextColor(Color.parseColor("#94A3B8")) }
+                val sizeSeek = SeekBar(this).apply {
+                    max = 120; progress = engine.brushSizePx.toInt().coerceIn(1, 120)
+                    setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                        override fun onProgressChanged(s: SeekBar?, p: Int, f: Boolean) {
+                            if (f) { engine.brushSizePx = p.coerceAtLeast(1).toFloat(); sizeLabel.text = "Size ${p.coerceAtLeast(1)}"; canvasView.invalidate() }
+                        }
+                        override fun onStartTrackingTouch(s: SeekBar?) {}
+                        override fun onStopTrackingTouch(s: SeekBar?) {}
+                    })
+                }
+                toolOptionsRow.addView(sizeLabel)
+                toolOptionsRow.addView(sizeSeek, LinearLayout.LayoutParams(dp(96), ViewGroup.LayoutParams.WRAP_CONTENT))
+                toolOptionsRow.addView(makeSmallPillBtn("Op:${engine.brushOpacityPct}%") {
+                    engine.brushOpacityPct = when (engine.brushOpacityPct) { 100 -> 75; 75 -> 50; 50 -> 25; else -> 100 }
+                    rebuildToolOptionsBar()
+                })
+                toolOptionsRow.addView(makeSmallPillBtn("Tip:${engine.activeTip.name.take(8)}") { showBrushStudioSheet() })
+                toolOptionsRow.addView(makeSmallPillBtn("Sym:${engine.symmetryMode.name.take(6)}") {
+                    val modes = SketchBrushEngine.SymmetryMode.values()
+                    engine.symmetryMode = modes[(engine.symmetryMode.ordinal + 1) % modes.size]
+                    rebuildToolOptionsBar(); canvasView.invalidate()
+                })
+            }
+            SketchEngine.Tool.FILL, SketchEngine.Tool.LASSO_FILL -> {
+                toolOptionsRow.addView(makeSmallPillBtn("Tol:${engine.fillTolerance}") {
+                    engine.fillTolerance = when (engine.fillTolerance) { 12 -> 32; 32 -> 64; 64 -> 96; else -> 12 }
+                    rebuildToolOptionsBar()
+                })
+                toolOptionsRow.addView(makeSmallPillBtn(if (engine.fillAllLayersOutline) "Outline: All" else "Outline: Layer") {
+                    engine.fillAllLayersOutline = !engine.fillAllLayersOutline
+                    rebuildToolOptionsBar()
+                })
+                toolOptionsRow.addView(makeSmallPillBtn(if (engine.activeTool == SketchEngine.Tool.FILL) "Mode: Bucket" else "Mode: Lasso") {
+                    selectTool(if (engine.activeTool == SketchEngine.Tool.FILL) SketchEngine.Tool.LASSO_FILL else SketchEngine.Tool.FILL)
+                })
+            }
+            SketchEngine.Tool.LINE -> {
+                SketchEngine.LineStyle.values().forEach { ls ->
+                    toolOptionsRow.addView(makeSmallPillBtn((if (engine.lineStyle == ls) "✓ " else "") + ls.name) {
+                        engine.lineStyle = ls; rebuildToolOptionsBar()
+                    })
+                }
+                toolOptionsRow.addView(makeSmallPillBtn("Persp:${engine.perspectiveMode.name.take(3)}") {
+                    val pm = SketchBrushEngine.PerspectiveMode.values()
+                    engine.perspectiveMode = pm[(engine.perspectiveMode.ordinal + 1) % pm.size]
+                    canvasView.invalidate(); rebuildToolOptionsBar()
+                })
+                if (engine.perspectiveMode != SketchBrushEngine.PerspectiveMode.OFF) {
+                    toolOptionsRow.addView(makeSmallPillBtn(if (engine.perspectiveSnapEnabled) "Snap: ON" else "Snap: OFF") {
+                        engine.perspectiveSnapEnabled = !engine.perspectiveSnapEnabled; rebuildToolOptionsBar()
+                    })
+                }
+            }
+            SketchEngine.Tool.BEZIER -> {
+                toolOptionsRow.addView(makeSmallPillBtn("Apply Curve") { canvasView.commitPendingBezier() })
+                toolOptionsRow.addView(makeSmallPillBtn("Clear Points") { canvasView.clearPendingBezier() })
+                toolOptionsRow.addView(makeSmallPillBtn("Size:${engine.brushSizePx.toInt()}") {
+                    engine.brushSizePx = if (engine.brushSizePx >= 48f) 6f else engine.brushSizePx + 8f
+                    rebuildToolOptionsBar()
+                })
+            }
+            SketchEngine.Tool.ARROW -> {
+                SketchEngine.ArrowStyle.values().forEach { ast ->
+                    toolOptionsRow.addView(makeSmallPillBtn((if (engine.arrowStyle == ast) "✓ " else "") + ast.name) {
+                        engine.arrowStyle = ast; rebuildToolOptionsBar()
+                    })
+                }
+                toolOptionsRow.addView(makeSmallPillBtn(if (engine.arrowReverse) "Rev: ON" else "Rev: OFF") {
+                    engine.arrowReverse = !engine.arrowReverse; rebuildToolOptionsBar()
+                })
+            }
+            SketchEngine.Tool.SHAPE -> {
+                // Independent Shape Kind & Independent Fill/Stroke toggle (P1 fix!)
+                SketchEngine.ShapeKind.values().forEach { sk ->
+                    toolOptionsRow.addView(makeSmallPillBtn((if (engine.shapeKind == sk) "✓ " else "") + sk.name) {
+                        engine.shapeKind = sk; rebuildToolOptionsBar()
+                    })
+                }
+                toolOptionsRow.addView(makeSmallPillBtn(if (engine.shapeFilled) "Style: Filled" else "Style: Stroke") {
+                    engine.shapeFilled = !engine.shapeFilled; rebuildToolOptionsBar()
+                })
+                toolOptionsRow.addView(makeSmallPillBtn("Comic 2p") { engine.applyComicGridTemplate(2); canvasView.invalidate() })
+                toolOptionsRow.addView(makeSmallPillBtn("Comic 3p") { engine.applyComicGridTemplate(3); canvasView.invalidate() })
+                toolOptionsRow.addView(makeSmallPillBtn("Comic 4p") { engine.applyComicGridTemplate(4); canvasView.invalidate() })
+                toolOptionsRow.addView(makeSmallPillBtn("Comic 6p") { engine.applyComicGridTemplate(6); canvasView.invalidate() })
+            }
+            SketchEngine.Tool.SELECTION -> {
+                SketchEngine.SelectionMode.values().forEach { sm ->
+                    toolOptionsRow.addView(makeSmallPillBtn((if (engine.selectionMode == sm) "✓ " else "") + sm.name) {
+                        engine.selectionMode = sm
+                        polyActionsRow.visibility = if (sm == SketchEngine.SelectionMode.POLY_LASSO) View.VISIBLE else View.GONE
+                        rebuildToolOptionsBar()
+                    })
+                }
+            }
+            SketchEngine.Tool.BLUR, SketchEngine.Tool.LIQUIFY, SketchEngine.Tool.MOSAIC -> {
+                toolOptionsRow.addView(makeSmallPillBtn("Size:${engine.brushSizePx.toInt()}") {
+                    engine.brushSizePx = if (engine.brushSizePx >= 48f) 14f else engine.brushSizePx + 14f
+                    rebuildToolOptionsBar()
+                })
+                toolOptionsRow.addView(makeSmallPillBtn("Str:${(engine.effectStrength * 100).toInt()}%") {
+                    engine.effectStrength = if (engine.effectStrength >= 0.9f) 0.25f else engine.effectStrength + 0.25f
+                    rebuildToolOptionsBar()
+                })
+                if (engine.activeTool == SketchEngine.Tool.MOSAIC) {
+                    toolOptionsRow.addView(makeSmallPillBtn("Blk:${engine.mosaicBlockPx}px") {
+                        engine.mosaicBlockPx = when (engine.mosaicBlockPx) { 8 -> 14; 14 -> 24; 24 -> 36; else -> 8 }
+                        rebuildToolOptionsBar()
+                    })
+                }
+            }
+            SketchEngine.Tool.TEXT -> {
+                toolOptionsRow.addView(makeSmallPillBtn("Place / Edit Text") {
+                    showTextInsertSheet(engine.canvasWidth / 2f, engine.canvasHeight / 2f)
+                })
+                toolOptionsRow.addView(makeSmallPillBtn("Size:${engine.textSizePx.toInt()}") {
+                    engine.textSizePx = if (engine.textSizePx >= 128f) 36f else engine.textSizePx + 24f
+                    canvasView.invalidate(); rebuildToolOptionsBar()
+                })
+                toolOptionsRow.addView(makeSmallPillBtn(if (engine.textOutline) "Outline: ON" else "Outline: OFF") {
+                    engine.textOutline = !engine.textOutline; canvasView.invalidate(); rebuildToolOptionsBar()
+                })
+                toolOptionsRow.addView(makeSmallPillBtn("Import Font") { pickFile(REQ_IMPORT_FONT, "*/*") })
+            }
+            else -> {
+                toolOptionsRow.addView(makeSmallPillBtn("Center View") { canvasView.resetView(false); updateStatus() })
+                toolOptionsRow.addView(makeSmallPillBtn("1:1 Zoom") { canvasView.resetView(true); updateStatus() })
+            }
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -353,7 +834,7 @@ class SketchMiniActivity : AppCompatActivity() {
             setPadding(dp(8), dp(6), dp(8), dp(8))
         }
         val dragHandle = TextView(this).apply {
-            text = "$title  (drag)"
+            text = "$title (drag)"
             textSize = 10f
             typeface = Typeface.MONOSPACE
             setPadding(dp(4), dp(4), dp(4), dp(6))
@@ -398,39 +879,17 @@ class SketchMiniActivity : AppCompatActivity() {
             }
             card.addView(sizeLabel); card.addView(sizeSeek); card.addView(opLabel); card.addView(opSeek)
         } else {
-            val hexInput = EditText(this).apply {
-                hint = "#RRGGBB"
-                setText(String.format("#%06X", engine.activeColor and 0xFFFFFF))
-                textSize = 12f
-                typeface = Typeface.MONOSPACE
-            }
-            val applyBtn = makeSmallPillBtn("Apply Hex") {
-                runCatching {
-                    val txt = hexInput.text.toString().trim()
-                    val parsed = Color.parseColor(if (txt.startsWith("#")) txt else "#$txt")
-                    engine.activeColor = parsed
-                    if (!lastColorSwatches.contains(parsed)) lastColorSwatches.add(0, parsed)
-                    rebuildPaletteRibbon()
-                    updateStatus()
-                }.onFailure {
-                    Toast.makeText(this, "Invalid hex color", Toast.LENGTH_SHORT).show()
-                }
-            }
-            card.addView(hexInput)
-            card.addView(applyBtn)
+            card.addView(makeSmallPillBtn("Open HSV Picker") { openFullColorPicker() })
         }
         return card
     }
 
     private fun rebuildPaletteRibbon() {
         paletteRibbon.removeAllViews()
-        val rows = paletteRows.coerceIn(1, 3)
+        val rows = settings.paletteRows.coerceIn(1, 3)
         val perRow = 8
         for (r in 0 until rows) {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
             val start = (r * perRow) % lastColorSwatches.size
             for (c in 0 until perRow) {
                 val color = lastColorSwatches[(start + c) % lastColorSwatches.size]
@@ -440,8 +899,10 @@ class SketchMiniActivity : AppCompatActivity() {
                         engine.activeColor = color
                         hapticTick()
                         rebuildPaletteRibbon()
+                        updatePaletteFab()
                         updateStatus()
                     }
+                    setOnLongClickListener { openFullColorPicker(); true }
                 }
                 row.addView(sw, LinearLayout.LayoutParams(0, dp(26), 1f).apply { setMargins(dp(2), dp(2), dp(2), dp(2)) })
             }
@@ -449,41 +910,61 @@ class SketchMiniActivity : AppCompatActivity() {
         }
     }
 
+    private fun updatePaletteFab() {
+        val fill = if (Color.alpha(engine.activeColor) == 0) Color.parseColor("#1E293B") else engine.activeColor
+        val stroke = Color.parseColor(if (isDarkTheme) "#38BDF8" else "#0891B2")
+        paletteFab.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(fill)
+            setStroke(dp(2).coerceAtLeast(3), stroke)
+        }
+    }
+
     private fun rebuildToolbar() {
         toolbarRow.removeAllViews()
-        val entries: List<Triple<SketchIcons.Kind, String, () -> Unit>> = listOf(
-            Triple(SketchIcons.Kind.BRUSH, "Brush") { selectTool(SketchEngine.Tool.BRUSH) },
-            Triple(SketchIcons.Kind.RECOLOR, "Recolor") { selectTool(SketchEngine.Tool.RECOLOR) },
-            Triple(SketchIcons.Kind.ERASER, "Eraser") { selectTool(SketchEngine.Tool.ERASER) },
-            Triple(SketchIcons.Kind.OFFSET_BRUSH, "Offset Cursor") { selectTool(SketchEngine.Tool.OFFSET_BRUSH) },
-            Triple(SketchIcons.Kind.EYEDROPPER, "Eyedropper") { selectTool(SketchEngine.Tool.EYEDROPPER) },
-            Triple(SketchIcons.Kind.PAN, "Pan/Zoom") { selectTool(SketchEngine.Tool.PAN) },
-            Triple(SketchIcons.Kind.FILL, "Fill") { selectTool(SketchEngine.Tool.FILL) },
-            Triple(SketchIcons.Kind.LASSO_FILL, "Lasso Fill") { selectTool(SketchEngine.Tool.LASSO_FILL) },
-            Triple(SketchIcons.Kind.LINE, "Line") { selectTool(SketchEngine.Tool.LINE) },
-            Triple(SketchIcons.Kind.ARROW, "Arrow") { selectTool(SketchEngine.Tool.ARROW) },
-            Triple(SketchIcons.Kind.SHAPE, "Shape") { selectTool(SketchEngine.Tool.SHAPE) },
-            Triple(SketchIcons.Kind.SELECTION, "Select") { selectTool(SketchEngine.Tool.SELECTION) },
-            Triple(SketchIcons.Kind.TEXT, "Text") { selectTool(SketchEngine.Tool.TEXT) },
-            Triple(SketchIcons.Kind.IMAGE, "Insert Image") { pickFile(REQ_IMPORT_IMAGE, "image/*") },
-            Triple(SketchIcons.Kind.BLUR, "Radial Blur") { selectTool(SketchEngine.Tool.BLUR) },
-            Triple(SketchIcons.Kind.LIQUIFY, "Liquify") { selectTool(SketchEngine.Tool.LIQUIFY) },
-            Triple(SketchIcons.Kind.MOSAIC, "Mosaic") { selectTool(SketchEngine.Tool.MOSAIC) },
-            Triple(SketchIcons.Kind.LAYERS, "Layers") { showLayersSheet() },
-            Triple(SketchIcons.Kind.PALETTE, "Brush Tips") { showBrushStudioSheet() },
-            Triple(SketchIcons.Kind.GRID, "Grid & BG") { showCanvasGridSheet() },
-            Triple(SketchIcons.Kind.RESIZE, "Resize") { showResizeSheet() },
-            Triple(SketchIcons.Kind.SAVE, "Saves") { showSavesSheet() },
-            Triple(SketchIcons.Kind.EXPORT, "Export") { showExportSheet() },
-            Triple(SketchIcons.Kind.VIDEO, "Timelapse") { showSpeedpaintSheet() },
-            Triple(SketchIcons.Kind.CLEAR, "Clear Layer") {
-                engine.clearActiveLayer()
-                canvasView.invalidate()
-                updateStatus()
-            }
+        val actionMap: Map<String, Pair<SketchIcons.Kind, () -> Unit>> = mapOf(
+            "brush" to (SketchIcons.Kind.BRUSH to { selectTool(SketchEngine.Tool.BRUSH) }),
+            "recolor" to (SketchIcons.Kind.RECOLOR to { selectTool(SketchEngine.Tool.RECOLOR) }),
+            "eraser" to (SketchIcons.Kind.ERASER to { selectTool(SketchEngine.Tool.ERASER) }),
+            "offset_brush" to (SketchIcons.Kind.OFFSET_BRUSH to { selectTool(SketchEngine.Tool.OFFSET_BRUSH) }),
+            "eyedropper" to (SketchIcons.Kind.EYEDROPPER to { selectTool(SketchEngine.Tool.EYEDROPPER) }),
+            "pan" to (SketchIcons.Kind.PAN to { selectTool(SketchEngine.Tool.PAN) }),
+            "fill" to (SketchIcons.Kind.FILL to { selectTool(SketchEngine.Tool.FILL) }),
+            "lasso_fill" to (SketchIcons.Kind.LASSO_FILL to { selectTool(SketchEngine.Tool.LASSO_FILL) }),
+            "line" to (SketchIcons.Kind.LINE to { selectTool(SketchEngine.Tool.LINE) }),
+            "bezier" to (SketchIcons.Kind.LINE to { selectTool(SketchEngine.Tool.BEZIER) }),
+            "arrow" to (SketchIcons.Kind.ARROW to { selectTool(SketchEngine.Tool.ARROW) }),
+            "shape" to (SketchIcons.Kind.SHAPE to { selectTool(SketchEngine.Tool.SHAPE) }),
+            "selection" to (SketchIcons.Kind.SELECTION to { selectTool(SketchEngine.Tool.SELECTION) }),
+            "text" to (SketchIcons.Kind.TEXT to { selectTool(SketchEngine.Tool.TEXT) }),
+            "image" to (SketchIcons.Kind.IMAGE to { pickFile(REQ_IMPORT_IMAGE, "image/*") }),
+            "blur" to (SketchIcons.Kind.BLUR to { selectTool(SketchEngine.Tool.BLUR) }),
+            "liquify" to (SketchIcons.Kind.LIQUIFY to { selectTool(SketchEngine.Tool.LIQUIFY) }),
+            "mosaic" to (SketchIcons.Kind.MOSAIC to { selectTool(SketchEngine.Tool.MOSAIC) }),
+            "layers" to (SketchIcons.Kind.LAYERS to { showLayersSheet() }),
+            "tips" to (SketchIcons.Kind.PALETTE to { showBrushStudioSheet() }),
+            "symmetry" to (SketchIcons.Kind.SYMMETRY to {
+                val modes = SketchBrushEngine.SymmetryMode.values()
+                engine.symmetryMode = modes[(engine.symmetryMode.ordinal + 1) % modes.size]
+                Toast.makeText(this, "Symmetry: ${engine.symmetryMode.name}", Toast.LENGTH_SHORT).show()
+                canvasView.invalidate(); rebuildToolOptionsBar()
+            }),
+            "grid" to (SketchIcons.Kind.GRID to {
+                SketchStudioSheets.showCustomizeToolbarDialog(this, toolbarConfigs, isDarkTheme, onResetOrder = {
+                    toolbarConfigs.clear(); initToolbarConfigs(); rebuildToolbar(); saveSketchPrefs()
+                }, onChanged = { rebuildToolbar(); saveSketchPrefs() }, registerDialog = { regDlg(it) })
+            }),
+            "resize" to (SketchIcons.Kind.RESIZE to { showResizeSheet() }),
+            "saves" to (SketchIcons.Kind.SAVE to { showSavesSheet() }),
+            "export" to (SketchIcons.Kind.EXPORT to { showExportSheet() }),
+            "speedpaint" to (SketchIcons.Kind.VIDEO to { showSpeedpaintSheet() }),
+            "clear" to (SketchIcons.Kind.CLEAR to {
+                engine.clearActiveLayer(); canvasView.invalidate(); updateStatus()
+            })
         )
-        entries.forEach { (kind, desc, action) ->
-            val btn = makeIconBtn(kind, desc, action)
+        toolbarConfigs.filter { it.visible && it.pinned }.forEach { cfg ->
+            val pair = actionMap[cfg.id] ?: return@forEach
+            val btn = makeIconBtn(pair.first, cfg.label, pair.second)
             toolbarRow.addView(btn, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginEnd = dp(3) })
         }
     }
@@ -493,34 +974,41 @@ class SketchMiniActivity : AppCompatActivity() {
         offsetDrawBtn.visibility = if (tool == SketchEngine.Tool.OFFSET_BRUSH) View.VISIBLE else View.GONE
         polyActionsRow.visibility = if (tool == SketchEngine.Tool.SELECTION && engine.selectionMode == SketchEngine.SelectionMode.POLY_LASSO) View.VISIBLE else View.GONE
         hapticTick()
+        rebuildToolOptionsBar()
         updateStatus()
     }
 
     private fun wireCanvasCallbacks() {
         canvasView.onColorPicked = { c ->
-            if (!lastColorSwatches.contains(c)) lastColorSwatches.add(0, c)
+            lastColorSwatches.remove(c)
+            lastColorSwatches.add(0, c)
+            if (lastColorSwatches.size > 16) lastColorSwatches.removeAt(lastColorSwatches.lastIndex)
             rebuildPaletteRibbon()
+            updatePaletteFab()
             updateStatus()
         }
         canvasView.onStatusChanged = { msg -> statusTv.text = msg }
         canvasView.onTwoFingerUndo = { performUndo() }
         canvasView.onHapticTick = { hapticTick() }
         canvasView.onTextTap = { cx, cy -> showTextInsertSheet(cx, cy) }
+        canvasView.onViewportChanged = { pct -> zoomBadgeBtn.text = "${pct}%"; updateStatus() }
+        canvasView.onTransformStateChanged = { updateTransformActionBar() }
+        canvasView.onCanvasEdgeResized = { nw, nh ->
+            engine.resizeCanvas(nw, nh, SketchBrushEngine.Anchor.TOP_LEFT, lockAspect = false, scaleContent = false, smoothing = true)
+            updateStatus()
+            canvasView.invalidate()
+        }
     }
 
     private fun performUndo() {
         if (engine.undo()) {
-            hapticTick()
-            canvasView.invalidate()
-            updateStatus()
+            hapticTick(); canvasView.invalidate(); updateStatus()
         }
     }
 
     private fun performRedo() {
         if (engine.redo()) {
-            hapticTick()
-            canvasView.invalidate()
-            updateStatus()
+            hapticTick(); canvasView.invalidate(); updateStatus()
         }
     }
 
@@ -533,10 +1021,7 @@ class SketchMiniActivity : AppCompatActivity() {
             }
         }
         if (isUndo) pendingHoldUndoRunnable = run else pendingHoldRedoRunnable = run
-        view.setOnLongClickListener {
-            mainHandler.post(run)
-            true
-        }
+        view.setOnLongClickListener { mainHandler.post(run); true }
         view.setOnTouchListener { _, ev ->
             if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
                 mainHandler.removeCallbacks(run)
@@ -547,17 +1032,17 @@ class SketchMiniActivity : AppCompatActivity() {
 
     private fun toggleBannerMode() {
         canvasView.readOnlyBannerMode = !canvasView.readOnlyBannerMode
-        toolbarScroll.visibility = if (canvasView.readOnlyBannerMode) View.GONE else View.VISIBLE
-        paletteRibbon.visibility = if (canvasView.readOnlyBannerMode) View.GONE else View.VISIBLE
+        reparentBars()
         updateStatus()
-        Toast.makeText(this, if (canvasView.readOnlyBannerMode) "Banner mode ON (Vol Up+Down = Menu)" else "Banner mode OFF", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, if (canvasView.readOnlyBannerMode) "Banner mode ON (Vol Up+Down = Settings)" else "Banner mode OFF", Toast.LENGTH_SHORT).show()
     }
 
     private fun updateStatus() {
         val zoomPct = (engine.currentZoom() * 100f).toInt()
         val ramMb = SketchMemoryBudget.formatBytes(memoryManager.snapshot().trackedRamBytes)
         val tag = if (canvasView.readOnlyBannerMode) "BANNER" else engine.activeTool.name
-        statusTv.text = "$tag · ${engine.canvasWidth}x${engine.canvasHeight} · ${zoomPct}% · $ramMb"
+        statusTv.text = "$tag · ${engine.canvasWidth}x${engine.canvasHeight} · L${engine.activeLayerIndex + 1}/${engine.layers.size} · $ramMb"
+        zoomBadgeBtn.text = "${zoomPct}%"
     }
 
     private fun applyTheme() {
@@ -569,11 +1054,16 @@ class SketchMiniActivity : AppCompatActivity() {
 
         rootFrame.setBackgroundColor(bg)
         topBar.setBackgroundColor(bar)
+        toolOptionsScroll.setBackgroundColor(bar)
         toolbarScroll.setBackgroundColor(bar)
         paletteRibbon.setBackgroundColor(bar)
         statusTv.setTextColor(muted)
         floatingToolPanel.background = makeRoundedBg(bar, border, 12f)
         floatingColorPanel.background = makeRoundedBg(bar, border, 12f)
+        quickLayersPopover.background = makeRoundedBg(Color.argb(242, Color.red(bar), Color.green(bar), Color.blue(bar)), border, 14f)
+        transformActionBar.background = makeRoundedBg(Color.argb(235, Color.red(bar), Color.green(bar), Color.blue(bar)), Color.parseColor("#06B6D4"), 12f)
+        zoomBadgeBtn.background = makeRoundedBg(Color.argb(215, Color.red(bar), Color.green(bar), Color.blue(bar)), border, 16f)
+        zoomBadgeBtn.setTextColor(fg)
         offsetDrawBtn.background = makeRoundedBg(Color.parseColor("#0284C7"), Color.parseColor("#38BDF8"), 14f)
         offsetDrawBtn.setTextColor(Color.WHITE)
         canvasView.isDarkTheme = isDarkTheme
@@ -583,15 +1073,41 @@ class SketchMiniActivity : AppCompatActivity() {
                 (v.getChildAt(0) as TextView).setTextColor(fg)
             }
         }
+        updatePaletteFab()
         canvasView.invalidate()
     }
 
-    private fun applyWindowOptions() {
-        if (keepScreenOn) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    private fun syncSettingsToRuntime() {
+        canvasView.checkerBrightness = settings.checkerBrightness
+        canvasView.twoFingerZoomEnabled = settings.twoFingerZoom
+        canvasView.twoFingerTapUndoEnabled = settings.twoFingerTapUndo
+        canvasView.pipetteHoldEnabled = settings.pipetteHoldEnabled
+        canvasView.eyedropperHoldMs = settings.eyedropperHoldMs.toLong()
+        canvasView.offsetCursorSpeed = settings.offsetCursorSpeed
+        canvasView.allowCanvasResizeHandles = settings.allowCanvasResizeHandles
+        canvasView.allowPanOutsideTransform = settings.allowPanOutsideTransform
+        canvasView.stylusOnlyMode = settings.stylusOnlyMode
+        canvasView.setHardwareAccelerationEnabled(settings.hwAccelEnabled)
+
+        floatingToolPanel.visibility = if (settings.showFloatingToolSelector) View.VISIBLE else View.GONE
+        floatingColorPanel.visibility = if (settings.showFloatingColorSelector) View.VISIBLE else View.GONE
+
+        if (settings.keepScreenOn) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val lp = window.attributes
-        lp.screenBrightness = if (maxBrightness) 1.0f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        lp.screenBrightness = if (settings.maxBrightness) 1.0f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
         window.attributes = lp
+        requestedOrientation = when (settings.orientationMode) {
+            "PORTRAIT" -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            "LANDSCAPE" -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+        reparentBars()
+        rebuildPaletteRibbon()
+        rebuildToolbar()
+        rebuildToolOptionsBar()
+        saveSketchPrefs()
+        canvasView.invalidate()
     }
 
     private fun applyAppLockWindowSecurity() {
@@ -600,453 +1116,402 @@ class SketchMiniActivity : AppCompatActivity() {
         else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
     }
 
-    // ---- Modal Sheets (zero AlertDialog.Builder) ----
+    private fun regDlg(d: Dialog) {
+        d.setOnDismissListener { activeDialogs.remove(d) }
+        activeDialogs.add(d)
+    }
 
-    private fun showSheet(title: String, buildBody: (LinearLayout, Dialog) -> Unit) {
+    private fun openFullColorPicker() {
         val d = Dialog(this)
         d.requestWindowFeature(Window.FEATURE_NO_TITLE)
         d.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         val secure = runCatching { AppLockManager.getInstance(this).shouldUseFlagSecure() }.getOrDefault(false)
         if (secure) d.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-
         val bg = Color.parseColor(if (isDarkTheme) "#0E0E12" else "#FFFFFF")
-        val stroke = Color.parseColor(if (isDarkTheme) "#1E1E26" else "#E2E8F0")
-        val fg = Color.parseColor(if (isDarkTheme) "#F8FAFC" else "#0F172A")
-
-        val card = LinearLayout(this).apply {
+        val stroke = Color.parseColor(if (isDarkTheme) "#262D40" else "#CBD5E1")
+        val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = makeRoundedBg(bg, stroke, 16f)
-            setPadding(dp(16), dp(14), dp(16), dp(14))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
         }
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        header.addView(TextView(this).apply {
-            text = title
-            textSize = 15.5f
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            setTextColor(fg)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        header.addView(makeIconBtn(SketchIcons.Kind.CLOSE, "Close") { d.dismiss() })
-        card.addView(header)
-
-        val scroll = ScrollView(this)
-        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        scroll.addView(body)
-        buildBody(body, d)
-        card.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-
-        d.setContentView(card)
-        d.setOnDismissListener { activeDialogs.remove(d) }
-        d.window?.setLayout((resources.displayMetrics.widthPixels * 0.94f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
-        activeDialogs.add(d)
-        d.show()
-    }
-
-    private fun showRamModal() {
-        showSheet("RAM Breakdown") { body, d ->
-            val tv = TextView(this).apply {
-                text = memoryManager.buildReportText()
-                typeface = Typeface.MONOSPACE
-                fontFeatureSettings = "tnum"
-                textSize = 11.5f
-                setTextColor(Color.parseColor(if (isDarkTheme) "#CBD5E1" else "#334155"))
-                setPadding(0, dp(6), 0, dp(10))
+        val picker = SketchColorPickerView(
+            context = this,
+            initialColor = engine.activeColor,
+            backgroundColorRef = engine.backgroundColor,
+            recentSwatches = lastColorSwatches,
+            customSwatches = customPaletteSwatches,
+            isDarkTheme = isDarkTheme,
+            onSwapWithBg = {
+                val prevFg = engine.activeColor
+                engine.activeColor = engine.backgroundColor
+                engine.backgroundColor = prevFg
+                engine.backgroundOpacity = if (Color.alpha(prevFg) == 0) 0 else 255
+                canvasView.invalidate(); updatePaletteFab(); d.dismiss()
             }
-            body.addView(tv)
-            body.addView(makeFullBtn("Release Caches & Spill Undo") {
-                memoryManager.releaseCaches()
-                tv.text = memoryManager.buildReportText()
-                updateStatus()
-            })
-            body.addView(makeFullBtn("Done") { d.dismiss() })
+        ) { col ->
+            engine.activeColor = col
+            updatePaletteFab()
+            updateStatus()
         }
+        box.addView(picker)
+        box.addView(makeFullBtn("Apply Color") {
+            val c = picker.getSelectedColor()
+            engine.activeColor = c
+            lastColorSwatches.remove(c)
+            lastColorSwatches.add(0, c)
+            if (lastColorSwatches.size > 16) lastColorSwatches.removeAt(lastColorSwatches.lastIndex)
+            rebuildPaletteRibbon(); updatePaletteFab(); saveSketchPrefs(); d.dismiss()
+        })
+        d.setContentView(box)
+        d.window?.setLayout((resources.displayMetrics.widthPixels * 0.94f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+        regDlg(d); d.show()
     }
 
     private fun showBrushStudioSheet() {
-        showSheet("Brush Tip Studio (${engine.customTips.size} custom)") { body, d ->
-            val preview = ImageView(this).apply {
-                minimumHeight = dp(76)
-                scaleType = ImageView.ScaleType.FIT_CENTER
-            }
-            val loadTv = TextView(this).apply {
-                typeface = Typeface.MONOSPACE
-                textSize = 11f
-            }
-            fun refreshPreview() {
-                val est = SketchBrushEngine.estimateStrokeCost(engine.activeTip, engine.brushSizePx, 280f)
-                loadTv.text = "Est: ${String.format(Locale.US, "%.1f", est.estimatedMs)} ms (${est.stampCount} stamps)${if (est.highLoadWarning) " · HIGH LOAD" else ""}"
-                loadTv.setTextColor(Color.parseColor(if (est.highLoadWarning) "#F59E0B" else "#22C55E"))
-                val bmp = Bitmap.createBitmap(420, 96, Bitmap.Config.ARGB_8888)
-                val c = Canvas(bmp)
-                val paint = Paint(if (engine.pixelArtMode && !engine.pixelArtAntiAlias) 0 else Paint.ANTI_ALIAS_FLAG).apply { color = engine.activeColor }
-                val samples = SketchBrushEngine.generateSegmentStamps(engine.activeTip, 28f, 48f, 392f, 48f, engine.brushSizePx.coerceIn(6f, 44f), engine.brushOpacityPct / 100f, 0.85f, 0.3f, 0.5f, 7, true)
-                samples.forEach { s ->
-                    paint.alpha = (s.opacity01 * 255f).toInt().coerceIn(8, 255)
-                    c.drawCircle(s.x, s.y, s.diameter / 2f, paint)
-                }
-                preview.setImageBitmap(bmp)
-            }
-            body.addView(preview)
-            body.addView(loadTv)
-            refreshPreview()
-
-            body.addView(makeSectionLabel("16 Preset Tips"))
-            val allTips = SketchBrushEngine.PRESET_TIPS + engine.customTips
-            allTips.forEach { tip ->
-                body.addView(makeFullBtn("${tip.name} (${tip.shape.name} · ${tip.blendMode.name})") {
-                    engine.activeTip = tip
-                    refreshPreview()
-                })
-            }
-            body.addView(makeFullBtn("Toggle Pixel-Art Mode (${if (engine.pixelArtMode) "ON" else "OFF"})") {
-                engine.pixelArtMode = !engine.pixelArtMode
-                refreshPreview()
-                canvasView.invalidate()
-            })
-            body.addView(makeFullBtn("Import .txt Tip (max 4 MiB)") { d.dismiss(); pickFile(REQ_IMPORT_TIP, "text/*") })
-            body.addView(makeFullBtn("Export Active Tip (.txt)") { d.dismiss(); createFile(REQ_EXPORT_TIP, "text/plain", "${engine.activeTip.id}.txt") })
-        }
+        SketchStudioSheets.showBrushStudioDialog(
+            context = this,
+            engine = engine,
+            isDarkTheme = isDarkTheme,
+            checkerBrightness = settings.checkerBrightness,
+            favoriteTipIds = favoriteTipIds,
+            onTipUpdated = { rebuildToolOptionsBar(); canvasView.invalidate(); saveSketchPrefs() },
+            onImportTipTxt = { pickFile(REQ_IMPORT_TIP, "text/*") },
+            onExportTipTxt = { createFile(REQ_EXPORT_TIP, "text/plain", "${engine.activeTip.id}.txt") },
+            registerDialog = { regDlg(it) }
+        )
     }
 
     private fun showLayersSheet() {
-        showSheet("Layers (${engine.layers.size}/16)") { body, d ->
-            body.addView(makeFullBtn("+ Add Blank Layer") {
-                if (!engine.addLayer()) Toast.makeText(this, "RAM limit or max layers reached", Toast.LENGTH_SHORT).show()
-                d.dismiss(); showLayersSheet(); canvasView.invalidate()
-            })
-            engine.layers.indices.reversed().forEach { idx ->
-                val layer = engine.layers[idx]
-                val activeMark = if (idx == engine.activeLayerIndex) "[ACTIVE] " else ""
-                val visMark = if (layer.visible) "ON" else "OFF"
-                body.addView(makeSectionLabel("$activeMark${layer.name} · $visMark · ${layer.opacity * 100 / 255}%"))
-                val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                row.addView(makeSmallPillBtn("Use") { engine.selectLayer(idx); d.dismiss(); showLayersSheet() })
-                row.addView(makeSmallPillBtn("Eye") { engine.toggleLayerVisibility(idx); canvasView.invalidate(); d.dismiss(); showLayersSheet() })
-                row.addView(makeSmallPillBtn("Dup") { engine.duplicateLayer(idx); d.dismiss(); showLayersSheet() })
-                row.addView(makeSmallPillBtn("Merge") { engine.mergeDown(idx); canvasView.invalidate(); d.dismiss(); showLayersSheet() })
-                row.addView(makeSmallPillBtn("Del") { engine.deleteLayer(idx); canvasView.invalidate(); d.dismiss(); showLayersSheet() })
-                body.addView(row)
-
-                val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                row2.addView(makeSmallPillBtn("Up") { engine.moveLayer(idx, 1); canvasView.invalidate(); d.dismiss(); showLayersSheet() })
-                row2.addView(makeSmallPillBtn("Down") { engine.moveLayer(idx, -1); canvasView.invalidate(); d.dismiss(); showLayersSheet() })
-                row2.addView(makeSmallPillBtn("Flip H") { engine.flipLayer(idx, true); canvasView.invalidate() })
-                row2.addView(makeSmallPillBtn("Flip V") { engine.flipLayer(idx, false); canvasView.invalidate() })
-                row2.addView(makeSmallPillBtn("Invert") { engine.applyLayerColorFilter(idx, invert = true); canvasView.invalidate() })
-                body.addView(row2)
-
-                val opSeek = SeekBar(this).apply {
-                    max = 255; progress = layer.opacity
-                    setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                        override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                            if (fromUser) { engine.setLayerOpacity(idx, p); canvasView.invalidate() }
-                        }
-                        override fun onStartTrackingTouch(sb: SeekBar?) {}
-                        override fun onStopTrackingTouch(sb: SeekBar?) {}
-                    })
-                }
-                body.addView(opSeek)
-            }
-        }
-    }
-
-    private fun showCanvasGridSheet() {
-        showSheet("Grid, Background & Modes") { body, d ->
-            body.addView(makeSectionLabel("Grid Overlay"))
-            SketchEngine.GridMode.values().forEach { mode ->
-                body.addView(makeFullBtn("${if (engine.gridMode == mode) "✓ " else ""}${mode.name}") {
-                    engine.gridMode = mode; canvasView.invalidate(); d.dismiss()
-                })
-            }
-            body.addView(makeSectionLabel("Line / Arrow / Shape Style"))
-            body.addView(makeFullBtn("Line: ${engine.lineStyle.name} (tap to cycle)") {
-                val vals = SketchEngine.LineStyle.values()
-                engine.lineStyle = vals[(engine.lineStyle.ordinal + 1) % vals.size]
-                d.dismiss(); showCanvasGridSheet()
-            })
-            body.addView(makeFullBtn("Arrow: ${engine.arrowStyle.name} · Rev=${engine.arrowReverse}") {
-                val vals = SketchEngine.ArrowStyle.values()
-                engine.arrowStyle = vals[(engine.arrowStyle.ordinal + 1) % vals.size]
-                d.dismiss(); showCanvasGridSheet()
-            })
-            body.addView(makeFullBtn("Shape: ${engine.shapeKind.name} · Fill=${engine.shapeFilled}") {
-                val vals = SketchEngine.ShapeKind.values()
-                engine.shapeKind = vals[(engine.shapeKind.ordinal + 1) % vals.size]
-                engine.shapeFilled = !engine.shapeFilled
-                d.dismiss(); showCanvasGridSheet()
-            })
-            body.addView(makeFullBtn("Selection: ${engine.selectionMode.name}") {
-                val vals = SketchEngine.SelectionMode.values()
-                engine.selectionMode = vals[(engine.selectionMode.ordinal + 1) % vals.size]
-                polyActionsRow.visibility = if (engine.activeTool == SketchEngine.Tool.SELECTION && engine.selectionMode == SketchEngine.SelectionMode.POLY_LASSO) View.VISIBLE else View.GONE
-                d.dismiss(); showCanvasGridSheet()
-            })
-            if (engine.selection != null) {
-                body.addView(makeFullBtn("Selection: Copy / Flip H / Remove BG / Binarize / Commit") {
-                    engine.commitSelection(); canvasView.invalidate(); d.dismiss()
-                })
-                body.addView(makeFullBtn("Remove Selection Background") { engine.removeSelectionBackground(); canvasView.invalidate() })
-                body.addView(makeFullBtn("Binarize Selection") { engine.binarizeSelection(); canvasView.invalidate() })
-                body.addView(makeFullBtn("Flip Selection Horizontal") { engine.flipSelection(true); canvasView.invalidate() })
-                body.addView(makeFullBtn("Duplicate Selection") { engine.copySelectionInPlace(); canvasView.invalidate() })
-            }
-            body.addView(makeFullBtn("Toggle Transparent Background") {
-                engine.backgroundOpacity = if (engine.backgroundOpacity > 0) 0 else 255
-                canvasView.invalidate()
-            })
-            body.addView(makeFullBtn("Cycle Checkerboard Size (${engine.checkerboardSizePx} px)") {
-                engine.checkerboardSizePx = when (engine.checkerboardSizePx) { 12 -> 24; 24 -> 40; else -> 12 }
-                canvasView.invalidate(); d.dismiss(); showCanvasGridSheet()
-            })
-        }
+        SketchStudioSheets.showLayersDialog(
+            context = this,
+            engine = engine,
+            isDarkTheme = isDarkTheme,
+            onCanvasInvalidated = { canvasView.invalidate(); updateStatus() },
+            onPickReferenceImage = { pickFile(REQ_IMPORT_REF, "image/*") },
+            registerDialog = { regDlg(it) }
+        )
     }
 
     private fun showResizeSheet() {
-        showSheet("Canvas Resize (min 8x8 px)") { body, d ->
-            val wEt = EditText(this).apply { setText(engine.canvasWidth.toString()); hint = "Width px" }
-            val hEt = EditText(this).apply { setText(engine.canvasHeight.toString()); hint = "Height px" }
-            val lockAspectCb = CheckBox(this).apply { text = "Lock aspect ratio"; isChecked = true }
-            val scaleCb = CheckBox(this).apply { text = "Scale artwork"; isChecked = false }
-            val smoothCb = CheckBox(this).apply { text = "Smoothing (anti-alias)"; isChecked = true }
-            val summaryTv = TextView(this).apply { typeface = Typeface.MONOSPACE; textSize = 11f }
-            var anchor = SketchBrushEngine.Anchor.CENTER
+        SketchStudioSheets.showResizeDialog(
+            context = this,
+            engine = engine,
+            memoryManager = memoryManager,
+            isDarkTheme = isDarkTheme,
+            onApplied = { canvasView.resetView(false); updateStatus() },
+            registerDialog = { regDlg(it) }
+        )
+    }
 
-            fun refreshSummary() {
-                val rw = wEt.text.toString().toIntOrNull() ?: engine.canvasWidth
-                val rh = hEt.text.toString().toIntOrNull() ?: engine.canvasHeight
-                summaryTv.text = SketchBrushEngine.computeResizePlacement(engine.canvasWidth, engine.canvasHeight, rw, rh, anchor, lockAspectCb.isChecked, scaleCb.isChecked).summary
-            }
-            body.addView(wEt); body.addView(hEt)
-            body.addView(lockAspectCb); body.addView(scaleCb); body.addView(smoothCb)
-            body.addView(summaryTv)
-            refreshSummary()
-            body.addView(makeFullBtn("Apply Resize") {
-                val rw = wEt.text.toString().toIntOrNull() ?: engine.canvasWidth
-                val rh = hEt.text.toString().toIntOrNull() ?: engine.canvasHeight
-                val res = engine.resizeCanvas(rw, rh, anchor, lockAspectCb.isChecked, scaleCb.isChecked, smoothCb.isChecked)
+    private fun showSavesSheet() {
+        SketchGallerySheet.show(
+            context = this,
+            engine = engine,
+            worker = worker,
+            isDarkTheme = isDarkTheme,
+            duressDecoy = duressDecoy,
+            activeProjectId = activeProjectId,
+            activeProjectName = activeProjectName,
+            newCanvasPreset = settings.newCanvasPreset,
+            onOpenProject = { meta, version ->
+                if (duressDecoy) return@show
+                worker.execute {
+                    val loaded = SketchStorage.loadProject(this, meta.id, version, meta.isAutosave)
+                    if (loaded != null) {
+                        mainHandler.post {
+                            engine.loadProjectBundle(loaded.first, loaded.second)
+                            activeProjectId = if (meta.isAutosave) null else meta.id
+                            activeProjectName = meta.name
+                            canvasView.resetView(false); updateStatus()
+                        }
+                    }
+                }
+            },
+            onSaveCurrent = { name, saveHist, done ->
+                if (duressDecoy) return@show
+                val pid = activeProjectId
+                val prebuilt = engine.capturePrebuiltSavePayload(pid ?: ("sk_" + System.currentTimeMillis().toString().takeLast(6)), name, saveHist)
+                worker.execute {
+                    val saved = SketchStorage.saveProject(this, prebuilt.projectId, name, engine, saveHist, prebuiltPayload = prebuilt)
+                    if (saved != null && !duressDecoy && settings.safMirrorTreeUri.isNotBlank()) {
+                        mirrorProjectToSafTree(saved.name)
+                    }
+                    mainHandler.post {
+                        if (saved != null) { activeProjectId = saved.id; activeProjectName = saved.name }
+                        Toast.makeText(this, if (saved != null) "Saved $name" else "Save failed", Toast.LENGTH_SHORT).show()
+                        done()
+                    }
+                }
+            },
+            onCreateNewCanvas = { cw, ch, _ ->
+                engine.dispose()
+                engine = SketchEngine(cacheDir, memoryManager, cw, ch).apply { backgroundExecutor = worker }
+                canvasView = SketchCanvasView(this, engine).apply {
+                    isDarkTheme = this@SketchMiniActivity.isDarkTheme
+                }
+                canvasHost.removeViewAt(0)
+                canvasHost.addView(canvasView, 0, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                wireCanvasCallbacks()
+                syncSettingsToRuntime()
+                activeProjectId = null
+                activeProjectName = "Untitled Sketch"
                 canvasView.resetView(false)
                 updateStatus()
-                Toast.makeText(this, res.summary, Toast.LENGTH_SHORT).show()
-                d.dismiss()
-            })
+            },
+            onExportProjectZip = { meta ->
+                worker.execute {
+                    val loaded = SketchStorage.loadProject(this, meta.id, 1, false)
+                    if (loaded != null) {
+                        mainHandler.post {
+                            engine.loadProjectBundle(loaded.first, loaded.second)
+                            activeProjectId = meta.id; activeProjectName = meta.name
+                            createFile(REQ_EXPORT_ZIP, "application/zip", "${meta.name}.zip")
+                        }
+                    }
+                }
+            },
+            onExportProjectOra = { meta ->
+                worker.execute {
+                    val loaded = SketchStorage.loadProject(this, meta.id, 1, false)
+                    if (loaded != null) {
+                        mainHandler.post {
+                            engine.loadProjectBundle(loaded.first, loaded.second)
+                            activeProjectId = meta.id; activeProjectName = meta.name
+                            createFile(REQ_EXPORT_ORA, "application/octet-stream", "${meta.name}.ora")
+                        }
+                    }
+                }
+            },
+            registerDialog = { regDlg(it) }
+        )
+    }
+
+    private fun showExportSheet() {
+        SketchStudioSheets.showExportDialog(
+            context = this,
+            engine = engine,
+            isDarkTheme = isDarkTheme,
+            activeProjectName = activeProjectName,
+            duressDecoy = duressDecoy,
+            onExportRaster = { asJpeg, transparentPng, jpegQuality, pxScale, cropToSel ->
+                exportRasterFlow(asJpeg, transparentPng, jpegQuality, pxScale, cropToSel)
+            },
+            onExportPdf = { createFile(REQ_EXPORT_PDF, "application/pdf", "${activeProjectName}.pdf") },
+            onExportOra = { createFile(REQ_EXPORT_ORA, "application/octet-stream", "${activeProjectName}.ora") },
+            onImportOra = { pickFile(REQ_IMPORT_ORA, "*/*") },
+            onExportZip = { incHist ->
+                pendingZipIncludeHistory = incHist
+                createFile(REQ_EXPORT_ZIP, "application/zip", "${activeProjectName}.zip")
+            },
+            onExportBatchZip = { createFile(REQ_EXPORT_BATCH_ZIP, "application/zip", "ferrite_sketches_batch.zip") },
+            onImportZip = { pickFile(REQ_IMPORT_ZIP, "application/zip") },
+            onShareGeneric = { shareGenericImage() },
+            onSendToFerriteChat = { sendToFerriteChat() },
+            registerDialog = { regDlg(it) }
+        )
+    }
+
+    private fun showSpeedpaintSheet() {
+        SketchStudioSheets.showSpeedpaintDialog(
+            context = this,
+            engine = engine,
+            worker = worker,
+            isDarkTheme = isDarkTheme,
+            cancelHolder = exportSpeedpaintCancel,
+            onShareVideo = { file ->
+                val uri = runCatching {
+                    FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
+                }.getOrNull() ?: return@showSpeedpaintDialog
+                val share = Intent(Intent.ACTION_SEND).apply {
+                    type = "video/mp4"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(Intent.createChooser(share, "Share Speedpaint"))
+            },
+            registerDialog = { regDlg(it) },
+            onShareGif = { file ->
+                if (!duressDecoy) {
+                    runCatching {
+                        com.example.floatingvolume.AsmModelOrchestrator.getInstance(this).libraryStore.registerOrUpdate(
+                            com.example.floatingvolume.LibraryEntry(
+                                id = file.name,
+                                canonicalPathOrUri = file.absolutePath,
+                                title = file.nameWithoutExtension,
+                                category = com.example.floatingvolume.LibraryCategory.VIDEO,
+                                sourceModule = "sketch_speedpaint",
+                                mimeType = "image/gif",
+                                sizeBytes = file.length(),
+                                createdAtMs = System.currentTimeMillis(),
+                                tags = listOf("sketch", "timelapse", "gif")
+                            )
+                        )
+                    }
+                }
+                val uri = runCatching {
+                    FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
+                }.getOrNull() ?: return@showSpeedpaintDialog
+                val share = Intent(Intent.ACTION_SEND).apply {
+                    type = "image/gif"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(Intent.createChooser(share, "Share Animated GIF"))
+            }
+        )
+    }
+
+    private fun openSettingsSheet() {
+        SketchSettingsSheet.show(
+            context = this,
+            engine = engine,
+            state = settings,
+            isDarkTheme = isDarkTheme,
+            recentColors = lastColorSwatches,
+            onStateChanged = { syncSettingsToRuntime() },
+            onOpenBrushStudio = { showBrushStudioSheet() },
+            onSwapColors = {
+                val fg = engine.activeColor
+                engine.activeColor = engine.backgroundColor
+                engine.backgroundColor = fg
+                engine.backgroundOpacity = if (Color.alpha(fg) == 0) 0 else 255
+                updatePaletteFab(); canvasView.invalidate()
+            },
+            onTriggerEinkFlash = { canvasView.triggerEinkFlash() },
+            onImportSettingsTxt = { pickFile(REQ_IMPORT_SETTINGS, "text/*") },
+            onExportSettingsTxt = { createFile(REQ_EXPORT_SETTINGS, "text/plain", "ferrite_sketch_settings.txt") },
+            onResetAllSettings = {
+                applySettingsMap(emptyMap())
+                settings.buttonShapeName = "SQUIRCLE"; settings.checkerBrightness = 50
+                settings.paletteRows = 1; settings.paletteAtTop = false; settings.placeToolStripAtTop = false
+                settings.autosaveCount = 6; settings.autoOpenLast = false; settings.ferriteWatermark = false
+                settings.safMirrorTreeUri = ""
+                syncSettingsToRuntime()
+                Toast.makeText(this, "Settings reset to defaults", Toast.LENGTH_SHORT).show()
+            },
+            registerDialog = { regDlg(it) },
+            onPickSafMirrorTree = if (duressDecoy) null else ({
+                runCatching {
+                    val i = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                    }
+                    startActivityForResult(i, REQ_PICK_SAF_MIRROR_TREE)
+                }.onFailure {
+                    Toast.makeText(this, "No folder picker available", Toast.LENGTH_SHORT).show()
+                }
+            }),
+            onClearSafMirrorTree = {
+                settings.safMirrorTreeUri = ""
+                saveSketchPrefs()
+                Toast.makeText(this, "SAF backup mirror disabled", Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+
+    private fun mirrorProjectToSafTree(projectName: String) {
+        if (duressDecoy || settings.safMirrorTreeUri.isBlank()) return
+        runCatching {
+            val treeUri = Uri.parse(settings.safMirrorTreeUri)
+            val parentDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+            val safeName = projectName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "sketch" } + ".zip"
+            val docUri = DocumentsContract.createDocument(contentResolver, parentDocUri, "application/zip", safeName) ?: return
+            contentResolver.openOutputStream(docUri)?.use { out ->
+                SketchStorage.writeBundleZip(engine.exportProjectBundle(activeProjectId ?: "mirror", projectName, includeHistory = false), out)
+            }
         }
     }
 
     private fun showTextInsertSheet(cx: Float, cy: Float) {
-        showSheet("Insert Text") { body, d ->
-            val et = EditText(this).apply { setText(engine.lastText); hint = "Enter text" }
-            val outlineCb = CheckBox(this).apply { text = "Text outline"; isChecked = engine.textOutline }
-            body.addView(et)
-            body.addView(outlineCb)
-            body.addView(makeFullBtn("Place on Canvas") {
-                engine.textOutline = outlineCb.isChecked
-                engine.drawTextAt(et.text.toString(), cx, cy)
-                canvasView.invalidate()
-                d.dismiss()
-            })
-            body.addView(makeFullBtn("Import Custom Font (.ttf / .otf / .zip)") { d.dismiss(); pickFile(REQ_IMPORT_FONT, "*/*") })
+        val d = Dialog(this)
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        d.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        val bg = Color.parseColor(if (isDarkTheme) "#0E0E12" else "#FFFFFF")
+        val stroke = Color.parseColor(if (isDarkTheme) "#262D40" else "#CBD5E1")
+        val fg = Color.parseColor(if (isDarkTheme) "#F8FAFC" else "#0F172A")
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; background = makeRoundedBg(bg, stroke, 16f); setPadding(dp(14), dp(12), dp(14), dp(12))
         }
+        val et = EditText(this).apply { setText(engine.lastText); hint = "Enter text"; setTextColor(fg) }
+        val outlineCb = CheckBox(this).apply { text = "Text outline"; isChecked = engine.textOutline; setTextColor(fg) }
+        val frameCb = CheckBox(this).apply { text = "Background pill frame"; isChecked = Color.alpha(engine.textFrameColor) > 0; setTextColor(fg) }
+        box.addView(TextView(this).apply { text = "Interactive Text"; textSize = 15f; typeface = Typeface.DEFAULT_BOLD; setTextColor(fg) })
+        box.addView(et); box.addView(outlineCb); box.addView(frameCb)
+        box.addView(makeFullBtn("Stage on Canvas (Drag / Scale / Rotate)") {
+            engine.textOutline = outlineCb.isChecked
+            engine.textFrameColor = if (frameCb.isChecked) Color.argb(180, 14, 14, 18) else Color.TRANSPARENT
+            engine.startInteractiveText(et.text.toString(), cx, cy)
+            updateTransformActionBar()
+            canvasView.invalidate()
+            d.dismiss()
+        })
+        box.addView(makeFullBtn("Import Custom Font (.ttf / .otf / .zip)") { d.dismiss(); pickFile(REQ_IMPORT_FONT, "*/*") })
+        d.setContentView(box); regDlg(d); d.show()
     }
 
-    private fun showSavesSheet() {
-        showSheet("Internal Saves & Autosaves") { body, d ->
-            val nameEt = EditText(this).apply { setText(activeProjectName); hint = "Project name" }
-            val histCb = CheckBox(this).apply { text = "Persist undo history"; isChecked = false }
-            body.addView(nameEt); body.addView(histCb)
-            body.addView(makeFullBtn("Save Project (up to 3 versions)") {
-                val n = nameEt.text.toString().trim().ifBlank { "Untitled Sketch" }
-                worker.execute {
-                    val saved = SketchStorage.saveProject(this, activeProjectId, n, engine, histCb.isChecked)
-                    mainHandler.post {
-                        if (saved != null) { activeProjectId = saved.id; activeProjectName = saved.name }
-                        Toast.makeText(this, if (saved != null) "Saved $n" else "Save failed", Toast.LENGTH_SHORT).show()
-                        d.dismiss()
-                    }
-                }
-            })
-            val list = SketchStorage.listProjects(this, includeAutosaves = true)
-            if (list.isEmpty()) body.addView(makeSectionLabel("No saved projects yet"))
-            list.forEach { m ->
-                val badge = buildString {
-                    if (m.favorite) append("★ ")
-                    if (m.isAutosave) append("[AUTO] ")
-                    append(m.name)
-                }
-                body.addView(makeSectionLabel("$badge · ${m.width}x${m.height} · v${m.versionCount} · ${SketchMemoryBudget.formatBytes(m.sizeBytes)}"))
-                val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                r.addView(makeSmallPillBtn("Open") {
-                    worker.execute {
-                        val loaded = SketchStorage.loadProject(this, m.id, 1, m.isAutosave)
-                        if (loaded != null) {
-                            mainHandler.post {
-                                engine.loadProjectBundle(loaded.first, loaded.second)
-                                activeProjectId = m.id; activeProjectName = m.name
-                                canvasView.resetView(false); updateStatus(); d.dismiss()
-                            }
-                        }
-                    }
-                })
-                if (!m.isAutosave) {
-                    r.addView(makeSmallPillBtn("Fav") { SketchStorage.toggleFavorite(this, m.id); d.dismiss(); showSavesSheet() })
-                    r.addView(makeSmallPillBtn("Dup") { SketchStorage.duplicateProject(this, m.id); d.dismiss(); showSavesSheet() })
-                    r.addView(makeSmallPillBtn("ClrHist") { SketchStorage.clearProjectHistory(this, m.id); d.dismiss(); showSavesSheet() })
-                }
-                r.addView(makeSmallPillBtn("Del") { SketchStorage.deleteProject(this, m.id, m.isAutosave); d.dismiss(); showSavesSheet() })
-                body.addView(r)
+    private fun showRamModal() {
+        val d = Dialog(this)
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        d.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        val bg = Color.parseColor(if (isDarkTheme) "#0E0E12" else "#FFFFFF")
+        val stroke = Color.parseColor(if (isDarkTheme) "#262D40" else "#CBD5E1")
+        val fg = Color.parseColor(if (isDarkTheme) "#F8FAFC" else "#0F172A")
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; background = makeRoundedBg(bg, stroke, 16f); setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        box.addView(TextView(this).apply { text = "RAM Breakdown"; textSize = 15.5f; typeface = Typeface.DEFAULT_BOLD; setTextColor(fg) })
+        val tv = TextView(this).apply {
+            text = memoryManager.buildReportText(); typeface = Typeface.MONOSPACE; fontFeatureSettings = "tnum"
+            textSize = 11.5f; setTextColor(Color.parseColor(if (isDarkTheme) "#CBD5E1" else "#334155")); setPadding(0, dp(6), 0, dp(10))
+        }
+        box.addView(tv)
+        box.addView(makeFullBtn("Release Caches & Spill Undo") { memoryManager.releaseCaches(); tv.text = memoryManager.buildReportText(); updateStatus() })
+        box.addView(makeFullBtn("Done") { d.dismiss() })
+        d.setContentView(box); d.window?.setLayout((resources.displayMetrics.widthPixels * 0.92f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+        regDlg(d); d.show()
+    }
+
+    private fun buildPreparedExportBitmap(req: SafExportRequest): Bitmap {
+        val base = if (req.transparentPng && !req.asJpeg) {
+            engine.getCompositeBitmap().copy(Bitmap.Config.ARGB_8888, false)
+        } else {
+            engine.renderFlattenedWithBackground()
+        }
+        val sel = if (req.cropToSelection) engine.selection else null
+        val cropped = if (sel != null) {
+            val b = sel.bounds
+            val r = Rect(b.left.toInt(), b.top.toInt(), b.right.toInt(), b.bottom.toInt())
+            SketchStorage.exportFragment(base, r, null, null, nearestNeighbor = engine.pixelArtMode).also {
+                if (it !== base && !base.isRecycled) base.recycle()
             }
-        }
+        } else base
+        val outBmp = if (req.pixelScale > 1) {
+            val (pw, ph) = SketchBrushEngine.computePixelArtExportSize(cropped.width, cropped.height, req.pixelScale)
+            Bitmap.createScaledBitmap(cropped, pw, ph, false).also { if (it !== cropped && !cropped.isRecycled) cropped.recycle() }
+        } else cropped
+        return outBmp
     }
 
-    private fun showExportSheet() {
-        showSheet("Export & Interop") { body, d ->
-            body.addView(makeFullBtn("Export PNG to Gallery (MediaStore)") {
-                exportGallery(asJpeg = false); d.dismiss()
-            })
-            body.addView(makeFullBtn("Export JPEG to Gallery (MediaStore)") {
-                exportGallery(asJpeg = true); d.dismiss()
-            })
-            body.addView(makeFullBtn("Export Single-Page PDF") {
-                d.dismiss(); createFile(REQ_EXPORT_PDF, "application/pdf", "${activeProjectName}.pdf")
-            })
-            body.addView(makeFullBtn("Export OpenRaster (.ora)") {
-                d.dismiss(); createFile(REQ_EXPORT_ORA, "application/octet-stream", "${activeProjectName}.ora")
-            })
-            body.addView(makeFullBtn("Import OpenRaster (.ora)") {
-                d.dismiss(); pickFile(REQ_IMPORT_ORA, "*/*")
-            })
-            body.addView(makeFullBtn("Export Project ZIP") {
-                d.dismiss(); createFile(REQ_EXPORT_ZIP, "application/zip", "${activeProjectName}.zip")
-            })
-            body.addView(makeFullBtn("Export Batch All Projects ZIP") {
-                d.dismiss(); createFile(REQ_EXPORT_BATCH_ZIP, "application/zip", "ferrite_sketches_batch.zip")
-            })
-            body.addView(makeFullBtn("Import Project ZIP") {
-                d.dismiss(); pickFile(REQ_IMPORT_ZIP, "application/zip")
-            })
-            if (BuildConfig.FLAVOR == "full") {
-                body.addView(makeFullBtn("Share / Send to Chat (full flavor)") {
-                    d.dismiss(); shareToFerriteChat()
-                })
-            }
+    private fun exportRasterFlow(asJpeg: Boolean, transparentPng: Boolean, jpegQuality: Int, pxScale: Int, cropToSel: Boolean) {
+        val req = SafExportRequest(asJpeg, transparentPng, jpegQuality, pxScale, cropToSel)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            pendingSafExport = req
+            val ext = if (asJpeg) "jpg" else "png"
+            val mime = if (asJpeg) "image/jpeg" else "image/png"
+            createFile(REQ_EXPORT_SAF_RASTER, mime, "${activeProjectName}.${ext}")
+            return
         }
-    }
-
-    private fun showSpeedpaintSheet() {
-        showSheet("Speedpaint Timelapse (.mp4)") { body, d ->
-            val count = engine.getSpeedpaintFrameCount()
-            val status = TextView(this).apply {
-                text = "Recorded snapshots: $count (EGL14 + GLES20 -> MediaCodec -> MediaMuxer)"
-                typeface = Typeface.MONOSPACE
-                textSize = 11f
-            }
-            val videoView = VideoView(this).apply { visibility = View.GONE }
-            body.addView(status)
-            body.addView(videoView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(220)))
-            body.addView(makeFullBtn("Generate & Preview .mp4") {
-                if (count < 2) {
-                    Toast.makeText(this, "Draw at least 2 strokes first", Toast.LENGTH_SHORT).show()
-                    return@makeFullBtn
-                }
-                val cancel = AtomicBoolean(false)
-                exportSpeedpaintCancel = cancel
-                val outFile = File(cacheDir, "ferrite_timelapse.mp4")
-                worker.execute {
-                    val ok = SketchStorage.exportSpeedpaintMp4(
-                        framesProvider = { idx -> engine.decodeSpeedpaintFrame(idx) },
-                        frameCount = count,
-                        outFile = outFile,
-                        width = engine.canvasWidth,
-                        height = engine.canvasHeight,
-                        fps = 12,
-                        cancelFlag = cancel
-                    ) { cur, tot ->
-                        mainHandler.post { status.text = "Encoding $cur / $tot..." }
-                    }
-                    mainHandler.post {
-                        if (ok && outFile.exists()) {
-                            status.text = "Ready: ${SketchMemoryBudget.formatBytes(outFile.length())}"
-                            videoView.visibility = View.VISIBLE
-                            videoView.setVideoPath(outFile.absolutePath)
-                            videoView.start()
-                        } else {
-                            status.text = if (cancel.get()) "Canceled" else "Encoding failed on this device"
-                        }
-                    }
-                }
-            })
-            body.addView(makeFullBtn("Cancel Encoding") { exportSpeedpaintCancel?.set(true) })
-        }
-    }
-
-    private fun showMainMenuSheet() {
-        showSheet("Sketch Settings & Controls") { body, d ->
-            body.addView(makeFullBtn("Floating Tool Panel (${if (floatingToolPanel.visibility == View.VISIBLE) "ON" else "OFF"})") {
-                floatingToolPanel.visibility = if (floatingToolPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE; d.dismiss()
-            })
-            body.addView(makeFullBtn("Floating Color Panel (${if (floatingColorPanel.visibility == View.VISIBLE) "ON" else "OFF"})") {
-                floatingColorPanel.visibility = if (floatingColorPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE; d.dismiss()
-            })
-            body.addView(makeFullBtn("Reset View 1:1") { canvasView.resetView(oneToOne = true); updateStatus(); d.dismiss() })
-            body.addView(makeFullBtn("Fit Canvas") { canvasView.resetView(oneToOne = false); updateStatus(); d.dismiss() })
-            body.addView(makeFullBtn("Rotation Lock: ${if (engine.rotationLocked) "ON" else "OFF"}") {
-                engine.rotationLocked = !engine.rotationLocked; d.dismiss()
-            })
-            body.addView(makeFullBtn("Stylus-Only Mode: ${if (canvasView.stylusOnlyMode) "ON" else "OFF"}") {
-                canvasView.stylusOnlyMode = !canvasView.stylusOnlyMode; d.dismiss()
-            })
-            body.addView(makeFullBtn("Reset Pressure Calibration") { canvasView.pressureGain = 1.0f; Toast.makeText(this, "Pressure gain reset to 1.0x", Toast.LENGTH_SHORT).show() })
-            body.addView(makeFullBtn("Palette Ribbon: ${paletteRows} row(s) (${if (paletteAtTop) "Top" else "Bottom"})") {
-                paletteRows = if (paletteRows == 1) 3 else 1; rebuildPaletteRibbon(); saveSketchPrefs(); d.dismiss()
-            })
-            body.addView(makeFullBtn("Button Shape: ${buttonShape.name}") {
-                val vals = ButtonShape.values()
-                buttonShape = vals[(buttonShape.ordinal + 1) % vals.size]
-                rebuildToolbar(); saveSketchPrefs(); d.dismiss()
-            })
-            body.addView(makeFullBtn("Hardware Acceleration: ${if (hwAccelEnabled) "ON" else "OFF"}") {
-                hwAccelEnabled = !hwAccelEnabled; canvasView.setHardwareAccelerationEnabled(hwAccelEnabled); saveSketchPrefs(); d.dismiss()
-            })
-            body.addView(makeFullBtn("2-Finger Tap Undo: ${if (canvasView.twoFingerTapUndoEnabled) "ON" else "OFF"}") {
-                canvasView.twoFingerTapUndoEnabled = !canvasView.twoFingerTapUndoEnabled; d.dismiss()
-            })
-            body.addView(makeFullBtn("Back-Key Undo: ${if (backKeyUndo) "ON" else "OFF"}") {
-                backKeyUndo = !backKeyUndo; saveSketchPrefs(); d.dismiss()
-            })
-            body.addView(makeFullBtn("E-Ink Flash Clear") { canvasView.triggerEinkFlash(); d.dismiss() })
-            body.addView(makeFullBtn("Keep Screen On: ${if (keepScreenOn) "ON" else "OFF"}") {
-                keepScreenOn = !keepScreenOn; applyWindowOptions(); saveSketchPrefs(); d.dismiss()
-            })
-            body.addView(makeFullBtn("Max Brightness: ${if (maxBrightness) "ON" else "OFF"}") {
-                maxBrightness = !maxBrightness; applyWindowOptions(); saveSketchPrefs(); d.dismiss()
-            })
-            body.addView(makeFullBtn("Lock Orientation Toggle") {
-                requestedOrientation = if (requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_LOCKED) {
-                    ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                } else ActivityInfo.SCREEN_ORIENTATION_LOCKED
-                d.dismiss()
-            })
-            body.addView(makeFullBtn("Quick Gesture Guide") {
-                d.dismiss()
-                showSheet("Quick Gestures") { gb, _ ->
-                    gb.addView(makeSectionLabel("1 finger / stylus: Draw active tool\n2 fingers drag/pinch: Pan, zoom & rotate\n2 fingers quick tap: Undo\nHold on canvas: Eyedropper sample\nHold Undo/Redo: Multi-step repeat\nVol Up+Down together: Open menu (Banner mode)"))
-                }
-            })
-            body.addView(makeFullBtn("Export Settings (.txt)") { d.dismiss(); createFile(REQ_EXPORT_SETTINGS, "text/plain", "ferrite_sketch_settings.txt") })
-            body.addView(makeFullBtn("Import Settings (.txt)") { d.dismiss(); pickFile(REQ_IMPORT_SETTINGS, "text/*") })
-        }
-    }
-
-    private fun exportGallery(asJpeg: Boolean) {
         worker.execute {
-            val flat = engine.renderFlattenedWithBackground()
-            val outBmp = if (engine.pixelArtMode) {
-                val (pw, ph) = SketchBrushEngine.computePixelArtExportSize(flat.width, flat.height, 4)
-                Bitmap.createScaledBitmap(flat, pw, ph, false).also { if (it !== flat) flat.recycle() }
-            } else flat
-            val uri = SketchStorage.exportMediaStoreImage(this, outBmp, activeProjectName, asJpeg)
+            val outBmp = buildPreparedExportBitmap(req)
+            val uri = SketchStorage.exportMediaStoreImage(
+                context = this,
+                bitmap = outBmp,
+                baseName = activeProjectName,
+                asJpeg = asJpeg,
+                jpegQuality = jpegQuality,
+                bgColor = engine.backgroundColor,
+                bgOpacity = engine.backgroundOpacity
+            )
             if (!outBmp.isRecycled) outBmp.recycle()
             mainHandler.post {
                 Toast.makeText(this, if (uri != null) "Saved to Pictures/FerriteSketch" else "Export failed", Toast.LENGTH_SHORT).show()
@@ -1054,11 +1519,17 @@ class SketchMiniActivity : AppCompatActivity() {
         }
     }
 
-    private fun shareToFerriteChat() {
+    private fun shareGenericImage() {
         worker.execute {
             val flat = engine.renderFlattenedWithBackground()
-            val uri = SketchStorage.exportMediaStoreImage(this, flat, activeProjectName, false)
+            val outFile = File(cacheDir, "ferrite_sketch_share.png")
+            val ok = runCatching {
+                outFile.outputStream().use { out ->
+                    SketchStorage.exportToStream(flat, out, asJpeg = false)
+                }
+            }.getOrDefault(false)
             if (!flat.isRecycled) flat.recycle()
+            val uri = if (ok) runCatching { FileProvider.getUriForFile(this, "${packageName}.fileprovider", outFile) }.getOrNull() else null
             mainHandler.post {
                 if (uri != null) {
                     val share = Intent(Intent.ACTION_SEND).apply {
@@ -1067,21 +1538,54 @@ class SketchMiniActivity : AppCompatActivity() {
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
                     startActivity(Intent.createChooser(share, "Share Sketch"))
+                } else {
+                    Toast.makeText(this, "Could not prepare share image", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun sendToFerriteChat() {
+        if (!BuildConfig.IS_FULL_EDITION || duressDecoy) {
+            shareGenericImage()
+            return
+        }
+        worker.execute {
+            val flat = engine.renderFlattenedWithBackground()
+            val outFile = File(cacheDir, "ferrite_sketch_chat_ocr.png")
+            val ok = runCatching {
+                outFile.outputStream().use { out ->
+                    SketchStorage.exportToStream(flat, out, asJpeg = false)
+                }
+            }.getOrDefault(false)
+            if (!flat.isRecycled) flat.recycle()
+            val uri = if (ok) runCatching { FileProvider.getUriForFile(this, "${packageName}.fileprovider", outFile) }.getOrNull() else null
+            mainHandler.post {
+                if (uri != null) {
+                    markReturnToken()
+                    val chatIntent = Intent(this, MainActivity::class.java).apply {
+                        putExtra(MainActivity.EXTRA_ATTACH_SKETCH_URI, uri.toString())
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    }
+                    startActivity(chatIntent)
+                    finish()
+                } else {
+                    Toast.makeText(this, "Could not attach image to Ferrite Chat", Toast.LENGTH_SHORT).show()
                 }
             }
         }
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (volumeShortcuts) {
+        if (settings.volumeShortcuts) {
             if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
                 volUpDown = true
-                if (volDownDown) { showMainMenuSheet(); return true }
+                if (volDownDown) { openSettingsSheet(); return true }
                 if (!canvasView.readOnlyBannerMode) { performUndo(); return true }
             }
             if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
                 volDownDown = true
-                if (volUpDown) { showMainMenuSheet(); return true }
+                if (volUpDown) { openSettingsSheet(); return true }
                 if (!canvasView.readOnlyBannerMode) { performRedo(); return true }
             }
         }
@@ -1095,18 +1599,13 @@ class SketchMiniActivity : AppCompatActivity() {
     }
 
     private fun pickFile(reqCode: Int, mime: String) {
-        val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = mime
-        }
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = mime }
         startActivityForResult(i, reqCode)
     }
 
     private fun createFile(reqCode: Int, mime: String, defaultName: String) {
         val i = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = mime
-            putExtra(Intent.EXTRA_TITLE, defaultName)
+            addCategory(Intent.CATEGORY_OPENABLE); type = mime; putExtra(Intent.EXTRA_TITLE, defaultName)
         }
         startActivityForResult(i, reqCode)
     }
@@ -1116,17 +1615,33 @@ class SketchMiniActivity : AppCompatActivity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (resultCode != Activity.RESULT_OK) return
         val uri = data?.data ?: return
+        if (requestCode == REQ_PICK_SAF_MIRROR_TREE) {
+            if (!duressDecoy) {
+                runCatching {
+                    val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    contentResolver.takePersistableUriPermission(uri, flags)
+                }
+                settings.safMirrorTreeUri = uri.toString()
+                saveSketchPrefs()
+                Toast.makeText(this, "SAF backup mirror enabled", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
         worker.execute {
             when (requestCode) {
                 REQ_IMPORT_IMAGE -> {
-                    val ok = engine.insertImageFromUri(this, uri, cropToFill = false, roundedCorners = false, removeBg = false)
-                    mainHandler.post { canvasView.invalidate(); toastResult(ok, "Image inserted", "Image failed") }
+                    val ok = engine.startInteractiveImageFromUri(this, uri, cropToFill = false, roundedCorners = false, removeBg = false)
+                    mainHandler.post { updateTransformActionBar(); canvasView.invalidate(); toastResult(ok, "Position image & tap ✓ Apply", "Image failed") }
+                }
+                REQ_IMPORT_REF -> {
+                    val ok = engine.setReferenceImageFromUri(this, uri)
+                    mainHandler.post { canvasView.invalidate(); toastResult(ok, "Reference overlay active (excluded from export)", "Could not load ref") }
                 }
                 REQ_IMPORT_ZIP -> {
                     val bundle = contentResolver.openInputStream(uri)?.use { SketchStorage.readBundleZip(it) }
                     mainHandler.post {
-                        if (bundle != null) { engine.loadProjectBundle(bundle); canvasView.resetView(false); updateStatus(); }
-                        toastResult(bundle != null, "Imported ZIP", "Invalid ZIP")
+                        if (bundle != null) { engine.loadProjectBundle(bundle); canvasView.resetView(false); updateStatus() }
+                        toastResult(bundle != null, "Imported ZIP", "Invalid or oversized ZIP")
                     }
                 }
                 REQ_IMPORT_ORA -> {
@@ -1165,27 +1680,24 @@ class SketchMiniActivity : AppCompatActivity() {
                     val tip = raw?.let { SketchBrushEngine.parseTipFromTxt(it) }
                     mainHandler.post {
                         if (tip != null) { engine.customTips.add(tip); engine.activeTip = tip }
-                        toastResult(tip != null, "Tip imported", "Invalid or >4 MiB tip")
+                        toastResult(tip != null, "Brush tip imported", "Invalid or >4 MiB tip")
                     }
                 }
                 REQ_IMPORT_SETTINGS -> {
                     val raw = contentResolver.openInputStream(uri)?.use { it.bufferedReader().readText() }
                     val map = raw?.let { SketchStorage.parseSettingsTxt(it) } ?: emptyMap()
-                    mainHandler.post {
-                        applySettingsMap(map)
-                        toastResult(map.isNotEmpty(), "Settings imported", "No settings found")
-                    }
+                    mainHandler.post { applySettingsMap(map); toastResult(map.isNotEmpty(), "Settings imported", "No settings found") }
                 }
                 REQ_EXPORT_ZIP -> {
                     val ok = runCatching {
                         contentResolver.openOutputStream(uri)?.use { out ->
-                            SketchStorage.writeBundleZip(engine.exportProjectBundle(activeProjectId ?: "exp", activeProjectName), out)
+                            SketchStorage.writeBundleZip(engine.exportProjectBundle(activeProjectId ?: "exp", activeProjectName, pendingZipIncludeHistory), out)
                         } != null
                     }.getOrDefault(false)
                     mainHandler.post { toastResult(ok, "Exported ZIP", "Export failed") }
                 }
                 REQ_EXPORT_BATCH_ZIP -> {
-                    val n = runCatching { contentResolver.openOutputStream(uri)?.use { SketchStorage.exportBatchZip(this, it) } ?: 0 }.getOrDefault(0)
+                    val n = if (duressDecoy) 0 else runCatching { contentResolver.openOutputStream(uri)?.use { SketchStorage.exportBatchZip(this, it) } ?: 0 }.getOrDefault(0)
                     mainHandler.post { toastResult(n > 0, "Exported $n projects", "No saved projects") }
                 }
                 REQ_EXPORT_ORA -> {
@@ -1209,13 +1721,28 @@ class SketchMiniActivity : AppCompatActivity() {
                     val ok = runCatching {
                         contentResolver.openOutputStream(uri)?.use { it.write(SketchBrushEngine.serializeTipToTxt(engine.activeTip).toByteArray(Charsets.UTF_8)) } != null
                     }.getOrDefault(false)
-                    mainHandler.post { toastResult(ok, "Tip exported", "Export failed") }
+                    mainHandler.post { toastResult(ok, "Brush tip exported", "Export failed") }
                 }
                 REQ_EXPORT_SETTINGS -> {
                     val ok = runCatching {
                         contentResolver.openOutputStream(uri)?.use { it.write(SketchStorage.exportSettingsTxt(snapshotSettingsMap()).toByteArray(Charsets.UTF_8)) } != null
                     }.getOrDefault(false)
                     mainHandler.post { toastResult(ok, "Settings exported", "Export failed") }
+                }
+                REQ_EXPORT_SAF_RASTER -> {
+                    val req = pendingSafExport
+                    pendingSafExport = null
+                    val ok = if (req != null) {
+                        val bmp = buildPreparedExportBitmap(req)
+                        val res = runCatching {
+                            contentResolver.openOutputStream(uri)?.use { out ->
+                                SketchStorage.exportToStream(bmp, out, req.asJpeg, req.jpegQuality, engine.backgroundColor, engine.backgroundOpacity)
+                            } == true
+                        }.getOrDefault(false)
+                        if (!bmp.isRecycled) bmp.recycle()
+                        res
+                    } else false
+                    mainHandler.post { toastResult(ok, "Image saved", "Save failed") }
                 }
             }
         }
@@ -1226,61 +1753,109 @@ class SketchMiniActivity : AppCompatActivity() {
     }
 
     private fun snapshotSettingsMap(): Map<String, String> = mapOf(
-        "buttonShape" to buttonShape.name,
-        "hwAccelEnabled" to hwAccelEnabled.toString(),
-        "keepScreenOn" to keepScreenOn.toString(),
-        "maxBrightness" to maxBrightness.toString(),
-        "backKeyUndo" to backKeyUndo.toString(),
-        "paletteRows" to paletteRows.toString(),
-        "paletteAtTop" to paletteAtTop.toString(),
-        "autosaveCount" to autosaveCount.toString(),
-        "autoOpenLast" to autoOpenLast.toString(),
-        "rotationLocked" to engine.rotationLocked.toString()
+        "buttonShape" to settings.buttonShapeName,
+        "checkerBrightness" to settings.checkerBrightness.toString(),
+        "hwAccelEnabled" to settings.hwAccelEnabled.toString(),
+        "keepScreenOn" to settings.keepScreenOn.toString(),
+        "maxBrightness" to settings.maxBrightness.toString(),
+        "backKeyUndo" to settings.backKeyUndo.toString(),
+        "twoFingerZoom" to settings.twoFingerZoom.toString(),
+        "twoFingerTapUndo" to settings.twoFingerTapUndo.toString(),
+        "pipetteHoldEnabled" to settings.pipetteHoldEnabled.toString(),
+        "eyedropperHoldMs" to settings.eyedropperHoldMs.toString(),
+        "volumeShortcuts" to settings.volumeShortcuts.toString(),
+        "offsetCursorSpeed" to settings.offsetCursorSpeed.toString(),
+        "paletteRows" to settings.paletteRows.toString(),
+        "paletteAtTop" to settings.paletteAtTop.toString(),
+        "placeToolStripAtTop" to settings.placeToolStripAtTop.toString(),
+        "autosaveCount" to settings.autosaveCount.toString(),
+        "autoOpenLast" to settings.autoOpenLast.toString(),
+        "orientationMode" to settings.orientationMode,
+        "rotationLocked" to engine.rotationLocked.toString(),
+        "safMirrorTreeUri" to settings.safMirrorTreeUri
     )
 
     private fun applySettingsMap(map: Map<String, String>) {
-        map["buttonShape"]?.let { runCatching { buttonShape = ButtonShape.valueOf(it) } }
-        map["hwAccelEnabled"]?.toBooleanStrictOrNull()?.let { hwAccelEnabled = it; canvasView.setHardwareAccelerationEnabled(it) }
-        map["keepScreenOn"]?.toBooleanStrictOrNull()?.let { keepScreenOn = it }
-        map["maxBrightness"]?.toBooleanStrictOrNull()?.let { maxBrightness = it }
-        map["backKeyUndo"]?.toBooleanStrictOrNull()?.let { backKeyUndo = it }
-        map["paletteRows"]?.toIntOrNull()?.let { paletteRows = it.coerceIn(1, 3) }
-        map["paletteAtTop"]?.toBooleanStrictOrNull()?.let { paletteAtTop = it }
-        map["autosaveCount"]?.toIntOrNull()?.let { autosaveCount = it.coerceIn(1, 20) }
-        map["autoOpenLast"]?.toBooleanStrictOrNull()?.let { autoOpenLast = it }
+        map["buttonShape"]?.let { settings.buttonShapeName = it }
+        map["checkerBrightness"]?.toIntOrNull()?.let { settings.checkerBrightness = it.coerceIn(0, 100) }
+        map["hwAccelEnabled"]?.toBooleanStrictOrNull()?.let { settings.hwAccelEnabled = it }
+        map["keepScreenOn"]?.toBooleanStrictOrNull()?.let { settings.keepScreenOn = it }
+        map["maxBrightness"]?.toBooleanStrictOrNull()?.let { settings.maxBrightness = it }
+        map["backKeyUndo"]?.toBooleanStrictOrNull()?.let { settings.backKeyUndo = it }
+        map["twoFingerZoom"]?.toBooleanStrictOrNull()?.let { settings.twoFingerZoom = it }
+        map["twoFingerTapUndo"]?.toBooleanStrictOrNull()?.let { settings.twoFingerTapUndo = it }
+        map["pipetteHoldEnabled"]?.toBooleanStrictOrNull()?.let { settings.pipetteHoldEnabled = it }
+        map["eyedropperHoldMs"]?.toIntOrNull()?.let { settings.eyedropperHoldMs = it.coerceIn(250, 1200) }
+        map["volumeShortcuts"]?.toBooleanStrictOrNull()?.let { settings.volumeShortcuts = it }
+        map["offsetCursorSpeed"]?.toFloatOrNull()?.let { settings.offsetCursorSpeed = it.coerceIn(0.4f, 2.2f) }
+        map["paletteRows"]?.toIntOrNull()?.let { settings.paletteRows = it.coerceIn(1, 3) }
+        map["paletteAtTop"]?.toBooleanStrictOrNull()?.let { settings.paletteAtTop = it }
+        map["placeToolStripAtTop"]?.toBooleanStrictOrNull()?.let { settings.placeToolStripAtTop = it }
+        map["autosaveCount"]?.toIntOrNull()?.let { settings.autosaveCount = it.coerceIn(0, 20) }
+        map["autoOpenLast"]?.toBooleanStrictOrNull()?.let { settings.autoOpenLast = it }
+        map["orientationMode"]?.let { settings.orientationMode = it }
         map["rotationLocked"]?.toBooleanStrictOrNull()?.let { engine.rotationLocked = it }
-        applyWindowOptions(); rebuildPaletteRibbon(); rebuildToolbar(); saveSketchPrefs()
+        map["safMirrorTreeUri"]?.let { if (!duressDecoy) settings.safMirrorTreeUri = it }
+        syncSettingsToRuntime()
     }
 
     private fun loadSketchPrefs() {
         val p = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        buttonShape = runCatching { ButtonShape.valueOf(p.getString("btn_shape", ButtonShape.SQUIRCLE.name)!!) }.getOrDefault(ButtonShape.SQUIRCLE)
-        hwAccelEnabled = p.getBoolean("hw_accel", true)
-        keepScreenOn = p.getBoolean("keep_on", false)
-        maxBrightness = p.getBoolean("max_bright", false)
-        backKeyUndo = p.getBoolean("back_undo", false)
-        paletteRows = p.getInt("palette_rows", 1).coerceIn(1, 3)
-        paletteAtTop = p.getBoolean("palette_top", false)
-        autosaveCount = p.getInt("autosave_count", 6).coerceIn(1, 20)
-        autoOpenLast = p.getBoolean("auto_open_last", false)
+        settings.buttonShapeName = p.getString("btn_shape", "SQUIRCLE") ?: "SQUIRCLE"
+        settings.checkerBrightness = p.getInt("checker_bright", 50).coerceIn(0, 100)
+        settings.hwAccelEnabled = p.getBoolean("hw_accel", true)
+        settings.keepScreenOn = p.getBoolean("keep_on", false)
+        settings.maxBrightness = p.getBoolean("max_bright", false)
+        settings.backKeyUndo = p.getBoolean("back_undo", false)
+        settings.twoFingerZoom = p.getBoolean("two_finger_zoom", true)
+        settings.twoFingerTapUndo = p.getBoolean("two_finger_undo", true)
+        settings.pipetteHoldEnabled = p.getBoolean("pipette_hold", true)
+        settings.eyedropperHoldMs = p.getInt("eyedropper_ms", 520).coerceIn(250, 1200)
+        settings.volumeShortcuts = p.getBoolean("vol_shortcuts", true)
+        settings.offsetCursorSpeed = p.getFloat("offset_speed", 1.0f).coerceIn(0.4f, 2.2f)
+        settings.paletteRows = p.getInt("palette_rows", 1).coerceIn(1, 3)
+        settings.paletteAtTop = p.getBoolean("palette_top", false)
+        settings.placeToolStripAtTop = p.getBoolean("strip_top", false)
+        settings.autosaveCount = p.getInt("autosave_count", 6).coerceIn(0, 20)
+        settings.autoOpenLast = p.getBoolean("auto_open_last", false)
+        settings.orientationMode = p.getString("orient_mode", "AUTO") ?: "AUTO"
+        settings.allowCanvasResizeHandles = p.getBoolean("resize_handles", true)
+        settings.allowPanOutsideTransform = p.getBoolean("pan_outside_tf", true)
+        settings.hapticsEnabled = p.getBoolean("haptics", true)
+        settings.safMirrorTreeUri = if (duressDecoy) "" else (p.getString("saf_mirror_uri", "") ?: "")
     }
 
     private fun saveSketchPrefs() {
-        getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString("btn_shape", buttonShape.name)
-            .putBoolean("hw_accel", hwAccelEnabled)
-            .putBoolean("keep_on", keepScreenOn)
-            .putBoolean("max_bright", maxBrightness)
-            .putBoolean("back_undo", backKeyUndo)
-            .putInt("palette_rows", paletteRows)
-            .putBoolean("palette_top", paletteAtTop)
-            .putInt("autosave_count", autosaveCount)
-            .putBoolean("auto_open_last", autoOpenLast)
-            .apply()
+        val ed = getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString("btn_shape", settings.buttonShapeName)
+            .putInt("checker_bright", settings.checkerBrightness)
+            .putBoolean("hw_accel", settings.hwAccelEnabled)
+            .putBoolean("keep_on", settings.keepScreenOn)
+            .putBoolean("max_bright", settings.maxBrightness)
+            .putBoolean("back_undo", settings.backKeyUndo)
+            .putBoolean("two_finger_zoom", settings.twoFingerZoom)
+            .putBoolean("two_finger_undo", settings.twoFingerTapUndo)
+            .putBoolean("pipette_hold", settings.pipetteHoldEnabled)
+            .putInt("eyedropper_ms", settings.eyedropperHoldMs)
+            .putBoolean("vol_shortcuts", settings.volumeShortcuts)
+            .putFloat("offset_speed", settings.offsetCursorSpeed)
+            .putInt("palette_rows", settings.paletteRows)
+            .putBoolean("palette_top", settings.paletteAtTop)
+            .putBoolean("strip_top", settings.placeToolStripAtTop)
+            .putInt("autosave_count", settings.autosaveCount)
+            .putBoolean("auto_open_last", settings.autoOpenLast)
+            .putString("orient_mode", settings.orientationMode)
+            .putBoolean("resize_handles", settings.allowCanvasResizeHandles)
+            .putBoolean("pan_outside_tf", settings.allowPanOutsideTransform)
+            .putBoolean("haptics", settings.hapticsEnabled)
+        if (!duressDecoy) {
+            ed.putString("saf_mirror_uri", settings.safMirrorTreeUri)
+        }
+        ed.apply()
     }
 
     private fun hapticTick() {
-        if (hapticsEnabled) rootFrame.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        if (settings.hapticsEnabled) rootFrame.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
     }
 
     private fun makeIconBtn(kind: SketchIcons.Kind, desc: String, onClick: () -> Unit): ImageButton =
@@ -1293,10 +1868,10 @@ class SketchMiniActivity : AppCompatActivity() {
             val tint = Color.parseColor(if (isDarkTheme) "#F8FAFC" else "#0F172A")
             val bg = Color.parseColor(if (isDarkTheme) "#16161D" else "#F1F5F9")
             val stroke = Color.parseColor(if (isDarkTheme) "#262D40" else "#CBD5E1")
-            val r = when (buttonShape) {
-                ButtonShape.CIRCLE -> 24f
-                ButtonShape.SQUARE -> 4f
-                ButtonShape.SQUIRCLE -> 11f
+            val r = when (settings.buttonShapeName) {
+                "CIRCLE" -> 24f
+                "RECTANGLE" -> 3f
+                else -> 11f
             }
             background = makeRoundedBg(bg, stroke, r)
             setImageDrawable(SketchIcons.create(kind, tint))
@@ -1304,54 +1879,32 @@ class SketchMiniActivity : AppCompatActivity() {
         }
 
     private fun makeFullBtn(label: String, onClick: () -> Unit): Button = Button(this).apply {
-        text = label
-        isAllCaps = false
-        textSize = 12.5f
+        text = label; isAllCaps = false; textSize = 12.5f
         gravity = Gravity.START or Gravity.CENTER_VERTICAL
         setPadding(dp(12), dp(8), dp(12), dp(8))
         setTextColor(Color.parseColor(if (isDarkTheme) "#F8FAFC" else "#0F172A"))
-        background = makeRoundedBg(
-            Color.parseColor(if (isDarkTheme) "#16161D" else "#F1F5F9"),
-            Color.parseColor(if (isDarkTheme) "#262D40" else "#CBD5E1"),
-            10f
-        )
-        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            setMargins(0, dp(3), 0, dp(3))
-        }
+        background = makeRoundedBg(Color.parseColor(if (isDarkTheme) "#16161D" else "#F1F5F9"), Color.parseColor(if (isDarkTheme) "#262D40" else "#CBD5E1"), 10f)
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { setMargins(0, dp(3), 0, dp(3)) }
         setOnClickListener { onClick() }
     }
 
     private fun makeSmallPillBtn(label: String, onClick: () -> Unit): Button = Button(this).apply {
-        text = label
-        isAllCaps = false
-        textSize = 10.5f
-        minHeight = dp(38)
-        setPadding(dp(8), dp(4), dp(8), dp(4))
+        text = label; isAllCaps = false; textSize = 10.5f; minHeight = dp(34)
+        setPadding(dp(8), dp(3), dp(8), dp(3))
         setTextColor(Color.parseColor(if (isDarkTheme) "#F8FAFC" else "#0F172A"))
-        background = makeRoundedBg(
-            Color.parseColor(if (isDarkTheme) "#1C2434" else "#E2E8F0"),
-            Color.parseColor(if (isDarkTheme) "#334155" else "#CBD5E1"),
-            8f
-        )
-        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            setMargins(0, dp(2), dp(4), dp(2))
-        }
+        background = makeRoundedBg(Color.parseColor(if (isDarkTheme) "#1C2434" else "#E2E8F0"), Color.parseColor(if (isDarkTheme) "#334155" else "#CBD5E1"), 8f)
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { setMargins(0, dp(2), dp(4), dp(2)) }
         setOnClickListener { onClick() }
     }
 
     private fun makeSectionLabel(text: String): TextView = TextView(this).apply {
-        this.text = text
-        textSize = 11.5f
-        typeface = Typeface.MONOSPACE
-        setTextColor(Color.parseColor(if (isDarkTheme) "#94A3B8" else "#475569"))
-        setPadding(0, dp(8), 0, dp(3))
+        this.text = text; textSize = 11f; typeface = Typeface.MONOSPACE
+        setTextColor(Color.parseColor(if (isDarkTheme) "#94A3B8" else "#475569")); setPadding(0, dp(6), 0, dp(2))
     }
 
     private fun makeRoundedBg(fillColor: Int, strokeColor: Int, radiusDp: Float): GradientDrawable =
         GradientDrawable().apply {
-            setColor(fillColor)
-            setStroke(dp(1).coerceAtLeast(1), strokeColor)
-            cornerRadius = radiusDp * resources.displayMetrics.density
+            setColor(fillColor); setStroke(dp(1).coerceAtLeast(1), strokeColor); cornerRadius = radiusDp * resources.displayMetrics.density
         }
 
     private fun makeSwatchDrawable(color: Int, selected: Boolean): GradientDrawable =
@@ -1365,13 +1918,19 @@ class SketchMiniActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
-        // Lightweight autosave on pause only if canvas has edits
-        if (engine.undoStore.canUndo()) {
+        // Synchronous immutable snapshot BEFORE releaseCachesForBackground() prevents recycled-bitmap crash
+        if (!worker.isShutdown && !duressDecoy && settings.autosaveCount > 0 && engine.undoStore.canUndo()) {
             val snapshotName = activeProjectName
             val pid = activeProjectId ?: "auto_last"
-            worker.execute {
-                SketchStorage.saveProject(this, pid, snapshotName, engine, saveHistory = false, isAutosave = true, maxAutosaves = autosaveCount)
+            val prebuilt = engine.capturePrebuiltSavePayload(pid, snapshotName, includeHistory = false)
+            val maxAuto = settings.autosaveCount
+            runCatching {
+                worker.execute {
+                    SketchStorage.saveProject(this, pid, snapshotName, engine, saveHistory = false, isAutosave = true, maxAutosaves = maxAuto, prebuiltPayload = prebuilt)
+                }
             }
+        } else if (!worker.isShutdown && settings.autosaveCount == 0) {
+            runCatching { worker.execute { SketchStorage.pruneAutosaves(this, 0) } }
         }
         engine.releaseCachesForBackground()
     }
@@ -1389,11 +1948,13 @@ class SketchMiniActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        exportSpeedpaintCancel?.set(true)
+        exportSpeedpaintCancel.set(true)
         pendingHoldUndoRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingHoldRedoRunnable?.let { mainHandler.removeCallbacks(it) }
         activeDialogs.toList().forEach { runCatching { it.dismiss() } }
         activeDialogs.clear()
+        worker.shutdown()
+        runCatching { worker.awaitTermination(800L, TimeUnit.MILLISECONDS) }
         worker.shutdownNow()
         engine.dispose()
         super.onDestroy()

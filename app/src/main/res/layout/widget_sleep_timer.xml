@@ -68,7 +68,7 @@
         <TextView
             android:id="@+id/btnSleepWidgetToggle"
             android:layout_width="0dp"
-            android:layout_height="34dp"
+            android:layout_height="48dp"
             android:layout_marginEnd="6dp"
             android:layout_weight="1.25"
             android:background="@drawable/bg_widget_chip_dark"
@@ -84,7 +84,7 @@
         <TextView
             android:id="@+id/btnSleepWidgetExtend"
             android:layout_width="0dp"
-            android:layout_height="34dp"
+            android:layout_height="48dp"
             android:layout_marginEnd="6dp"
             android:layout_weight="0.85"
             android:background="@drawable/bg_widget_chip_dark"
@@ -100,7 +100,7 @@
         <TextView
             android:id="@+id/btnSleepWidgetOpen"
             android:layout_width="0dp"
-            android:layout_height="34dp"
+            android:layout_height="48dp"
             android:layout_weight="0.8"
             android:background="@drawable/bg_widget_chip_dark"
             android:contentDescription="Open app"

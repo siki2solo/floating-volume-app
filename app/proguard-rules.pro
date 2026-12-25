@@ -33,7 +33,18 @@
 
 # Keep Ferrite Game Hub & Sketch Activity class names targeted (manifest-registered, no wildcard member keep)
 -keep class com.example.floatingvolume.gamehub.GameHubActivity
+-keep class com.example.floatingvolume.gamehub.ReactionDuelView
 -keep class com.example.floatingvolume.sketch.SketchMiniActivity
+-keep class com.example.floatingvolume.MainActivityDiscreet
+-keep class com.example.floatingvolume.PresetPickerWidgetProvider
+-keep class com.example.floatingvolume.GamingPresetTileService
+-keep class com.example.floatingvolume.QuickSketchTileService
+-keep class com.example.floatingvolume.SmartScreenshotTileService
+-keep class com.example.floatingvolume.StorageHubController
+-keep class com.example.floatingvolume.ModelStudioSheet
+-keep class com.example.floatingvolume.ModelCompareSheet
+-keep class com.example.floatingvolume.LibraryItemViews
+-keep class com.example.floatingvolume.NeuralVoiceFacade
 
 # Keep LiteRT-LM, MediaPipe UniversalEmbedder, and ML Kit Text Recognition reflection/native bindings (full flavor)
 -keep class com.google.ai.edge.litertlm.** { *; }

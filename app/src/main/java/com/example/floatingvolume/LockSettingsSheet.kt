@@ -148,11 +148,11 @@ class LockSettingsSheet(
             textSize = 13f
             setTextColor(textSec)
             background = bg(cardBg, strokeHex, 10f)
-            minHeight = dp(44f)
+            minHeight = dp(48f)
             setOnClickListener { d.dismiss() }
         }
         headerRow.addView(tvTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        headerRow.addView(btnClose, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44f)))
+        headerRow.addView(btnClose, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48f)))
         root.addView(headerRow)
 
         val scroll = ScrollView(activity)
@@ -585,7 +585,7 @@ class LockSettingsSheet(
             setTypeface(null, Typeface.BOLD)
             background = bg(if (activeTabIndex == 0) "#2563EB" else cardBg, if (activeTabIndex == 0) "#3B82F6" else null, 9f)
             setTextColor(if (activeTabIndex == 0) Color.WHITE else textSec)
-            minHeight = dp(44f)
+            minHeight = dp(48f)
             setOnClickListener {
                 if (activeTabIndex != 0) {
                     activeTabIndex = 0
@@ -600,7 +600,7 @@ class LockSettingsSheet(
             setTypeface(null, Typeface.BOLD)
             background = bg(if (activeTabIndex == 1) "#2563EB" else cardBg, if (activeTabIndex == 1) "#3B82F6" else null, 9f)
             setTextColor(if (activeTabIndex == 1) Color.WHITE else textSec)
-            minHeight = dp(44f)
+            minHeight = dp(48f)
             setOnClickListener {
                 if (activeTabIndex != 1) {
                     activeTabIndex = 1
@@ -608,8 +608,8 @@ class LockSettingsSheet(
                 }
             }
         }
-        tabBar.addView(btnTabFerrite, LinearLayout.LayoutParams(0, dp(44f), 1f).apply { marginEnd = dp(4f) })
-        tabBar.addView(btnTabApps, LinearLayout.LayoutParams(0, dp(44f), 1f))
+        tabBar.addView(btnTabFerrite, LinearLayout.LayoutParams(0, dp(48f), 1f).apply { marginEnd = dp(4f) })
+        tabBar.addView(btnTabApps, LinearLayout.LayoutParams(0, dp(48f), 1f))
         body.addView(tabBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dp(12f)
         })
@@ -694,7 +694,35 @@ class LockSettingsSheet(
             manager.updatePolicy { it.copy(antiTamperEnabled = checked) }
             onPolicyChanged()
         })
+        togglesCard.addView(makeSwitchRow("Trusted Bluetooth Relaxation", "Reduces automatic re-lock prompts while connected to paired audio hardware (Warning: less strict when earbuds are linked)", cfg.trustedBtRelaxationEnabled, textPri, textSec) { checked ->
+            manager.updatePolicy { it.copy(trustedBtRelaxationEnabled = checked) }
+            onPolicyChanged()
+        })
         body.addView(togglesCard)
+
+        // Per-Module App Lock card
+        val modCard = makeCard(cardBg, strokeHex)
+        modCard.addView(sectionHeader("Per-Module Lock Gates", textPri))
+        modCard.addView(TextView(activity).apply {
+            text = "Require Master PIN/Fingerprint when opening specific Ferrite tools individually."
+            textSize = 11.5f
+            setTextColor(textSec)
+        }.apply { setPadding(0, dp(2f), 0, dp(6f)) })
+        val modRows = listOf(
+            Triple(AppLockManager.MOD_ZARCHIVER, "ZArchiver & Files", "Require verification to browse local files & archives"),
+            Triple(AppLockManager.MOD_SKETCH, "Ferrite Sketch Studio", "Require verification before opening Sketch canvas"),
+            Triple(AppLockManager.MOD_GAME_HUB, "Game Hub & Arcade", "Require verification before entering Game Hub"),
+            Triple(AppLockManager.MOD_AI_CHAT, "Offline AI Chat & RAG", "Require verification for AI chat history & models"),
+            Triple(AppLockManager.MOD_CLIPBOARD_VAULT, "Clipboard Vault", "Require verification to open pinned clipboard snippets"),
+            Triple(AppLockManager.MOD_SETTINGS, "Lock & Security Settings", "Require verification to inspect or export security logs")
+        )
+        modRows.forEach { (modId, titleStr, subStr) ->
+            modCard.addView(makeSwitchRow(titleStr, subStr, modId in cfg.lockedModules, textPri, textSec) { checked ->
+                manager.setModuleLockEnabled(modId, checked)
+                onPolicyChanged()
+            })
+        }
+        body.addView(modCard)
 
         // FLAG_SECURE & Timeout selectors
         val policyCard = makeCard(cardBg, strokeHex)
@@ -797,7 +825,7 @@ class LockSettingsSheet(
             textSize = 12f
             setTextColor(textSec)
             background = null
-            minHeight = dp(44f)
+            minHeight = dp(48f)
             setOnClickListener {
                 manager.clearAttemptLog()
                 show()

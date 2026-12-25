@@ -28,13 +28,47 @@ class LocalMcpBridgeClient {
         val rawJson: JSONObject? = null
     )
 
+    data class McpAuditEntry(
+        val timestampMs: Long,
+        val method: String,
+        val toolName: String,
+        val ok: Boolean,
+        val detail: String
+    )
+
     private val executor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "FerriteMcpBridge").apply { isDaemon = true }
     }
     private val rpcId = AtomicInteger(1)
+    private val auditRing = ArrayDeque<McpAuditEntry>()
+
+    @Volatile
+    var onApproveToolCall: ((toolName: String, argsJson: String) -> Boolean)? = null
 
     @Volatile
     private var sessionId: String? = null
+
+    private fun recordAudit(method: String, toolName: String, ok: Boolean, detail: String) {
+        val redacted = SecretBoundaryGuard.redactText(detail).take(160)
+        synchronized(auditRing) {
+            while (auditRing.size >= MAX_AUDIT) {
+                auditRing.removeFirst()
+            }
+            auditRing.addLast(
+                McpAuditEntry(
+                    timestampMs = System.currentTimeMillis(),
+                    method = method,
+                    toolName = toolName.take(64),
+                    ok = ok,
+                    detail = redacted
+                )
+            )
+        }
+    }
+
+    fun getAuditLog(): List<McpAuditEntry> = synchronized(auditRing) { auditRing.toList().reversed() }
+
+    fun clearAuditLog() = synchronized(auditRing) { auditRing.clear() }
 
     fun testConnectionAsync(prefs: SharedPreferences, onDone: (McpResponse) -> Unit) {
         executor.execute {
@@ -49,12 +83,16 @@ class LocalMcpBridgeClient {
             put("capabilities", JSONObject())
             put("clientInfo", JSONObject().apply {
                 put("name", "FloatingVolume")
-                put("version", "6.0")
+                put("version", "7.2")
             })
         }
         val initRes = postJsonRpcSync(prefs, "initialize", initParams)
-        if (!initRes.ok) return initRes
+        if (!initRes.ok) {
+            recordAudit("initialize", "-", false, initRes.summary)
+            return initRes
+        }
         val listRes = listToolsSync(prefs)
+        recordAudit("initialize", "tools/list", listRes.ok, listRes.summary)
         return if (listRes.ok) {
             McpResponse(true, "Connected · ${listRes.summary}", listRes.rawJson)
         } else {
@@ -82,13 +120,22 @@ class LocalMcpBridgeClient {
 
     fun callToolSync(prefs: SharedPreferences, toolName: String, argsJson: String): McpResponse {
         if (toolName.isBlank()) return McpResponse(false, "MCP tool name is empty.")
+        val gate = onApproveToolCall
+        if (gate != null && !gate(toolName, argsJson)) {
+            val denied = McpResponse(false, "MCP tool '$toolName' declined by user approval gate.")
+            recordAudit("tools/call", toolName, false, denied.summary)
+            return denied
+        }
         val argsObj = runCatching { JSONObject(argsJson) }.getOrElse { JSONObject() }
         val params = JSONObject().apply {
             put("name", toolName)
             put("arguments", argsObj)
         }
         val res = postJsonRpcSync(prefs, "tools/call", params)
-        if (!res.ok) return res
+        if (!res.ok) {
+            recordAudit("tools/call", toolName, false, res.summary)
+            return res
+        }
         val contentArr = res.rawJson?.optJSONObject("result")?.optJSONArray("content")
         val text = if (contentArr != null && contentArr.length() > 0) {
             buildString {
@@ -101,7 +148,9 @@ class LocalMcpBridgeClient {
         } else {
             res.rawJson?.optJSONObject("result")?.toString().orEmpty()
         }
-        return McpResponse(true, text.ifBlank { "MCP tool '$toolName' completed." }.take(1200), res.rawJson)
+        val finalMsg = text.ifBlank { "MCP tool '$toolName' completed." }.take(1200)
+        recordAudit("tools/call", toolName, true, finalMsg)
+        return McpResponse(true, finalMsg, res.rawJson)
     }
 
     private fun postJsonRpcSync(
@@ -211,6 +260,7 @@ class LocalMcpBridgeClient {
         const val KEY_MCP_ENDPOINT = "v60_mcp_endpoint"
         const val KEY_MCP_BEARER_TOKEN = "mcp_bearer_token"
         const val DEFAULT_MCP_ENDPOINT = "http://127.0.0.1:8787/mcp"
+        const val MAX_AUDIT = 25
         private const val CONNECT_TIMEOUT_MS = 5000
         private const val READ_TIMEOUT_MS = 12000
 

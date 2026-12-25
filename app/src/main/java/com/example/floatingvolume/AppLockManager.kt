@@ -11,6 +11,7 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
+import java.util.Collections
 import java.util.Locale
 import java.util.Random
 import java.util.concurrent.Executors
@@ -190,7 +191,9 @@ class AppLockManager(
         val antiTamperEnabled: Boolean = false,
         val failedCount: Int = 0,
         val lockoutSetElapsedMs: Long = 0L,
-        val lockoutUntilElapsedMs: Long = 0L
+        val lockoutUntilElapsedMs: Long = 0L,
+        val lockedModules: Set<String> = emptySet(),
+        val trustedBtRelaxationEnabled: Boolean = false
     ) {
         fun toJson(): JSONObject = JSONObject().apply {
             put("masterEnabled", masterEnabled)
@@ -206,11 +209,21 @@ class AppLockManager(
             put("failedCount", failedCount.coerceAtLeast(0))
             put("lockoutSetElapsedMs", lockoutSetElapsedMs.coerceAtLeast(0L))
             put("lockoutUntilElapsedMs", lockoutUntilElapsedMs.coerceAtLeast(0L))
+            put("lockedModules", JSONArray(lockedModules.toList()))
+            put("trustedBtRelaxationEnabled", trustedBtRelaxationEnabled)
         }
 
         companion object {
             fun fromJson(obj: JSONObject?): AppLockConfig {
                 obj ?: return AppLockConfig()
+                val modArr = obj.optJSONArray("lockedModules")
+                val mods = LinkedHashSet<String>()
+                if (modArr != null) {
+                    for (i in 0 until modArr.length()) {
+                        val m = modArr.optString(i, "").trim()
+                        if (m.isNotEmpty()) mods.add(m)
+                    }
+                }
                 return AppLockConfig(
                     masterEnabled = obj.optBoolean("masterEnabled", false),
                     biometricEnabled = obj.optBoolean("biometricEnabled", false),
@@ -224,7 +237,9 @@ class AppLockManager(
                     antiTamperEnabled = obj.optBoolean("antiTamperEnabled", false),
                     failedCount = obj.optInt("failedCount", 0).coerceAtLeast(0),
                     lockoutSetElapsedMs = obj.optLong("lockoutSetElapsedMs", 0L).coerceAtLeast(0L),
-                    lockoutUntilElapsedMs = obj.optLong("lockoutUntilElapsedMs", 0L).coerceAtLeast(0L)
+                    lockoutUntilElapsedMs = obj.optLong("lockoutUntilElapsedMs", 0L).coerceAtLeast(0L),
+                    lockedModules = mods,
+                    trustedBtRelaxationEnabled = obj.optBoolean("trustedBtRelaxationEnabled", false)
                 )
             }
         }
@@ -285,6 +300,7 @@ class AppLockManager(
     private val appSecrets: MutableMap<String, SecretRecord> = mutableMapOf()
     private val appRules: MutableMap<String, AppRule> = mutableMapOf()
     private var attemptLog: MutableList<AttemptLogEntry> = mutableListOf()
+    private val unlockedModulesThisSession = Collections.synchronizedSet(HashSet<String>())
 
     @Volatile
     var isAppLocked: Boolean = false
@@ -449,6 +465,7 @@ class AppLockManager(
         synchronized(lock) {
             duressSessionActive = false
             processDuressSessionActive = false
+            unlockedModulesThisSession.clear()
             if (isConfigured()) {
                 isAppLocked = true
                 recordLogLocked("ferrite", "Manual", LockOutcome.LOCKED_NOW)
@@ -466,10 +483,42 @@ class AppLockManager(
         synchronized(lock) {
             duressSessionActive = false
             processDuressSessionActive = false
+            unlockedModulesThisSession.clear()
             if (isConfigured() && config.lockOnScreenOff) {
                 isAppLocked = true
             }
         }
+    }
+
+    fun isModuleLocked(moduleId: String): Boolean = synchronized(lock) {
+        if (!isConfigured()) return false
+        if (isAppLocked) return true
+        if (moduleId !in config.lockedModules) return false
+        !unlockedModulesThisSession.contains(moduleId)
+    }
+
+    fun unlockModule(moduleId: String) {
+        synchronized(lock) {
+            if (!duressSessionActive) {
+                unlockedModulesThisSession.add(moduleId)
+            }
+        }
+    }
+
+    fun setModuleLockEnabled(moduleId: String, enabled: Boolean): Boolean {
+        return updatePolicy { cur ->
+            val next = cur.lockedModules.toMutableSet()
+            if (enabled) next.add(moduleId) else next.remove(moduleId)
+            cur.copy(lockedModules = next)
+        }
+    }
+
+    fun unlockViaDeviceCredential(): Boolean {
+        synchronized(lock) {
+            if (duressSessionActive || !isConfigured()) return false
+        }
+        completeBiometricUnlock()
+        return true
     }
 
     fun checkAutoRelockOnResume(): Boolean {
@@ -1123,12 +1172,18 @@ class AppLockManager(
         const val PBKDF2_ITERATIONS = 120_000
         const val SALT_BYTES = 16
         const val KEY_BITS = 256
-        const val MAX_LOCKOUT_MS = 5 * 60_000L
+        const val MAX_LOCKOUT_MS = 10 * 60_000L
         const val MAX_ATTEMPT_LOG = 50
         const val MIN_PIN_LEN = 4
         const val MAX_PIN_LEN = 8
         const val MIN_PASSWORD_LEN = 4
         const val MIN_PATTERN_NODES = 4
+        const val MOD_SETTINGS = "mod_settings"
+        const val MOD_ZARCHIVER = "mod_zarchiver"
+        const val MOD_SKETCH = "mod_sketch"
+        const val MOD_GAME_HUB = "mod_game_hub"
+        const val MOD_AI_CHAT = "mod_ai_chat"
+        const val MOD_CLIPBOARD_VAULT = "mod_clipboard_vault"
         const val DEFAULT_STEALTH_TITLE = "Android security issue"
         const val DEFAULT_STEALTH_MESSAGE = "This app is not compatible with your device security policy."
 
@@ -1291,7 +1346,7 @@ class AppLockManager(
         fun encodePattern(nodes: List<Int>): String = nodes.joinToString(",")
 
         fun computeLockoutDurationMs(failedAttempts: Int): Long = when {
-            failedAttempts >= 15 -> 5 * 60_000L
+            failedAttempts >= 15 -> 10 * 60_000L
             failedAttempts >= 10 -> 2 * 60_000L
             failedAttempts >= 5 -> 30_000L
             else -> 0L

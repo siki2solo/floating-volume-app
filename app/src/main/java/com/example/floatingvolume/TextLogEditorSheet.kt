@@ -12,7 +12,10 @@ import android.os.Handler
 import android.os.Looper
 import android.text.Editable
 import android.text.InputType
+import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.TextWatcher
+import android.text.style.ForegroundColorSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -243,10 +246,19 @@ class TextLogEditorSheet(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val btnCopy = makeActionButton("Copy All", dark, primary = false) {
+        val btnCopy = makeActionButton("Copy", dark, primary = false) {
             val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             cm?.setPrimaryClip(ClipData.newPlainText(title, editor.text?.toString().orEmpty()))
-            Toast.makeText(activity, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+            FerriteBannerHost.show(activity, "Copied to clipboard", tone = FerriteBannerHost.Tone.SUCCESS, isDark = isDarkThemeProvider())
+        }
+        val btnDigests = makeActionButton("Digests", dark, primary = false) {
+            val bytes = editor.text?.toString().orEmpty().toByteArray(Charsets.UTF_8)
+            val rep = ArchiveInspectorSheet.computeDigestsFromBytes(bytes)
+            val digestLine = "CRC32 ${rep.crc32Hex} · MD5 ${rep.md5Hex.take(12)}… · SHA-256 ${rep.sha256Hex.take(16)}…"
+            statusTv.text = digestLine
+            val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("SHA-256", "SHA-256: ${rep.sha256Hex}\nMD5: ${rep.md5Hex}\nCRC32: ${rep.crc32Hex}"))
+            FerriteBannerHost.show(activity, "SHA-256 copied: ${rep.sha256Hex.take(16)}…", tone = FerriteBannerHost.Tone.INFO, isDark = isDarkThemeProvider())
         }
         val btnSave = makeActionButton("Save", dark, primary = true) { }
         btnSave.isEnabled = false
@@ -254,7 +266,8 @@ class TextLogEditorSheet(
         val btnClose = makeActionButton("Close", dark, primary = false) {
             runCatching { dialog.dismiss() }
         }
-        btnRow.addView(btnCopy, weighted(1f, dp(6)))
+        btnRow.addView(btnCopy, weighted(0.9f, dp(6)))
+        btnRow.addView(btnDigests, weighted(1f, dp(6)))
         if (!effectiveReadOnly) {
             btnRow.addView(btnSave, weighted(1f, dp(6)))
         }
@@ -280,6 +293,8 @@ class TextLogEditorSheet(
             statusTv.setTextColor(rMut)
             btnCopy.background = makeRoundedBg(rCard, if (d) "#262D40" else "#CBD5E1", 10f)
             btnCopy.setTextColor(rPri)
+            btnDigests.background = makeRoundedBg(rCard, if (d) "#262D40" else "#CBD5E1", 10f)
+            btnDigests.setTextColor(rPri)
             btnClose.background = makeRoundedBg(rCard, if (d) "#262D40" else "#CBD5E1", 10f)
             btnClose.setTextColor(rPri)
             btnSave.background = makeRoundedBg("#2563EB", "#3B82F6", 10f)
@@ -361,7 +376,12 @@ class TextLogEditorSheet(
                 if (isClosed.get() || !dialog.isShowing) return@post
                 when (loaded.status) {
                     LoadStatus.OK -> {
-                        editor.setText(loaded.text)
+                        val ext = title.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                        if (loaded.text.length <= 262_144 && ext in setOf("json", "xml", "kt", "log", "md")) {
+                            editor.setText(buildSyntaxSpannable(loaded.text, ext, isDarkThemeProvider()))
+                        } else {
+                            editor.setText(loaded.text)
+                        }
                         editor.isEnabled = true
                         btnSave.isEnabled = !effectiveReadOnly
                         statusTv.text = "${formatBytes(loaded.byteSize)} • ${loaded.text.count { it == '\n' } + 1} line(s) • UTF-8"
@@ -375,6 +395,32 @@ class TextLogEditorSheet(
                 }
             }
         }
+    }
+
+    private fun buildSyntaxSpannable(src: String, ext: String, dark: Boolean): SpannableStringBuilder {
+        val sb = SpannableStringBuilder(src)
+        val keyColor = Color.parseColor(if (dark) "#22D3EE" else "#0284C7")
+        val strColor = Color.parseColor(if (dark) "#34D399" else "#059669")
+        val warnColor = Color.parseColor(if (dark) "#F87171" else "#DC2626")
+        val pattern = when (ext) {
+            "json" -> Regex("\"([^\"\\]|\\.)*\"\\s*:")
+            "xml" -> Regex("</?[A-Za-z0-9_.:-]+|\\s[A-Za-z0-9_.:-]+=")
+            "kt" -> Regex("\\b(fun|val|var|class|object|if|else|when|return|import|package|private|override|suspend)\\b")
+            "log" -> Regex("(?m)^.*\\b(ERROR|FATAL|Exception|FAIL|WARN)\\b.*$")
+            else -> Regex("(?m)^#{1,4}\\s+.*$")
+        }
+        var count = 0
+        for (m in pattern.findAll(src)) {
+            if (count++ > 1500) break
+            val col = when {
+                ext == "log" -> warnColor
+                ext == "json" -> keyColor
+                ext == "xml" && m.value.startsWith(" ") -> strColor
+                else -> keyColor
+            }
+            sb.setSpan(ForegroundColorSpan(col), m.range.first, m.range.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        return sb
     }
 
     private fun makeActionButton(label: String, dark: Boolean, primary: Boolean, onClick: () -> Unit): Button {

@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.PackageInstaller
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
@@ -36,6 +37,7 @@ import android.view.ViewGroup
 import android.view.Window
 import android.view.inputmethod.EditorInfo
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
@@ -168,7 +170,10 @@ class SystemToolsController(
         val packageName: String,
         val label: String,
         val isFrozen: Boolean,
-        val isProtected: Boolean
+        val isProtected: Boolean,
+        val sensitivePermCount: Int = 0,
+        val lastUpdateTimeMs: Long = 0L,
+        val estimatedSizeKb: Long = 0L
     )
 
     internal class TailByteBuffer(private val maxBytes: Int) {
@@ -282,6 +287,11 @@ class SystemToolsController(
     private var isAppsLoading: Boolean = false
     private var loadedApps: List<AppEntry> = emptyList()
     private var appSearchQuery: String = ""
+    private val selectedBatchPackages = LinkedHashSet<String>()
+    private var shellSearchQuery: String = ""
+    private var shellLevelFilter: String = "ALL"
+    private var shellFontSp: Float = 11.5f
+    private var shellRawOutputFull: String = ""
 
     private var currentPreview: PackagePreview? = null
     private var isDark: Boolean = true
@@ -382,6 +392,10 @@ class SystemToolsController(
     private lateinit var etAppSearch: EditText
     private lateinit var btnRefreshApps: Button
     private lateinit var tvAppsSummary: TextView
+    private lateinit var batchAppsRow: LinearLayout
+    private lateinit var btnBatchFreeze: Button
+    private lateinit var btnBatchStop: Button
+    private lateinit var btnBatchClearSel: Button
     private lateinit var appsListContainer: LinearLayout
 
     // Installer UI references
@@ -407,6 +421,11 @@ class SystemToolsController(
     private lateinit var btnStopShell: Button
     private lateinit var btnCopyShellOutput: Button
     private lateinit var btnClearShellOutput: Button
+    private lateinit var btnSaveShellLog: Button
+    private lateinit var etShellSearch: EditText
+    private val shellLevelButtons = mutableListOf<Button>()
+    private lateinit var btnShellZoomOut: Button
+    private lateinit var btnShellZoomIn: Button
     private lateinit var tvShellMeta: TextView
     private lateinit var scrollShellOutput: ScrollView
     private lateinit var tvShellOutput: TextView
@@ -1355,14 +1374,48 @@ class SystemToolsController(
             themedPrimaryTexts.add(this)
         })
         tvConnDiagSummary = TextView(activity).apply {
-            text = "If pairing or keepalive drops, disable battery restrictions for Ferrite, keep Developer Options enabled, and re-run Pair or Port… while Wireless Debugging is open."
+            val wifiMgr = runCatching { activity.applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager }.getOrNull()
+            val wifiOk = wifiMgr?.isWifiEnabled == true
+            val devOk = runCatching { Settings.Global.getInt(activity.contentResolver, Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 0) == 1 }.getOrDefault(false)
+            text = "Checklist: Wi-Fi=${if (wifiOk) "ON" else "OFF"} · DevOpts=${if (devOk) "ON" else "Check"} · Battery=${if ((activity.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager)?.isIgnoringBatteryOptimizations(activity.packageName) == true) "Unrestricted" else "Restricted"}\nIf pairing drops, keep Wireless Debugging open and tap 1-Tap Reconnect."
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.MONOSPACE
             fontFeatureSettings = "tnum"
-            setPadding(0, dp(4), 0, 0)
+            setPadding(0, dp(4), 0, dp(8))
             themedMutedTexts.add(this)
         }
         diagBox.addView(tvConnDiagSummary)
+        val btnQuickReconnect = Button(activity).apply {
+            isAllCaps = false
+            text = "1-Tap Reconnect"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener {
+                val rememberedPort = localAdbEngine?.getRememberedPort() ?: 0
+                if (rememberedPort in 1..65535) {
+                    val host = localAdbEngine?.getRememberedHost() ?: LocalAdbEngine.LOOPBACK_HOST
+                    lastAdbNotice = "Reconnecting to $host:$rememberedPort…"
+                    updateAdbHeaderUi()
+                    localAdbEngine?.connectManual(host, rememberedPort) { res ->
+                        mainHandler.post {
+                            if (isDetached.get()) return@post
+                            if (res is LocalAdbEngine.ConnectResult.Connected) {
+                                lastAdbNotice = "Reconnected to ${res.endpoint}"
+                                refresh()
+                            } else if (res is LocalAdbEngine.ConnectResult.Error) {
+                                lastAdbNotice = res.message
+                                refresh()
+                            }
+                        }
+                    }
+                } else {
+                    onConnectToggleClicked()
+                }
+            }
+        }
+        themedSecondaryButtons.add(btnQuickReconnect)
+        diagBox.addView(btnQuickReconnect, matchWrap())
         card.addView(diagBox, matchWrap())
     }
 
@@ -1392,12 +1445,12 @@ class SystemToolsController(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val filters = listOf("User (-3)", "System (-s)", "Frozen (-d)")
+        val filters = listOf("User (-3)", "System (-s)", "Frozen (-d)", "Large Cache", "Recent")
         filters.forEachIndexed { idx, label ->
             val btn = Button(activity).apply {
                 isAllCaps = false
                 text = label
-                minWidth = dp(92)
+                minWidth = dp(88)
                 minHeight = dp(48)
                 setPadding(dp(12), dp(4), dp(12), dp(4))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -1454,6 +1507,46 @@ class SystemToolsController(
         }
         themedMutedTexts.add(tvAppsSummary)
         card.addView(tvAppsSummary)
+
+        batchAppsRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            visibility = View.GONE
+            setPadding(0, 0, 0, dp(8))
+        }
+        btnBatchFreeze = Button(activity).apply {
+            isAllCaps = false
+            text = "Freeze Sel"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener { runBatchPackageAction(freeze = true) }
+        }
+        btnBatchStop = Button(activity).apply {
+            isAllCaps = false
+            text = "Stop Sel"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener { runBatchPackageAction(freeze = false) }
+        }
+        btnBatchClearSel = Button(activity).apply {
+            isAllCaps = false
+            text = "Clear"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener {
+                selectedBatchPackages.clear()
+                renderAppsList()
+            }
+        }
+        themedSecondaryButtons.add(btnBatchFreeze)
+        themedSecondaryButtons.add(btnBatchStop)
+        themedSecondaryButtons.add(btnBatchClearSel)
+        batchAppsRow.addView(btnBatchFreeze, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        batchAppsRow.addView(btnBatchStop, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        batchAppsRow.addView(btnBatchClearSel, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        card.addView(batchAppsRow, matchWrap())
 
         appsListContainer = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -1620,14 +1713,29 @@ class SystemToolsController(
         }
         shellCard.addView(tvSandboxNotice, matchWrap(bottom = dp(10)))
 
+        val presetHeader = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         val presetLabel = TextView(activity).apply {
-            text = "Quick presets"
+            text = "Quick presets & custom snippets"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setTypeface(null, Typeface.BOLD)
-            setPadding(0, 0, 0, dp(4))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         themedMutedTexts.add(presetLabel)
-        shellCard.addView(presetLabel)
+        val btnSaveSnippet = Button(activity).apply {
+            isAllCaps = false
+            text = "+ Save Snippet"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener { showSaveShellSnippetDialog() }
+        }
+        themedSecondaryButtons.add(btnSaveSnippet)
+        presetHeader.addView(presetLabel)
+        presetHeader.addView(btnSaveSnippet)
+        shellCard.addView(presetHeader, matchWrap(bottom = dp(4)))
 
         presetScrollView = HorizontalScrollView(activity).apply {
             isHorizontalScrollBarEnabled = false
@@ -1680,29 +1788,114 @@ class SystemToolsController(
         btnCopyShellOutput = Button(activity).apply {
             isAllCaps = false
             text = "Copy"
-            minWidth = dp(64)
+            minWidth = dp(56)
             minHeight = dp(48)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTypeface(null, Typeface.BOLD)
             setOnClickListener { copyShellOutput() }
         }
+        btnSaveShellLog = Button(activity).apply {
+            isAllCaps = false
+            text = "Save Log"
+            minWidth = dp(64)
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener { saveShellLogToFiles() }
+        }
         btnClearShellOutput = Button(activity).apply {
             isAllCaps = false
             text = "Clear"
-            minWidth = dp(64)
+            minWidth = dp(56)
             minHeight = dp(48)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTypeface(null, Typeface.BOLD)
             setOnClickListener { clearShellOutput() }
         }
         themedSecondaryButtons.add(btnCopyShellOutput)
+        themedSecondaryButtons.add(btnSaveShellLog)
         themedSecondaryButtons.add(btnClearShellOutput)
 
-        runRow.addView(btnRunShell, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f).apply { marginEnd = dp(6) })
-        runRow.addView(btnStopShell, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
-        runRow.addView(btnCopyShellOutput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) })
+        runRow.addView(btnRunShell, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
+        runRow.addView(btnStopShell, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f).apply { marginEnd = dp(4) })
+        runRow.addView(btnCopyShellOutput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(4) })
+        runRow.addView(btnSaveShellLog, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(4) })
         runRow.addView(btnClearShellOutput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         shellCard.addView(runRow, matchWrap(bottom = dp(8)))
+
+        val filterConsoleRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        etShellSearch = EditText(activity).apply {
+            hint = "Filter output lines…"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            minHeight = dp(48)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                override fun afterTextChanged(s: Editable?) {
+                    shellSearchQuery = s?.toString()?.trim().orEmpty()
+                    renderFilteredShellOutput()
+                }
+            })
+        }
+        btnShellZoomOut = Button(activity).apply {
+            isAllCaps = false
+            text = "A-"
+            minWidth = dp(48)
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setOnClickListener {
+                shellFontSp = (shellFontSp - 1.5f).coerceIn(9f, 18f)
+                tvShellOutput.setTextSize(TypedValue.COMPLEX_UNIT_SP, shellFontSp)
+            }
+        }
+        btnShellZoomIn = Button(activity).apply {
+            isAllCaps = false
+            text = "A+"
+            minWidth = dp(48)
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setOnClickListener {
+                shellFontSp = (shellFontSp + 1.5f).coerceIn(9f, 18f)
+                tvShellOutput.setTextSize(TypedValue.COMPLEX_UNIT_SP, shellFontSp)
+            }
+        }
+        themedSecondaryButtons.add(btnShellZoomOut)
+        themedSecondaryButtons.add(btnShellZoomIn)
+        filterConsoleRow.addView(etShellSearch, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
+        filterConsoleRow.addView(btnShellZoomOut, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(4) })
+        filterConsoleRow.addView(btnShellZoomIn, LinearLayout.LayoutParams(dp(48), dp(48)))
+        shellCard.addView(filterConsoleRow, matchWrap(bottom = dp(6)))
+
+        val levelScroll = HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
+            tag = "storage_interactive_horizontal"
+        }
+        val levelRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf("ALL", "E", "W", "I", "D", "V").forEachIndexed { idx, lvl ->
+            val b = Button(activity).apply {
+                isAllCaps = false
+                text = lvl
+                minWidth = dp(48)
+                minHeight = dp(48)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+                setOnClickListener {
+                    shellLevelFilter = lvl
+                    renderFilteredShellOutput()
+                }
+            }
+            shellLevelButtons.add(b)
+            themedSecondaryButtons.add(b)
+            levelRow.addView(b, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)).apply {
+                if (idx < 5) marginEnd = dp(4)
+            })
+        }
+        levelScroll.addView(levelRow)
+        shellCard.addView(levelScroll, matchWrap(bottom = dp(6)))
 
         tvShellMeta = TextView(activity).apply {
             text = lastShellStatusText
@@ -1729,7 +1922,7 @@ class SystemToolsController(
         }
         tvShellOutput = TextView(activity).apply {
             text = "Output appears here."
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, shellFontSp)
             typeface = Typeface.MONOSPACE
             fontFeatureSettings = "tnum"
             setTextIsSelectable(true)
@@ -3071,11 +3264,66 @@ class SystemToolsController(
         }
     }
 
+    private fun loadCustomSnippets(): MutableList<Pair<String, String>> {
+        val raw = prefs.getString(PREF_CUSTOM_SHELL_SNIPPETS, "[]") ?: "[]"
+        val out = mutableListOf<Pair<String, String>>()
+        runCatching {
+            val arr = org.json.JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val lbl = obj.optString("label").trim()
+                val cmd = obj.optString("cmd").trim()
+                if (lbl.isNotEmpty() && cmd.isNotEmpty()) out.add(lbl to cmd)
+            }
+        }
+        return out
+    }
+
+    private fun saveCustomSnippets(items: List<Pair<String, String>>) {
+        val arr = org.json.JSONArray()
+        items.take(20).forEach { (l, c) ->
+            arr.put(org.json.JSONObject().apply {
+                put("label", l)
+                put("cmd", c)
+            })
+        }
+        prefs.edit().putString(PREF_CUSTOM_SHELL_SNIPPETS, arr.toString()).apply()
+    }
+
+    private fun showSaveShellSnippetDialog() {
+        val dialog = createThemedDialog("Save Shell Snippet")
+        val body = dialog.findViewById<LinearLayout>(DIALOG_BODY_ID)
+        val etLabel = makeDialogInput("Snippet label (e.g. Battery Stats)", "", InputType.TYPE_CLASS_TEXT)
+        val etCmd = makeDialogInput("Shell command", etShellCommand.text?.toString().orEmpty(), InputType.TYPE_CLASS_TEXT)
+        body.addView(etLabel, matchWrap(bottom = dp(8)))
+        body.addView(etCmd, matchWrap(bottom = dp(12)))
+        val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        val btnCancel = makeDialogButton("Cancel", primary = false) { dialog.dismiss() }
+        val btnSave = makeDialogButton("Save", primary = true) {
+            val lbl = etLabel.text.toString().trim()
+            val cmd = etCmd.text.toString().trim()
+            if (lbl.isEmpty() || cmd.isEmpty()) {
+                Toast.makeText(activity, "Enter both label and command", Toast.LENGTH_SHORT).show()
+                return@makeDialogButton
+            }
+            val list = loadCustomSnippets().filterNot { it.first == lbl }.toMutableList()
+            list.add(0, lbl to cmd)
+            saveCustomSnippets(list)
+            dialog.dismiss()
+            rebuildShellPresets()
+            applyTheme(isDark)
+        }
+        row.addView(btnCancel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+        row.addView(btnSave, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        body.addView(row, matchWrap())
+        showTrackedDialog(dialog)
+    }
+
     private fun rebuildShellPresets() {
         if (!uiBuilt) return
         presetRow.removeAllViews()
         themedPresetButtons.clear()
-        val presets = if (isAdbConnected()) {
+        val builtIn = if (isAdbConnected()) {
             listOf(
                 "id" to "id",
                 "pm list -3" to "pm list packages -3",
@@ -3095,10 +3343,14 @@ class SystemToolsController(
                 "Kernel" to "uname -a"
             )
         }
+        val custom = loadCustomSnippets()
+        val presets = custom + builtIn
+        val customCount = custom.size
         presets.forEachIndexed { idx, (label, command) ->
+            val isCustom = idx < customCount
             val chip = Button(activity).apply {
                 isAllCaps = false
-                text = label
+                text = if (isCustom) "★ $label" else label
                 minWidth = 0
                 minHeight = dp(48)
                 setPadding(dp(12), dp(6), dp(12), dp(6))
@@ -3108,6 +3360,21 @@ class SystemToolsController(
                     etShellCommand.setText(command)
                     etShellCommand.setSelection(command.length)
                     runShellCommand(command)
+                }
+                if (isCustom) {
+                    setOnLongClickListener {
+                        showConfirmDialog(
+                            title = "Delete Snippet?",
+                            message = "Remove custom snippet '$label'?",
+                            confirmLabel = "Delete",
+                            danger = true
+                        ) {
+                            saveCustomSnippets(loadCustomSnippets().filterNot { it.first == label })
+                            rebuildShellPresets()
+                            applyTheme(isDark)
+                        }
+                        true
+                    }
                 }
             }
             themedPresetButtons.add(chip)
@@ -3414,18 +3681,49 @@ class SystemToolsController(
             }
             val pkgs = parsePackageList(res.stdout)
             val pm = activity.packageManager
-            val entries = pkgs.map { p ->
-                val label = runCatching {
+            val sensitiveSet = setOf(
+                android.Manifest.permission.CAMERA,
+                android.Manifest.permission.RECORD_AUDIO,
+                android.Manifest.permission.ACCESS_FINE_LOCATION,
+                android.Manifest.permission.READ_SMS,
+                android.Manifest.permission.READ_CONTACTS
+            )
+            var entries = pkgs.map { p ->
+                var label = p
+                var sensitiveCnt = 0
+                var updatedMs = 0L
+                var sizeKb = 0L
+                runCatching {
                     val info = FerritePlatformCompat.getApplicationInfoCompat(pm, p, 0L)
-                    pm.getApplicationLabel(info).toString()
-                }.getOrDefault(p)
+                    label = pm.getApplicationLabel(info).toString()
+                    val apkFile = File(info.sourceDir)
+                    if (apkFile.exists()) sizeKb = apkFile.length() / 1024L
+                }
+                runCatching {
+                    val pInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        pm.getPackageInfo(p, PackageManager.PackageInfoFlags.of(PackageManager.GET_PERMISSIONS.toLong()))
+                    } else {
+                        @Suppress("DEPRECATION")
+                        pm.getPackageInfo(p, PackageManager.GET_PERMISSIONS)
+                    }
+                    updatedMs = pInfo.lastUpdateTime
+                    sensitiveCnt = pInfo.requestedPermissions?.count { it in sensitiveSet } ?: 0
+                }
                 AppEntry(
                     packageName = p,
                     label = label,
                     isFrozen = activeAppFilter == FILTER_FROZEN || frozenSet.contains(p),
-                    isProtected = LocalAdbEngine.isProtectedSystemPackage(p, activity.packageName)
+                    isProtected = LocalAdbEngine.isProtectedSystemPackage(p, activity.packageName),
+                    sensitivePermCount = sensitiveCnt,
+                    lastUpdateTimeMs = updatedMs,
+                    estimatedSizeKb = sizeKb
                 )
-            }.sortedBy { it.label.lowercase(Locale.ROOT) }
+            }
+            entries = when (activeAppFilter) {
+                FILTER_LARGE_CACHE -> entries.sortedByDescending { it.estimatedSizeKb }
+                FILTER_RECENT -> entries.sortedByDescending { it.lastUpdateTimeMs }
+                else -> entries.sortedBy { it.label.lowercase(Locale.ROOT) }
+            }
 
             mainHandler.post {
                 isAppsLoading = false
@@ -3450,6 +3748,37 @@ class SystemToolsController(
         }
     }
 
+    private fun runBatchPackageAction(freeze: Boolean) {
+        val targets = loadedApps.filter { it.packageName in selectedBatchPackages && !it.isProtected }
+        if (targets.isEmpty()) {
+            Toast.makeText(activity, "Select non-protected apps first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val title = if (freeze) "Freeze ${targets.size} app(s)?" else "Force-stop ${targets.size} app(s)?"
+        showConfirmDialog(
+            title = title,
+            message = "Batch action applies to ${targets.joinToString(", ") { it.label }.take(140)}.",
+            confirmLabel = if (freeze) "Freeze All" else "Force Stop All",
+            danger = freeze
+        ) {
+            val engine = transportClient ?: return@showConfirmDialog
+            appsExecutor.execute {
+                var okCount = 0
+                targets.forEach { app ->
+                    val cmd = if (freeze) "pm disable-user --user 0 ${LocalAdbEngine.shellSingleQuote(app.packageName)}" else "am force-stop ${LocalAdbEngine.shellSingleQuote(app.packageName)}"
+                    val r = engine.executeShellV2(cmd, timeoutMs = 10_000L)
+                    if (r.exitCode == 0) okCount++
+                }
+                mainHandler.post {
+                    if (isDetached.get()) return@post
+                    selectedBatchPackages.clear()
+                    FerriteBannerHost.show(activity, "Batch completed: $okCount/${targets.size}", tone = FerriteBannerHost.Tone.SUCCESS, isDark = isDark)
+                    loadInstalledApps()
+                }
+            }
+        }
+    }
+
     private fun parsePackageList(raw: String): List<String> =
         raw.lineSequence()
             .map { it.trim() }
@@ -3463,9 +3792,14 @@ class SystemToolsController(
         if (!uiBuilt) return
         appsListContainer.removeAllViews()
         if (!isAdbConnected()) {
+            batchAppsRow.visibility = View.GONE
             tvAppsSummary.text = "Connect Wireless ADB above to manage installed apps."
             return
         }
+        batchAppsRow.visibility = if (selectedBatchPackages.isNotEmpty()) View.VISIBLE else View.GONE
+        btnBatchFreeze.text = "Freeze (${selectedBatchPackages.size})"
+        btnBatchStop.text = "Stop (${selectedBatchPackages.size})"
+
         val filtered = if (appSearchQuery.isEmpty()) loadedApps else loadedApps.filter {
             it.label.lowercase(Locale.ROOT).contains(appSearchQuery) ||
                 it.packageName.lowercase(Locale.ROOT).contains(appSearchQuery)
@@ -3473,6 +3807,8 @@ class SystemToolsController(
         val filterName = when (activeAppFilter) {
             FILTER_SYSTEM -> "system"
             FILTER_FROZEN -> "frozen"
+            FILTER_LARGE_CACHE -> "largest"
+            FILTER_RECENT -> "recent"
             else -> "user"
         }
         tvAppsSummary.text = "Showing ${filtered.size} / ${loadedApps.size} $filterName package(s)"
@@ -3483,12 +3819,24 @@ class SystemToolsController(
             val row = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(12), dp(10), dp(12), dp(10))
-                background = makeRoundedBg(if (isDark) "#16161D" else "#F1F5F9", if (isDark) "#23232E" else "#CBD5E1", 12f)
+                val sel = selectedBatchPackages.contains(app.packageName)
+                background = makeRoundedBg(if (isDark) "#16161D" else "#F1F5F9", if (sel) "#00E5FF" else if (isDark) "#23232E" else "#CBD5E1", 12f)
             }
             val header = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
+            val cb = CheckBox(activity).apply {
+                isChecked = selectedBatchPackages.contains(app.packageName)
+                isEnabled = !app.isProtected
+                minWidth = dp(48)
+                minHeight = dp(48)
+                setOnCheckedChangeListener { _, checked ->
+                    if (checked) selectedBatchPackages.add(app.packageName) else selectedBatchPackages.remove(app.packageName)
+                    renderAppsList()
+                }
+            }
+            header.addView(cb)
             val nameBox = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -3501,8 +3849,9 @@ class SystemToolsController(
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             })
+            val sizeTag = if (app.estimatedSizeKb > 0L) " · ${app.estimatedSizeKb / 1024L}MB" else ""
             nameBox.addView(TextView(activity).apply {
-                text = app.packageName
+                text = "${app.packageName}$sizeTag"
                 setTextColor(textMuted)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 typeface = Typeface.MONOSPACE
@@ -3510,6 +3859,17 @@ class SystemToolsController(
                 ellipsize = TextUtils.TruncateAt.MIDDLE
             })
             header.addView(nameBox)
+            if (app.sensitivePermCount > 0) {
+                header.addView(TextView(activity).apply {
+                    text = "${app.sensitivePermCount} Priv"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                    setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+                    setTextColor(Color.parseColor("#F59E0B"))
+                    background = makeRoundedBg(if (isDark) "#231B12" else "#FEF3C7", "#F59E0B", 99f)
+                    setPadding(dp(7), dp(3), dp(7), dp(3))
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(4) }
+                })
+            }
             if (app.isProtected) {
                 header.addView(TextView(activity).apply {
                     text = "Protected"
@@ -3545,9 +3905,13 @@ class SystemToolsController(
             val btnPerms = makeAppActionButton("Perms", enabled = true, danger = false) {
                 showPermissionsAndAppOpsDialog(app)
             }
-            btns1.addView(btnFreeze, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
-            btns1.addView(btnStop, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
-            btns1.addView(btnPerms, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            val btnExportApk = makeAppActionButton("APK", enabled = true, danger = false) {
+                extractInstalledAppApks(app.packageName, app.label, "1")
+            }
+            btns1.addView(btnFreeze, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
+            btns1.addView(btnStop, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
+            btns1.addView(btnPerms, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
+            btns1.addView(btnExportApk, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f))
             row.addView(btns1)
 
             val btns2 = LinearLayout(activity).apply {
@@ -4354,10 +4718,21 @@ class SystemToolsController(
 
     // ---- Dual-Mode Shell (UID 2000 or Sandbox sh fallback) ----
 
-    private fun runShellCommand(rawCommand: String) {
+    private fun runShellCommand(rawCommand: String, skipDangerCheck: Boolean = false) {
         val command = rawCommand.trim()
         if (command.isEmpty()) {
             Toast.makeText(activity, "Enter a command first", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!skipDangerCheck && isDangerousShellCommand(command)) {
+            showConfirmDialog(
+                title = "Confirm Destructive Command",
+                message = "The command '${command.take(120)}' modifies system state, clears app data, or deletes files. Proceed?",
+                confirmLabel = "Execute Anyway",
+                danger = true
+            ) {
+                runShellCommand(command, skipDangerCheck = true)
+            }
             return
         }
         if (!isShellRunning.compareAndSet(false, true)) {
@@ -4468,15 +4843,68 @@ class SystemToolsController(
             val truncSuffix = if (shellTailBuffer.wasTruncated) " • tail 256 KB" else ""
             val meta = "$statusBadge ($modeTag) • ${elapsedMs} ms • ${formatBytes(shellTailBuffer.totalBytesSeen)}$truncSuffix"
             lastShellOutputText = finalOutput
+            shellRawOutputFull = finalOutput
             lastShellStatusText = meta
 
             mainHandler.post {
                 if (isDetached.get()) return@post
                 tvShellMeta.text = meta
-                tvShellOutput.text = finalOutput
+                renderFilteredShellOutput()
                 updateShellActionStates()
                 applyTheme(isDark)
                 scrollShellOutput.post { scrollShellOutput.fullScroll(View.FOCUS_DOWN) }
+            }
+        }
+    }
+
+    private fun renderFilteredShellOutput() {
+        val raw = shellRawOutputFull.ifBlank { lastShellOutputText }
+        if (raw.isBlank()) {
+            tvShellOutput.text = "Output appears here."
+            return
+        }
+        val query = shellSearchQuery.lowercase(Locale.ROOT)
+        val lvl = shellLevelFilter
+        if (query.isEmpty() && lvl == "ALL") {
+            tvShellOutput.text = raw
+            return
+        }
+        val lines = raw.lineSequence().filter { line ->
+            val qMatch = query.isEmpty() || line.lowercase(Locale.ROOT).contains(query)
+            val lvlMatch = when (lvl) {
+                "ALL" -> true
+                "E" -> line.contains(" E/") || line.contains(" E ") || line.contains("error", ignoreCase = true)
+                "W" -> line.contains(" W/") || line.contains(" W ") || line.contains("warn", ignoreCase = true)
+                "I" -> line.contains(" I/") || line.contains(" I ")
+                "D" -> line.contains(" D/") || line.contains(" D ")
+                "V" -> line.contains(" V/") || line.contains(" V ")
+                else -> true
+            }
+            qMatch && lvlMatch
+        }.toList()
+        tvShellOutput.text = if (lines.isEmpty()) "(No matching lines)" else lines.joinToString("\n")
+    }
+
+    private fun saveShellLogToFiles() {
+        val raw = tvShellOutput.text?.toString().orEmpty()
+        if (raw.isBlank() || raw == "Output appears here.") {
+            FerriteBannerHost.show(activity, "Nothing to save yet", tone = FerriteBannerHost.Tone.WARNING, isDark = isDark)
+            return
+        }
+        ioExecutor.execute {
+            val savedPath = runCatching {
+                val dir = File(activity.filesDir, "zarchive_workspace").apply { mkdirs() }
+                val out = File(dir, "adb_shell_log_${System.currentTimeMillis()}.txt")
+                out.writeText(raw)
+                out.name
+            }.getOrNull()
+            mainHandler.post {
+                if (isDetached.get()) return@post
+                if (savedPath != null) {
+                    FerriteBannerHost.show(activity, "Saved $savedPath to ZArchiver workspace", tone = FerriteBannerHost.Tone.SUCCESS, isDark = isDark)
+                } else {
+                    FerriteBannerHost.show(activity, "Failed to save shell log", tone = FerriteBannerHost.Tone.ERROR, isDark = isDark)
+                }
             }
         }
     }
@@ -4510,6 +4938,7 @@ class SystemToolsController(
     private fun clearShellOutput() {
         shellTailBuffer.clear()
         lastShellOutputText = ""
+        shellRawOutputFull = ""
         lastShellStatusText = if (isAdbConnected()) "Idle • UID 2000" else "Idle • sandbox working dir: app files"
         tvShellMeta.text = lastShellStatusText
         tvShellOutput.text = "Output appears here."
@@ -4811,6 +5240,16 @@ class SystemToolsController(
         private const val FILTER_USER = 0
         private const val FILTER_SYSTEM = 1
         private const val FILTER_FROZEN = 2
+        private const val FILTER_LARGE_CACHE = 3
+        private const val FILTER_RECENT = 4
+        private const val PREF_CUSTOM_SHELL_SNIPPETS = "v72_adb_custom_snippets_json"
+
+        fun isDangerousShellCommand(rawCommand: String): Boolean {
+            val lower = rawCommand.trim().lowercase(Locale.ROOT)
+            if (lower.isEmpty()) return false
+            val tokens = listOf("pm uninstall", "pm clear", "settings put", "rm ", "rm -", "wipe", "format", "dd ", "reboot")
+            return tokens.any { lower.contains(it) }
+        }
 
         private const val IO_BUFFER_BYTES = 64 * 1024
         private const val MAX_INSPECT_ENTRIES = 512

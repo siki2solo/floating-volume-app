@@ -12,6 +12,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
@@ -19,11 +20,13 @@ import android.view.ViewGroup
 import android.view.Window
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
 
 /**
@@ -35,7 +38,19 @@ class AutomationActionReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
+        if (AppLockManager.isDuressSessionActive()) return
         val prefs = FloatingVolumeService.openCanonicalPrefs(context)
+        if (!prefs.getBoolean(KEY_EXTERNAL_AUTOMATION_ENABLED, false)) return
+
+        val nowElapsed = SystemClock.elapsedRealtime()
+        synchronized(rateLimitLock) {
+            val prev = lastActionElapsedMap[action] ?: 0L
+            if (nowElapsed >= prev && (nowElapsed - prev) < RATE_LIMIT_MS) {
+                return
+            }
+            lastActionElapsedMap[action] = nowElapsed
+        }
+
         when (action) {
             ACTION_TASKER_APPLY_PRESET -> handleApplyPreset(context, prefs, intent)
             ACTION_TASKER_TOGGLE_OVERLAY -> handleToggleOverlay(context, prefs, intent)
@@ -284,6 +299,11 @@ class AutomationActionReceiver : BroadcastReceiver() {
         const val EXTRA_PRESET_NAME = "preset_name"
         const val EXTRA_ENABLED = "enabled"
         const val EXTRA_MINUTES = "minutes"
+        const val KEY_EXTERNAL_AUTOMATION_ENABLED = "external_automation_enabled"
+        private const val RATE_LIMIT_MS = 500L
+
+        private val rateLimitLock = Any()
+        private val lastActionElapsedMap = ConcurrentHashMap<String, Long>()
 
         fun showTaskerReferenceDialog(activity: Activity, isDark: Boolean): Dialog {
             val d = activity.resources.displayMetrics.density
@@ -341,6 +361,43 @@ class AutomationActionReceiver : BroadcastReceiver() {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 setPadding(0, dp(4), 0, dp(10))
             })
+
+            val prefs = FloatingVolumeService.openCanonicalPrefs(activity)
+            val toggleCard = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = roundBg(insetBg, border, 12)
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(10) }
+            }
+            val toggleLabels = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+            toggleLabels.addView(TextView(activity).apply {
+                text = "Accept External Broadcasts"
+                setTextColor(primaryText)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                typeface = Typeface.DEFAULT_BOLD
+            })
+            val toggleSub = TextView(activity).apply {
+                val en = prefs.getBoolean(KEY_EXTERNAL_AUTOMATION_ENABLED, false)
+                text = if (en) "Enabled · 500ms rate limit active" else "Disabled by default for safety"
+                setTextColor(secondaryText)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            }
+            toggleLabels.addView(toggleSub)
+            toggleCard.addView(toggleLabels, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            toggleCard.addView(Switch(activity).apply {
+                minimumHeight = dp(48)
+                minimumWidth = dp(48)
+                isChecked = prefs.getBoolean(KEY_EXTERNAL_AUTOMATION_ENABLED, false)
+                setOnCheckedChangeListener { _, checked ->
+                    prefs.edit().putBoolean(KEY_EXTERNAL_AUTOMATION_ENABLED, checked).apply()
+                    toggleSub.text = if (checked) "Enabled · 500ms rate limit active" else "Disabled by default for safety"
+                }
+            })
+            root.addView(toggleCard)
 
             val specBox = ScrollView(activity).apply {
                 layoutParams = LinearLayout.LayoutParams(

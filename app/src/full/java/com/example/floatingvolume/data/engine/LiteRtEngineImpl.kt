@@ -696,6 +696,29 @@ class LiteRtEngineImpl(private val appContext: Context) : Closeable {
         return future.get()
     }
 
+    @Volatile
+    private var studioDelegateHint: String = ModelProfileRegistry.DELEGATE_AUTO
+
+    @Volatile
+    private var studioYnnpackExperimental: Boolean = false
+
+    @Volatile
+    private var studioGpuOomCapMb: Int = 2048
+
+    fun applyStudioProfile(profile: com.example.floatingvolume.ModelStudioProfile) {
+        studioDelegateHint = profile.delegateMode.id
+        studioYnnpackExperimental = profile.ynnpackExperimental
+        studioGpuOomCapMb = profile.gpuOomSafetyCapMb
+        requestedDelegate = when (profile.delegateMode) {
+            com.example.floatingvolume.StudioDelegateMode.CPU -> ModelProfileRegistry.DELEGATE_CPU
+            com.example.floatingvolume.StudioDelegateMode.GPU -> ModelProfileRegistry.DELEGATE_GPU
+            com.example.floatingvolume.StudioDelegateMode.NPU, com.example.floatingvolume.StudioDelegateMode.AUTO -> ModelProfileRegistry.DELEGATE_AUTO
+        }
+    }
+
+    fun runtimeCapabilitySummary(): String =
+        "LiteRT-LM 0.19.1 (pinned) · GPU/CPU 3s fallback · YNNPACK=${if (studioYnnpackExperimental) "guarded" else "off"} · OOM cap=${studioGpuOomCapMb}MB"
+
     companion object {
         private const val TAG = "LiteRtEngineImpl"
     }

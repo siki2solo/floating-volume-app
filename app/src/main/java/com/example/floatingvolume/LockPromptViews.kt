@@ -66,7 +66,9 @@ object LockPromptViews {
         initialLockoutMs: Long,
         onSubmit: (String) -> Unit,
         onRequestBiometric: (() -> Unit)? = null,
-        onCancel: (() -> Unit)? = null
+        onCancel: (() -> Unit)? = null,
+        failedAttemptsCount: Int = 0,
+        onRequestDeviceCredential: (() -> Unit)? = null
     ): LockGateHandle {
         val handler = Handler(Looper.getMainLooper())
         var lockoutUntilElapsed = if (initialLockoutMs > 0L) SystemClock.elapsedRealtime() + initialLockoutMs else 0L
@@ -144,6 +146,23 @@ object LockPromptViews {
             ).apply { topMargin = dp(context, 4f) }
         )
 
+        val tvAttemptCount = TextView(context).apply {
+            textSize = 11.5f
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            setTextColor(Color.parseColor("#F59E0B"))
+            gravity = Gravity.CENTER
+            visibility = if (failedAttemptsCount > 0) View.VISIBLE else View.GONE
+            text = if (failedAttemptsCount > 0) "Failed attempts: $failedAttemptsCount" else ""
+        }
+        column.addView(
+            tvAttemptCount,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(context, 4f) }
+        )
+
         val tvError = TextView(context).apply {
             textSize = 13f
             setTextColor(errorRed)
@@ -158,7 +177,7 @@ object LockPromptViews {
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(context, 10f) }
+            ).apply { topMargin = dp(context, 6f) }
         )
 
         var pinDotsContainer: LinearLayout? = null
@@ -408,16 +427,34 @@ object LockPromptViews {
         if (showBiometricButton && onRequestBiometric != null) {
             val bioBtn = Button(context).apply {
                 isAllCaps = false
-                text = "Fingerprint / Device Lock"
-                textSize = 13f
+                text = "Fingerprint"
+                textSize = 12.5f
                 setTextColor(Color.parseColor("#10B981"))
                 background = roundedBg(if (dark) "#071A14" else "#ECFDF5", "#10B981", 12f, context)
                 minHeight = dp(context, 48f)
-                setPadding(dp(context, 14f), 0, dp(context, 14f), 0)
+                setPadding(dp(context, 12f), 0, dp(context, 12f), 0)
                 setOnClickListener { onRequestBiometric() }
             }
             footerRow.addView(
                 bioBtn,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(context, 48f)).apply {
+                    marginEnd = dp(context, 8f)
+                }
+            )
+        }
+        if (onRequestDeviceCredential != null) {
+            val credBtn = Button(context).apply {
+                isAllCaps = false
+                text = "Device Lock"
+                textSize = 12.5f
+                setTextColor(Color.parseColor(accentBlue))
+                background = roundedBg(if (dark) "#0B162C" else "#EFF6FF", accentBlue, 12f, context)
+                minHeight = dp(context, 48f)
+                setPadding(dp(context, 12f), 0, dp(context, 12f), 0)
+                setOnClickListener { onRequestDeviceCredential() }
+            }
+            footerRow.addView(
+                credBtn,
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(context, 48f)).apply {
                     marginEnd = if (showCancelButton) dp(context, 8f) else 0
                 }
@@ -427,11 +464,11 @@ object LockPromptViews {
             val cancelBtn = Button(context).apply {
                 isAllCaps = false
                 text = "Cancel"
-                textSize = 13f
+                textSize = 12.5f
                 setTextColor(textSecondary)
                 background = roundedBg(cardHex, strokeHex, 12f, context)
                 minHeight = dp(context, 48f)
-                setPadding(dp(context, 16f), 0, dp(context, 16f), 0)
+                setPadding(dp(context, 14f), 0, dp(context, 14f), 0)
                 setOnClickListener { onCancel() }
             }
             footerRow.addView(
@@ -445,7 +482,7 @@ object LockPromptViews {
                 LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(context, 18f) }
+                ).apply { topMargin = dp(context, 16f) }
             )
         }
 

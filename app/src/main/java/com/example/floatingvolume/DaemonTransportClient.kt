@@ -644,11 +644,12 @@ class DaemonTransportClient(
 
     private fun waitForSocketRelease(socketName: String, token: String, timeoutMs: Long) {
         val deadline = SystemClock.elapsedRealtime() + timeoutMs.coerceAtLeast(100L)
+        val pauseLatch = java.util.concurrent.CountDownLatch(1)
         while (SystemClock.elapsedRealtime() < deadline) {
             val (hb, _) = sendHeartbeatDetailed(socketName, token, timeoutMs = 200)
             if (hb == null) return
             try {
-                Thread.sleep(50L)
+                pauseLatch.await(50L, java.util.concurrent.TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
                 return
             }
@@ -662,12 +663,13 @@ class DaemonTransportClient(
     ): Pair<FerriteShellDaemon.HeartbeatInfo?, String?> {
         val deadline = SystemClock.elapsedRealtime() + totalTimeoutMs.coerceAtLeast(500L)
         var lastError: String? = null
+        val pauseLatch = java.util.concurrent.CountDownLatch(1)
         while (SystemClock.elapsedRealtime() < deadline) {
             val (hb, err) = sendHeartbeatDetailed(socketName, token, timeoutMs = 450)
             if (hb != null) return hb to null
             if (!err.isNullOrBlank()) lastError = err
             try {
-                Thread.sleep(100L)
+                pauseLatch.await(100L, java.util.concurrent.TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
                 return null to "Interrupted while waiting for daemon heartbeat"
             }

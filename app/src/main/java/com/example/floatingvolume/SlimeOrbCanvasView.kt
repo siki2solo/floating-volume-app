@@ -102,6 +102,14 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
             invalidate()
         }
 
+    var xpProgressFrac: Float = 0f
+        set(value) {
+            val clamped = value.coerceIn(0f, 1f)
+            if (field == clamped) return
+            field = clamped
+            invalidate()
+        }
+
     var currentMood: SlimeMood = SlimeMood.IDLE_PEEK
         private set
 
@@ -1299,6 +1307,17 @@ class SlimeOrbCanvasView(context: Context) : View(context) {
             canvas.drawCircle(0f, 0f, radius, auraPaint)
             canvas.restore()
             auraPaint.shader = null
+        }
+
+        // Vector XP Evolution Aura Ring (zero allocations, reflects progress to next Lv form)
+        if (xpProgressFrac > 0.01f && !isSleepingTucked) {
+            val ringR = radius * 0.99f
+            orbArcRect.set(cx - ringR, cy + happyHop - ringR, cx + ringR, cy + happyHop + ringR)
+            rimPaint.strokeWidth = dpF(1.6f)
+            rimPaint.color = (auraColor and 0x00FFFFFF) or 0x38000000
+            canvas.drawArc(orbArcRect, 0f, 360f, false, rimPaint)
+            rimPaint.color = (auraColor and 0x00FFFFFF) or 0xCC000000.toInt()
+            canvas.drawArc(orbArcRect, -90f, 360f * xpProgressFrac, false, rimPaint)
         }
 
         val outerSave = canvas.save()

@@ -282,5 +282,23 @@ class SlimeEvolutionManager(
             "Oho! Need a quick screen TL;DR?",
             "Sparkle mode ready for action~"
         )
+
+        fun isWithinQuietHours(hour24: Int, startHour: Int = 23, endHour: Int = 7): Boolean {
+            val h = ((hour24 % 24) + 24) % 24
+            return if (startHour <= endHour) h in startHour until endHour else (h >= startHour || h < endHour)
+        }
+
+        fun buildContextualMoodBubble(
+            isBatteryLow: Boolean,
+            isAudioGearConnected: Boolean,
+            hour24: Int
+        ): String {
+            return when {
+                isBatteryLow -> "🔋 Low battery — cozy power-save mode"
+                isAudioGearConnected -> "🎧 Audio gear paired — voice/EQ ready"
+                isWithinQuietHours(hour24) -> "🌙 Quiet study hours — dim & soft"
+                else -> "✨ Ready offline"
+            }
+        }
     }
 }

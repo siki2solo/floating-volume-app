@@ -11,9 +11,30 @@ import androidx.core.content.ContextCompat
 class BootReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
-
+        val action = intent.action ?: return
         val prefs = FloatingVolumeService.openCanonicalPrefs(context)
+
+        if (action == Intent.ACTION_TIME_CHANGED ||
+            action == Intent.ACTION_TIMEZONE_CHANGED ||
+            action == ScheduleRuleEngine.ACTION_SCHEDULE_WINDOW_TICK ||
+            action == "com.example.floatingvolume.ACTION_SCHEDULE_WINDOW_TICK"
+        ) {
+            ScheduleRuleEngine.scheduleNextInexactWindow(context, prefs)
+            if (FloatingVolumeService.isInstanceRunning && Settings.canDrawOverlays(context)) {
+                runCatching {
+                    context.startService(
+                        Intent(context, FloatingVolumeService::class.java).apply {
+                            this.action = FloatingVolumeService.ACTION_REFRESH_APPEARANCE
+                        }
+                    )
+                }
+            }
+            return
+        }
+
+        if (action != Intent.ACTION_BOOT_COMPLETED) return
+
+        ScheduleRuleEngine.scheduleNextInexactWindow(context, prefs)
         val autoStart = prefs.getBoolean(FloatingVolumeService.KEY_AUTO_BOOT, false)
 
         if (autoStart && Settings.canDrawOverlays(context)) {

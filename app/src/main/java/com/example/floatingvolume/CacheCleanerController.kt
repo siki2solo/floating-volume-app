@@ -466,6 +466,30 @@ class CacheCleanerController(
                     var cacheClicked = false
                     var appDone = false
 
+                    fun waitInterruptibly(delayMs: Long): Boolean {
+                        if (stopRequested.get() || isDetached.get()) return false
+                        val latch = java.util.concurrent.CountDownLatch(1)
+                        val poller = mainHandler
+                        val check = object : Runnable {
+                            override fun run() {
+                                if (stopRequested.get() || isDetached.get()) {
+                                    latch.countDown()
+                                } else {
+                                    poller.postDelayed(this, 60L)
+                                }
+                            }
+                        }
+                        poller.post(check)
+                        return try {
+                            latch.await(delayMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+                            !stopRequested.get() && !isDetached.get()
+                        } catch (_: InterruptedException) {
+                            false
+                        } finally {
+                            poller.removeCallbacks(check)
+                        }
+                    }
+
                     while (!stopRequested.get() && !isDetached.get() && !appDone) {
                         val nowMs = System.currentTimeMillis()
                         if (isPerAppTimeoutReached(appStartMs, nowMs, PER_APP_TIMEOUT_MS)) {
@@ -473,8 +497,7 @@ class CacheCleanerController(
                             appDone = true
                             break
                         }
-                        try { Thread.sleep(350L) } catch (_: InterruptedException) { break }
-                        if (stopRequested.get()) break
+                        if (!waitInterruptibly(350L)) break
 
                         val stage = if (!storageOpened) {
                             STAGE_NEED_STORAGE
@@ -487,16 +510,16 @@ class CacheCleanerController(
                         when (result) {
                             STEP_OPENED_STORAGE -> {
                                 storageOpened = true
-                                try { Thread.sleep(300L) } catch (_: InterruptedException) { break }
+                                if (!waitInterruptibly(300L)) break
                             }
                             STEP_CLICKED_CACHE -> {
                                 cacheClicked = true
                                 cleared++
-                                try { Thread.sleep(450L) } catch (_: InterruptedException) { break }
+                                if (!waitInterruptibly(450L)) break
                                 // Confirm dialog if one pops up; otherwise finish cleanly
                                 val confirmStep = FloatingAccessibilityService.stepCacheCleanerUi(STAGE_NEED_CONFIRM)
                                 if (confirmStep == STEP_CONFIRMED_DIALOG) {
-                                    try { Thread.sleep(250L) } catch (_: InterruptedException) { break }
+                                    if (!waitInterruptibly(250L)) break
                                 }
                                 appDone = true
                             }
@@ -508,7 +531,7 @@ class CacheCleanerController(
                                 appDone = true
                             }
                             STEP_SCROLLED -> {
-                                try { Thread.sleep(250L) } catch (_: InterruptedException) { break }
+                                if (!waitInterruptibly(250L)) break
                             }
                             STEP_UNAVAILABLE -> {
                                 break

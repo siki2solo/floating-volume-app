@@ -2,10 +2,14 @@ package com.example.floatingvolume.sketch
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.nio.ByteBuffer
 import java.util.UUID
 
 /**
@@ -153,17 +157,35 @@ class SketchUndoStore(
         }
     }
 
+    fun peekUndo(): Entry? = undoStack.lastOrNull()
+
+    fun commitUndoPop(entry: Entry) {
+        val idx = undoStack.lastIndexOf(entry)
+        if (idx >= 0) {
+            undoStack.removeAt(idx)
+            redoStack.add(entry)
+        }
+    }
+
+    fun peekRedo(): Entry? = redoStack.lastOrNull()
+
+    fun commitRedoPop(entry: Entry) {
+        val idx = redoStack.lastIndexOf(entry)
+        if (idx >= 0) {
+            redoStack.removeAt(idx)
+            undoStack.add(entry)
+        }
+    }
+
     fun popUndo(): Entry? {
-        if (undoStack.isEmpty()) return null
-        val entry = undoStack.removeAt(undoStack.lastIndex)
-        redoStack.add(entry)
+        val entry = peekUndo() ?: return null
+        commitUndoPop(entry)
         return entry
     }
 
     fun popRedo(): Entry? {
-        if (redoStack.isEmpty()) return null
-        val entry = redoStack.removeAt(redoStack.lastIndex)
-        undoStack.add(entry)
+        val entry = peekRedo() ?: return null
+        commitRedoPop(entry)
         return entry
     }
 
@@ -175,11 +197,20 @@ class SketchUndoStore(
             DataInputStream(file.inputStream().buffered()).use { dis ->
                 val w = dis.readInt()
                 val h = dis.readInt()
-                val len = w * h
+                val pxCountLong = w.toLong() * h.toLong()
+                if (w !in 1..4096 || h !in 1..4096 || pxCountLong !in 1L..(4096L * 4096L)) {
+                    return null
+                }
+                val len = pxCountLong.toInt()
+                val byteLen = len * 4
+                val beforeBytes = ByteArray(byteLen)
+                val afterBytes = ByteArray(byteLen)
+                dis.readFully(beforeBytes)
+                dis.readFully(afterBytes)
                 val before = IntArray(len)
                 val after = IntArray(len)
-                for (i in 0 until len) before[i] = dis.readInt()
-                for (i in 0 until len) after[i] = dis.readInt()
+                ByteBuffer.wrap(beforeBytes).asIntBuffer().get(before)
+                ByteBuffer.wrap(afterBytes).asIntBuffer().get(after)
                 PatchData(w, h, before, after)
             }
         }.getOrNull()
@@ -205,11 +236,16 @@ class SketchUndoStore(
         runCatching {
             if (!spillDir.exists()) spillDir.mkdirs()
             val outFile = File(spillDir, "u_${entry.id}.bin")
+            val len = patch.width * patch.height
+            val bBuf = ByteBuffer.allocate(len * 4)
+            bBuf.asIntBuffer().put(patch.beforePixels)
+            val aBuf = ByteBuffer.allocate(len * 4)
+            aBuf.asIntBuffer().put(patch.afterPixels)
             DataOutputStream(outFile.outputStream().buffered()).use { dos ->
                 dos.writeInt(patch.width)
                 dos.writeInt(patch.height)
-                for (p in patch.beforePixels) dos.writeInt(p)
-                for (p in patch.afterPixels) dos.writeInt(p)
+                dos.write(bBuf.array())
+                dos.write(aBuf.array())
             }
             entry.diskFile = outFile
             entry.diskBytes = outFile.length()
@@ -219,38 +255,62 @@ class SketchUndoStore(
         }
     }
 
+    fun saveHistoryToBytes(maxSavedSteps: Int = 20): ByteArray? {
+        return runCatching {
+            val bos = ByteArrayOutputStream()
+            if (saveHistoryToStream(bos, maxSavedSteps)) bos.toByteArray() else null
+        }.getOrNull()
+    }
+
     fun saveHistoryToFile(targetFile: File, maxSavedSteps: Int = 20): Boolean {
         return runCatching {
-            val entries = undoStack.takeLast(maxSavedSteps)
-            DataOutputStream(targetFile.outputStream().buffered()).use { dos ->
-                dos.writeInt(0x46534831) // "FSH1"
-                dos.writeInt(entries.size)
-                entries.forEach { e ->
-                    val patch = readPatch(e) ?: return@forEach
-                    dos.writeUTF(e.label)
-                    dos.writeUTF(e.layerId)
-                    dos.writeInt(e.rect.left)
-                    dos.writeInt(e.rect.top)
-                    dos.writeInt(e.rect.width)
-                    dos.writeInt(e.rect.height)
-                    // Store as compressed PNG pair to stay tiny on disk
-                    val bBytes = encodePixelsPng(patch.beforePixels, patch.width, patch.height)
-                    val aBytes = encodePixelsPng(patch.afterPixels, patch.width, patch.height)
-                    dos.writeInt(bBytes.size)
-                    dos.write(bBytes)
-                    dos.writeInt(aBytes.size)
-                    dos.write(aBytes)
-                }
+            targetFile.outputStream().buffered().use { out ->
+                saveHistoryToStream(out, maxSavedSteps)
             }
-            true
         }.getOrDefault(false)
     }
 
+    private fun saveHistoryToStream(out: OutputStream, maxSavedSteps: Int): Boolean {
+        val valid = undoStack.takeLast(maxSavedSteps.coerceAtLeast(0)).mapNotNull { e ->
+            readPatch(e)?.let { patch -> e to patch }
+        }
+        DataOutputStream(out).use { dos ->
+            dos.writeInt(0x46534831) // "FSH1"
+            dos.writeInt(valid.size)
+            valid.forEach { (e, patch) ->
+                dos.writeUTF(e.label)
+                dos.writeUTF(e.layerId)
+                dos.writeInt(e.rect.left)
+                dos.writeInt(e.rect.top)
+                dos.writeInt(e.rect.width)
+                dos.writeInt(e.rect.height)
+                val bBytes = encodePixelsPng(patch.beforePixels, patch.width, patch.height)
+                val aBytes = encodePixelsPng(patch.afterPixels, patch.width, patch.height)
+                dos.writeInt(bBytes.size)
+                dos.write(bBytes)
+                dos.writeInt(aBytes.size)
+                dos.write(aBytes)
+            }
+        }
+        return true
+    }
+
+    fun loadHistoryFromBytes(bytes: ByteArray): Boolean {
+        if (bytes.size > 8 * 1024 * 1024) return false
+        return loadHistoryFromStream(ByteArrayInputStream(bytes))
+    }
+
     fun loadHistoryFromFile(sourceFile: File): Boolean {
-        if (!sourceFile.exists()) return false
+        if (!sourceFile.exists() || sourceFile.length() > 8 * 1024 * 1024) return false
+        return runCatching {
+            sourceFile.inputStream().buffered().use { loadHistoryFromStream(it) }
+        }.getOrDefault(false)
+    }
+
+    private fun loadHistoryFromStream(input: InputStream): Boolean {
         clearAll()
         return runCatching {
-            DataInputStream(sourceFile.inputStream().buffered()).use { dis ->
+            DataInputStream(input).use { dis ->
                 val magic = dis.readInt()
                 if (magic != 0x46534831) return false
                 val count = dis.readInt().coerceIn(0, maxSteps)
@@ -261,6 +321,8 @@ class SketchUndoStore(
                     val t = dis.readInt()
                     val w = dis.readInt()
                     val h = dis.readInt()
+                    val pxCount = w.toLong() * h.toLong()
+                    if (w !in 1..4096 || h !in 1..4096 || pxCount !in 1L..(4096L * 4096L)) return false
                     val bLen = dis.readInt()
                     if (bLen <= 0 || bLen > 8 * 1024 * 1024) return false
                     val bBytes = ByteArray(bLen)
@@ -269,13 +331,15 @@ class SketchUndoStore(
                     if (aLen <= 0 || aLen > 8 * 1024 * 1024) return false
                     val aBytes = ByteArray(aLen)
                     dis.readFully(aBytes)
-                    val before = decodePixelsPng(bBytes, w, h) ?: return@repeat
-                    val after = decodePixelsPng(aBytes, w, h) ?: return@repeat
+                    val before = decodePixelsPng(bBytes, w, h) ?: return false
+                    val after = decodePixelsPng(aBytes, w, h) ?: return false
                     val rect = SketchUndoPolicy.DirtyRect(l, t, w, h)
                     pushDiff(label, layerId, rect, before, after)
                 }
             }
             true
+        }.onFailure {
+            clearAll()
         }.getOrDefault(false)
     }
 

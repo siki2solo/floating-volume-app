@@ -3360,7 +3360,9 @@ class LocalAiAgentController(
             hideLatch.countDown()
         }
         runCatching { hideLatch.await(1L, TimeUnit.SECONDS) }
-        runCatching { Thread.sleep(150L) }
+        val pauseLatch = CountDownLatch(1)
+        handler.postDelayed({ pauseLatch.countDown() }, 150L)
+        runCatching { pauseLatch.await(300L, TimeUnit.MILLISECONDS) }
 
         val ok = runCatching { actionAfterHide() }.getOrDefault(false)
 

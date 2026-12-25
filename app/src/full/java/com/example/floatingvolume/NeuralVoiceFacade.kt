@@ -1,0 +1,66 @@
+package com.example.floatingvolume
+
+import android.content.Context
+import java.io.File
+
+/**
+ * Full-flavor facade for optional offline neural ASR (Qwen3-ASR) and neural TTS
+ * (Kokoro / Qwen3-TTS) model slots. Falls back cleanly to Android system
+ * SpeechRecognizer / TextToSpeech whenever no neural weights are installed.
+ */
+class NeuralVoiceFacade(private val appContext: Context) {
+
+    fun isFlavorSupported(): Boolean = true
+
+    fun activeAsrModelPath(): String? {
+        val prefs = FloatingVolumeService.openCanonicalPrefs(appContext)
+        val p = prefs.getString(PREF_ACTIVE_ASR_PATH, "").orEmpty().trim()
+        return p.takeIf { it.isNotEmpty() && File(it).exists() }
+    }
+
+    fun activeTtsModelPath(): String? {
+        val prefs = FloatingVolumeService.openCanonicalPrefs(appContext)
+        val p = prefs.getString(PREF_ACTIVE_TTS_PATH, "").orEmpty().trim()
+        return p.takeIf { it.isNotEmpty() && File(it).exists() }
+    }
+
+    fun setActiveAsrModel(path: String?) {
+        val prefs = FloatingVolumeService.openCanonicalPrefs(appContext)
+        prefs.edit().putString(PREF_ACTIVE_ASR_PATH, path.orEmpty()).apply()
+    }
+
+    fun setActiveTtsModel(path: String?) {
+        val prefs = FloatingVolumeService.openCanonicalPrefs(appContext)
+        prefs.edit().putString(PREF_ACTIVE_TTS_PATH, path.orEmpty()).apply()
+    }
+
+    fun statusSummary(): String {
+        val asr = activeAsrModelPath()?.substringAfterLast('/') ?: "Android STT"
+        val tts = activeTtsModelPath()?.substringAfterLast('/') ?: "Android TTS"
+        return "ASR: $asr · TTS: $tts"
+    }
+
+    fun transcribeOrFallbackHint(): String {
+        val asr = activeAsrModelPath()
+        return if (asr != null) {
+            "Neural ASR ready (${asr.substringAfterLast('/')}); using system fallback until native ASR runner is linked"
+        } else {
+            "Android SpeechRecognizer active"
+        }
+    }
+
+    fun synthesizeOrFallbackHint(): String {
+        val tts = activeTtsModelPath()
+        return if (tts != null) {
+            "Neural TTS ready (${tts.substringAfterLast('/')}); using system fallback until native TTS runner is linked"
+        } else {
+            "Android TextToSpeech active"
+        }
+    }
+
+    companion object {
+        const val PREF_ACTIVE_ASR_PATH = "ferrite_v73_active_asr_path"
+        const val PREF_ACTIVE_TTS_PATH = "ferrite_v73_active_tts_path"
+        val isSupported: Boolean = true
+    }
+}

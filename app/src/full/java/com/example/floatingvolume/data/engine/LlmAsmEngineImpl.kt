@@ -48,6 +48,23 @@ class LlmAsmEngineImpl : Closeable {
         nThreads: Int,
         kvPrecision: Int
     ): Long
+    private external fun nativeLoadModelStudioEx(
+        modelPath: String,
+        mmprojPath: String,
+        nCtx: Int,
+        nThreads: Int,
+        kvPrecision: Int,
+        flashAttn: Boolean,
+        loadMode: Int,
+        nBatch: Int,
+        nUbatch: Int,
+        minP: Float,
+        seed: Int,
+        chatTemplateOverride: String,
+        loraPath: String,
+        draftPath: String,
+        corePinMode: Int
+    ): Long
     private external fun nativeHasVision(handlePtr: Long): Boolean
     private external fun nativeGetLastError(handlePtr: Long): String
     private external fun nativeGetQuantLabel(handlePtr: Long): String
@@ -125,7 +142,38 @@ class LlmAsmEngineImpl : Closeable {
                 ?.takeIf { it.exists() && it.length() > 64L }
                 ?.absolutePath
                 .orEmpty()
-            val ptr = nativeLoadModelEx(modelFile.absolutePath, mmprojPath, nCtx, nThreads, kvPrecision)
+            val studio = activeStudioProfile
+            val ptr = if (studio != null) {
+                val loadModeInt = when (studio.loadMode) {
+                    com.example.floatingvolume.ModelLoadMode.MMAP -> 0
+                    com.example.floatingvolume.ModelLoadMode.MLOCK -> 1
+                    com.example.floatingvolume.ModelLoadMode.STANDARD -> 2
+                }
+                val pinInt = when (studio.corePinMode) {
+                    com.example.floatingvolume.CorePinMode.AUTO -> 0
+                    com.example.floatingvolume.CorePinMode.EFFICIENCY -> 1
+                    com.example.floatingvolume.CorePinMode.PERFORMANCE -> 2
+                }
+                nativeLoadModelStudioEx(
+                    modelFile.absolutePath,
+                    mmprojPath,
+                    nCtx,
+                    nThreads,
+                    kvPrecision,
+                    studio.flashAttention,
+                    loadModeInt,
+                    studio.nBatch,
+                    studio.nUbatch,
+                    studio.minP,
+                    studio.seed,
+                    studio.chatTemplateMode.id,
+                    studio.loraAdapterPath,
+                    studio.draftModelPath,
+                    pinInt
+                )
+            } else {
+                nativeLoadModelEx(modelFile.absolutePath, mmprojPath, nCtx, nThreads, kvPrecision)
+            }
             check(ptr != 0L) { "Native ARM64 GGUF handle allocation failed." }
             val err = nativeGetLastError(ptr)
             if (err.isNotBlank()) {
@@ -217,6 +265,26 @@ class LlmAsmEngineImpl : Closeable {
             nativeCancel(ptr)
             nativeFreeModel(ptr)
         }
+    }
+
+    @Volatile
+    private var activeStudioProfile: com.example.floatingvolume.ModelStudioProfile? = null
+
+    fun applyStudioProfile(profile: com.example.floatingvolume.ModelStudioProfile) {
+        activeStudioProfile = profile
+        kvPrecisionLabel = when (profile.kvCachePrecision) {
+            com.example.floatingvolume.KvCachePrecision.F16 -> "F16"
+            com.example.floatingvolume.KvCachePrecision.Q8_0 -> "Q8_0"
+            com.example.floatingvolume.KvCachePrecision.Q4_0 -> "Q4_0"
+        }
+    }
+
+    fun runtimeCapabilitySummary(): String {
+        val s = activeStudioProfile
+        val fa = if (s?.flashAttention != false) "FA" else "no-FA"
+        val kv = kvPrecisionLabel
+        val mode = s?.loadMode?.id ?: "mmap"
+        return "llama.cpp NEON (guarded JNI+) · KV $kv · $fa · $mode"
     }
 
     override fun close() {

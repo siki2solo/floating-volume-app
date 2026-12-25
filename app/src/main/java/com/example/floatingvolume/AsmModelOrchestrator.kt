@@ -99,6 +99,34 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
     private val ggufEngine = LlmAsmEngineImpl()
     private val liteRtEngine = LiteRtEngineImpl(appContext)
     private val embeddingEngine = EmbeddingGemmaEngineImpl(appContext)
+    val neuralVoiceFacade = NeuralVoiceFacade(appContext)
+    val studioProfileStore = ModelStudioProfileStore(
+        loadJson = { prefs.getString(ModelStudioProfileStore.PREF_STUDIO_PROFILES_JSON, "").orEmpty() },
+        saveJson = { json -> prefs.edit().putString(ModelStudioProfileStore.PREF_STUDIO_PROFILES_JSON, json).apply() }
+    )
+    val libraryStore = LibraryStore(
+        loadJson = { prefs.getString(LibraryStore.PREF_LIBRARY_INDEX_JSON, "").orEmpty() },
+        saveJson = { json -> prefs.edit().putString(LibraryStore.PREF_LIBRARY_INDEX_JSON, json).apply() },
+        isDuressActive = { AppLockManager.isDuressSessionActive() }
+    )
+
+    fun getSocTopology(): SocTopologyInfo = SocTopologyHelper.probe(appContext)
+
+    fun getActiveStudioProfile(): ModelStudioProfile {
+        val key = activeSpec?.id ?: activeSpec?.fileName ?: "default_studio"
+        val soc = getSocTopology()
+        return studioProfileStore.getProfile(key, soc.recommendedThreads)
+    }
+
+    fun saveStudioProfile(profile: ModelStudioProfile): ModelStudioProfile {
+        val saved = studioProfileStore.saveProfile(profile)
+        ggufEngine.applyStudioProfile(saved)
+        liteRtEngine.applyStudioProfile(saved)
+        return saved
+    }
+
+    fun getRuntimeCapabilitiesReadout(): String =
+        "${liteRtEngine.runtimeCapabilitySummary()} | ${ggufEngine.runtimeCapabilitySummary()} | ${neuralVoiceFacade.statusSummary()}"
 
     private val slotLock = ReentrantLock()
     private val worker = Executors.newSingleThreadExecutor()
@@ -158,6 +186,28 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
 
     @Volatile
     private var lastLoadedMmproj: File? = null
+
+    @Volatile
+    private var lastActivityElapsedMs: Long = 0L
+
+    private val idleUnloadRunnable = Runnable {
+        val unloadMins = LocalModelManager(appContext, prefs).getIdleAutoUnloadMinutes()
+        if (isModelLoaded() && !currentlyThinkingFlag.get() &&
+            LocalModelManager.shouldAutoUnload(lastActivityElapsedMs, android.os.SystemClock.elapsedRealtime(), unloadMins)
+        ) {
+            unloadModelAsync("Auto-unloaded after ${unloadMins}m idle to free RAM")
+        }
+    }
+
+    private fun touchModelActivityAndScheduleIdleUnload() {
+        mainHandler.removeCallbacks(idleUnloadRunnable)
+        if (!isModelLoaded()) return
+        lastActivityElapsedMs = android.os.SystemClock.elapsedRealtime()
+        val unloadMins = LocalModelManager(appContext, prefs).getIdleAutoUnloadMinutes()
+        if (unloadMins > 0) {
+            mainHandler.postDelayed(idleUnloadRunnable, unloadMins * 60_000L + 250L)
+        }
+    }
 
     @Volatile
     private var snapshot: AsmRuntimeSnapshot = AsmRuntimeSnapshot(
@@ -559,6 +609,7 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
                             lastError = null
                         )
                     )
+                    touchModelActivityAndScheduleIdleUnload()
                 },
                 onFailure = { err ->
                     activeRoute = null
@@ -969,6 +1020,7 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
                 Result.failure(t)
             } finally {
                 currentlyThinkingFlag.set(false)
+                touchModelActivityAndScheduleIdleUnload()
             }
         }
     }
@@ -1047,6 +1099,7 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
     }
 
     fun unloadModelBlocking(reason: String? = null) {
+        mainHandler.removeCallbacks(idleUnloadRunnable)
         slotLock.withLock {
             ggufEngine.close()
             liteRtEngine.close()

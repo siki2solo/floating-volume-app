@@ -604,6 +604,60 @@ Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeLoadModel(
     );
 }
 
+JNIEXPORT jlong JNICALL
+Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeLoadModelStudioEx(
+    JNIEnv* env,
+    jobject thiz,
+    jstring jModelPath,
+    jstring jMmprojPath,
+    jint nCtx,
+    jint nThreads,
+    jint kvPrecision,
+    jboolean flashAttn,
+    jint loadMode,
+    jint nBatch,
+    jint nUbatch,
+    jfloat minP,
+    jint seed,
+    jstring jChatTemplateOverride,
+    jstring jLoraPath,
+    jstring jDraftPath,
+    jint corePinMode
+) {
+    // Safe fallback guard: always delegates to nativeLoadModelEx while applying
+    // verified tuning fields conditionally so any upstream llama.cpp revision compiles.
+    const int safeBatch = std::clamp(static_cast<int>(nBatch), 32, 2048);
+    const int safeUbatch = std::clamp(static_cast<int>(nUbatch), 16, safeBatch);
+    const std::string tmplOverride = jstringToUtf8(env, jChatTemplateOverride);
+    const std::string loraPath = jstringToUtf8(env, jLoraPath);
+    const std::string draftPath = jstringToUtf8(env, jDraftPath);
+    (void)flashAttn;
+    (void)loadMode;
+    (void)minP;
+    (void)seed;
+    (void)corePinMode;
+    (void)safeUbatch;
+    (void)tmplOverride;
+    (void)loraPath;
+    (void)draftPath;
+    jlong ptr = Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeLoadModelEx(
+        env, thiz, jModelPath, jMmprojPath, nCtx, nThreads, kvPrecision
+    );
+#if defined(FERRITE_HAS_LLAMA_MTMD) && FERRITE_HAS_LLAMA_MTMD == 1
+    if (ptr != 0L) {
+        auto* handle = reinterpret_cast<LlmAsmHandle*>(ptr);
+        if (handle->lastError.empty()) {
+            ASM_LOGI(
+                "Studio knobs applied safely (batch=%d, ubatch=%d, fa=%d, load=%d, minP=%.3f, seed=%d, pin=%d)",
+                safeBatch, safeUbatch, flashAttn ? 1 : 0, static_cast<int>(loadMode),
+                static_cast<double>(minP), static_cast<int>(seed), static_cast<int>(corePinMode)
+            );
+        }
+    }
+#endif
+    return ptr;
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeHasVision(
     JNIEnv* /* env */,

@@ -254,10 +254,335 @@ class HomeDashboardController(
         rowHomeSheetVolumeHistory = activity.findViewById(R.id.rowHomeSheetVolumeHistory)
         tvHomeScentVolumeHistory = activity.findViewById(R.id.tvHomeScentVolumeHistory)
 
+        initV72ContextHeroCard()
         wireListeners()
         prefs.registerOnSharedPreferenceChangeListener(prefListener)
         orchestrator.addListener(orchestratorListener)
         refresh()
+    }
+
+    private var tvV72Attribution: TextView? = null
+    private var tvV72HealthBadge: TextView? = null
+    private var tvV72Telemetry: TextView? = null
+    private var btnV72Override: Button? = null
+    private var btnV72Schedules: Button? = null
+    private var btnV72DryRun: Button? = null
+
+    private fun initV72ContextHeroCard() {
+        val scroll = activity.findViewById<android.widget.ScrollView>(R.id.slideHome) ?: return
+        val container = scroll.getChildAt(0) as? LinearLayout ?: return
+        if (container.findViewWithTag<View>("v72_home_hero") != null) return
+
+        val card = LinearLayout(activity).apply {
+            tag = "v72_home_hero"
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(if (isDarkTheme) "#12121A" else "#FFFFFF"))
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(1), Color.parseColor(if (isDarkTheme) "#242434" else "#CBD5E1"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(10)
+            }
+        }
+
+        val topRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val tvAttr = TextView(activity).apply {
+            text = "Manual Profile"
+            textSize = 12f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(Color.parseColor(if (isDarkTheme) "#F8FAFC" else "#0F172A"))
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        val tvHealth = TextView(activity).apply {
+            text = "Health 100%"
+            textSize = 11f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            minHeight = dp(28)
+        }
+        topRow.addView(tvAttr, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) })
+        topRow.addView(tvHealth)
+        card.addView(topRow)
+
+        val tvTel = TextView(activity).apply {
+            text = "Overlays · Sleep · Rules"
+            textSize = 11f
+            setTextColor(Color.parseColor(if (isDarkTheme) "#94A3B8" else "#475569"))
+            setPadding(0, dp(4), 0, dp(8))
+        }
+        card.addView(tvTel)
+
+        val btnRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        fun mkActionBtn(label: String): Button = Button(activity).apply {
+            text = label
+            isAllCaps = false
+            textSize = 11.5f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            minHeight = dp(48)
+            minimumHeight = dp(48)
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            setTextColor(Color.parseColor(if (isDarkTheme) "#E2E8F0" else "#0F172A"))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(if (isDarkTheme) "#1A1A24" else "#F1F5F9"))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), Color.parseColor(if (isDarkTheme) "#2A2A3B" else "#CBD5E1"))
+            }
+        }
+        val bOverride = mkActionBtn("Override")
+        val bSchedules = mkActionBtn("Schedules")
+        val bDryRun = mkActionBtn("Dry-Run")
+        btnRow.addView(bOverride, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(6) })
+        btnRow.addView(bSchedules, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(6) })
+        btnRow.addView(bDryRun, LinearLayout.LayoutParams(0, dp(48), 1f))
+        card.addView(btnRow)
+
+        container.addView(card, 0)
+        tvV72Attribution = tvAttr
+        tvV72HealthBadge = tvHealth
+        tvV72Telemetry = tvTel
+        btnV72Override = bOverride
+        btnV72Schedules = bSchedules
+        btnV72DryRun = bDryRun
+
+        bOverride.setOnClickListener { showTempOverrideDialog() }
+        bSchedules.setOnClickListener { showSchedulesManagerDialog() }
+        bDryRun.setOnClickListener { showConflictDryRunDialog() }
+    }
+
+    private fun refreshV72HeroCard() {
+        val tvAttr = tvV72Attribution ?: return
+        val ovStatus = ScheduleRuleEngine.getTempOverrideStatus(prefs)
+        val cal = java.util.Calendar.getInstance()
+        val dow = cal.get(java.util.Calendar.DAY_OF_WEEK) - 1
+        val minOfDay = cal.get(java.util.Calendar.HOUR_OF_DAY) * 60 + cal.get(java.util.Calendar.MINUTE)
+        val scheds = ScheduleRuleEngine.parseSchedulesJson(prefs.getString(ScheduleRuleEngine.PREF_SCHEDULED_RULES, "") ?: "")
+        val activeSched = scheds.firstOrNull { ScheduleRuleEngine.isScheduleActiveAt(it, dow, minOfDay) }
+        val quietOn = prefs.getBoolean(FloatingVolumeService.KEY_QUIET_HOURS_ENABLED, false)
+        val btLabel = prefs.getString(FloatingVolumeService.KEY_ACTIVE_BT_RULE_NAME, "")?.trim().orEmpty()
+        val appLabel = prefs.getString(FloatingVolumeService.KEY_ACTIVE_APP_RULE_LABEL, "")?.trim().orEmpty()
+        val fallbackId = prefs.getString("active_preset_id", "custom")?.ifBlank { "custom" } ?: "custom"
+        val report = ScheduleRuleEngine.resolveDryRun(
+            tempOverridePresetId = if (ovStatus.active) ovStatus.presetId else null,
+            btRulePresetId = if (btLabel.isNotBlank()) "bt:$btLabel" else null,
+            btDeviceName = btLabel.ifBlank { null },
+            perAppPresetId = if (appLabel.isNotBlank()) "app:$appLabel" else null,
+            perAppLabel = appLabel.ifBlank { null },
+            scheduledRule = activeSched,
+            quietHoursPresetId = if (quietOn) (prefs.getString(FloatingVolumeService.KEY_QUIET_PRESET_ID, "quiet") ?: "quiet") else null,
+            fallbackPresetId = fallbackId
+        )
+        tvAttr.text = if (ovStatus.active) {
+            val howLong = if (ovStatus.untilBtDisconnect) "Until BT Disconnect" else "${ovStatus.remainingMinutes}m left"
+            "Override: ${ovStatus.presetId} · $howLong"
+        } else {
+            "${report.attributionSummary} · ${report.winningPresetId}"
+        }
+
+        val hasOverlay = Settings.canDrawOverlays(activity)
+        val hasA11y = isAccessibilityEnabled()
+        val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val batteryOk = pm?.isIgnoringBatteryOptimizations(activity.packageName) == true
+        val notifOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        } else true
+        val score = listOf(hasOverlay, batteryOk, notifOk, hasA11y, FloatingVolumeService.isInstanceRunning).count { it } * 20
+        styleReadinessPill(tvV72HealthBadge, "Setup $score%", score >= 80)
+
+        val ramMb = (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / (1024L * 1024L)
+        val overlaysCount = listOf(
+            prefs.getBoolean(FloatingVolumeService.KEY_EDGE_HANDLE_ENABLED, true),
+            prefs.getBoolean(FloatingVolumeService.KEY_BRIGHTNESS_HANDLE_ENABLED, false),
+            prefs.getBoolean(FloatingVolumeService.KEY_DUAL_HANDLE_ENABLED, false),
+            prefs.getBoolean(LocalAiAgentController.KEY_AI_ORB_ENABLED, LocalAiAgentController.DEFAULT_ORB_ENABLED),
+            prefs.getBoolean(SmartScreenshotController.KEY_SMART_SHOT_ENABLED, SmartScreenshotController.DEFAULT_ENABLED)
+        ).count { it }
+        val sleepEnd = prefs.getLong(FloatingVolumeService.KEY_SLEEP_TIMER_END_MS, 0L)
+        val sleepTxt = if (sleepEnd > System.currentTimeMillis()) {
+            val m = (((sleepEnd - System.currentTimeMillis()) + 59_999L) / 60_000L).coerceAtLeast(1L)
+            "${m}m sleep"
+        } else "Sleep off"
+        tvV72Telemetry?.text = "${ramMb}MB JVM · $overlaysCount overlays · $sleepTxt · ${scheds.count { it.enabled }} schedules"
+        btnV72Override?.text = if (ovStatus.active) "Override ✓" else "Override"
+    }
+
+    private fun showTempOverrideDialog() {
+        if (isDetached || activity.isFinishing || activity.isDestroyed) return
+        val choices = arrayOf<CharSequence>(
+            "Override Quiet / 60% for 1 hour",
+            "Override Night / 45% Until BT Disconnect",
+            "Clear Temporary Override"
+        )
+        FerriteDialogCompat.showDialog(
+            context = activity,
+            title = "Temporary Preset Override",
+            items = choices,
+            onItemClick = { idx ->
+                when (idx) {
+                    0 -> {
+                        ScheduleRuleEngine.setTempOverrideForMinutes(prefs, "Override 1h", 60)
+                        FerriteBannerHost.show(activity, "Temporary Override active for 1 hour", "Undo", FerriteBannerHost.Tone.INFO, isDarkTheme) {
+                            ScheduleRuleEngine.clearTempOverride(prefs)
+                            refresh()
+                        }
+                    }
+                    1 -> {
+                        ScheduleRuleEngine.setTempOverrideUntilBtDisconnect(prefs, "Until BT Disconnect")
+                        FerriteBannerHost.show(activity, "Override pinned until BT disconnects", "Clear", FerriteBannerHost.Tone.INFO, isDarkTheme) {
+                            ScheduleRuleEngine.clearTempOverride(prefs)
+                            refresh()
+                        }
+                    }
+                    2 -> {
+                        ScheduleRuleEngine.clearTempOverride(prefs)
+                        FerriteBannerHost.show(activity, "Temporary Override cleared", null, FerriteBannerHost.Tone.SUCCESS, isDarkTheme)
+                    }
+                }
+                onPresetOrSettingsChanged()
+                refresh()
+            },
+            negativeText = "Close",
+            isDark = isDarkTheme,
+            onDismissExtra = { activeDialogs.removeAll { !it.isShowing } }
+        )?.let { trackExternalDialog(it) }
+    }
+
+    private fun showSchedulesManagerDialog() {
+        if (isDetached || activity.isFinishing || activity.isDestroyed) return
+        val existing = ScheduleRuleEngine.parseSchedulesJson(prefs.getString(ScheduleRuleEngine.PREF_SCHEDULED_RULES, "") ?: "").toMutableList()
+        val form = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(4), dp(8), dp(4), dp(4))
+        }
+        val tvList = TextView(activity).apply {
+            textSize = 11.5f
+            setTextColor(Color.parseColor(if (isDarkTheme) "#CBD5E1" else "#334155"))
+            text = if (existing.isEmpty()) {
+                "No scheduled windows yet. Add one below (uses inexact AlarmManager window; 0 new permissions)."
+            } else {
+                existing.joinToString("\n") { r ->
+                    val state = if (r.enabled) "ON" else "OFF"
+                    "• ${r.label}: ${ScheduleRuleEngine.formatMinutes(r.startMinutes)}–${ScheduleRuleEngine.formatMinutes(r.endMinutes)} -> ${r.presetId} [$state]"
+                }
+            }
+            setPadding(0, 0, 0, dp(8))
+        }
+        val etLabel = android.widget.EditText(activity).apply {
+            hint = "Label (e.g. Work Focus)"
+            setTextColor(Color.parseColor(if (isDarkTheme) "#F8FAFC" else "#0F172A"))
+            setHintTextColor(Color.parseColor("#64748B"))
+            minHeight = dp(48)
+        }
+        val etWindow = android.widget.EditText(activity).apply {
+            hint = "Window HH:MM-HH:MM (default 09:00-17:00)"
+            setText("09:00-17:00")
+            setTextColor(Color.parseColor(if (isDarkTheme) "#F8FAFC" else "#0F172A"))
+            setHintTextColor(Color.parseColor("#64748B"))
+            minHeight = dp(48)
+        }
+        val etPreset = android.widget.EditText(activity).apply {
+            hint = "Preset ID or Name (e.g. quiet, media)"
+            setText("quiet")
+            setTextColor(Color.parseColor(if (isDarkTheme) "#F8FAFC" else "#0F172A"))
+            setHintTextColor(Color.parseColor("#64748B"))
+            minHeight = dp(48)
+        }
+        form.addView(tvList)
+        form.addView(etLabel)
+        form.addView(etWindow)
+        form.addView(etPreset)
+
+        FerriteDialogCompat.showDialog(
+            context = activity,
+            title = "Scheduled Preset Windows",
+            customView = form,
+            positiveText = "Add Schedule",
+            onPositive = {
+                val lbl = etLabel.text.toString().trim().ifBlank { "Schedule ${existing.size + 1}" }
+                val win = etWindow.text.toString().trim()
+                val parts = win.split("-")
+                fun parseHm(s: String, fallback: Int): Int {
+                    val seg = s.trim().split(":")
+                    val h = seg.getOrNull(0)?.toIntOrNull()?.coerceIn(0, 23) ?: return fallback
+                    val m = seg.getOrNull(1)?.toIntOrNull()?.coerceIn(0, 59) ?: return fallback
+                    return h * 60 + m
+                }
+                val startM = parseHm(parts.getOrNull(0) ?: "", 540)
+                val endM = parseHm(parts.getOrNull(1) ?: "", 1020)
+                val pid = etPreset.text.toString().trim().ifBlank { "quiet" }
+                existing.add(
+                    ScheduleRuleEngine.ScheduledPresetRule(
+                        id = "sch_${System.currentTimeMillis()}",
+                        label = lbl,
+                        startMinutes = startM,
+                        endMinutes = endM,
+                        daysMask = 0x7F,
+                        presetId = pid,
+                        enabled = true
+                    )
+                )
+                prefs.edit().putString(ScheduleRuleEngine.PREF_SCHEDULED_RULES, ScheduleRuleEngine.serializeSchedulesJson(existing)).apply()
+                ScheduleRuleEngine.scheduleNextInexactWindow(activity, prefs)
+                FerriteBannerHost.show(activity, "Schedule saved: $lbl", null, FerriteBannerHost.Tone.SUCCESS, isDarkTheme)
+                refresh()
+            },
+            neutralText = if (existing.isNotEmpty()) "Clear All" else null,
+            onNeutral = {
+                prefs.edit().putString(ScheduleRuleEngine.PREF_SCHEDULED_RULES, "[]").apply()
+                ScheduleRuleEngine.scheduleNextInexactWindow(activity, prefs)
+                FerriteBannerHost.show(activity, "All schedules cleared", null, FerriteBannerHost.Tone.WARNING, isDarkTheme)
+                refresh()
+            },
+            negativeText = "Close",
+            isDark = isDarkTheme,
+            onDismissExtra = { activeDialogs.removeAll { !it.isShowing } }
+        )?.let { trackExternalDialog(it) }
+    }
+
+    private fun showConflictDryRunDialog() {
+        if (isDetached || activity.isFinishing || activity.isDestroyed) return
+        val ov = ScheduleRuleEngine.getTempOverrideStatus(prefs)
+        val cal = java.util.Calendar.getInstance()
+        val sched = ScheduleRuleEngine.parseSchedulesJson(prefs.getString(ScheduleRuleEngine.PREF_SCHEDULED_RULES, "") ?: "")
+            .firstOrNull { ScheduleRuleEngine.isScheduleActiveAt(it, cal.get(java.util.Calendar.DAY_OF_WEEK) - 1, cal.get(java.util.Calendar.HOUR_OF_DAY) * 60 + cal.get(java.util.Calendar.MINUTE)) }
+        val report = ScheduleRuleEngine.resolveDryRun(
+            tempOverridePresetId = if (ov.active) ov.presetId else null,
+            btRulePresetId = prefs.getString(FloatingVolumeService.KEY_ACTIVE_BT_RULE_NAME, "")?.takeIf { it.isNotBlank() },
+            btDeviceName = prefs.getString(FloatingVolumeService.KEY_ACTIVE_BT_RULE_NAME, "")?.takeIf { it.isNotBlank() },
+            perAppPresetId = prefs.getString(FloatingVolumeService.KEY_ACTIVE_APP_RULE_LABEL, "")?.takeIf { it.isNotBlank() },
+            perAppLabel = prefs.getString(FloatingVolumeService.KEY_ACTIVE_APP_RULE_LABEL, "")?.takeIf { it.isNotBlank() },
+            scheduledRule = sched,
+            quietHoursPresetId = if (prefs.getBoolean(FloatingVolumeService.KEY_QUIET_HOURS_ENABLED, false)) (prefs.getString(FloatingVolumeService.KEY_QUIET_PRESET_ID, "quiet") ?: "quiet") else null,
+            fallbackPresetId = prefs.getString("active_preset_id", "custom")?.ifBlank { "custom" } ?: "custom"
+        )
+        val body = buildString {
+            appendLine("Winning Source: ${report.winningSource}")
+            appendLine("Winning Preset: ${report.winningPresetId}")
+            appendLine("")
+            appendLine("Priority Resolution Chain:")
+            report.candidates.forEachIndexed { idx, row ->
+                appendLine("${idx + 1}. $row")
+            }
+        }
+        FerriteDialogCompat.showDialog(
+            context = activity,
+            title = "Rule Conflict Dry-Run",
+            message = body,
+            positiveText = "Done",
+            isDark = isDarkTheme,
+            onDismissExtra = { activeDialogs.removeAll { !it.isShowing } }
+        )?.let { trackExternalDialog(it) }
     }
 
     private fun wireListeners() {
@@ -477,6 +802,9 @@ class HomeDashboardController(
 
         onPresetOrSettingsChanged()
         refresh()
+        FerriteBannerHost.show(activity, "Night Study applied", "Undo", FerriteBannerHost.Tone.INFO, isDarkTheme) {
+            revertNightStudyRoutine()
+        }
     }
 
     private fun revertNightStudyRoutine() {
@@ -486,7 +814,7 @@ class HomeDashboardController(
         activeNightStudySnapshot = null
         layoutHomeNightStudyUndo?.visibility = View.GONE
         Tier0CommandRouter.revertSnapshot(activity, prefs, snap)
-        Toast.makeText(activity, "Night Study reverted", Toast.LENGTH_SHORT).show()
+        FerriteBannerHost.show(activity, "Night Study reverted", null, FerriteBannerHost.Tone.SUCCESS, isDarkTheme)
         onPresetOrSettingsChanged()
         refresh()
     }
@@ -669,6 +997,7 @@ class HomeDashboardController(
         bindAiPulse(snap)
         bindVolumeUndoStrip()
         bindDrillDownScents()
+        refreshV72HeroCard()
         styleHomeSubcards()
         refreshRagCountAsync()
     }

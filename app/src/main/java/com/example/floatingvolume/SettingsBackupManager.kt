@@ -37,9 +37,10 @@ import kotlin.math.min
 object SettingsBackupManager {
 
     const val MAX_BACKUP_BYTES = 2L * 1024L * 1024L
-    const val CURRENT_SCHEMA_VERSION = 16
+    const val CURRENT_SCHEMA_VERSION = 17
     const val KEY_PRE_RESTORE_ROLLBACK_JSON = "backup_pre_restore_rollback_json"
     const val KEY_PRE_RESTORE_ROLLBACK_TS = "backup_pre_restore_rollback_ts"
+    const val KEY_BACKUP_HISTORY_JSON = "v72_backup_history_snapshots_json"
 
     private const val MIN_WIDTH_DP = 12
     private const val MAX_WIDTH_DP = 48
@@ -70,11 +71,14 @@ object SettingsBackupManager {
         val validKeyCount: Int,
         val skippedFieldCount: Int,
         val skippedReasons: List<String>,
-        val mcpTokenPreservedNote: String
+        val mcpTokenPreservedNote: String,
+        val diffRows: List<EncryptedBackupCodec.DiffRow> = emptyList(),
+        val wasEncrypted: Boolean = false
     )
 
     sealed class BackupValidationResult {
         data class Valid(val preview: BackupPreview) : BackupValidationResult()
+        data class Encrypted(val envelopeText: String, val fileSizeBytes: Long) : BackupValidationResult()
         data class Invalid(val errorMessage: String) : BackupValidationResult()
     }
 
@@ -447,6 +451,12 @@ object SettingsBackupManager {
         }
 
         val jsonText = rawBytes.toString(Charsets.UTF_8)
+        if (EncryptedBackupCodec.isEncryptedBackupEnvelope(jsonText)) {
+            return BackupValidationResult.Encrypted(
+                envelopeText = jsonText,
+                fileSizeBytes = rawBytes.size.toLong()
+            )
+        }
         return validateBackupJsonText(
             prefs = prefs,
             jsonText = jsonText,
@@ -642,6 +652,8 @@ object SettingsBackupManager {
             "Not recorded"
         }
 
+        val currentSettingsStr = buildSnapshotFromPrefs(prefs).optJSONObject("settings")?.toString() ?: "{}"
+        val diffRows = EncryptedBackupCodec.computeImportDiff(currentSettingsStr, s.toString(), limit = 12)
         val effectiveValidCount = max(validKeys, (totalKeys - skippedReasons.size).coerceAtLeast(1))
         return BackupValidationResult.Valid(
             BackupPreview(
@@ -660,7 +672,8 @@ object SettingsBackupManager {
                 validKeyCount = effectiveValidCount,
                 skippedFieldCount = skippedReasons.size,
                 skippedReasons = skippedReasons.take(5),
-                mcpTokenPreservedNote = "Security & Rollback: mcp_bearer_token is preserved, history stays private, and your current config is saved for 1-tap Undo."
+                mcpTokenPreservedNote = "Security & Rollback: mcp_bearer_token is preserved, history stays private, and your current config is saved for 1-tap Undo.",
+                diffRows = diffRows
             )
         )
     }
@@ -762,6 +775,33 @@ object SettingsBackupManager {
         }
         root.addView(summaryCard)
 
+        if (preview.diffRows.isNotEmpty()) {
+            val diffCard = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                background = roundBg(insetBg, border, 10)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(10)
+                }
+            }
+            diffCard.addView(TextView(activity).apply {
+                text = "Diff Preview (${preview.diffRows.size} changed)"
+                setTextColor(accentCyan)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                typeface = Typeface.DEFAULT_BOLD
+            })
+            preview.diffRows.take(6).forEach { dr ->
+                diffCard.addView(TextView(activity).apply {
+                    text = "• ${dr.key}: ${dr.currentValue} -> ${dr.incomingValue}"
+                    setTextColor(textSecondary)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                    typeface = Typeface.MONOSPACE
+                    setPadding(0, dp(2), 0, 0)
+                })
+            }
+            root.addView(diffCard)
+        }
+
         if (preview.skippedFieldCount > 0) {
             val warnBox = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
@@ -816,7 +856,7 @@ object SettingsBackupManager {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            minHeight = dp(46)
+            minHeight = dp(48)
             background = roundBg(insetBg, border, 12)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(8)
@@ -829,7 +869,7 @@ object SettingsBackupManager {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            minHeight = dp(46)
+            minHeight = dp(48)
             background = roundBg(accentCyan, accentCyan, 12)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f)
             setOnClickListener {
@@ -873,9 +913,21 @@ object SettingsBackupManager {
     ): RestoreResult {
         if (saveRollbackSnapshot) {
             val rollbackJson = buildSnapshotFromPrefs(prefs, activePresetKey).toString()
+            val histArr = runCatching {
+                JSONArray(prefs.getString(KEY_BACKUP_HISTORY_JSON, "[]") ?: "[]")
+            }.getOrDefault(JSONArray())
+            val nextHist = JSONArray()
+            nextHist.put(JSONObject().apply {
+                put("ts", System.currentTimeMillis())
+                put("json", rollbackJson)
+            })
+            for (i in 0 until min(2, histArr.length())) {
+                histArr.optJSONObject(i)?.let { nextHist.put(it) }
+            }
             prefs.edit()
                 .putString(KEY_PRE_RESTORE_ROLLBACK_JSON, rollbackJson)
                 .putLong(KEY_PRE_RESTORE_ROLLBACK_TS, System.currentTimeMillis())
+                .putString(KEY_BACKUP_HISTORY_JSON, nextHist.toString())
                 .apply()
         }
         val root = JSONObject(jsonText)

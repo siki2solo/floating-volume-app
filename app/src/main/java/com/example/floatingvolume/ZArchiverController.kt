@@ -65,6 +65,7 @@ import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import com.example.floatingvolume.sketch.SketchMiniActivity
 
 /**
  * Zero-dependency whole-device Files & Archive Manager controller for Storage Hub sub-tab 2.
@@ -174,6 +175,10 @@ class ZArchiverController(
     private val isDetached = AtomicBoolean(false)
     private val isBusy = AtomicBoolean(false)
     private val cancelOpFlag = AtomicBoolean(false)
+    private val queuePauseFlag = AtomicBoolean(false)
+    private val queueSkipFlag = AtomicBoolean(false)
+    private val queueOverwriteAllFlag = AtomicBoolean(false)
+    private var opStartedAtMs: Long = 0L
 
     private var isDark = true
     private var uiBuilt = false
@@ -231,6 +236,9 @@ class ZArchiverController(
     private lateinit var progressBar: ProgressBar
     private lateinit var tvProgressText: TextView
     private lateinit var btnCancelProgress: Button
+    private lateinit var btnPauseProgress: Button
+    private lateinit var btnSkipProgress: Button
+    private lateinit var btnOverwriteAllProgress: Button
     private lateinit var multiSelectBar: LinearLayout
     private lateinit var btnSelectAll: Button
     private lateinit var btnCompressSelected: Button
@@ -273,6 +281,40 @@ class ZArchiverController(
         } else {
             updateActionStates()
         }
+    }
+
+    fun isImportableAiModelFile(fileName: String): Boolean {
+        val lower = fileName.lowercase(java.util.Locale.US)
+        return lower.endsWith(".gguf") || lower.endsWith(".litertlm")
+    }
+
+    fun registerFileToLibrary(file: File, isRagIndexed: Boolean = false, chunkCount: Int = 0): Boolean {
+        if (AppLockManager.isDuressSessionActive() || !file.exists() || !file.isFile) return false
+        val lower = file.name.lowercase(java.util.Locale.US)
+        val (cat, mime) = when {
+            lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".webp") ->
+                Pair(LibraryCategory.IMAGES, "image/*")
+            lower.endsWith(".mp4") || lower.endsWith(".gif") || lower.endsWith(".webm") ->
+                Pair(LibraryCategory.VIDEO, "video/*")
+            lower.endsWith(".mp3") || lower.endsWith(".wav") || lower.endsWith(".m4a") || lower.endsWith(".ogg") ->
+                Pair(LibraryCategory.AUDIO, "audio/*")
+            else -> Pair(LibraryCategory.DOCS, "application/octet-stream")
+        }
+        return AsmModelOrchestrator.getInstance(context).libraryStore.registerOrUpdate(
+            LibraryEntry(
+                id = file.name,
+                canonicalPathOrUri = file.absolutePath,
+                title = file.name,
+                category = cat,
+                sourceModule = "zarchiver",
+                mimeType = mime,
+                sizeBytes = file.length(),
+                createdAtMs = System.currentTimeMillis(),
+                ragIndexed = isRagIndexed,
+                ragChunkCount = chunkCount,
+                tags = listOf("zarchiver")
+            )
+        )
     }
 
     fun hasOpenUtilitySheet(): Boolean =
@@ -363,6 +405,10 @@ class ZArchiverController(
         etSearchQuery.setHintTextColor(textMuted)
         btnCancelProgress.background = makeRoundedBg("#991B1B", "#EF4444", 10f)
         btnCancelProgress.setTextColor(Color.WHITE)
+        listOf(btnPauseProgress, btnSkipProgress, btnOverwriteAllProgress).forEach { b ->
+            b.background = makeRoundedBg(if (dark) "#16161D" else "#F1F5F9", if (dark) "#262D40" else "#CBD5E1", 10f)
+            b.setTextColor(textPrimary)
+        }
         btnClipboardPaste.background = makeRoundedBg("#0D9488", "#14B8A6", 10f)
         btnClipboardPaste.setTextColor(Color.WHITE)
         btnClipboardCancel.background = makeRoundedBg(if (dark) "#1E222E" else "#E2E8F0", if (dark) "#334155" else "#CBD5E1", 10f)
@@ -512,6 +558,8 @@ class ZArchiverController(
     fun detach() {
         isDetached.set(true)
         cancelOpFlag.set(true)
+        queuePauseFlag.set(false)
+        ArchiveInspectorSheet.clearSessionPasswords()
         pendingCompress = null
         pendingSafExtractArchive = null
         pendingSafCopyOutItem = null
@@ -706,7 +754,44 @@ class ZArchiverController(
         }
         progRow.addView(tvProgressText)
         progRow.addView(btnCancelProgress)
-        progressContainer.addView(progRow, matchWrap())
+        progressContainer.addView(progRow, matchWrap(bottom = dp(6)))
+
+        val queueCtrlRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        fun makeQueueBtn(label: String, onClick: () -> Unit): Button = Button(activity).apply {
+            isAllCaps = false
+            text = label
+            minWidth = 0
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
+            setOnClickListener { onClick() }
+        }
+        btnPauseProgress = makeQueueBtn("Pause") {
+            val paused = !queuePauseFlag.get()
+            queuePauseFlag.set(paused)
+            btnPauseProgress.text = if (paused) "Resume" else "Pause"
+            tvProgressText.text = if (paused) "Paused — tap Resume or Cancel" else "Resuming…"
+        }
+        btnSkipProgress = makeQueueBtn("Skip") {
+            queueSkipFlag.set(true)
+            tvProgressText.text = "Skipping current item…"
+        }
+        btnOverwriteAllProgress = makeQueueBtn("Overwrite All") {
+            queueOverwriteAllFlag.set(true)
+            btnOverwriteAllProgress.text = "Overwrite ✓"
+        }.apply {
+            (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
+        }
+        queueCtrlRow.addView(btnPauseProgress)
+        queueCtrlRow.addView(btnSkipProgress)
+        queueCtrlRow.addView(btnOverwriteAllProgress)
+        progressContainer.addView(queueCtrlRow, matchWrap())
         hostContainer.addView(progressContainer, matchWrap(bottom = dp(6)))
 
         // Multi-select contextual action bar
@@ -1191,8 +1276,12 @@ class ZArchiverController(
             var traversalNote: String? = null
             var loadedViaAdb = false
             val loaded: List<BrowserItem> = when {
-                frame.mode == SourceMode.SAF_TREE -> loadSafChildren(frame.treeUri!!, frame.documentId!!)
-                frame.mode == SourceMode.APP_STORAGE -> loadLocalChildren(frame.localDir!!)
+                frame.mode == SourceMode.SAF_TREE -> {
+                    val tUri = frame.treeUri
+                    val docId = frame.documentId
+                    if (tUri != null && docId != null) loadSafChildren(tUri, docId) else emptyList()
+                }
+                frame.mode == SourceMode.APP_STORAGE -> frame.localDir?.let { loadLocalChildren(it) } ?: emptyList()
                 useAdbForPath && currPath != null -> {
                     loadedViaAdb = true
                     val res = loadAdbChildren(currPath, tieredRootMode = true)
@@ -2033,7 +2122,7 @@ class ZArchiverController(
         val canMutate = !isRootMenu && !item.isSymlink && !item.isReadOnlyHeader &&
             itemTier != LocalAdbEngine.PathTier.ROOT_READ_ONLY &&
             !isProtectedRoot &&
-            (!isAdbItem || LocalAdbEngine.canDeleteOrRenameTieredPath(item.adbPath!!))
+            (!isAdbItem || item.adbPath?.let { LocalAdbEngine.canDeleteOrRenameTieredPath(it) } == true)
         val isFav = itemPath != null && loadFavorites().any { it.path == itemPath }
 
         // File-type-aware primary actions
@@ -2052,6 +2141,19 @@ class ZArchiverController(
         }
         if (isTextLike && !item.isSymlink) {
             options.add("View / Edit")
+            if (BuildConfig.IS_FULL_EDITION && item.sizeBytes in 1L..262144L) {
+                options.add("Send to Offline AI")
+            }
+        }
+        if (!item.isDirectory && item.localFile != null) {
+            val isImageLike = lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".webp")
+            if (isImageLike) {
+                options.add("Open in Ferrite Sketch")
+            }
+            if (isZipLikeName(item.name) && !PureArchiveEngine.isSplitFirstPartName(item.name)) {
+                options.add("Extract Single Entry…")
+            }
+            options.add("Inspect APK / Digest…")
         }
         if (!item.isDirectory) {
             options.add("Open with… ↗")
@@ -2093,6 +2195,12 @@ class ZArchiverController(
                 "Extract to…" -> showExtractTargetDialog(item)
                 "Test archive" -> testArchiveIntegrity(item)
                 "Edit ZIP (Add / Rename / Delete)…" -> showZipEditMenu(item)
+                "Extract Single Entry…" -> promptExtractSingleZipEntry(item)
+                "Inspect APK / Digest…" -> item.localFile?.let { f ->
+                    ArchiveInspectorSheet.openInspectorDialog(activity, f, isDark, screenshotProtectionEnabled)?.let { activeDialogs.add(it) }
+                }
+                "Open in Ferrite Sketch" -> openItemInSketch(item)
+                "Send to Offline AI" -> sendTextItemToOfflineAi(item)
                 "View / Edit" -> openInTextEditor(item, itemTier)
                 "Open with… ↗" -> openWithExternalApp(item)
                 "Compress to *.zip" -> quickCompress(item, PureArchiveEngine.CreateFormat.ZIP)
@@ -2113,12 +2221,12 @@ class ZArchiverController(
                 "Delete" -> confirmDeleteItems(listOf(item))
                 "Add to Favorites" -> if (itemPath != null) {
                     addFavorite(FavoriteItem(itemPath, item.name, item.isDirectory))
-                    Toast.makeText(activity, "Added to Favorites", Toast.LENGTH_SHORT).show()
+                    FerriteBannerHost.show(activity, "Added to Favorites", tone = FerriteBannerHost.Tone.SUCCESS, isDark = isDark)
                     renderFileRows()
                 }
                 "Remove from Favorites" -> if (itemPath != null) {
                     removeFavorite(itemPath)
-                    Toast.makeText(activity, "Removed from Favorites", Toast.LENGTH_SHORT).show()
+                    FerriteBannerHost.show(activity, "Removed from Favorites", tone = FerriteBannerHost.Tone.INFO, isDark = isDark)
                     renderFileRows()
                 }
             }
@@ -2308,6 +2416,7 @@ class ZArchiverController(
     }
 
     private fun testArchiveIntegrity(item: BrowserItem, password: String? = null) {
+        val effectivePw = password ?: ArchiveInspectorSheet.getSessionPassword("${item.name}:${item.sizeBytes}")
         if (!startBusy("Testing ${item.name}…")) return
         var lastTick = 0L
         val local = item.localFile
@@ -2319,7 +2428,7 @@ class ZArchiverController(
                             source = src,
                             destDir = null,
                             sink = null,
-                            password = password,
+                            password = effectivePw,
                             cancelFlag = cancelOpFlag,
                             onProgress = { count, bytes, name ->
                                 val now = System.currentTimeMillis()
@@ -2351,7 +2460,7 @@ class ZArchiverController(
             }
             finishBusyOnMain {
                 if (res != null) {
-                    if (res.errorCode == PureArchiveEngine.ErrorCode.ENCRYPTED_ZIP && password == null) {
+                    if (res.errorCode == PureArchiveEngine.ErrorCode.ENCRYPTED_ZIP && effectivePw == null) {
                         promptArchivePasswordDialog(item, "Password Required", "Enter password to test ${item.name}")
                     } else {
                         handleOperationResult(res, item)
@@ -2362,6 +2471,7 @@ class ZArchiverController(
     }
 
     private fun extractArchiveToWorkspace(item: BrowserItem, password: String? = null) {
+        val effectivePw = password ?: ArchiveInspectorSheet.getSessionPassword("${item.name}:${item.sizeBytes}")
         if (!startBusy("Extracting ${item.name}…")) return
         val baseRaw = if (PureArchiveEngine.isSplitFirstPartName(item.name)) {
             item.name.substringBeforeLast('.').substringBeforeLast('.')
@@ -2381,7 +2491,7 @@ class ZArchiverController(
                             source = src,
                             destDir = destDir,
                             sink = null,
-                            password = password,
+                            password = effectivePw,
                             availableSpaceBytes = avail,
                             cancelFlag = cancelOpFlag,
                             onProgress = { count, bytes, name ->
@@ -2416,7 +2526,7 @@ class ZArchiverController(
             }
             finishBusyOnMain {
                 if (res != null) {
-                    if (res.errorCode == PureArchiveEngine.ErrorCode.ENCRYPTED_ZIP && password == null) {
+                    if (res.errorCode == PureArchiveEngine.ErrorCode.ENCRYPTED_ZIP && effectivePw == null) {
                         promptArchivePasswordDialog(item, "Password Required", "Enter password to extract ${item.name}")
                         return@finishBusyOnMain
                     }
@@ -2486,8 +2596,8 @@ class ZArchiverController(
     }
 
     private fun promptExtractToAdbFolder(item: BrowserItem) {
-        val defaultDest = if (isCurrentAdbMode() && currentFrame?.adbPath != null) {
-            currentFrame!!.adbPath!!
+        val defaultDest = if (isCurrentAdbMode()) {
+            currentFrame?.adbPath ?: LocalAdbEngine.ANDROID_DATA_ROOT
         } else {
             LocalAdbEngine.ANDROID_DATA_ROOT
         }
@@ -3263,10 +3373,11 @@ class ZArchiverController(
     }
 
     private fun promptArchivePasswordDialog(item: BrowserItem, title: String, subtitle: String) {
+        val cacheKey = "${item.name}:${item.sizeBytes}"
         showThemedInputDialog(
             title = title,
             message = subtitle,
-            hint = "Archive password",
+            hint = "Archive password (cached RAM-only this session)",
             isPassword = true,
             monospace = true,
             positiveLabel = "Extract",
@@ -3276,6 +3387,7 @@ class ZArchiverController(
                 if (pw.isEmpty()) {
                     Toast.makeText(activity, "Password cannot be empty", Toast.LENGTH_SHORT).show()
                 } else {
+                    ArchiveInspectorSheet.putSessionPassword(cacheKey, pw)
                     testArchiveIntegrity(item, password = pw)
                 }
             },
@@ -3284,6 +3396,7 @@ class ZArchiverController(
             if (pw.isEmpty()) {
                 Toast.makeText(activity, "Password cannot be empty", Toast.LENGTH_SHORT).show()
             } else {
+                ArchiveInspectorSheet.putSessionPassword(cacheKey, pw)
                 extractArchiveToWorkspace(item, password = pw)
             }
         }
@@ -3470,7 +3583,12 @@ class ZArchiverController(
             )
             return
         }
-        Toast.makeText(activity, res.message, if (res.success) Toast.LENGTH_SHORT else Toast.LENGTH_LONG).show()
+        FerriteBannerHost.show(
+            activity = activity,
+            message = res.message,
+            tone = if (res.success) FerriteBannerHost.Tone.SUCCESS else FerriteBannerHost.Tone.ERROR,
+            isDark = isDark
+        )
     }
 
     private fun showExternalFallbackDialog(title: String, body: String, item: BrowserItem) {
@@ -3512,13 +3630,16 @@ class ZArchiverController(
                 val ok = runCatching {
                     when (frame.mode) {
                         SourceMode.INTERNAL_STORAGE, SourceMode.APP_STORAGE -> {
-                            val target = File(frame.localDir!!, name)
+                            val dir = frame.localDir ?: return@runCatching false
+                            val target = File(dir, name)
                             val made = target.mkdirs()
                             if (made) createdScanPaths.add(target.absolutePath)
                             made
                         }
                         SourceMode.SAF_TREE -> {
-                            val parentUri = DocumentsContract.buildDocumentUriUsingTree(frame.treeUri!!, frame.documentId!!)
+                            val tUri = frame.treeUri ?: return@runCatching false
+                            val docId = frame.documentId ?: return@runCatching false
+                            val parentUri = DocumentsContract.buildDocumentUriUsingTree(tUri, docId)
                             DocumentsContract.createDocument(activity.contentResolver, parentUri, DocumentsContract.Document.MIME_TYPE_DIR, name) != null
                         }
                         SourceMode.ADB_DATA, SourceMode.ADB_OBB, SourceMode.ADB_ROOT -> {
@@ -3670,7 +3791,12 @@ class ZArchiverController(
                     mainHandler.post {
                         if (!isDetached.get()) {
                             selectedIds.clear()
-                            Toast.makeText(activity, "Deleted $deleted/${safeTargets.size} item(s)", Toast.LENGTH_SHORT).show()
+                            FerriteBannerHost.show(
+                                activity = activity,
+                                message = "Deleted $deleted/${safeTargets.size} item(s)",
+                                tone = if (deleted > 0) FerriteBannerHost.Tone.SUCCESS else FerriteBannerHost.Tone.WARNING,
+                                isDark = isDark
+                            )
                             refreshCurrentDirectory()
                         }
                     }
@@ -3714,6 +3840,12 @@ class ZArchiverController(
             return false
         }
         cancelOpFlag.set(false)
+        queuePauseFlag.set(false)
+        queueSkipFlag.set(false)
+        queueOverwriteAllFlag.set(false)
+        opStartedAtMs = System.currentTimeMillis()
+        btnPauseProgress.text = "Pause"
+        btnOverwriteAllProgress.text = "Overwrite All"
         activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         progressContainer.visibility = View.VISIBLE
         progressBar.isIndeterminate = true
@@ -3721,6 +3853,13 @@ class ZArchiverController(
         setStatus(status)
         updateActionStates()
         return true
+    }
+
+    private fun waitIfPausedAndCheckCancel(): Boolean {
+        while (queuePauseFlag.get() && !cancelOpFlag.get() && !isDetached.get()) {
+            try { Thread.sleep(100L) } catch (_: InterruptedException) { break }
+        }
+        return cancelOpFlag.get() || isDetached.get()
     }
 
     private fun postProgress(text: String) {
@@ -4088,7 +4227,8 @@ class ZArchiverController(
                     body.addView(warn, matchWrap(bottom = dp(6)))
                 }
             } else {
-                addActionRow("← Back to Categories", activeCat!!) { activeCat = null; renderCategoryContent() }
+                val catTitle = activeCat ?: ""
+                addActionRow("← Back to Categories", catTitle) { activeCat = null; renderCategoryContent() }
                 when (activeCat) {
                     "General" -> {
                         val homeEt = EditText(activity).apply { setText(filesSettings.homeFolder); hint = "/storage/emulated/0"; setTextColor(textPrimary) }
@@ -4526,7 +4666,9 @@ class ZArchiverController(
                             if (res.exitCode == 0) { notifyMediaScanner(listOf(target)); true } else false
                         }
                         frame.mode == SourceMode.SAF_TREE -> {
-                            val parentUri = DocumentsContract.buildDocumentUriUsingTree(frame.treeUri!!, frame.documentId!!)
+                            val tUri = frame.treeUri ?: return@runCatching false
+                            val docId = frame.documentId ?: return@runCatching false
+                            val parentUri = DocumentsContract.buildDocumentUriUsingTree(tUri, docId)
                             DocumentsContract.createDocument(activity.contentResolver, parentUri, guessMimeType(name, "text/plain"), name) != null
                         }
                         frame.localDir != null -> {
@@ -4552,6 +4694,7 @@ class ZArchiverController(
         val opts = listOf(
             if (multiSelectMode) "Exit Multi-select" else "Multi-select",
             "Create ▸",
+            "Duplicate & Junk Finder",
             "Storage Analyzer",
             "View & Sort",
             "About",
@@ -4568,15 +4711,194 @@ class ZArchiverController(
                     }
                 }
                 1 -> showCreateMenuSheet()
-                2 -> openStorageAnalyzer()
-                3 -> showViewSortSheet()
-                4 -> showThemedConfirmDialog(
+                2 -> openDuplicateAndJunkFinder()
+                3 -> openStorageAnalyzer()
+                4 -> showViewSortSheet()
+                5 -> showThemedConfirmDialog(
                     title = "FERRITE Files",
                     message = "Zero-native-library explorer with transparent UID 2000 ADB access for /, /storage, Android/data, Android/obb, and Android/media.\n\nArchive creation: .zip (AES-256 optional), .tar, .tar.gz, .gz.\n.7z requires native C++ libraries not bundled in this build.",
                     positiveLabel = "OK",
                     negativeLabel = null
                 )
-                5 -> onExitToPrimaryTab()
+                6 -> onExitToPrimaryTab()
+            }
+        }
+    }
+
+    private fun openItemInSketch(item: BrowserItem) {
+        if (AppLockManager.isDuressSessionActive() ||
+            AppLockManager.getInstance(activity).isModuleLocked(AppLockManager.MOD_SKETCH)
+        ) {
+            FerriteBannerHost.show(activity, "Ferrite Sketch is locked", tone = FerriteBannerHost.Tone.WARNING, isDark = isDark)
+            return
+        }
+        val uri = resolveReadableUri(item)
+        if (uri == null) {
+            FerriteBannerHost.show(activity, "Could not open image in Sketch", tone = FerriteBannerHost.Tone.ERROR, isDark = isDark)
+            return
+        }
+        val intent = Intent(activity, SketchMiniActivity::class.java).apply {
+            putExtra(SketchMiniActivity.EXTRA_SOURCE_URI, uri.toString())
+        }
+        runCatching { activity.startActivity(intent) }
+    }
+
+    private fun sendTextItemToOfflineAi(item: BrowserItem) {
+        if (!BuildConfig.IS_FULL_EDITION ||
+            AppLockManager.isDuressSessionActive() ||
+            AppLockManager.getInstance(activity).isModuleLocked(AppLockManager.MOD_AI_CHAT)
+        ) {
+            FerriteBannerHost.show(activity, "Offline AI Chat unavailable or locked", tone = FerriteBannerHost.Tone.WARNING, isDark = isDark)
+            return
+        }
+        ioExecutor.execute {
+            val snippet = runCatching {
+                openItemInputStream(item).use { inp ->
+                    val raw = inp.readBytes()
+                    String(raw.take(8192).toByteArray(), Charsets.UTF_8)
+                }
+            }.getOrDefault("")
+            mainHandler.post {
+                if (isDetached.get() || snippet.isBlank()) return@post
+                val prompt = "Analyze file ${item.name}:\n\n${snippet.take(3200)}"
+                val intent = Intent(activity, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    putExtra(FloatingVolumeService.EXTRA_OPEN_CHAT_PROMPT, prompt)
+                }
+                runCatching { activity.startActivity(intent) }
+            }
+        }
+    }
+
+    private fun promptExtractSingleZipEntry(item: BrowserItem) {
+        val local = item.localFile ?: return
+        if (!startBusy("Listing ${item.name}…")) return
+        ioExecutor.execute {
+            val result = runCatching {
+                PureArchiveEngine.openSeekableArchive(local).first.use { src ->
+                    PureArchiveEngine.listZipEntriesSeekable(src, 300)
+                }
+            }.getOrNull()
+            finishBusyOnMain {
+                val files = result?.entries?.filter { !it.isDirectory && !it.isLink }.orEmpty()
+                if (files.isEmpty()) {
+                    FerriteBannerHost.show(activity, "No extractable entries found", tone = FerriteBannerHost.Tone.WARNING, isDark = isDark)
+                    return@finishBusyOnMain
+                }
+                val labels = files.take(60).map { "${it.path} (${formatBytes(it.sizeBytes)})" }
+                showThemedListSheet(title = "Extract Single Entry", items = labels) { idx ->
+                    val chosen = files[idx]
+                    ioExecutor.execute {
+                        val out = ArchiveInspectorSheet.extractSingleZipEntry(local, chosen.path, getWorkspaceDir())
+                        mainHandler.post {
+                            if (isDetached.get()) return@post
+                            out.onSuccess { dest ->
+                                FerriteBannerHost.show(
+                                    activity,
+                                    "Extracted ${dest.name} to Workspace",
+                                    tone = FerriteBannerHost.Tone.SUCCESS,
+                                    isDark = isDark
+                                )
+                            }.onFailure { err ->
+                                FerriteBannerHost.show(
+                                    activity,
+                                    err.message ?: "Single-entry extract failed",
+                                    tone = FerriteBannerHost.Tone.ERROR,
+                                    isDark = isDark
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun openDuplicateAndJunkFinder() {
+        val rootDir = currentFrame?.localDir ?: getWorkspaceDir()
+        if (!startBusy("Scanning ${rootDir.name} for duplicates & stale junk…")) return
+        ioExecutor.execute {
+            val collected = mutableListOf<DuplicateFinderEngine.FileEntry>()
+            fun walk(dir: File, depth: Int) {
+                if (depth > 4 || collected.size >= 1200 || cancelOpFlag.get()) return
+                val list = dir.listFiles() ?: return
+                for (f in list) {
+                    val p = f.absolutePath
+                    if (AppLockManager.isExcludedPath(p) || LocalAdbEngine.isProtectedCriticalRoot(p)) continue
+                    if (f.isDirectory) {
+                        walk(f, depth + 1)
+                    } else if (f.isFile) {
+                        collected.add(DuplicateFinderEngine.FileEntry(p, f.name, f.length(), f.lastModified()))
+                    }
+                }
+            }
+            walk(rootDir, 0)
+            val report = DuplicateFinderEngine.scanEntries(
+                entries = collected,
+                hashProvider = { entry -> DuplicateFinderEngine.computeFileSha256(File(entry.path)) }
+            )
+            finishBusyOnMain {
+                val reclaimCandidates = mutableListOf<File>()
+                report.duplicateGroups.forEach { g ->
+                    g.files.drop(1).forEach { f -> reclaimCandidates.add(File(f.path)) }
+                }
+                report.staleApks.forEach { f -> reclaimCandidates.add(File(f.path)) }
+                report.oldScreenshots.forEach { f -> reclaimCandidates.add(File(f.path)) }
+
+                if (reclaimCandidates.isEmpty()) {
+                    FerriteBannerHost.show(
+                        activity,
+                        "No duplicates or >30d stale APKs/screenshots found",
+                        tone = FerriteBannerHost.Tone.SUCCESS,
+                        isDark = isDark
+                    )
+                    return@finishBusyOnMain
+                }
+
+                val totalReclaim = report.duplicateGroups.sumOf { it.reclaimableBytes } +
+                    report.staleApks.sumOf { it.sizeBytes } +
+                    report.oldScreenshots.sumOf { it.sizeBytes }
+                val summary = buildString {
+                    appendLine("Duplicate groups: ${report.duplicateGroups.size} (SHA-256 hashes run: ${report.hashOperationsCount})")
+                    appendLine("Stale APKs (>30d): ${report.staleApks.size}")
+                    appendLine("Old Screenshots (>30d): ${report.oldScreenshots.size}")
+                    appendLine("Reclaimable space: ${formatBytes(totalReclaim)}")
+                    appendLine()
+                    reclaimCandidates.take(15).forEach { f ->
+                        appendLine("• ${f.name} (${formatBytes(f.length())})")
+                    }
+                    if (reclaimCandidates.size > 15) {
+                        appendLine("… and ${reclaimCandidates.size - 15} more")
+                    }
+                }
+                showThemedConfirmDialog(
+                    title = "Duplicate & Junk Finder",
+                    message = summary,
+                    positiveLabel = "Clean ${reclaimCandidates.size} File(s)",
+                    negativeLabel = "Cancel",
+                    isDestructive = true,
+                    monospaceMessage = true
+                ) {
+                    ioExecutor.execute {
+                        var deleted = 0
+                        reclaimCandidates.forEach { f ->
+                            if (!AppLockManager.isExcludedPath(f.absolutePath) && !LocalAdbEngine.isProtectedCriticalRoot(f.absolutePath)) {
+                                if (runCatching { f.delete() }.getOrDefault(false)) deleted++
+                            }
+                        }
+                        mainHandler.post {
+                            if (!isDetached.get()) {
+                                FerriteBannerHost.show(
+                                    activity,
+                                    "Reclaimed $deleted junk/duplicate file(s)",
+                                    tone = FerriteBannerHost.Tone.SUCCESS,
+                                    isDark = isDark
+                                )
+                                refreshCurrentDirectory()
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -4724,9 +5046,10 @@ class ZArchiverController(
     }
 
     private fun openStorageAnalyzer() {
+        val frameLocalDir = currentFrame?.localDir
         val targetRoot = when {
-            sourceMode == SourceMode.INTERNAL_STORAGE && hasAllFilesAccess() && currentFrame?.localDir != null ->
-                currentFrame!!.localDir!!
+            sourceMode == SourceMode.INTERNAL_STORAGE && hasAllFilesAccess() && frameLocalDir != null ->
+                frameLocalDir
             hasAllFilesAccess() -> File(LocalAdbEngine.INTERNAL_STORAGE_ROOT)
             else -> getWorkspaceDir()
         }
@@ -4883,9 +5206,17 @@ class ZArchiverController(
         ioExecutor.execute {
             var okCount = 0
             var failMsg: String? = null
+            var bytesDone = 0L
+            val totalQueueBytes = entry.items.sumOf { it.sizeBytes.coerceAtLeast(0L) }
             val destBasePath = getCurrentDirectoryPath()
-            for (src in entry.items) {
-                if (cancelOpFlag.get()) break
+            for ((idx, src) in entry.items.withIndex()) {
+                if (waitIfPausedAndCheckCancel()) break
+                if (queueSkipFlag.getAndSet(false)) continue
+                val elapsedSec = ((System.currentTimeMillis() - opStartedAtMs).coerceAtLeast(1L)) / 1000.0
+                val mbPerSec = (bytesDone / (1024.0 * 1024.0)) / elapsedSec
+                val remBytes = (totalQueueBytes - bytesDone).coerceAtLeast(0L)
+                val etaSec = if (mbPerSec > 0.05) ((remBytes / (1024.0 * 1024.0)) / mbPerSec).toInt() else 0
+                postProgress("$verb ${idx + 1}/${entry.items.size} · ${String.format(Locale.US, "%.1f MB/s", mbPerSec)} · ETA ${etaSec}s")
                 if (!PureArchiveEngine.validatePathSegment(src.name)) {
                     failMsg = "Skipped unsafe name: ${src.name}"
                     continue
@@ -4898,16 +5229,21 @@ class ZArchiverController(
                     continue
                 }
                 val copyErr = try {
+                    val lDir = frame.localDir
+                    val aPath = frame.adbPath
+                    val tUri = frame.treeUri
+                    val docId = frame.documentId
                     when {
-                        destIsLocal -> pasteItemToLocalDir(src, frame.localDir!!, scanPaths)
-                        destIsAdb -> pasteItemToAdbDir(src, frame.adbPath!!, scanPaths)
-                        destIsSaf -> pasteItemToSafDir(src, frame.treeUri!!, frame.documentId!!)
+                        destIsLocal && lDir != null -> pasteItemToLocalDir(src, lDir, scanPaths)
+                        destIsAdb && aPath != null -> pasteItemToAdbDir(src, aPath, scanPaths)
+                        destIsSaf && tUri != null && docId != null -> pasteItemToSafDir(src, tUri, docId)
                         else -> "Unsupported destination"
                     }
                 } catch (t: Throwable) {
                     t.message ?: t.javaClass.simpleName
                 }
                 if (copyErr == null) {
+                    bytesDone += src.sizeBytes.coerceAtLeast(0L)
                     if (entry.op == ClipboardOp.MOVE) {
                         val delOk = deleteSourceAfterVerifiedMove(src, scanPaths)
                         if (!delOk) {
@@ -4928,10 +5264,10 @@ class ZArchiverController(
                     clipboardEntry = null
                     renderClipboardBar()
                     setStatus("Pasted $okCount/${entry.items.size} item(s)")
-                    Toast.makeText(activity, "Pasted $okCount item(s)", Toast.LENGTH_SHORT).show()
+                    FerriteBannerHost.show(activity, "Pasted $okCount item(s)", tone = FerriteBannerHost.Tone.SUCCESS, isDark = isDark)
                 } else {
                     setStatus(failMsg)
-                    Toast.makeText(activity, failMsg, Toast.LENGTH_LONG).show()
+                    FerriteBannerHost.show(activity, failMsg, tone = FerriteBannerHost.Tone.WARNING, isDark = isDark)
                 }
                 refreshCurrentDirectory()
             }

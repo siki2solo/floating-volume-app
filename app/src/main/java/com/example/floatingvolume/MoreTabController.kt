@@ -178,6 +178,11 @@ class MoreTabController(
     private var tvMoreScentVolumeHistory: TextView? = null
     private var rowMoreTaskerIntents: View? = null
     private var rowMoreOpenSourceLicenses: View? = null
+    private var rowMoreCrashLogs: View? = null
+    private var tvMoreCrashLogsBadge: TextView? = null
+    private var rowMoreSecretAuditLog: View? = null
+    private var switchMoreDiscreetAlias: Switch? = null
+    private var tvMoreDiscreetWarning: TextView? = null
     private var btnMoreCopyDiagnostics: TextView? = null
     private var cardMoreMaintenance: View? = null
 
@@ -238,6 +243,11 @@ class MoreTabController(
         tvMoreScentVolumeHistory = activity.findViewById(R.id.tvMoreScentVolumeHistory)
         rowMoreTaskerIntents = activity.findViewById(R.id.rowMoreTaskerIntents)
         rowMoreOpenSourceLicenses = activity.findViewById(R.id.rowMoreOpenSourceLicenses)
+        rowMoreCrashLogs = activity.findViewById(R.id.rowMoreCrashLogs)
+        tvMoreCrashLogsBadge = activity.findViewById(R.id.tvMoreCrashLogsBadge)
+        rowMoreSecretAuditLog = activity.findViewById(R.id.rowMoreSecretAuditLog)
+        switchMoreDiscreetAlias = activity.findViewById(R.id.switchMoreDiscreetAlias)
+        tvMoreDiscreetWarning = activity.findViewById(R.id.tvMoreDiscreetWarning)
         btnMoreCopyDiagnostics = activity.findViewById(R.id.btnMoreCopyDiagnostics)
         cardMoreMaintenance = activity.findViewById(R.id.cardMoreMaintenance)
 
@@ -315,12 +325,15 @@ class MoreTabController(
                 rowMoreVolumeHistory?.let { r -> SearchableRow(r, "volume history timeline privacy clear log audit changes triggers") },
                 rowMoreTaskerIntents?.let { r -> SearchableRow(r, "tasker macrodroid automate intent broadcast automation preset sleep timer") },
                 rowMoreOpenSourceLicenses?.let { r -> SearchableRow(r, "open source licenses attribution apache 2.0 mit aosp boringssl mincrypt spake25519 gogibeta cache cleaner credits") },
+                rowMoreCrashLogs?.let { r -> SearchableRow(r, "crash log stacktrace ring buffer uncaught error debug") },
+                rowMoreSecretAuditLog?.let { r -> SearchableRow(r, "app lock attempt audit log security failed pin unlock history") },
+                switchMoreDiscreetAlias?.let { r -> SearchableRow(r, "discreet launcher alias disguise system tuner icon stealth") },
                 btnMoreCopyDiagnostics?.let { r -> SearchableRow(r, "copy diagnostics debug report ram thermal log") }
             )
             searchableCards.add(
                 SearchEntry(
                     it,
-                    "data diagnostics safety",
+                    "data diagnostics safety crash audit discreet alias",
                     rows = dataRows
                 )
             )
@@ -371,10 +384,10 @@ class MoreTabController(
             }
 
             if (entry.rows.isNotEmpty()) {
-                val cardLevelMatch = entry.keywords.contains(activeQuery)
+                val cardLevelMatch = MoreTabSearchController.matchesQuery(entry.keywords, activeQuery)
                 var anyRowMatch = false
                 for (row in entry.rows) {
-                    if (row.keywords.contains(activeQuery)) {
+                    if (MoreTabSearchController.matchesQuery(row.keywords, activeQuery)) {
                         anyRowMatch = true
                         break
                     }
@@ -383,8 +396,9 @@ class MoreTabController(
                 entry.cardView.visibility = if (showCard) View.VISIBLE else View.GONE
                 if (showCard) {
                     visibleCount++
+                    MoreTabSearchController.pulseHighlightView(entry.cardView)
                     for (row in entry.rows) {
-                        row.rowView.visibility = if (!anyRowMatch || row.keywords.contains(activeQuery)) {
+                        row.rowView.visibility = if (!anyRowMatch || MoreTabSearchController.matchesQuery(row.keywords, activeQuery)) {
                             View.VISIBLE
                         } else {
                             View.GONE
@@ -399,9 +413,12 @@ class MoreTabController(
                     }
                 }
             } else {
-                val matches = entry.keywords.contains(activeQuery)
+                val matches = MoreTabSearchController.matchesQuery(entry.keywords, activeQuery)
                 entry.cardView.visibility = if (matches) View.VISIBLE else View.GONE
-                if (matches) visibleCount++
+                if (matches) {
+                    visibleCount++
+                    MoreTabSearchController.pulseHighlightView(entry.cardView)
+                }
             }
         }
         tvMoreSearchEmpty?.visibility = if (activeQuery.isNotEmpty() && visibleCount == 0) View.VISIBLE else View.GONE
@@ -482,7 +499,222 @@ class MoreTabController(
         rowMoreOpenSourceLicenses?.setOnClickListener {
             showOpenSourceLicensesDialog()
         }
+        rowMoreCrashLogs?.setOnClickListener {
+            showCrashLogViewerDialog()
+        }
+        rowMoreSecretAuditLog?.setOnClickListener {
+            showSecretAuditLogDialog()
+        }
+        switchMoreDiscreetAlias?.let { sw ->
+            val currentDiscreet = isDiscreetAliasEnabled()
+            sw.isChecked = currentDiscreet
+            tvMoreDiscreetWarning?.visibility = View.VISIBLE
+            sw.setOnCheckedChangeListener { _, checked ->
+                if (checked == isDiscreetAliasEnabled()) return@setOnCheckedChangeListener
+                if (checked) {
+                    FerriteDialogCompat.showDialog(
+                        context = activity,
+                        title = "Enable Discreet System Tuner Icon?",
+                        message = "Switches the launcher icon to 'System Tuner'. OEM launchers may remove or reset pinned home-screen shortcuts when changing app aliases.",
+                        positiveText = "Switch Icon",
+                        onPositive = {
+                            applyDiscreetLauncherAlias(true)
+                            tvMoreDiscreetWarning?.text = "Active: Discreet 'System Tuner' icon enabled. Pinned launcher shortcuts may need re-pinning."
+                        },
+                        negativeText = "Cancel",
+                        isDark = isDarkTheme,
+                        onNegative = {
+                            sw.isChecked = false
+                        }
+                    )?.let { trackExternalDialog(it) }
+                } else {
+                    applyDiscreetLauncherAlias(false)
+                    tvMoreDiscreetWarning?.text = "Default Ferrite launcher icon active. Note: toggling aliases causes OEM launchers to clear pinned shortcuts."
+                }
+            }
+        }
         btnMoreCopyDiagnostics?.setOnClickListener { copyDiagnosticsAsync() }
+    }
+
+    private fun isDiscreetAliasEnabled(): Boolean {
+        val pm = activity.packageManager
+        val alias = android.content.ComponentName(activity.packageName, "${activity.packageName}.MainActivityDiscreet")
+        val state = runCatching { pm.getComponentEnabledSetting(alias) }.getOrDefault(PackageManager.COMPONENT_ENABLED_STATE_DEFAULT)
+        return state == PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+    }
+
+    private fun applyDiscreetLauncherAlias(enableDiscreet: Boolean) {
+        val pm = activity.packageManager
+        val mainComp = android.content.ComponentName(activity.packageName, "${activity.packageName}.MainActivity")
+        val discreetComp = android.content.ComponentName(activity.packageName, "${activity.packageName}.MainActivityDiscreet")
+        val flags = PackageManager.DONT_KILL_APP
+        runCatching {
+            if (enableDiscreet) {
+                pm.setComponentEnabledSetting(discreetComp, PackageManager.COMPONENT_ENABLED_STATE_ENABLED, flags)
+                pm.setComponentEnabledSetting(mainComp, PackageManager.COMPONENT_ENABLED_STATE_DISABLED, flags)
+            } else {
+                pm.setComponentEnabledSetting(mainComp, PackageManager.COMPONENT_ENABLED_STATE_ENABLED, flags)
+                pm.setComponentEnabledSetting(discreetComp, PackageManager.COMPONENT_ENABLED_STATE_DISABLED, flags)
+            }
+            FerriteBannerHost.show(
+                activity,
+                if (enableDiscreet) "Launcher icon switched to System Tuner" else "Restored Ferrite launcher icon",
+                tone = FerriteBannerHost.Tone.INFO,
+                isDark = isDarkTheme
+            )
+        }.onFailure { err ->
+            FerriteBannerHost.show(
+                activity,
+                "Could not switch launcher alias: ${err.message ?: "unsupported"}",
+                tone = FerriteBannerHost.Tone.ERROR,
+                isDark = isDarkTheme
+            )
+        }
+    }
+
+    private fun showCrashLogViewerDialog() {
+        if (isDetached || activity.isFinishing || activity.isDestroyed) return
+        val entries = CrashLogStore.readLogs(activity)
+        val bodyText = if (entries.isEmpty()) {
+            "No sanitized crash entries recorded in filesDir/crash_log.txt.\n\nAll uncaught exceptions automatically strip Bearer tokens, API keys, PINs, and user sandbox paths."
+        } else {
+            entries.joinToString("\n\n════════════════════\n\n")
+        }
+        val dialog = Dialog(activity).apply {
+            requestWindowFeature(Window.FEATURE_NO_TITLE)
+            if (AppLockManager.getInstance(activity).shouldUseFlagSecure()) {
+                window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+            }
+        }
+        val bg = Color.parseColor(if (isDarkTheme) "#0E0E12" else "#FFFFFF")
+        val stroke = Color.parseColor(if (isDarkTheme) "#1E1E26" else "#E2E8F0")
+        val subBg = Color.parseColor(if (isDarkTheme) "#16161D" else "#F1F5F9")
+        val textPrimary = Color.parseColor(if (isDarkTheme) "#F2F2F5" else "#0F172A")
+        val accent = Color.parseColor(if (isDarkTheme) "#06B6D4" else "#0284C7")
+        val root = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(18), dp(18), dp(16))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(18).toFloat()
+                setColor(bg)
+                setStroke(dp(1), stroke)
+            }
+        }
+        root.addView(TextView(activity).apply {
+            text = "Sanitized Crash Ring Buffer (${entries.size}/3)"
+            setTextColor(textPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        val scroll = ScrollView(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(300)).apply {
+                topMargin = dp(10)
+                bottomMargin = dp(12)
+            }
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(subBg)
+                setStroke(dp(1), stroke)
+            }
+        }
+        scroll.addView(TextView(activity).apply {
+            text = bodyText
+            setTextColor(textPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.MONOSPACE
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setTextIsSelectable(true)
+        })
+        root.addView(scroll)
+
+        val btnRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        val btnClear = TextView(activity).apply {
+            text = "Clear"
+            gravity = Gravity.CENTER
+            minHeight = dp(48)
+            setTextColor(Color.parseColor("#EF4444"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(subBg)
+                setStroke(dp(1), Color.parseColor("#EF4444"))
+            }
+            setOnClickListener {
+                CrashLogStore.clearLogs(activity)
+                refresh()
+                dialog.dismiss()
+                FerriteBannerHost.show(activity, "Crash log cleared", tone = FerriteBannerHost.Tone.SUCCESS, isDark = isDarkTheme)
+            }
+        }
+        val btnCopy = TextView(activity).apply {
+            text = "Copy"
+            gravity = Gravity.CENTER
+            minHeight = dp(48)
+            setTextColor(accent)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(subBg)
+                setStroke(dp(1), accent)
+            }
+            setOnClickListener {
+                val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("Ferrite Crash Log", bodyText))
+                FerriteBannerHost.show(activity, "Sanitized crash log copied", tone = FerriteBannerHost.Tone.SUCCESS, isDark = isDarkTheme)
+            }
+        }
+        val btnClose = TextView(activity).apply {
+            text = "Close"
+            gravity = Gravity.CENTER
+            minHeight = dp(48)
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.parseColor("#2563EB"))
+            }
+            setOnClickListener { dialog.dismiss() }
+        }
+        btnRow.addView(btnClear, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        btnRow.addView(btnCopy, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        btnRow.addView(btnClose, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(btnRow)
+        dialog.setContentView(root)
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setLayout((activity.resources.displayMetrics.widthPixels * 0.92f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        trackExternalDialog(dialog)
+        runCatching { dialog.show() }
+    }
+
+    private fun showSecretAuditLogDialog() {
+        if (isDetached || activity.isFinishing || activity.isDestroyed) return
+        val mgr = AppLockManager.getInstance(activity)
+        val logs = if (mgr.duressSessionActive || mgr.isModuleLocked(AppLockManager.MOD_SETTINGS)) {
+            emptyList()
+        } else {
+            mgr.getAttemptLog()
+        }
+        val fmt = java.text.SimpleDateFormat("MMM d HH:mm:ss", Locale.getDefault())
+        val content = if (logs.isEmpty()) {
+            "No security events recorded in this session."
+        } else {
+            logs.take(40).joinToString("\n") { entry ->
+                "${fmt.format(java.util.Date(entry.timestampMs))} · [${entry.scopePkg}] ${entry.methodLabel} -> ${entry.outcome.name}"
+            }
+        }
+        FerriteDialogCompat.showDialog(
+            context = activity,
+            title = "App Lock Attempt Audit (${logs.size})",
+            message = content,
+            positiveText = "Close",
+            onPositive = {},
+            isDark = isDarkTheme
+        )?.let { trackExternalDialog(it) }
     }
 
     private fun showOpenSourceLicensesDialog() {
@@ -758,6 +990,8 @@ class MoreTabController(
         val histOn = VolumeHistoryStore.isEnabled(prefs)
         val histCount = VolumeHistoryStore.getCount(activity)
         tvMoreScentVolumeHistory?.text = if (histOn) "$histCount events ›" else "Paused ›"
+        val crashCount = runCatching { CrashLogStore.readLogs(activity).size }.getOrDefault(0)
+        tvMoreCrashLogsBadge?.text = if (crashCount > 0) "$crashCount / 3 ›" else "0 / 3 ›"
     }
 
     fun refreshRagCountAsync() {
@@ -945,8 +1179,8 @@ class MoreTabController(
                         val delBtn = TextView(activity).apply {
                             text = "✕"
                             gravity = Gravity.CENTER
-                            minWidth = dp(40)
-                            minHeight = dp(40)
+                            minWidth = dp(48)
+                            minHeight = dp(48)
                             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                             setTextColor(Color.parseColor("#FF5A5F"))
                             setOnClickListener {
@@ -1031,15 +1265,15 @@ class MoreTabController(
                         @Suppress("DEPRECATION")
                         pm.getPackageInfo(activity.packageName, 0)
                     }
-                    info.versionName ?: "6.3"
-                }.getOrDefault("6.3")
+                    info.versionName ?: BuildConfig.VERSION_NAME
+                }.getOrDefault(BuildConfig.VERSION_NAME)
                 val thermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
                     pm?.currentThermalStatus?.toString() ?: "0"
                 } else "n/a"
 
                 val report = buildString {
-                    appendLine("Ferrite Diagnostics v$versionName")
+                    appendLine("Ferrite ${BuildConfig.EDITION_NAME} v$versionName (Build ${BuildConfig.VERSION_CODE})")
                     appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (API ${Build.VERSION.SDK_INT})")
                     appendLine("Service Running: ${FloatingVolumeService.isInstanceRunning}")
                     appendLine("Edge Handle: ${prefs.getBoolean(FloatingVolumeService.KEY_EDGE_HANDLE_ENABLED, true)} | Custom Panel: ${prefs.getBoolean(FloatingVolumeService.KEY_CUSTOM_PANEL_ENABLED, true)}")

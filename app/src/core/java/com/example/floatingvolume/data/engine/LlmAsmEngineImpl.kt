@@ -69,6 +69,11 @@ class LlmAsmEngineImpl : Closeable {
 
     fun cancelGeneration() {}
 
+    fun applyStudioProfile(@Suppress("UNUSED_PARAMETER") profile: com.example.floatingvolume.ModelStudioProfile) {}
+
+    fun runtimeCapabilitySummary(): String =
+        "Core Edition · Native llama.cpp JNI omitted"
+
     override fun close() {}
 
     companion object {

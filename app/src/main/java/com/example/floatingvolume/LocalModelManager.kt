@@ -68,8 +68,17 @@ class LocalModelManager(
         val ramTag: String? = null,
         val isDeltaNet: Boolean = false,
         val isLfm3: Boolean = false,
-        val isMicroSlot: Boolean = false
+        val isMicroSlot: Boolean = false,
+        val expectedSha256: String? = null,
+        val hfPageUrl: String = "",
+        val chipTag: String = ChipTargetTag.GENERIC.id
     )
+
+    enum class ModelTierBadge(val label: String, val speedHint: String) {
+        TINY("Tiny", "~28-45 tok/s"),
+        BALANCED("Balanced", "~12-24 tok/s"),
+        QUALITY("Quality", "~5-11 tok/s")
+    }
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -119,6 +128,16 @@ class LocalModelManager(
     fun setPinnedModelId(modelId: String) {
         prefs.edit().putString(ModelProfileRegistry.PREF_PINNED_MODEL_ID, modelId.trim()).apply()
     }
+
+    fun getIdleAutoUnloadMinutes(): Int = prefs.getInt(KEY_IDLE_AUTO_UNLOAD_MINUTES, 5)
+
+    fun setIdleAutoUnloadMinutes(minutes: Int) {
+        val safe = if (minutes <= 0) 0 else minutes.coerceIn(1, 60)
+        prefs.edit().putInt(KEY_IDLE_AUTO_UNLOAD_MINUTES, safe).apply()
+    }
+
+    fun recommendModelTier(preset: ModelPreset, deviceRamMb: Int, freeStorageMb: Long): ModelTierBadge =
+        recommendModelTierForSpecs(preset.estimatedRamMb, deviceRamMb, freeStorageMb)
 
     fun getMmprojFile(preset: ModelPreset): File? {
         if (preset.fileName.endsWith(".litertlm", ignoreCase = true)) return null
@@ -543,11 +562,15 @@ class LocalModelManager(
         onComplete: (Boolean, String) -> Unit
     ) {
         val trimmedUrl = urlString.trim()
-        if (!trimmedUrl.startsWith("https://") && !trimmedUrl.startsWith("http://")) {
-            mainHandler.post { onComplete(false, "Enter a valid https:// .gguf or .litertlm model URL") }
-            return
+        when (val check = ModelUrlPolicy.evaluateModelUrl(trimmedUrl)) {
+            is ModelUrlPolicy.UrlCheckResult.Rejected -> {
+                mainHandler.post { onComplete(false, check.reason) }
+                return
+            }
+            is ModelUrlPolicy.UrlCheckResult.Allowed -> {
+                downloadFromMirrors(fileName, listOf(check.normalizedUrl), onProgress, onComplete)
+            }
         }
-        downloadFromMirrors(fileName, listOf(trimmedUrl), onProgress, onComplete)
     }
 
     private fun downloadFromMirrors(
@@ -703,6 +726,17 @@ class LocalModelManager(
                     lastError = if (expectsGguf) "Mirror returned non-GGUF payload" else "Mirror returned invalid LiteRT-LM payload"
                     continue
                 }
+                val expectedSha = CURATED_PRESETS.firstOrNull {
+                    it.fileName == safeName || it.mmprojFileName == safeName
+                }?.expectedSha256
+                if (!expectedSha.isNullOrBlank()) {
+                    val actualSha = computeFileSha256(partFile)
+                    if (!verifyOptionalSha256(actualSha, expectedSha)) {
+                        partFile.delete()
+                        lastError = "SHA-256 verification failed"
+                        continue
+                    }
+                }
 
                 if (targetFile.exists()) targetFile.delete()
                 if (!partFile.renameTo(targetFile)) {
@@ -778,6 +812,56 @@ class LocalModelManager(
     companion object {
         const val KEY_ACTIVE_MODEL_PATH = "ai_agent_active_model_path"
         const val KEY_ACTIVE_MODEL_NAME = "ai_agent_active_model_name"
+        const val KEY_IDLE_AUTO_UNLOAD_MINUTES = "ai_agent_idle_auto_unload_min"
+
+        fun recommendModelTierForSpecs(
+            estimatedModelRamMb: Int,
+            deviceRamMb: Int,
+            freeStorageMb: Long
+        ): ModelTierBadge {
+            val tightRam = deviceRamMb > 0 && estimatedModelRamMb > (deviceRamMb * 0.42f)
+            val lowDisk = freeStorageMb in 1L..2400L
+            return when {
+                estimatedModelRamMb <= 850 || lowDisk -> ModelTierBadge.TINY
+                tightRam || estimatedModelRamMb <= 2100 -> ModelTierBadge.BALANCED
+                else -> ModelTierBadge.QUALITY
+            }
+        }
+
+        fun buildRangeRequestHeader(existingBytes: Long): Pair<String, String>? {
+            if (existingBytes <= 0L) return null
+            return "Range" to "bytes=$existingBytes-"
+        }
+
+        fun verifyOptionalSha256(actualHex: String?, expectedHex: String?): Boolean {
+            val exp = expectedHex?.trim()?.lowercase().orEmpty()
+            if (exp.isEmpty()) return true
+            val act = actualHex?.trim()?.lowercase().orEmpty()
+            return act.length == 64 && act == exp
+        }
+
+        fun computeFileSha256(file: File): String? {
+            if (!file.exists() || !file.isFile) return null
+            return try {
+                val md = java.security.MessageDigest.getInstance("SHA-256")
+                val buf = ByteArray(64 * 1024)
+                FileInputStream(file).use { fis ->
+                    while (true) {
+                        val r = fis.read(buf)
+                        if (r <= 0) break
+                        md.update(buf, 0, r)
+                    }
+                }
+                md.digest().joinToString("") { b -> String.format("%02x", b.toInt() and 0xFF) }
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        fun shouldAutoUnload(lastInteractionMs: Long, nowMs: Long, idleMinutes: Int): Boolean {
+            if (idleMinutes <= 0 || lastInteractionMs <= 0L) return false
+            return (nowMs - lastInteractionMs) >= idleMinutes * 60_000L
+        }
 
         /**
          * Zero-bloat v5.4 role-based 6-slot lineup (no redundant/legacy models):
@@ -942,8 +1026,226 @@ class LocalModelManager(
                 supportsAudio = true,
                 supportsTools = true,
                 ramTag = "12 GB+ RAM Only"
+            ),
+            // --- v7.3 Late-2026 Catalog (verified HF repo pages; paste direct .gguf/.litertlm URL to download) ---
+            ModelPreset(
+                id = "mnn_pocket_0_3b_litert",
+                title = "MNN-Pocket-0.3B (NPU Pocket)",
+                fileName = "MNN-Pocket-0.3B.litertlm",
+                sizeLabel = "Open Card",
+                estimatedRamMb = 620,
+                contextWindow = 2048,
+                capabilities = "Ultra-Fast Pocket · Snapdragon NPU / GPU",
+                mirrorUrls = emptyList(),
+                roleTag = "NPU Pocket",
+                engineRoute = EngineRoute.LITERT_CHAT,
+                workspaceTier = ModelProfileRegistry.WORKSPACE_1GB_COMPACT,
+                isMicroSlot = true,
+                ramTag = "4 GB+ RAM",
+                hfPageUrl = "https://huggingface.co/litert-community/MNN-Pocket-0.3B",
+                chipTag = ChipTargetTag.QUALCOMM_NPU.id
+            ),
+            ModelPreset(
+                id = "qwen3_5_0_8b_litert",
+                title = "Qwen3.5-0.8B (.litertlm)",
+                fileName = "Qwen3.5-0.8B.litertlm",
+                sizeLabel = "Open Card",
+                estimatedRamMb = 1050,
+                contextWindow = 4096,
+                capabilities = "Native LiteRT GPU/NPU Alternative to GGUF · Thinking",
+                mirrorUrls = emptyList(),
+                roleTag = "Compact",
+                engineRoute = EngineRoute.LITERT_CHAT,
+                workspaceTier = ModelProfileRegistry.WORKSPACE_1GB_COMPACT,
+                supportsTools = true,
+                ramTag = "6 GB+ RAM",
+                hfPageUrl = "https://huggingface.co/litert-community",
+                chipTag = ChipTargetTag.GENERIC.id
+            ),
+            ModelPreset(
+                id = "lfm3_vl_2b_litert",
+                title = "LFM3-VL-2B (Compact Vision)",
+                fileName = "LFM3-VL-2B.litertlm",
+                sizeLabel = "Open Card",
+                estimatedRamMb = 1850,
+                contextWindow = 4096,
+                capabilities = "Text · Vision · Hybrid Thinking",
+                mirrorUrls = emptyList(),
+                supportsVision = true,
+                roleTag = "Vision",
+                engineRoute = EngineRoute.LITERT_CHAT,
+                workspaceTier = ModelProfileRegistry.WORKSPACE_3GB_STANDARD,
+                isLfm3 = true,
+                ramTag = "6 GB+ RAM",
+                hfPageUrl = "https://huggingface.co/litert-community/LFM3-VL-2B-LiteRT",
+                chipTag = ChipTargetTag.GENERIC.id
+            ),
+            ModelPreset(
+                id = "minicpm5_2b_litert",
+                title = "MiniCPM5-2B (Edge Code/VL)",
+                fileName = "MiniCPM5-2B.litertlm",
+                sizeLabel = "Open Card",
+                estimatedRamMb = 1950,
+                contextWindow = 8192,
+                capabilities = "Code · Tools · Long Context · Thinking",
+                mirrorUrls = emptyList(),
+                supportsVision = true,
+                supportsTools = true,
+                roleTag = "Code & Tools",
+                engineRoute = EngineRoute.LITERT_CHAT,
+                workspaceTier = ModelProfileRegistry.WORKSPACE_3GB_STANDARD,
+                ramTag = "6 GB+ RAM",
+                hfPageUrl = "https://huggingface.co/litert-community/MiniCPM5-2B",
+                chipTag = ChipTargetTag.GENERIC.id
+            ),
+            ModelPreset(
+                id = "embeddinggemma_2_740m",
+                title = "EmbeddingGemma 2 740M (Omni RAG)",
+                fileName = "embeddinggemma-2-740m.litertlm",
+                sizeLabel = "Open Card",
+                estimatedRamMb = 920,
+                contextWindow = 8192,
+                capabilities = "Text · Image · Audio · Video 768-dim Embeddings",
+                mirrorUrls = emptyList(),
+                supportsVision = true,
+                supportsAudio = true,
+                roleTag = "RAG Embedder",
+                engineRoute = EngineRoute.MEDIAPIPE_EMBEDDER,
+                workspaceTier = ModelProfileRegistry.WORKSPACE_1GB_COMPACT,
+                ramTag = "6 GB+ RAM",
+                hfPageUrl = "https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm",
+                chipTag = ChipTargetTag.GENERIC.id
+            ),
+            ModelPreset(
+                id = "qwen3_asr_slot",
+                title = "Qwen3-ASR (Offline Voice STT)",
+                fileName = "qwen3-asr.litertlm",
+                sizeLabel = "Open Card",
+                estimatedRamMb = 950,
+                contextWindow = 2048,
+                capabilities = "Offline Neural Speech-to-Text · Voice Loop Slot",
+                mirrorUrls = emptyList(),
+                supportsAudio = true,
+                roleTag = "Voice ASR",
+                engineRoute = EngineRoute.LITERT_CHAT,
+                workspaceTier = ModelProfileRegistry.WORKSPACE_1GB_COMPACT,
+                ramTag = "6 GB+ RAM",
+                hfPageUrl = "https://huggingface.co/Qwen",
+                chipTag = ChipTargetTag.GENERIC.id
+            ),
+            ModelPreset(
+                id = "kokoro_qwen3_tts_slot",
+                title = "Kokoro / Qwen3-TTS (Offline Voice)",
+                fileName = "kokoro-tts.litertlm",
+                sizeLabel = "Open Card",
+                estimatedRamMb = 650,
+                contextWindow = 1024,
+                capabilities = "Offline Neural Text-to-Speech · Voice Loop Slot",
+                mirrorUrls = emptyList(),
+                supportsAudio = true,
+                roleTag = "Voice TTS",
+                engineRoute = EngineRoute.LITERT_CHAT,
+                workspaceTier = ModelProfileRegistry.WORKSPACE_1GB_COMPACT,
+                isMicroSlot = true,
+                ramTag = "4 GB+ RAM",
+                hfPageUrl = "https://huggingface.co/hexgrad",
+                chipTag = ChipTargetTag.GENERIC.id
+            ),
+            ModelPreset(
+                id = "medgemma_2_e4b_litert",
+                title = "MedGemma 2 E4B (Specialist)",
+                fileName = "medgemma-2-e4b.litertlm",
+                sizeLabel = "Open Card",
+                estimatedRamMb = 4400,
+                contextWindow = 4096,
+                capabilities = "Health Domain Multimodal · Requires LiteRT-LM 0.20+",
+                mirrorUrls = emptyList(),
+                supportsVision = true,
+                roleTag = "Specialist",
+                engineRoute = EngineRoute.LITERT_CHAT,
+                workspaceTier = ModelProfileRegistry.WORKSPACE_3GB_STANDARD,
+                ramTag = "12 GB+ RAM Only",
+                hfPageUrl = "https://huggingface.co/litert-community",
+                chipTag = ChipTargetTag.GENERIC.id
+            ),
+            ModelPreset(
+                id = "qwen3_5_9b_gguf",
+                title = "Qwen3.5-9B (Flagship GGUF)",
+                fileName = "Qwen3.5-9B-Q4_K_M.gguf",
+                sizeLabel = "Open Card",
+                estimatedRamMb = 6400,
+                contextWindow = 8192,
+                capabilities = "Deep Reasoning · Coding · Thinking",
+                mirrorUrls = emptyList(),
+                supportsTools = true,
+                roleTag = "Flagship",
+                engineRoute = EngineRoute.LLAMACPP_GGUF,
+                workspaceTier = ModelProfileRegistry.WORKSPACE_3GB_STANDARD,
+                isDeltaNet = true,
+                ramTag = "16 GB RAM Only",
+                hfPageUrl = "https://huggingface.co/unsloth",
+                chipTag = ChipTargetTag.GENERIC.id
+            ),
+            ModelPreset(
+                id = "ministral_3_8b_gguf",
+                title = "Ministral 3 (8B Flagship)",
+                fileName = "Ministral-3-8B-Q4_K_M.gguf",
+                sizeLabel = "Open Card",
+                estimatedRamMb = 5800,
+                contextWindow = 8192,
+                capabilities = "Fast Instruction · Tool Calling · Multilingual",
+                mirrorUrls = emptyList(),
+                supportsTools = true,
+                roleTag = "Flagship",
+                engineRoute = EngineRoute.LLAMACPP_GGUF,
+                workspaceTier = ModelProfileRegistry.WORKSPACE_3GB_STANDARD,
+                ramTag = "12–16 GB RAM",
+                hfPageUrl = "https://huggingface.co/mistralai",
+                chipTag = ChipTargetTag.GENERIC.id
+            ),
+            ModelPreset(
+                id = "granite_4_2_8b_gguf",
+                title = "Granite 4.2 8B (Tool Calling)",
+                fileName = "Granite-4.2-8B-Q4_K_M.gguf",
+                sizeLabel = "Open Card",
+                estimatedRamMb = 5600,
+                contextWindow = 8192,
+                capabilities = "Enterprise Tool Calling · Structured JSON",
+                mirrorUrls = emptyList(),
+                supportsTools = true,
+                roleTag = "Tools",
+                engineRoute = EngineRoute.LLAMACPP_GGUF,
+                workspaceTier = ModelProfileRegistry.WORKSPACE_3GB_STANDARD,
+                ramTag = "12–16 GB RAM",
+                hfPageUrl = "https://huggingface.co/ibm-granite",
+                chipTag = ChipTargetTag.GENERIC.id
+            ),
+            ModelPreset(
+                id = "tiny_aya_multilingual",
+                title = "Tiny Aya (Multilingual / Indic)",
+                fileName = "tiny-aya-multilingual.gguf",
+                sizeLabel = "Open Card",
+                estimatedRamMb = 2900,
+                contextWindow = 4096,
+                capabilities = "Multilingual · Indic Languages · Compact",
+                mirrorUrls = emptyList(),
+                roleTag = "Multilingual",
+                engineRoute = EngineRoute.LLAMACPP_GGUF,
+                workspaceTier = ModelProfileRegistry.WORKSPACE_3GB_STANDARD,
+                ramTag = "8 GB+ RAM",
+                hfPageUrl = "https://huggingface.co/CohereForAI",
+                chipTag = ChipTargetTag.GENERIC.id
             )
         )
+
+        fun inspectModelFile(file: File): ModelMetadataReport {
+            val isVerified = CURATED_PRESETS.any {
+                it.fileName.equals(file.name, ignoreCase = true) && it.mirrorUrls.isNotEmpty()
+            }
+            return ModelMetadataInspector.inspectFile(file, isVerifiedCatalog = isVerified)
+        }
+
+        fun checkDifferentialUpdateAvailable(@Suppress("UNUSED_PARAMETER") file: File): Boolean = false
 
         val CURATED_CATALOG: List<CatalogModel> = CURATED_PRESETS.map { p ->
             CatalogModel(

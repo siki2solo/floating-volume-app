@@ -15,4 +15,7 @@
     <cache-path
         name="zarchive_adb_stage"
         path="zarchive_adb_stage/" />
+    <cache-path
+        name="shared_cache"
+        path="." />
 </paths>

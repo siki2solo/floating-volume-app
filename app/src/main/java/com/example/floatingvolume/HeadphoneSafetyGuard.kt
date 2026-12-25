@@ -34,6 +34,11 @@ object HeadphoneSafetyGuard {
     const val KEY_GUARD_ENABLED = "headphone_guard_enabled"
     const val KEY_CEILING_PCT = "headphone_ceiling_pct"
     const val KEY_REMINDER_MINUTES = "headphone_reminder_minutes"
+    const val KEY_DEVICE_CAP_WIRED = "headphone_cap_wired_pct"
+    const val KEY_DEVICE_CAP_BT = "headphone_cap_bt_pct"
+    const val KEY_DEVICE_CAP_SPEAKER = "headphone_cap_speaker_pct"
+    const val KEY_DAILY_DOSE_DAY = "headphone_daily_dose_day"
+    const val KEY_DAILY_DOSE_PCT = "headphone_daily_dose_pct"
     const val DEFAULT_CEILING_PCT = 70
     const val DEFAULT_REMINDER_MINUTES = 90
 
@@ -75,6 +80,50 @@ object HeadphoneSafetyGuard {
 
     fun getActiveListeningMinutes(): Int {
         return (activeListeningMs / 60_000L).toInt().coerceAtLeast(0)
+    }
+
+    fun computeDailyDosePct(activeMinutes: Int, ceilingPct: Int): Int {
+        if (activeMinutes <= 0) return 0
+        val intensityWeight = ((ceilingPct.coerceIn(30, 100) / 70f) * (ceilingPct.coerceIn(30, 100) / 70f)).coerceIn(0.2f, 2.5f)
+        val raw = (activeMinutes / 180f) * 100f * intensityWeight
+        return raw.roundToInt().coerceIn(0, 150)
+    }
+
+    fun getDeviceCapPct(prefs: SharedPreferences, routeKey: String): Int {
+        val k = when (routeKey) {
+            "wired" -> KEY_DEVICE_CAP_WIRED
+            "bt" -> KEY_DEVICE_CAP_BT
+            else -> KEY_DEVICE_CAP_SPEAKER
+        }
+        val fallback = if (routeKey == "speaker") 100 else getCeilingPct(prefs)
+        return prefs.getInt(k, fallback).coerceIn(30, 100)
+    }
+
+    fun setDeviceCapPct(prefs: SharedPreferences, routeKey: String, pct: Int) {
+        val k = when (routeKey) {
+            "wired" -> KEY_DEVICE_CAP_WIRED
+            "bt" -> KEY_DEVICE_CAP_BT
+            else -> KEY_DEVICE_CAP_SPEAKER
+        }
+        prefs.edit().putInt(k, pct.coerceIn(30, 100)).apply()
+    }
+
+    fun detectActiveRouteKey(audioManager: AudioManager): String {
+        val devices = runCatching { audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull() ?: return "speaker"
+        for (dev in devices) {
+            when (dev.type) {
+                AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> return "bt"
+                AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_USB_HEADSET -> return "wired"
+                else -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET) return "bt"
+            }
+        }
+        return "speaker"
+    }
+
+    fun getDailyDosePct(prefs: SharedPreferences): Int {
+        val mins = getActiveListeningMinutes()
+        val persisted = prefs.getInt(KEY_DAILY_DOSE_PCT, 0).coerceIn(0, 150)
+        return maxOf(persisted, computeDailyDosePct(mins, getCeilingPct(prefs)))
     }
 
     fun resetSession() {
@@ -526,11 +575,12 @@ object HeadphoneSafetyGuard {
         }
         val tvSession = TextView(activity).apply {
             val activeM = getActiveListeningMinutes()
-            text = if (activeM > 0) "Active headphone listening: ${activeM}m" else "Active headphone session: 0m"
+            val dosePct = getDailyDosePct(prefs)
+            text = "Session: ${activeM}m · Safe Listening Dose: ${dosePct}%"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.MONOSPACE
             fontFeatureSettings = "tnum"
-            setTextColor(secondaryText)
+            setTextColor(if (dosePct >= 85) Color.parseColor("#F59E0B") else secondaryText)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         sessionRow.addView(tvSession)
@@ -542,11 +592,20 @@ object HeadphoneSafetyGuard {
             setPadding(dp(8), dp(4), dp(8), dp(4))
             setOnClickListener {
                 resetSession()
-                tvSession.text = "Active headphone session: 0m"
+                prefs.edit().putInt(KEY_DAILY_DOSE_PCT, 0).apply()
+                tvSession.text = "Session: 0m · Safe Listening Dose: 0%"
                 Toast.makeText(activity, "Headphone session timer cleared", Toast.LENGTH_SHORT).show()
             }
         })
         remCard.addView(sessionRow)
+
+        val devCapsRow = TextView(activity).apply {
+            text = "Per-Device Caps · Wired ${getDeviceCapPct(prefs, "wired")}% · BT ${getDeviceCapPct(prefs, "bt")}% · Speaker ${getDeviceCapPct(prefs, "speaker")}%"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextColor(secondaryText)
+            setPadding(0, dp(6), 0, 0)
+        }
+        remCard.addView(devCapsRow)
         root.addView(remCard)
 
         // Apply Now CTA

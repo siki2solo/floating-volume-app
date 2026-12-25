@@ -126,6 +126,20 @@
                 android:resource="@xml/shortcuts" />
         </activity>
 
+        <!-- Opt-in discreet launcher alias (default disabled; toggling swaps launcher shortcut) -->
+        <activity-alias
+            android:name=".MainActivityDiscreet"
+            android:targetActivity=".MainActivity"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@android:drawable/ic_lock_silent_mode_off"
+            android:label="@string/discreet_app_name">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
         <activity
             android:name=".ScreenCaptureConsentActivity"
             android:exported="false"
@@ -233,12 +247,47 @@
             </intent-filter>
         </service>
 
+        <service
+            android:name=".GamingPresetTileService"
+            android:exported="true"
+            android:icon="@android:drawable/ic_media_play"
+            android:label="@string/tile_gaming_preset"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <service
+            android:name=".QuickSketchTileService"
+            android:exported="true"
+            android:icon="@android:drawable/ic_menu_edit"
+            android:label="@string/tile_quick_sketch"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <service
+            android:name=".SmartScreenshotTileService"
+            android:exported="true"
+            android:icon="@android:drawable/ic_menu_crop"
+            android:label="@string/tile_smart_screenshot"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
         <receiver
             android:name=".BootReceiver"
             android:enabled="true"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
             </intent-filter>
         </receiver>
 
@@ -271,6 +320,20 @@
             <meta-data
                 android:name="android.appwidget.provider"
                 android:resource="@xml/floating_sleep_timer_widget_info" />
+        </receiver>
+
+        <receiver
+            android:name=".PresetPickerWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_preset_picker_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.example.floatingvolume.ACTION_PRESET_WIDGET_REFRESH" />
+                <action android:name="com.example.floatingvolume.ACTION_PRESET_WIDGET_SELECT" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/floating_preset_picker_widget_info" />
         </receiver>
 
         <receiver

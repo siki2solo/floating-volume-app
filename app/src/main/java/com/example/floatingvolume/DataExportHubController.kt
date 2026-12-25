@@ -1795,7 +1795,7 @@ class DataExportHubController(
                         Toast.makeText(activity, formatActionableIoHint(failureError), Toast.LENGTH_LONG).show()
                     }
                     summary != null -> {
-                        val s = summary!!
+                        val s = summary ?: return@postUiSafe
                         val weightNote = if (s.modelWeightFileCount > 0) {
                             " · ${s.modelWeightFileCount} model weights"
                         } else {

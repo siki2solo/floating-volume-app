@@ -28,14 +28,21 @@ import kotlin.math.sqrt
 import kotlin.random.Random
 
 /**
- * Pure-Kotlin 2048 game engine (zero android.* and zero org.json dependencies).
+/**
+ * Pure-Kotlin 2048 game engine (supports 4x4 Classic & 5x5 Mega + 5-step undo + move metadata for Choreographer animation).
  */
 class Game2048Engine(
-    private val rng: (Int) -> Int = { bound -> Random.nextInt(bound) }
+    private val rng: (Int) -> Int = { bound -> Random.nextInt(bound) },
+    val gridSize: Int = 4
 ) {
     enum class Direction { LEFT, RIGHT, UP, DOWN }
 
-    var board: IntArray = IntArray(16)
+    data class TileMove(val fromIdx: Int, val toIdx: Int, val value: Int, val merged: Boolean, val spawned: Boolean)
+    private data class HistorySnapshot(val board: IntArray, val score: Int)
+
+    private val cellCount = gridSize * gridSize
+
+    var board: IntArray = IntArray(cellCount)
         private set
     var score: Int = 0
         private set
@@ -45,34 +52,50 @@ class Game2048Engine(
         private set
     var gameOver: Boolean = false
         private set
+    var lastMoves: List<TileMove> = emptyList()
+        private set
+    var lastMaxMergeValue: Int = 0
+        private set
 
-    private var undoBoard: IntArray = IntArray(16)
+    private var undoBoard: IntArray = IntArray(cellCount)
     private var undoScore: Int = 0
+    private val undoStack = ArrayDeque<HistorySnapshot>(5)
 
     init {
+        require(gridSize in 4..5) { "Grid size must be 4 or 5" }
         reset(keepBest = true)
     }
 
+    fun undoDepth(): Int = undoStack.size
+
     fun reset(keepBest: Boolean = true) {
-        board = IntArray(16)
+        board = IntArray(cellCount)
         score = 0
         if (!keepBest) bestScore = 0
         canUndo = false
-        undoBoard = IntArray(16)
+        undoBoard = IntArray(cellCount)
         undoScore = 0
+        undoStack.clear()
+        lastMoves = emptyList()
+        lastMaxMergeValue = 0
         gameOver = false
-        spawnRandomTile()
-        spawnRandomTile()
+        val movesOut = ArrayList<TileMove>(2)
+        spawnRandomTile(movesOut)
+        spawnRandomTile(movesOut)
+        lastMoves = movesOut
     }
 
     fun setBoardForTest(cells: IntArray, scoreVal: Int = 0, bestVal: Int = 0) {
-        require(cells.size == 16) { "Board must have 16 cells" }
+        require(cells.size == cellCount) { "Board must have $cellCount cells" }
         board = cells.copyOf()
         score = scoreVal.coerceAtLeast(0)
         bestScore = max(bestVal.coerceAtLeast(0), score)
         canUndo = false
-        undoBoard = IntArray(16)
+        undoBoard = IntArray(cellCount)
         undoScore = 0
+        undoStack.clear()
+        lastMoves = emptyList()
+        lastMaxMergeValue = 0
         gameOver = computeGameOver(board)
     }
 
@@ -81,49 +104,84 @@ class Game2048Engine(
         val prevBoard = board.copyOf()
         val prevScore = score
         var gained = 0
-        val next = IntArray(16)
+        var maxMerged = 0
+        val next = IntArray(cellCount)
+        val moves = ArrayList<TileMove>(cellCount)
 
-        for (i in 0..3) {
-            val line = IntArray(4) { j ->
+        for (i in 0 until gridSize) {
+            val lineIndices = IntArray(gridSize) { j ->
                 when (direction) {
-                    Direction.LEFT -> board[i * 4 + j]
-                    Direction.RIGHT -> board[i * 4 + (3 - j)]
-                    Direction.UP -> board[j * 4 + i]
-                    Direction.DOWN -> board[(3 - j) * 4 + i]
+                    Direction.LEFT -> i * gridSize + j
+                    Direction.RIGHT -> i * gridSize + (gridSize - 1 - j)
+                    Direction.UP -> j * gridSize + i
+                    Direction.DOWN -> (gridSize - 1 - j) * gridSize + i
                 }
             }
-            val (merged, delta) = slideAndMergeLine(line)
-            gained += delta
-            for (j in 0..3) {
-                val targetIdx = when (direction) {
-                    Direction.LEFT -> i * 4 + j
-                    Direction.RIGHT -> i * 4 + (3 - j)
-                    Direction.UP -> j * 4 + i
-                    Direction.DOWN -> (3 - j) * 4 + i
+            val lineValues = IntArray(gridSize) { j -> board[lineIndices[j]] }
+            val nonZero = ArrayList<Pair<Int, Int>>(gridSize) // idxInBoard to value
+            for (j in 0 until gridSize) {
+                if (lineValues[j] != 0) nonZero.add(lineIndices[j] to lineValues[j])
+            }
+            var read = 0
+            var write = 0
+            while (read < nonZero.size) {
+                val targetBoardIdx = lineIndices[write]
+                if (read + 1 < nonZero.size && nonZero[read].second == nonZero[read + 1].second) {
+                    val mergedVal = nonZero[read].second * 2
+                    next[targetBoardIdx] = mergedVal
+                    gained += mergedVal
+                    if (mergedVal > maxMerged) maxMerged = mergedVal
+                    moves.add(TileMove(nonZero[read].first, targetBoardIdx, mergedVal, merged = true, spawned = false))
+                    moves.add(TileMove(nonZero[read + 1].first, targetBoardIdx, mergedVal, merged = true, spawned = false))
+                    write++
+                    read += 2
+                } else {
+                    val v = nonZero[read].second
+                    next[targetBoardIdx] = v
+                    moves.add(TileMove(nonZero[read].first, targetBoardIdx, v, merged = false, spawned = false))
+                    write++
+                    read += 1
                 }
-                next[targetIdx] = merged[j]
             }
         }
 
         val changed = !next.contentEquals(prevBoard)
         if (!changed) return false
 
+        if (undoStack.size >= 5) undoStack.removeFirst()
+        undoStack.addLast(HistorySnapshot(prevBoard, prevScore))
         undoBoard = prevBoard
         undoScore = prevScore
         canUndo = true
         board = next
         score = prevScore + gained
+        lastMaxMergeValue = maxMerged
         if (score > bestScore) bestScore = score
-        spawnRandomTile()
+        spawnRandomTile(moves)
+        lastMoves = moves
         gameOver = computeGameOver(board)
         return true
     }
 
     fun undo(): Boolean {
+        if (undoStack.isNotEmpty()) {
+            val snap = undoStack.removeLast()
+            board = snap.board.copyOf()
+            score = snap.score
+            canUndo = undoStack.isNotEmpty()
+            undoBoard = undoStack.lastOrNull()?.board ?: IntArray(cellCount)
+            undoScore = undoStack.lastOrNull()?.score ?: 0
+            lastMoves = emptyList()
+            lastMaxMergeValue = 0
+            gameOver = computeGameOver(board)
+            return true
+        }
         if (!canUndo) return false
         board = undoBoard.copyOf()
         score = undoScore
         canUndo = false
+        lastMoves = emptyList()
+        lastMaxMergeValue = 0
         gameOver = computeGameOver(board)
         return true
     }
@@ -167,18 +225,24 @@ class Game2048Engine(
         board = parsedBoard
         score = parsedScore
         bestScore = max(parsedBest, parsedScore)
+        undoStack.clear()
         canUndo = parsedHasUndo == 1
         undoScore = parsedUndoScore
         undoBoard = parsedUndoBoard
+        if (canUndo) {
+            undoStack.addLast(HistorySnapshot(parsedUndoBoard, parsedUndoScore))
+        }
+        lastMoves = emptyList()
+        lastMaxMergeValue = 0
         gameOver = computeGameOver(board)
         return true
     }
 
     private fun parseBoardCsv(csv: String): IntArray? {
         val tokens = csv.split(",")
-        if (tokens.size != 16) return null
-        val out = IntArray(16)
-        for (i in 0..15) {
+        if (tokens.size != cellCount) return null
+        val out = IntArray(cellCount)
+        for (i in 0 until cellCount) {
             val v = tokens[i].toIntOrNull() ?: return null
             if (v < 0 || (v > 0 && !isPowerOfTwo(v))) return null
             out[i] = v
@@ -188,51 +252,28 @@ class Game2048Engine(
 
     private fun isPowerOfTwo(n: Int): Boolean = n > 0 && (n and (n - 1)) == 0
 
-    private fun slideAndMergeLine(input: IntArray): Pair<IntArray, Int> {
-        val nonZero = IntArray(4)
-        var count = 0
-        for (v in input) {
-            if (v != 0) nonZero[count++] = v
-        }
-        val out = IntArray(4)
-        var read = 0
-        var write = 0
-        var gained = 0
-        while (read < count) {
-            if (read + 1 < count && nonZero[read] == nonZero[read + 1]) {
-                val merged = nonZero[read] * 2
-                out[write++] = merged
-                gained += merged
-                read += 2
-            } else {
-                out[write++] = nonZero[read]
-                read += 1
-            }
-        }
-        return out to gained
-    }
-
-    private fun spawnRandomTile() {
-        val empties = IntArray(16)
+    private fun spawnRandomTile(movesOut: MutableList<TileMove>) {
+        val empties = IntArray(cellCount)
         var n = 0
-        for (i in 0..15) {
+        for (i in 0 until cellCount) {
             if (board[i] == 0) empties[n++] = i
         }
         if (n == 0) return
         val pick = empties[rng(n).coerceIn(0, n - 1)]
         val value = if (rng(10) == 9) 4 else 2
         board[pick] = value
+        movesOut.add(TileMove(pick, pick, value, merged = false, spawned = true))
     }
 
     private fun computeGameOver(cells: IntArray): Boolean {
-        for (i in 0..15) {
+        for (i in 0 until cellCount) {
             if (cells[i] == 0) return false
         }
-        for (r in 0..3) {
-            for (c in 0..3) {
-                val v = cells[r * 4 + c]
-                if (c < 3 && v == cells[r * 4 + c + 1]) return false
-                if (r < 3 && v == cells[(r + 1) * 4 + c]) return false
+        for (r in 0 until gridSize) {
+            for (c in 0 until gridSize) {
+                val v = cells[r * gridSize + c]
+                if (c < gridSize - 1 && v == cells[r * gridSize + c + 1]) return false
+                if (r < gridSize - 1 && v == cells[(r + 1) * gridSize + c]) return false
             }
         }
         return true
@@ -253,14 +294,34 @@ class ReactionTrainerEngine {
         private set
     var bestMs: Long? = null
         private set
-    private val recentList = ArrayList<Long>(5)
+    var falseStartCount: Int = 0
+        private set
+    private val recentList = ArrayList<Long>(10)
     private var readyAtNanos: Long = 0L
 
-    fun recentResults(): List<Long> = recentList.toList()
+    fun recentResults(): List<Long> = recentList.takeLast(5)
+    fun allRecentResults(): List<Long> = recentList.toList()
 
     fun rollingAverageMs(): Long? {
+        val lastFive = recentResults()
+        if (lastFive.isEmpty()) return null
+        return lastFive.sum() / lastFive.size
+    }
+
+    fun medianMs(): Long? {
         if (recentList.isEmpty()) return null
-        return recentList.sum() / recentList.size
+        val sorted = recentList.sorted()
+        return sorted[sorted.size / 2]
+    }
+
+    fun tierLabel(): String {
+        val ms = lastMs ?: bestMs ?: return "Ready"
+        return when {
+            ms < 190L -> "Lightning"
+            ms < 250L -> "Crisp"
+            ms < 330L -> "Solid"
+            else -> "Steady"
+        }
     }
 
     fun startRound(): State {
@@ -284,16 +345,18 @@ class ReactionTrainerEngine {
             }
             State.WAITING -> {
                 state = State.TOO_EARLY
+                falseStartCount += 1
                 readyAtNanos = 0L
                 TapOutcome.FALSE_START
             }
             State.READY -> {
                 val elapsedMs = ((nowNanos - readyAtNanos) / 1_000_000L).coerceAtLeast(1L)
                 lastMs = elapsedMs
-                if (bestMs == null || elapsedMs < bestMs!!) {
+                val curBest = bestMs
+                if (curBest == null || elapsedMs < curBest) {
                     bestMs = elapsedMs
                 }
-                if (recentList.size >= 5) {
+                if (recentList.size >= 10) {
                     recentList.removeAt(0)
                 }
                 recentList.add(elapsedMs)
@@ -313,6 +376,7 @@ class ReactionTrainerEngine {
         state = State.IDLE
         lastMs = null
         bestMs = null
+        falseStartCount = 0
         recentList.clear()
         readyAtNanos = 0L
     }
@@ -320,19 +384,20 @@ class ReactionTrainerEngine {
     fun serialize(): String {
         val bestStr = bestMs?.toString() ?: ""
         val listStr = recentList.joinToString(",")
-        return "v1|$bestStr|$listStr"
+        return "v1|$bestStr|$listStr|$falseStartCount"
     }
 
     fun deserialize(raw: String?): Boolean {
         if (raw.isNullOrBlank()) return false
         val parts = raw.split("|")
-        if (parts.size != 3 || parts[0] != "v1") return false
+        if ((parts.size != 3 && parts.size != 4) || parts[0] != "v1") return false
         val parsedBest = if (parts[1].isBlank()) null else parts[1].toLongOrNull()?.takeIf { it > 0L }
         val parsedRecent = if (parts[2].isBlank()) {
             emptyList()
         } else {
-            parts[2].split(",").mapNotNull { it.toLongOrNull()?.takeIf { v -> v > 0L } }.takeLast(5)
+            parts[2].split(",").mapNotNull { it.toLongOrNull()?.takeIf { v -> v > 0L } }.takeLast(10)
         }
+        falseStartCount = if (parts.size == 4) parts[3].toIntOrNull()?.coerceAtLeast(0) ?: 0 else 0
         bestMs = parsedBest
         recentList.clear()
         recentList.addAll(parsedRecent)
@@ -395,7 +460,7 @@ object GameHubPreferencesLogic {
 }
 
 /**
- * Multi-touch & Dead-Pixel color cycler canvas view.
+ * Multi-touch velocity ribbon tracer, Hz sparkline & Dead-Pixel color cycler canvas view.
  */
 @SuppressLint("ViewConstructor")
 class TouchTestView(
@@ -405,9 +470,18 @@ class TouchTestView(
     private val onDeadPixelModeChanged: (Boolean) -> Unit
 ) : View(context) {
 
-    private data class PointerPoint(val id: Int, var x: Float, var y: Float)
+    private data class TrailPt(val x: Float, val y: Float)
+    private data class PointerPoint(
+        val id: Int,
+        var x: Float,
+        var y: Float,
+        val trail: ArrayDeque<TrailPt> = ArrayDeque(16)
+    )
 
     private val pointers = LinkedHashMap<Int, PointerPoint>()
+    private val hzSamples = ArrayDeque<Int>(30)
+    private var maxPointersSeen = 0
+
     private val pointerColors = intArrayOf(
         Color.parseColor("#06B6D4"),
         Color.parseColor("#10B981"),
@@ -438,7 +512,10 @@ class TouchTestView(
 
     private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = Typeface.create("monospace", Typeface.BOLD)
         fontFeatureSettings = "tnum"
@@ -518,6 +595,8 @@ class TouchTestView(
             if (dtNs in 500_000L..100_000_000L) {
                 val instantHz = (1_000_000_000L / dtNs).toInt().coerceIn(30, 1000)
                 estimatedTouchHz = if (estimatedTouchHz == 0) instantHz else ((estimatedTouchHz * 3 + instantHz) / 4)
+                if (hzSamples.size >= 30) hzSamples.removeFirst()
+                hzSamples.addLast(estimatedTouchHz)
             }
         }
         lastEventNanos = nowNanos
@@ -526,20 +605,30 @@ class TouchTestView(
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 val idx = event.actionIndex
                 val id = event.getPointerId(idx)
-                pointers[id] = PointerPoint(id, event.getX(idx), event.getY(idx))
+                val pt = PointerPoint(id, event.getX(idx), event.getY(idx))
+                pt.trail.addLast(TrailPt(pt.x, pt.y))
+                pointers[id] = pt
+                if (pointers.size > maxPointersSeen) maxPointersSeen = pointers.size
                 parent?.requestDisallowInterceptTouchEvent(true)
             }
             MotionEvent.ACTION_MOVE -> {
                 for (i in 0 until event.pointerCount) {
                     val id = event.getPointerId(i)
+                    val nx = event.getX(i)
+                    val ny = event.getY(i)
                     val pt = pointers[id]
                     if (pt != null) {
-                        pt.x = event.getX(i)
-                        pt.y = event.getY(i)
+                        pt.x = nx
+                        pt.y = ny
+                        if (pt.trail.size >= 16) pt.trail.removeFirst()
+                        pt.trail.addLast(TrailPt(nx, ny))
                     } else {
-                        pointers[id] = PointerPoint(id, event.getX(i), event.getY(i))
+                        val np = PointerPoint(id, nx, ny)
+                        np.trail.addLast(TrailPt(nx, ny))
+                        pointers[id] = np
                     }
                 }
+                if (pointers.size > maxPointersSeen) maxPointersSeen = pointers.size
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 val id = event.getPointerId(event.actionIndex)
@@ -596,6 +685,33 @@ class TouchTestView(
             gy += step
         }
 
+        // Live Hz Sparkline + Max Fingers pill in top bar
+        if (hzSamples.isNotEmpty() || maxPointersSeen > 0) {
+            val boxW = 144f * density
+            val boxH = 26f * density
+            pillRect.set(10f * density, 10f * density, 10f * density + boxW, 10f * density + boxH)
+            pillPaint.color = Color.argb(180, if (darkMode) 14 else 255, if (darkMode) 14 else 255, if (darkMode) 18 else 255)
+            canvas.drawRoundRect(pillRect, 8f * density, 8f * density, pillPaint)
+            val maxHz = (hzSamples.maxOrNull() ?: 120).coerceAtLeast(120).toFloat()
+            val barW = 2.6f * density
+            var sx = pillRect.left + 8f * density
+            for (hz in hzSamples) {
+                val frac = (hz / maxHz).coerceIn(0.1f, 1f)
+                val barH = (boxH - 8f * density) * frac
+                linePaint.color = Color.parseColor("#06B6D4")
+                linePaint.strokeWidth = barW
+                canvas.drawLine(sx, pillRect.bottom - 4f * density, sx, pillRect.bottom - 4f * density - barH, linePaint)
+                sx += barW + 1.4f * density
+            }
+            val rightLabel = "MAX ${maxPointersSeen}pt"
+            textPaint.textSize = 10f * density
+            val rw = textPaint.measureText(rightLabel) + 16f * density
+            pillRect.set(width - 10f * density - rw, 10f * density, width - 10f * density, 10f * density + boxH)
+            canvas.drawRoundRect(pillRect, 8f * density, 8f * density, pillPaint)
+            textPaint.color = Color.parseColor("#10B981")
+            canvas.drawText(rightLabel, pillRect.centerX(), pillRect.centerY() + 3.5f * density, textPaint)
+        }
+
         if (pointers.isEmpty()) {
             textPaint.textSize = 13f * density
             textPaint.color = Color.parseColor(if (darkMode) "#64748B" else "#475569")
@@ -612,6 +728,23 @@ class TouchTestView(
 
         for (pt in pointers.values) {
             val c = pointerColors[abs(pt.id) % pointerColors.size]
+            // Velocity ribbon trail
+            if (pt.trail.size >= 2) {
+                var prev: TrailPt? = null
+                var idx = 0
+                val n = pt.trail.size
+                for (cur in pt.trail) {
+                    if (prev != null) {
+                        val f = idx.toFloat() / n.toFloat()
+                        linePaint.strokeWidth = (2f + 7f * f) * density
+                        linePaint.color = Color.argb((175 * f).roundToInt(), Color.red(c), Color.green(c), Color.blue(c))
+                        canvas.drawLine(prev.x, prev.y, cur.x, cur.y, linePaint)
+                    }
+                    prev = cur
+                    idx++
+                }
+            }
+
             linePaint.strokeWidth = 1.2f * density
             linePaint.color = Color.argb(95, Color.red(c), Color.green(c), Color.blue(c))
             canvas.drawLine(0f, pt.y, width.toFloat(), pt.y, linePaint)
@@ -626,14 +759,14 @@ class TouchTestView(
             textPaint.textSize = 11f * density
             textPaint.color = if (darkMode) Color.parseColor("#F8FAFC") else Color.parseColor("#0F172A")
             val label = "P${pt.id + 1} (${pt.x.roundToInt()},${pt.y.roundToInt()})"
-            canvas.drawText(label, pt.x.coerceIn(60f * density, width - 60f * density), max(22f * density, pt.y - 36f * density), textPaint)
+            canvas.drawText(label, pt.x.coerceIn(60f * density, width - 60f * density), max(46f * density, pt.y - 36f * density), textPaint)
         }
     }
 }
 
 /**
- * Pure Canvas 2048 board view with auto-save/resume, API 29+ 200dp-capped gesture exclusion rects,
- * and Duress read-only decoy support.
+ * Choreographer-animated Canvas 2048 board view supporting 4x4 Classic & 5x5 Mega,
+ * 5-step undo, merge particles, victory banner, API 29+ gesture exclusion rects, and Duress decoy mode.
  */
 @SuppressLint("ViewConstructor")
 class Game2048View(
@@ -641,9 +774,11 @@ class Game2048View(
     private var darkMode: Boolean,
     private val readOnlyDecoy: Boolean,
     private val onStateChanged: (score: Int, best: Int, canUndo: Boolean, gameOver: Boolean) -> Unit
-) : View(context) {
+) : View(context), Choreographer.FrameCallback {
 
-    private val engine = Game2048Engine()
+    private var engine = Game2048Engine(gridSize = 4)
+    private var dailySeedActive = false
+    private val juice = GameJuice()
     private val prefs = context.applicationContext.getSharedPreferences(
         CrosshairOverlayController.PREFS_NAME,
         Context.MODE_PRIVATE
@@ -651,6 +786,14 @@ class Game2048View(
     private var downX = 0f
     private var downY = 0f
     private var swipeHandled = false
+
+    private var animProgress = 1f
+    private var animActive = false
+    private var frameScheduled = false
+    private var lastFrameNanos = 0L
+    private var activeMoves: List<Game2048Engine.TileMove> = emptyList()
+    private var victoryReached = false
+    private var victoryDismissed = false
 
     private val boardBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val cellPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
@@ -662,10 +805,60 @@ class Game2048View(
     private val rect = RectF()
 
     init {
-        if (!readOnlyDecoy) {
-            engine.deserialize(prefs.getString(KEY_2048_STATE, null))
+        val savedGrid = if (!readOnlyDecoy && prefs.getInt(KEY_2048_GRID_SIZE, 4) == 5) 5 else 4
+        if (savedGrid == 5) {
+            engine = Game2048Engine(gridSize = 5)
         }
+        if (!readOnlyDecoy) {
+            engine.deserialize(prefs.getString(stateKeyFor(engine.gridSize), null))
+        }
+        victoryReached = engine.maxTile() >= 2048
+        victoryDismissed = victoryReached
         emitState()
+    }
+
+    fun gridSize(): Int = engine.gridSize
+    fun isDailyMode(): Boolean = dailySeedActive
+
+    fun startDailyChallenge(yyyymmdd: Int) {
+        dailySeedActive = true
+        val seed = AchievementEngine.computeDailySeed(yyyymmdd)
+        val best = engine.bestScore
+        engine = Game2048Engine(gridSize = engine.gridSize, rng = AchievementEngine.dailySeedRng(seed))
+        if (!readOnlyDecoy && best > engine.bestScore) {
+            engine.deserialize(null)
+        }
+        activeMoves = emptyList()
+        animProgress = 0f
+        animActive = true
+        victoryReached = false
+        victoryDismissed = false
+        juice.clear()
+        emitState()
+        scheduleFrame()
+        invalidate()
+    }
+
+    fun setGridSize(size: Int) {
+        val target = if (size == 5) 5 else 4
+        if (target == engine.gridSize) return
+        dailySeedActive = false
+        persistIfAllowed()
+        if (!readOnlyDecoy) {
+            prefs.edit().putInt(KEY_2048_GRID_SIZE, target).apply()
+        }
+        engine = Game2048Engine(gridSize = target)
+        if (!readOnlyDecoy) {
+            engine.deserialize(prefs.getString(stateKeyFor(target), null))
+        }
+        activeMoves = emptyList()
+        animProgress = 1f
+        animActive = false
+        juice.clear()
+        victoryReached = engine.maxTile() >= 2048
+        victoryDismissed = victoryReached
+        emitState()
+        invalidate()
     }
 
     fun setDarkMode(dark: Boolean) {
@@ -675,7 +868,11 @@ class Game2048View(
 
     fun undoMove() {
         if (engine.undo()) {
-            vibrateMerge(12L)
+            activeMoves = emptyList()
+            animProgress = 1f
+            animActive = false
+            GameSynthAudio.play(context, GameSynthAudio.SoundEvent.Swipe)
+            GameSynthAudio.vibrateIfEnabled(context, 12L)
             persistIfAllowed()
             emitState()
             invalidate()
@@ -683,9 +880,25 @@ class Game2048View(
     }
 
     fun restartGame() {
-        engine.reset(keepBest = !readOnlyDecoy)
+        if (dailySeedActive) {
+            dailySeedActive = false
+            engine = Game2048Engine(gridSize = engine.gridSize)
+            if (!readOnlyDecoy) {
+                engine.deserialize(prefs.getString(stateKeyFor(engine.gridSize), null))
+            }
+            engine.reset(keepBest = !readOnlyDecoy)
+        } else {
+            engine.reset(keepBest = !readOnlyDecoy)
+        }
+        activeMoves = engine.lastMoves
+        animProgress = 0f
+        animActive = true
+        victoryReached = false
+        victoryDismissed = false
+        juice.clear()
         persistIfAllowed()
         emitState()
+        scheduleFrame()
         invalidate()
     }
 
@@ -693,13 +906,60 @@ class Game2048View(
         persistIfAllowed()
     }
 
+    fun release() {
+        cancelFrame()
+        juice.clear()
+    }
+
+    private fun stateKeyFor(size: Int): String = if (size == 5) KEY_2048_STATE_5X5 else KEY_2048_STATE
+
     private fun persistIfAllowed() {
-        if (readOnlyDecoy) return
-        prefs.edit().putString(KEY_2048_STATE, engine.serialize()).apply()
+        if (readOnlyDecoy || dailySeedActive) return
+        prefs.edit().putString(stateKeyFor(engine.gridSize), engine.serialize()).apply()
     }
 
     private fun emitState() {
         onStateChanged(engine.score, engine.bestScore, engine.canUndo, engine.gameOver)
+    }
+
+    private fun scheduleFrame() {
+        if (frameScheduled || !isAttachedToWindow) return
+        frameScheduled = true
+        Choreographer.getInstance().postFrameCallback(this)
+    }
+
+    private fun cancelFrame() {
+        if (!frameScheduled) return
+        Choreographer.getInstance().removeFrameCallback(this)
+        frameScheduled = false
+        lastFrameNanos = 0L
+    }
+
+    override fun doFrame(frameTimeNanos: Long) {
+        frameScheduled = false
+        if (!isAttachedToWindow) return
+        if (lastFrameNanos == 0L) lastFrameNanos = frameTimeNanos
+        val dtSec = ((frameTimeNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0f, 0.050f)
+        lastFrameNanos = frameTimeNanos
+
+        if (animActive) {
+            animProgress = (animProgress + dtSec / 0.12f).coerceAtMost(1f)
+            if (animProgress >= 1f) {
+                animActive = false
+            }
+        }
+        juice.step(dtSec)
+        invalidate()
+        if (animActive || juice.hasActiveEffects()) {
+            scheduleFrame()
+        } else {
+            lastFrameNanos = 0L
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        release()
+        super.onDetachedFromWindow()
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -725,7 +985,6 @@ class Game2048View(
         if (w <= 0 || h <= 0) return
         val density = resources.displayMetrics.density
         val stripWidth = (36f * density).roundToInt().coerceAtMost(w / 4)
-        // Android enforces <= 200dp cumulative exclusion height per edge on API 29+.
         val maxHeightPx = (200f * density).roundToInt()
         val rectHeight = min(h, maxHeightPx)
         val topPx = (h - rectHeight) / 2
@@ -741,6 +1000,11 @@ class Game2048View(
         val threshold = 24f * resources.displayMetrics.density
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                if (victoryReached && !victoryDismissed) {
+                    victoryDismissed = true
+                    invalidate()
+                    return true
+                }
                 downX = event.x
                 downY = event.y
                 swipeHandled = false
@@ -759,9 +1023,42 @@ class Game2048View(
                     }
                     swipeHandled = true
                     if (engine.move(dir)) {
-                        vibrateMerge(14L)
+                        activeMoves = engine.lastMoves
+                        animProgress = 0f
+                        animActive = true
+                        spawnMergeJuice(activeMoves)
+                        if (engine.lastMaxMergeValue > 0) {
+                            val tier = kotlin.math.log2(engine.lastMaxMergeValue.toDouble()).toInt()
+                            GameSynthAudio.play(context, GameSynthAudio.SoundEvent.MergeStep(tier))
+                            GameSynthAudio.vibrateIfEnabled(context, 16L)
+                        } else {
+                            GameSynthAudio.play(context, GameSynthAudio.SoundEvent.Swipe)
+                            GameSynthAudio.vibrateIfEnabled(context, 10L)
+                        }
+                        if (!victoryReached && engine.maxTile() >= 2048) {
+                            victoryReached = true
+                            victoryDismissed = false
+                            GameSynthAudio.play(context, GameSynthAudio.SoundEvent.Victory2048)
+                            juice.spawnConfetti(width * 0.5f, height * 0.4f, count = 32)
+                        }
+                        if (!readOnlyDecoy) {
+                            val mx = engine.maxTile()
+                            if (mx >= 1024 || engine.score >= 4000 || (dailySeedActive && engine.score >= 500) || engine.gameOver) {
+                                AchievementStore.recordMetric(context, "2048", engine.score, mx, isDailySeed = dailySeedActive)
+                            }
+                            if (engine.gameOver && engine.score > 0) {
+                                LeaderboardStore.submitScore(
+                                    context = context,
+                                    boardId = LeaderboardStore.BOARD_2048,
+                                    score = engine.score,
+                                    detail = if (dailySeedActive) "Daily ${engine.gridSize}x${engine.gridSize}" else "${engine.gridSize}x${engine.gridSize} max $mx",
+                                    isDaily = dailySeedActive
+                                )
+                            }
+                        }
                         persistIfAllowed()
                         emitState()
+                        scheduleFrame()
                         invalidate()
                     }
                 }
@@ -775,13 +1072,40 @@ class Game2048View(
         return super.onTouchEvent(event)
     }
 
+    private fun spawnMergeJuice(moves: List<Game2048Engine.TileMove>) {
+        val size = min(width, height).toFloat()
+        if (size <= 0f) return
+        val density = resources.displayMetrics.density
+        val n = engine.gridSize
+        val pad = 10f * density
+        val gap = (if (n == 5) 6f else 8f) * density
+        val boardLeft = (width - size) * 0.5f
+        val boardTop = (height - size) * 0.5f
+        val cellSize = (size - pad * 2f - gap * (n - 1)) / n
+
+        val seenMerged = HashSet<Int>()
+        for (m in moves) {
+            if (!m.merged || !seenMerged.add(m.toIdx)) continue
+            val r = m.toIdx / n
+            val c = m.toIdx % n
+            val cx = boardLeft + pad + c * (cellSize + gap) + cellSize * 0.5f
+            val cy = boardTop + pad + r * (cellSize + gap) + cellSize * 0.5f
+            val col = tileBackgroundColor(m.value, darkMode)
+            juice.spawnBurst(cx, cy, col, count = 8, speedMin = 40f, speedMax = 140f, sizePx = 3.2f * density, gravity = 0f, lifeSec = 0.34f)
+            if (m.value >= 16) {
+                juice.spawnPopup(cx, cy - cellSize * 0.2f, "+${m.value}", Color.WHITE, scale = 0.88f, lifeSec = 0.55f)
+            }
+        }
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val size = min(width, height).toFloat()
         if (size <= 0f) return
         val density = resources.displayMetrics.density
+        val n = engine.gridSize
         val pad = 10f * density
-        val gap = 8f * density
+        val gap = (if (n == 5) 6f else 8f) * density
         val boardRectLeft = (width - size) * 0.5f
         val boardRectTop = (height - size) * 0.5f
 
@@ -789,32 +1113,70 @@ class Game2048View(
         rect.set(boardRectLeft, boardRectTop, boardRectLeft + size, boardRectTop + size)
         canvas.drawRoundRect(rect, 16f * density, 16f * density, boardBgPaint)
 
-        val cellSize = (size - pad * 2f - gap * 3f) / 4f
-        for (r in 0..3) {
-            for (c in 0..3) {
-                val value = engine.board[r * 4 + c]
+        val cellSize = (size - pad * 2f - gap * (n - 1)) / n
+        // Draw empty background slots first
+        cellPaint.color = tileBackgroundColor(0, darkMode)
+        for (r in 0 until n) {
+            for (c in 0 until n) {
                 val left = boardRectLeft + pad + c * (cellSize + gap)
                 val top = boardRectTop + pad + r * (cellSize + gap)
                 rect.set(left, top, left + cellSize, top + cellSize)
-                cellPaint.color = tileBackgroundColor(value, darkMode)
-                canvas.drawRoundRect(rect, 10f * density, 10f * density, cellPaint)
+                canvas.drawRoundRect(rect, 9f * density, 9f * density, cellPaint)
+            }
+        }
 
-                if (value > 0) {
-                    val label = value.toString()
-                    val scaleFactor = when {
-                        label.length <= 2 -> 0.40f
-                        label.length == 3 -> 0.34f
-                        else -> 0.28f
+        val ease = GameJuice.easeOutCubic(animProgress)
+        if (animActive && activeMoves.isNotEmpty()) {
+            val drawnSpawned = HashSet<Int>()
+            for (m in activeMoves) {
+                val r0 = m.fromIdx / n
+                val c0 = m.fromIdx % n
+                val r1 = m.toIdx / n
+                val c1 = m.toIdx % n
+                val x0 = boardRectLeft + pad + c0 * (cellSize + gap)
+                val y0 = boardRectTop + pad + r0 * (cellSize + gap)
+                val x1 = boardRectLeft + pad + c1 * (cellSize + gap)
+                val y1 = boardRectTop + pad + r1 * (cellSize + gap)
+                val cx = x0 + (x1 - x0) * ease
+                val cy = y0 + (y1 - y0) * ease
+                val tileScale = when {
+                    m.spawned -> GameJuice.easeOutBack(animProgress)
+                    m.merged && animProgress > 0.65f -> {
+                        val sub = (animProgress - 0.65f) / 0.35f
+                        1f + 0.14f * kotlin.math.sin(sub * kotlin.math.PI.toFloat())
                     }
-                    textPaint.textSize = cellSize * scaleFactor
-                    textPaint.color = tileTextColor(value, darkMode)
-                    val baseline = rect.centerY() - (textPaint.descent() + textPaint.ascent()) * 0.5f
-                    canvas.drawText(label, rect.centerX(), baseline, textPaint)
+                    else -> 1f
+                }
+                if (m.spawned) drawnSpawned.add(m.toIdx)
+                val displayVal = if (m.merged && animProgress < 0.65f) m.value / 2 else m.value
+                drawTile(canvas, cx, cy, cellSize, tileScale, displayVal, density)
+            }
+        } else {
+            for (r in 0 until n) {
+                for (c in 0 until n) {
+                    val value = engine.board[r * n + c]
+                    if (value > 0) {
+                        val left = boardRectLeft + pad + c * (cellSize + gap)
+                        val top = boardRectTop + pad + r * (cellSize + gap)
+                        drawTile(canvas, left, top, cellSize, 1f, value, density)
+                    }
                 }
             }
         }
 
-        if (engine.gameOver) {
+        juice.draw(canvas, density)
+
+        if (victoryReached && !victoryDismissed) {
+            boardBgPaint.color = Color.argb(195, 6, 40, 32)
+            rect.set(boardRectLeft, boardRectTop, boardRectLeft + size, boardRectTop + size)
+            canvas.drawRoundRect(rect, 16f * density, 16f * density, boardBgPaint)
+            textPaint.color = Color.parseColor("#6EE7B7")
+            textPaint.textSize = 24f * density
+            canvas.drawText("2048 Reached!", rect.centerX(), rect.centerY() - 8f * density, textPaint)
+            textPaint.color = Color.WHITE
+            textPaint.textSize = 12f * density
+            canvas.drawText("Tap to keep playing", rect.centerX(), rect.centerY() + 18f * density, textPaint)
+        } else if (engine.gameOver) {
             boardBgPaint.color = Color.argb(190, 0, 0, 0)
             rect.set(boardRectLeft, boardRectTop, boardRectLeft + size, boardRectTop + size)
             canvas.drawRoundRect(rect, 16f * density, 16f * density, boardBgPaint)
@@ -825,6 +1187,34 @@ class Game2048View(
             textPaint.color = Color.parseColor("#06B6D4")
             canvas.drawText("Tap Undo or New Game", rect.centerX(), rect.centerY() + 18f * density, textPaint)
         }
+    }
+
+    private fun drawTile(
+        canvas: Canvas,
+        left: Float,
+        top: Float,
+        cellSize: Float,
+        scale: Float,
+        value: Int,
+        density: Float
+    ) {
+        val half = cellSize * 0.5f * scale
+        val cx = left + cellSize * 0.5f
+        val cy = top + cellSize * 0.5f
+        rect.set(cx - half, cy - half, cx + half, cy + half)
+        cellPaint.color = tileBackgroundColor(value, darkMode)
+        canvas.drawRoundRect(rect, 9f * density, 9f * density, cellPaint)
+
+        val label = value.toString()
+        val scaleFactor = when {
+            label.length <= 2 -> 0.40f
+            label.length == 3 -> 0.34f
+            else -> 0.27f
+        }
+        textPaint.textSize = (cellSize * scaleFactor * scale).coerceAtLeast(8f)
+        textPaint.color = tileTextColor(value, darkMode)
+        val baseline = rect.centerY() - (textPaint.descent() + textPaint.ascent()) * 0.5f
+        canvas.drawText(label, rect.centerX(), baseline, textPaint)
     }
 
     private fun tileBackgroundColor(value: Int, dark: Boolean): Int {
@@ -852,26 +1242,16 @@ class Game2048View(
         else Color.WHITE
     }
 
-    private fun vibrateMerge(durationMs: Long) {
-        runCatching {
-            val vibrator: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
-            } else {
-                @Suppress("DEPRECATION")
-                context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-            }
-            vibrator?.vibrate(VibrationEffect.createOneShot(durationMs, VibrationEffect.DEFAULT_AMPLITUDE))
-        }
-    }
-
     companion object {
         const val KEY_2048_STATE = "game2048_state"
+        const val KEY_2048_STATE_5X5 = "game2048_state_5x5"
+        const val KEY_2048_GRID_SIZE = "game2048_grid_size"
     }
 }
 
 /**
- * Monotonic Reaction Trainer view (1.5-4.5s random delay, #06B6D4 flash, false-start guard,
- * rolling last-5 average, and lifecycle-safe Handler cleanup).
+ * Monotonic Reaction Trainer view supporting Classic Flash, Target Aim, and Go/No-Go modes,
+ * radar ring sweep, tier badge, 10-attempt sparkline, and procedural audio feedback.
  */
 @SuppressLint("ViewConstructor")
 class ReactionGameView(
@@ -879,7 +1259,13 @@ class ReactionGameView(
     private var darkMode: Boolean,
     private val readOnlyDecoy: Boolean,
     private val onStatsChanged: (lastMs: Long?, avg5Ms: Long?, bestMs: Long?, state: ReactionTrainerEngine.State) -> Unit
-) : View(context) {
+) : View(context), Choreographer.FrameCallback {
+
+    enum class Mode(val label: String) {
+        CLASSIC("Classic"),
+        TARGET_AIM("Target Aim"),
+        GO_NOGO("Go / No-Go")
+    }
 
     private val engine = ReactionTrainerEngine()
     private val handler = Handler(Looper.getMainLooper())
@@ -887,15 +1273,52 @@ class ReactionGameView(
         CrosshairOverlayController.PREFS_NAME,
         Context.MODE_PRIVATE
     )
+
+    var mode: Mode = Mode.CLASSIC
+        private set
+    private var targetX = 0f
+    private var targetY = 0f
+    private var targetR = 40f
+    private var isNoGoDecoy = false
+    private var sweepPhase = 0f
+    private var frameScheduled = false
+    private var lastFrameNanos = 0L
+
+    private val noGoDismissRunnable = Runnable {
+        if (engine.state == ReactionTrainerEngine.State.READY && isNoGoDecoy) {
+            engine.cancelRound()
+            isNoGoDecoy = false
+            emitStats()
+            invalidate()
+        }
+    }
+
     private val showSignalRunnable = Runnable {
+        isNoGoDecoy = (mode == Mode.GO_NOGO && Random.nextInt(100) < 35)
+        if (mode == Mode.TARGET_AIM && width > 120 && height > 180) {
+            val density = resources.displayMetrics.density
+            targetR = 34f * density
+            val pad = targetR + 24f * density
+            val availW = max(10f, width - pad * 2f)
+            val availH = max(10f, height - pad * 2f - 60f * density)
+            targetX = pad + Random.nextFloat() * availW
+            targetY = pad + Random.nextFloat() * availH
+        }
         engine.onSignalShown(SystemClock.elapsedRealtimeNanos())
-        vibratePulse(18L)
+        if (isNoGoDecoy) {
+            GameSynthAudio.play(context, GameSynthAudio.SoundEvent.CountdownTick)
+            handler.postDelayed(noGoDismissRunnable, 1_300L)
+        } else {
+            GameSynthAudio.play(context, GameSynthAudio.SoundEvent.ReactGo)
+            GameSynthAudio.vibrateIfEnabled(context, 18L)
+        }
         emitStats()
         invalidate()
     }
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         textAlign = Paint.Align.CENTER
@@ -919,8 +1342,22 @@ class ReactionGameView(
         invalidate()
     }
 
+    fun setMode(next: Mode) {
+        if (mode == next) return
+        pause()
+        mode = next
+        invalidate()
+    }
+
+    fun medianMs(): Long? = engine.medianMs()
+    fun falseStarts(): Int = engine.falseStartCount
+    fun tierLabel(): String = engine.tierLabel()
+
     fun resetStats() {
         handler.removeCallbacks(showSignalRunnable)
+        handler.removeCallbacks(noGoDismissRunnable)
+        isNoGoDecoy = false
+        cancelRadar()
         engine.resetStats()
         if (!readOnlyDecoy) {
             prefs.edit().remove(KEY_REACTION_STATS).apply()
@@ -931,6 +1368,9 @@ class ReactionGameView(
 
     fun pause() {
         handler.removeCallbacks(showSignalRunnable)
+        handler.removeCallbacks(noGoDismissRunnable)
+        isNoGoDecoy = false
+        cancelRadar()
         if (engine.state == ReactionTrainerEngine.State.WAITING || engine.state == ReactionTrainerEngine.State.READY) {
             engine.cancelRound()
             emitStats()
@@ -940,6 +1380,32 @@ class ReactionGameView(
 
     fun release() {
         handler.removeCallbacks(showSignalRunnable)
+        handler.removeCallbacks(noGoDismissRunnable)
+        cancelRadar()
+    }
+
+    private fun scheduleRadar() {
+        if (frameScheduled || !isAttachedToWindow) return
+        frameScheduled = true
+        Choreographer.getInstance().postFrameCallback(this)
+    }
+
+    private fun cancelRadar() {
+        if (!frameScheduled) return
+        Choreographer.getInstance().removeFrameCallback(this)
+        frameScheduled = false
+        lastFrameNanos = 0L
+    }
+
+    override fun doFrame(frameTimeNanos: Long) {
+        frameScheduled = false
+        if (!isAttachedToWindow || engine.state != ReactionTrainerEngine.State.WAITING) return
+        if (lastFrameNanos == 0L) lastFrameNanos = frameTimeNanos
+        val dt = ((frameTimeNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0f, 0.050f)
+        lastFrameNanos = frameTimeNanos
+        sweepPhase = (sweepPhase + dt * 1.4f) % 1f
+        invalidate()
+        if (engine.state == ReactionTrainerEngine.State.WAITING) scheduleRadar()
     }
 
     override fun onDetachedFromWindow() {
@@ -950,22 +1416,55 @@ class ReactionGameView(
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            if (engine.state == ReactionTrainerEngine.State.READY) {
+                if (isNoGoDecoy) {
+                    handler.removeCallbacks(noGoDismissRunnable)
+                    isNoGoDecoy = false
+                    engine.cancelRound()
+                    GameSynthAudio.play(context, GameSynthAudio.SoundEvent.ReactFalse)
+                    GameSynthAudio.vibrateIfEnabled(context, 40L)
+                    emitStats()
+                    invalidate()
+                    return true
+                }
+                if (mode == Mode.TARGET_AIM && width > 120 && height > 180) {
+                    val dx = event.x - targetX
+                    val dy = event.y - targetY
+                    if (dx * dx + dy * dy > (targetR * 1.35f) * (targetR * 1.35f)) {
+                        return true // missed target circle
+                    }
+                }
+            }
+            val prevBest = engine.bestMs
             when (engine.onTap(SystemClock.elapsedRealtimeNanos())) {
                 ReactionTrainerEngine.TapOutcome.STARTED -> {
                     handler.removeCallbacks(showSignalRunnable)
-                    val delayMs = Random.nextLong(1_500L, 4_501L)
+                    handler.removeCallbacks(noGoDismissRunnable)
+                    isNoGoDecoy = false
+                    val delayMs = Random.nextLong(1_400L, 4_201L)
                     handler.postDelayed(showSignalRunnable, delayMs)
+                    scheduleRadar()
                 }
                 ReactionTrainerEngine.TapOutcome.FALSE_START -> {
                     handler.removeCallbacks(showSignalRunnable)
-                    vibratePulse(35L)
+                    cancelRadar()
+                    GameSynthAudio.play(context, GameSynthAudio.SoundEvent.ReactFalse)
+                    GameSynthAudio.vibrateIfEnabled(context, 35L)
                 }
                 ReactionTrainerEngine.TapOutcome.MEASURED -> {
                     handler.removeCallbacks(showSignalRunnable)
+                    handler.removeCallbacks(noGoDismissRunnable)
+                    cancelRadar()
                     if (!readOnlyDecoy) {
                         prefs.edit().putString(KEY_REACTION_STATS, engine.serialize()).apply()
                     }
-                    vibratePulse(14L)
+                    val curLastMs = engine.lastMs
+                    val isNewPb = curLastMs != null && (prevBest == null || curLastMs < prevBest)
+                    GameSynthAudio.play(
+                        context,
+                        if (isNewPb) GameSynthAudio.SoundEvent.ReactPb else GameSynthAudio.SoundEvent.PaddleHit
+                    )
+                    GameSynthAudio.vibrateIfEnabled(context, 16L)
                 }
                 ReactionTrainerEngine.TapOutcome.IGNORED -> Unit
             }
@@ -986,40 +1485,58 @@ class ReactionGameView(
         val pad = 4f * density
         cardRect.set(pad, pad, width - pad, height - pad)
 
-        val (bgHex, strokeHex, title, subtitle, textHex) = when (engine.state) {
-            ReactionTrainerEngine.State.IDLE -> Quint(
+        val (bgHex, strokeHex, title, subtitle, textHex) = when {
+            engine.state == ReactionTrainerEngine.State.IDLE -> Quint(
                 if (darkMode) "#0E0E12" else "#FFFFFF",
                 if (darkMode) "#262D40" else "#CBD5E1",
                 "Tap to Start",
-                "Wait for cyan flash, then tap fast",
+                when (mode) {
+                    Mode.CLASSIC -> "Wait for cyan flash, then tap fast"
+                    Mode.TARGET_AIM -> "Hit the cyan target circle on flash"
+                    Mode.GO_NOGO -> "Tap CYAN only · Hold on RED decoy"
+                },
                 if (darkMode) "#F8FAFC" else "#0F172A"
             )
-            ReactionTrainerEngine.State.WAITING -> Quint(
+            engine.state == ReactionTrainerEngine.State.WAITING -> Quint(
                 if (darkMode) "#1C140A" else "#FEF3C7",
                 "#F59E0B",
                 "Wait...",
                 "Hold steady until cyan",
                 if (darkMode) "#FDE68A" else "#92400E"
             )
-            ReactionTrainerEngine.State.READY -> Quint(
+            engine.state == ReactionTrainerEngine.State.READY && isNoGoDecoy -> Quint(
+                "#EF4444",
+                "#FCA5A5",
+                "NO-GO!",
+                "Do NOT tap red!",
+                "#FFFFFF"
+            )
+            engine.state == ReactionTrainerEngine.State.READY && mode == Mode.TARGET_AIM -> Quint(
+                if (darkMode) "#071B24" else "#ECFEFF",
+                "#06B6D4",
+                "",
+                "",
+                "#06B6D4"
+            )
+            engine.state == ReactionTrainerEngine.State.READY -> Quint(
                 "#06B6D4",
                 "#67E8F9",
                 "TAP NOW",
                 "Go!",
                 "#000000"
             )
-            ReactionTrainerEngine.State.TOO_EARLY -> Quint(
+            engine.state == ReactionTrainerEngine.State.TOO_EARLY -> Quint(
                 if (darkMode) "#260B10" else "#FEE2E2",
                 "#EF4444",
                 "Too early!",
                 "Tap to try again",
                 if (darkMode) "#FCA5A5" else "#991B1B"
             )
-            ReactionTrainerEngine.State.RESULT -> Quint(
+            else -> Quint(
                 if (darkMode) "#06211A" else "#D1FAE5",
                 "#10B981",
                 "${engine.lastMs ?: 0} ms",
-                "Tap to go again",
+                "${engine.tierLabel()} · Tap to go again",
                 if (darkMode) "#6EE7B7" else "#065F46"
             )
         }
@@ -1030,25 +1547,54 @@ class ReactionGameView(
         canvas.drawRoundRect(cardRect, 18f * density, 18f * density, bgPaint)
         canvas.drawRoundRect(cardRect, 18f * density, 18f * density, strokePaint)
 
-        titlePaint.color = Color.parseColor(textHex)
-        titlePaint.textSize = 28f * density
-        canvas.drawText(title, cardRect.centerX(), cardRect.centerY() - 4f * density, titlePaint)
+        if (engine.state == ReactionTrainerEngine.State.WAITING) {
+            val r = min(cardRect.width(), cardRect.height()) * (0.14f + 0.28f * sweepPhase)
+            strokePaint.color = Color.argb(((1f - sweepPhase) * 140f).roundToInt(), 245, 158, 11)
+            strokePaint.strokeWidth = 2f * density
+            canvas.drawCircle(cardRect.centerX(), cardRect.centerY(), r, strokePaint)
+        }
 
-        subPaint.color = Color.parseColor(textHex)
-        subPaint.alpha = 205
-        subPaint.textSize = 12f * density
-        canvas.drawText(subtitle, cardRect.centerX(), cardRect.centerY() + 26f * density, subPaint)
-    }
+        if (engine.state == ReactionTrainerEngine.State.READY && mode == Mode.TARGET_AIM && !isNoGoDecoy) {
+            bgPaint.color = Color.argb(65, 6, 182, 212)
+            canvas.drawCircle(targetX, targetY, targetR * 1.35f, bgPaint)
+            bgPaint.color = Color.parseColor("#06B6D4")
+            canvas.drawCircle(targetX, targetY, targetR, bgPaint)
+            bgPaint.color = Color.WHITE
+            canvas.drawCircle(targetX, targetY, targetR * 0.28f, bgPaint)
+        }
 
-    private fun vibratePulse(durationMs: Long) {
-        runCatching {
-            val vibrator: Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
-            } else {
-                @Suppress("DEPRECATION")
-                context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+        if (title.isNotEmpty()) {
+            titlePaint.color = Color.parseColor(textHex)
+            titlePaint.textSize = 28f * density
+            canvas.drawText(title, cardRect.centerX(), cardRect.centerY() - 10f * density, titlePaint)
+        }
+        if (subtitle.isNotEmpty()) {
+            subPaint.color = Color.parseColor(textHex)
+            subPaint.alpha = 210
+            subPaint.textSize = 12f * density
+            canvas.drawText(subtitle, cardRect.centerX(), cardRect.centerY() + 20f * density, subPaint)
+        }
+
+        // 10-attempt sparkline bar chart at bottom
+        val recents = engine.allRecentResults()
+        if (recents.isNotEmpty() && engine.state != ReactionTrainerEngine.State.READY) {
+            val maxSample = (recents.maxOrNull() ?: 400L).coerceAtLeast(250L).toFloat()
+            val chartH = 38f * density
+            val bottomY = cardRect.bottom - 14f * density
+            val slotW = 14f * density
+            val totalW = recents.size * slotW
+            var bx = cardRect.centerX() - totalW * 0.5f + 2f * density
+            for (ms in recents) {
+                val frac = (ms / maxSample).coerceIn(0.18f, 1f)
+                val h = chartH * frac
+                barPaint.color = when {
+                    ms < 200L -> Color.parseColor("#10B981")
+                    ms < 280L -> Color.parseColor("#06B6D4")
+                    else -> Color.parseColor("#F59E0B")
+                }
+                canvas.drawRoundRect(bx, bottomY - h, bx + 9f * density, bottomY, 3f * density, 3f * density, barPaint)
+                bx += slotW
             }
-            vibrator?.vibrate(VibrationEffect.createOneShot(durationMs, VibrationEffect.DEFAULT_AMPLITUDE))
         }
     }
 
@@ -1061,6 +1607,7 @@ class ReactionGameView(
 
 /**
  * Pure-Kotlin Neon Snake engine (zero android.* and zero org.json.* dependencies).
+ * Supports wrap-around walls, sub-cell interpolation prevBody snapshot, timed Golden Star & Frost Berry bonuses, and level progression.
  */
 class SnakeEngine(
     val cols: Int = 14,
@@ -1076,13 +1623,25 @@ class SnakeEngine(
         fun isOpposite(other: Direction): Boolean = dx == -other.dx && dy == -other.dy
     }
 
-    enum class StepResult { MOVED, ATE_FOOD, COLLIDED_WALL, COLLIDED_SELF, WON, GAME_OVER }
+    enum class StepResult { MOVED, ATE_FOOD, ATE_GOLDEN, ATE_FROST, COLLIDED_WALL, COLLIDED_SELF, WON, GAME_OVER }
+    enum class BonusKind { NONE, GOLDEN_STAR, FROST_BERRY }
 
     data class Cell(val x: Int, val y: Int)
 
+    var wallsWrapAround: Boolean = false
     var body: List<Cell> = emptyList()
         private set
+    var prevBody: List<Cell> = emptyList()
+        private set
     var food: Cell? = null
+        private set
+    var bonusFood: Cell? = null
+        private set
+    var bonusKind: BonusKind = BonusKind.NONE
+        private set
+    var bonusTicksLeft: Int = 0
+        private set
+    var frostTicksLeft: Int = 0
         private set
     var direction: Direction = Direction.RIGHT
         private set
@@ -1092,6 +1651,8 @@ class SnakeEngine(
     var bestScore: Int = 0
         private set
     var foodEaten: Int = 0
+        private set
+    var level: Int = 1
         private set
     var gameOver: Boolean = false
         private set
@@ -1111,14 +1672,20 @@ class SnakeEngine(
             Cell(midX - 1, midY),
             Cell(midX - 2, midY)
         )
+        prevBody = body
         direction = Direction.RIGHT
         queuedDirection = Direction.RIGHT
         score = 0
         foodEaten = 0
+        level = 1
+        bonusFood = null
+        bonusKind = BonusKind.NONE
+        bonusTicksLeft = 0
+        frostTicksLeft = 0
         if (!keepBest) bestScore = 0
         gameOver = false
         won = false
-        food = spawnFoodAvoidingOccupied()
+        food = spawnCellAvoidingOccupied()
     }
 
     fun setBestScore(value: Int) {
@@ -1135,72 +1702,122 @@ class SnakeEngine(
     ) {
         require(bodyCells.isNotEmpty()) { "Snake body cannot be empty" }
         body = bodyCells.toList()
+        prevBody = body
         direction = heading
         queuedDirection = heading
         food = foodCell
+        bonusFood = null
+        bonusKind = BonusKind.NONE
+        bonusTicksLeft = 0
+        frostTicksLeft = 0
         score = scoreVal.coerceAtLeast(0)
         bestScore = max(bestVal.coerceAtLeast(0), score)
         foodEaten = eatenCount.coerceAtLeast(0)
+        level = 1 + (foodEaten / 5)
         gameOver = false
         won = false
     }
 
     fun queueDirection(next: Direction): Boolean {
         if (gameOver) return false
-        // Guard against 180-degree reversal into the snake neck relative to current committed heading.
         if (next.isOpposite(direction)) return false
         queuedDirection = next
         return true
     }
 
     fun tickIntervalMs(): Long {
-        val interval = 200L - (foodEaten * 8L)
-        return interval.coerceIn(88L, 200L)
+        val base = (200L - (foodEaten * 8L)).coerceIn(88L, 200L)
+        return if (frostTicksLeft > 0) min(240L, (base * 1.45f).toLong()) else base
     }
 
     fun step(): StepResult {
         if (gameOver) return StepResult.GAME_OVER
+        prevBody = body
         if (!queuedDirection.isOpposite(direction)) {
             direction = queuedDirection
         }
         val head = body.first()
-        val nextHead = Cell(head.x + direction.dx, head.y + direction.dy)
-        if (nextHead.x !in 0 until cols || nextHead.y !in 0 until rows) {
-            gameOver = true
-            return StepResult.COLLIDED_WALL
+        var nx = head.x + direction.dx
+        var ny = head.y + direction.dy
+        if (nx !in 0 until cols || ny !in 0 until rows) {
+            if (!wallsWrapAround) {
+                gameOver = true
+                return StepResult.COLLIDED_WALL
+            }
+            nx = (nx + cols) % cols
+            ny = (ny + rows) % rows
         }
-        val willEat = (food != null && nextHead == food)
-        val selfTargets = if (willEat) body else body.dropLast(1)
+        val nextHead = Cell(nx, ny)
+        val willEatMain = (food != null && nextHead == food)
+        val willEatBonus = (bonusFood != null && nextHead == bonusFood)
+        val grow = willEatMain || willEatBonus
+        val selfTargets = if (grow) body else body.dropLast(1)
         if (selfTargets.contains(nextHead)) {
             gameOver = true
             return StepResult.COLLIDED_SELF
         }
-        val nextBody = ArrayList<Cell>(body.size + if (willEat) 1 else 0)
+        val nextBody = ArrayList<Cell>(body.size + if (grow) 1 else 0)
         nextBody.add(nextHead)
-        val copyCount = if (willEat) body.size else body.size - 1
+        val copyCount = if (grow) body.size else body.size - 1
         for (i in 0 until copyCount) {
             nextBody.add(body[i])
         }
         body = nextBody
 
-        if (willEat) {
+        if (frostTicksLeft > 0) frostTicksLeft--
+        if (bonusFood != null && !willEatBonus) {
+            bonusTicksLeft--
+            if (bonusTicksLeft <= 0) {
+                bonusFood = null
+                bonusKind = BonusKind.NONE
+            }
+        }
+
+        if (willEatBonus) {
+            val eatenKind = bonusKind
+            bonusFood = null
+            bonusKind = BonusKind.NONE
+            bonusTicksLeft = 0
+            return if (eatenKind == BonusKind.GOLDEN_STAR) {
+                score += 30
+                if (score > bestScore) bestScore = score
+                StepResult.ATE_GOLDEN
+            } else {
+                score += 15
+                frostTicksLeft = 18
+                if (score > bestScore) bestScore = score
+                StepResult.ATE_FROST
+            }
+        }
+
+        if (willEatMain) {
             foodEaten += 1
             score += 10
+            level = 1 + (foodEaten / 5)
             if (score > bestScore) bestScore = score
-            val nextFood = spawnFoodAvoidingOccupied()
+            val nextFood = spawnCellAvoidingOccupied()
             food = nextFood
             if (nextFood == null) {
                 won = true
                 gameOver = true
                 return StepResult.WON
             }
+            if (bonusFood == null && foodEaten % 5 == 0) {
+                bonusFood = spawnCellAvoidingOccupied(extraExcluded = nextFood)
+                if (bonusFood != null) {
+                    bonusKind = if (foodEaten % 10 == 0) BonusKind.FROST_BERRY else BonusKind.GOLDEN_STAR
+                    bonusTicksLeft = 28
+                }
+            }
             return StepResult.ATE_FOOD
         }
         return StepResult.MOVED
     }
 
-    private fun spawnFoodAvoidingOccupied(): Cell? {
+    private fun spawnCellAvoidingOccupied(extraExcluded: Cell? = null): Cell? {
         val occupied = body.toHashSet()
+        extraExcluded?.let { occupied.add(it) }
+        bonusFood?.let { occupied.add(it) }
         val free = ArrayList<Cell>(cols * rows)
         for (y in 0 until rows) {
             for (x in 0 until cols) {
@@ -1216,11 +1833,23 @@ class SnakeEngine(
 
 /**
  * Pure-Kotlin Doodle Marble Drop physics engine (zero android.* and zero org.json.* dependencies).
- * Fixed-timestep accumulator with <= 50ms dt clamping yields identical physics on 60Hz & 120Hz displays.
+ * Supports Classic Pyramid, Twin Funnel, & Bumper Diamond layouts, Golden 3x Fever mode, and spring bumpers.
  */
 class MarbleDropEngine {
 
-    data class Peg(val x: Float, val y: Float, val radius: Float, var hitFlash: Float = 0f)
+    enum class BoardLayout(val label: String) {
+        CLASSIC("Classic"),
+        TWIN_FUNNEL("Funnel"),
+        BUMPER_DIAMOND("Bumpers")
+    }
+
+    data class Peg(
+        val x: Float,
+        val y: Float,
+        val radius: Float,
+        var hitFlash: Float = 0f,
+        val spring: Boolean = false
+    )
 
     data class Marble(
         val id: Int,
@@ -1236,7 +1865,8 @@ class MarbleDropEngine {
         val basePoints: Int,
         val awardedPoints: Int,
         val combo: Int,
-        val x: Float
+        val x: Float,
+        val feverTriggered: Boolean = false
     )
 
     val fieldWidth: Float = 100f
@@ -1248,7 +1878,18 @@ class MarbleDropEngine {
     val maxActiveMarbles: Int = 3
     val maxPendingQueue: Int = 5
 
-    val pegs: List<Peg> = buildPegLayout()
+    var layout: BoardLayout = BoardLayout.CLASSIC
+        private set
+    var pegs: List<Peg> = buildPegLayout(BoardLayout.CLASSIC)
+        private set
+
+    var feverPegX: Float = 50f
+        private set
+    val feverPegY: Float = 17f
+    val feverPegRadius: Float = 2.8f
+    var feverTimerSec: Float = 0f
+        private set
+    private var feverPegPhase = 0f
 
     private val activeList = ArrayList<Marble>(maxActiveMarbles)
     private val pendingQueue = ArrayDeque<Float>()
@@ -1271,6 +1912,7 @@ class MarbleDropEngine {
     fun activeMarbles(): List<Marble> = activeList.toList()
     fun activeCount(): Int = activeList.size
     fun queuedCount(): Int = pendingQueue.size
+    fun isFeverActive(): Boolean = feverTimerSec > 0f
 
     fun setAimX(rawX: Float) {
         aimX = rawX.coerceIn(MIN_AIM_X, MAX_AIM_X)
@@ -1278,6 +1920,15 @@ class MarbleDropEngine {
 
     fun setHighScore(value: Int) {
         highScore = max(highScore, value.coerceAtLeast(0))
+    }
+
+    fun setBoardLayout(next: BoardLayout) {
+        if (layout == next) return
+        layout = next
+        pegs = buildPegLayout(next)
+        activeList.clear()
+        pendingQueue.clear()
+        feverTimerSec = 0f
     }
 
     fun reset(keepHighScore: Boolean = true) {
@@ -1289,6 +1940,7 @@ class MarbleDropEngine {
         totalDrops = 0
         pegHitCount = 0
         aimX = 50f
+        feverTimerSec = 0f
         if (!keepHighScore) highScore = 0
         for (peg in pegs) peg.hitFlash = 0f
     }
@@ -1307,6 +1959,22 @@ class MarbleDropEngine {
         return true
     }
 
+    fun previewTrajectory(startX: Float, steps: Int = 18): List<Pair<Float, Float>> {
+        val pts = ArrayList<Pair<Float, Float>>(steps)
+        var px = startX.coerceIn(MIN_AIM_X, MAX_AIM_X)
+        var py = 10f
+        val vx = 0f
+        var vy = 8f
+        val dt = 0.024f
+        for (i in 0 until steps) {
+            vy += GRAVITY * dt
+            px += vx * dt
+            py += vy * dt
+            pts.add(px to py)
+        }
+        return pts
+    }
+
     fun step(rawDtSeconds: Float): List<BucketEvent> {
         val clampedDt = rawDtSeconds.coerceIn(0f, MAX_DT_SECONDS)
         if (clampedDt == 0f) return emptyList()
@@ -1321,7 +1989,13 @@ class MarbleDropEngine {
     }
 
     private fun stepFixed(dt: Float, eventsOut: MutableList<BucketEvent>) {
-        // Decay peg flash
+        // Move golden fever peg gently horizontally
+        feverPegPhase += dt * 1.45f
+        feverPegX = 50f + kotlin.math.sin(feverPegPhase) * 28f
+        if (feverTimerSec > 0f) {
+            feverTimerSec = (feverTimerSec - dt).coerceAtLeast(0f)
+        }
+
         for (peg in pegs) {
             if (peg.hitFlash > 0f) {
                 peg.hitFlash = (peg.hitFlash - dt * 3.8f).coerceAtLeast(0f)
@@ -1344,10 +2018,30 @@ class MarbleDropEngine {
                 m.vx = -abs(m.vx) * WALL_RESTITUTION
             }
 
-            // Peg collisions
-            val minDist = marbleRadius + pegRadius
+            // Moving Fever Peg collision
+            run {
+                val dx = m.x - feverPegX
+                val dy = m.y - feverPegY
+                val minD = marbleRadius + feverPegRadius
+                if (dx * dx + dy * dy < minD * minD) {
+                    val dist = sqrt(dx * dx + dy * dy).coerceAtLeast(0.01f)
+                    val nx = dx / dist
+                    val ny = dy / dist
+                    m.x += nx * (minD - dist)
+                    m.y += ny * (minD - dist)
+                    val vn = m.vx * nx + m.vy * ny
+                    if (vn < 0f) {
+                        m.vx -= 1.65f * vn * nx
+                        m.vy -= 1.65f * vn * ny
+                    }
+                    feverTimerSec = 10f
+                }
+            }
+
+            // Regular / Spring peg collisions
             for (pIdx in pegs.indices) {
                 val p = pegs[pIdx]
+                val minDist = marbleRadius + p.radius
                 val dx = m.x - p.x
                 val dy = m.y - p.y
                 val distSq = dx * dx + dy * dy
@@ -1359,7 +2053,6 @@ class MarbleDropEngine {
                         nx = dx / dist
                         ny = dy / dist
                     } else {
-                        // Deterministic nudge so vertical dead-center never stalls atop a peg.
                         nx = if ((m.id + pIdx) % 2 == 0) 0.45f else -0.45f
                         ny = -0.89f
                     }
@@ -1368,14 +2061,14 @@ class MarbleDropEngine {
                     m.y += ny * overlap
                     val vn = m.vx * nx + m.vy * ny
                     if (vn < 0f) {
-                        m.vx -= (1f + PEG_RESTITUTION) * vn * nx
-                        m.vy -= (1f + PEG_RESTITUTION) * vn * ny
-                        // Slight deterministic side kick prevents endless crest bouncing.
+                        val restitution = if (p.spring) 0.92f else PEG_RESTITUTION
+                        m.vx -= (1f + restitution) * vn * nx
+                        m.vy -= (1f + restitution) * vn * ny
                         if (abs(m.vx) < 8.0f) {
                             m.vx += if (dx >= 0f) 10.0f else -10.0f
                         }
-                        m.vx = m.vx.coerceIn(-90f, 90f)
-                        m.vy = m.vy.coerceIn(-110f, 240f)
+                        m.vx = m.vx.coerceIn(-96f, 96f)
+                        m.vy = m.vy.coerceIn(-125f, 240f)
                         p.hitFlash = 1f
                         if (m.lastHitPegIndex != pIdx) {
                             pegHitCount += 1
@@ -1392,16 +2085,15 @@ class MarbleDropEngine {
                 val basePts = bucketPoints[bIdx]
                 val nextCombo = if (basePts >= 30) (combo + 1).coerceAtMost(5) else 0
                 combo = nextCombo
-                val multiplier = max(1, nextCombo)
+                val multiplier = max(1, nextCombo) * (if (feverTimerSec > 0f) 3 else 1)
                 val awarded = basePts * multiplier
                 score += awarded
                 if (score > highScore) highScore = score
-                eventsOut.add(BucketEvent(bIdx, basePts, awarded, combo, m.x))
+                eventsOut.add(BucketEvent(bIdx, basePts, awarded, combo, m.x, feverTimerSec > 0f))
                 iterator.remove()
             }
         }
 
-        // Refill active slots from FIFO pending queue
         while (activeList.size < maxActiveMarbles && pendingQueue.isNotEmpty()) {
             spawnMarble(pendingQueue.removeFirst())
         }
@@ -1410,21 +2102,52 @@ class MarbleDropEngine {
     private fun spawnMarble(x: Float) {
         val id = nextMarbleId++
         totalDrops += 1
-        // Tiny deterministic micro-bias avoids unnatural straight-column deadlocks.
         val initialVx = if (id % 2 == 0) 4.0f else -4.0f
         activeList.add(Marble(id = id, x = x, y = 10f, vx = initialVx, vy = 8f))
     }
 
-    private fun buildPegLayout(): List<Peg> {
+    private fun buildPegLayout(target: BoardLayout): List<Peg> {
         val out = ArrayList<Peg>()
-        val rowYs = floatArrayOf(28f, 44f, 60f, 76f, 92f, 108f)
-        for (r in rowYs.indices) {
-            val even = r % 2 == 0
-            val count = if (even) 5 else 4
-            val startX = if (even) 18f else 26f
-            val spacing = 16.0f
-            for (c in 0 until count) {
-                out.add(Peg(x = startX + c * spacing, y = rowYs[r], radius = pegRadius))
+        when (target) {
+            BoardLayout.CLASSIC -> {
+                val rowYs = floatArrayOf(28f, 44f, 60f, 76f, 92f, 108f)
+                for (r in rowYs.indices) {
+                    val even = r % 2 == 0
+                    val count = if (even) 5 else 4
+                    val startX = if (even) 18f else 26f
+                    val spacing = 16.0f
+                    for (c in 0 until count) {
+                        out.add(Peg(x = startX + c * spacing, y = rowYs[r], radius = pegRadius))
+                    }
+                }
+            }
+            BoardLayout.TWIN_FUNNEL -> {
+                val ys = floatArrayOf(30f, 46f, 62f, 78f, 94f, 108f)
+                for (r in ys.indices) {
+                    val spread = 32f - r * 3.8f
+                    out.add(Peg(x = 50f - spread, y = ys[r], radius = pegRadius))
+                    out.add(Peg(x = 50f + spread, y = ys[r], radius = pegRadius))
+                    if (r >= 2) {
+                        out.add(Peg(x = 50f, y = ys[r] + (if (r % 2 == 0) 4f else -4f), radius = pegRadius * 1.15f, spring = (r == 4)))
+                    }
+                }
+            }
+            BoardLayout.BUMPER_DIAMOND -> {
+                val rows = listOf(
+                    listOf(50f),
+                    listOf(34f, 66f),
+                    listOf(18f, 50f, 82f),
+                    listOf(34f, 66f),
+                    listOf(22f, 50f, 78f),
+                    listOf(38f, 62f)
+                )
+                val rowYs = floatArrayOf(28f, 44f, 60f, 76f, 92f, 107f)
+                for (r in rows.indices) {
+                    for (px in rows[r]) {
+                        val isSpring = (r == 2 && px == 50f) || (r == 4 && (px == 22f || px == 78f))
+                        out.add(Peg(x = px, y = rowYs[r], radius = if (isSpring) 2.7f else pegRadius, spring = isSpring))
+                    }
+                }
             }
         }
         return out
@@ -1443,8 +2166,9 @@ class MarbleDropEngine {
 }
 
 /**
- * Choreographer-driven 60/120Hz Neon Snake Canvas view with API 29+ 200dp gesture exclusion,
- * AMOLED/Light parity, isolated high-score persistence, and 0 MB standby teardown.
+ * Choreographer-driven 60/120Hz Neon Snake Canvas view with sub-cell interpolation,
+ * continuous ribbon body, 3-2-1-GO countdown, Wrap/Walls, Pause/D-pad, Golden Star & Frost Berry,
+ * and procedural audio + particles.
  */
 @SuppressLint("ViewConstructor")
 class SnakeGameView(
@@ -1455,15 +2179,20 @@ class SnakeGameView(
 ) : View(context), Choreographer.FrameCallback {
 
     private val engine = SnakeEngine()
+    private val juice = GameJuice()
     private val prefs = context.applicationContext.getSharedPreferences(
         CrosshairOverlayController.PREFS_NAME,
         Context.MODE_PRIVATE
     )
     private var running = false
+    private var paused = false
     private var frameScheduled = false
     private var lastFrameNanos = 0L
     private var tickAccumMs = 0L
     private var pulsePhase = 0f
+    private var countdownSec = 2.4f
+    private var lastCountdownVal = 0
+    private var prevLevel = 1
 
     private var downX = 0f
     private var downY = 0f
@@ -1471,7 +2200,10 @@ class SnakeGameView(
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
-    private val snakePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val snakePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        strokeCap = Paint.Cap.ROUND
+    }
     private val foodPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = Typeface.create("monospace", Typeface.BOLD)
@@ -1483,6 +2215,7 @@ class SnakeGameView(
     init {
         if (!readOnlyDecoy) {
             engine.setBestScore(prefs.getInt(KEY_SNAKE_HIGH_SCORE, 0))
+            engine.wallsWrapAround = prefs.getBoolean(KEY_SNAKE_WRAP_WALLS, false)
         }
         emitState()
     }
@@ -1492,17 +2225,47 @@ class SnakeGameView(
         invalidate()
     }
 
+    fun isWrapWalls(): Boolean = engine.wallsWrapAround
+
+    fun setWrapWalls(wrap: Boolean) {
+        engine.wallsWrapAround = wrap
+        if (!readOnlyDecoy) {
+            prefs.edit().putBoolean(KEY_SNAKE_WRAP_WALLS, wrap).apply()
+        }
+        invalidate()
+    }
+
+    fun isPaused(): Boolean = paused
+
+    fun togglePause(): Boolean {
+        if (engine.gameOver) return false
+        paused = !paused
+        if (!paused) resume() else invalidate()
+        return paused
+    }
+
+    fun steer(dir: SnakeEngine.Direction) {
+        if (paused) paused = false
+        engine.queueDirection(dir)
+        resume()
+    }
+
     fun restartGame() {
         engine.reset(keepBest = !readOnlyDecoy)
         tickAccumMs = 0L
         lastFrameNanos = 0L
+        countdownSec = 1.6f
+        lastCountdownVal = 0
+        prevLevel = 1
+        paused = false
+        juice.clear()
         emitState()
         resume()
         invalidate()
     }
 
     fun resume() {
-        if (engine.gameOver) return
+        if (paused || engine.gameOver) return
         running = true
         scheduleNextFrame()
     }
@@ -1515,6 +2278,7 @@ class SnakeGameView(
 
     fun release() {
         pause()
+        juice.clear()
     }
 
     private fun scheduleNextFrame() {
@@ -1531,48 +2295,109 @@ class SnakeGameView(
 
     override fun doFrame(frameTimeNanos: Long) {
         frameScheduled = false
-        if (!running || !isAttachedToWindow) return
-        if (lastFrameNanos == 0L) {
-            lastFrameNanos = frameTimeNanos
-        }
-        val dtMs = ((frameTimeNanos - lastFrameNanos) / 1_000_000L).coerceIn(0L, 50L)
+        if (!running || paused || !isAttachedToWindow) return
+        if (lastFrameNanos == 0L) lastFrameNanos = frameTimeNanos
+        val rawDtSec = ((frameTimeNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0f, 0.050f)
+        val dtMs = (rawDtSec * 1000f).roundToInt().toLong()
         lastFrameNanos = frameTimeNanos
-        pulsePhase += dtMs * 0.006f
-        tickAccumMs += dtMs
+        pulsePhase += dtMs * 0.007f
 
-        val interval = engine.tickIntervalMs()
-        if (tickAccumMs >= interval) {
-            tickAccumMs -= interval
-            val result = engine.step()
-            when (result) {
-                SnakeEngine.StepResult.ATE_FOOD -> {
-                    CrosshairOverlayController.vibrateTick(context, 16L)
-                    saveHighScoreIfAllowed()
-                    emitState()
+        if (countdownSec > 0f) {
+            countdownSec = (countdownSec - rawDtSec).coerceAtLeast(0f)
+            val tick = kotlin.math.ceil(countdownSec.toDouble()).toInt()
+            if (tick in 1..3 && tick != lastCountdownVal) {
+                lastCountdownVal = tick
+                GameSynthAudio.play(context, GameSynthAudio.SoundEvent.CountdownTick)
+            }
+            if (countdownSec <= 0f) {
+                lastCountdownVal = 0
+                GameSynthAudio.play(context, GameSynthAudio.SoundEvent.CountdownGo)
+            }
+            invalidate()
+            scheduleNextFrame()
+            return
+        }
+
+        val simDt = juice.step(rawDtSec)
+        if (simDt > 0f) {
+            tickAccumMs += (simDt * 1000f).roundToInt().toLong()
+            val interval = engine.tickIntervalMs()
+            if (tickAccumMs >= interval) {
+                tickAccumMs -= interval
+                val headBefore = engine.body.firstOrNull()
+                val result = engine.step()
+                val density = resources.displayMetrics.density
+                val metrics = boardMetrics(density)
+                when (result) {
+                    SnakeEngine.StepResult.ATE_FOOD,
+                    SnakeEngine.StepResult.ATE_GOLDEN,
+                    SnakeEngine.StepResult.ATE_FROST -> {
+                        val h = engine.body.first()
+                        val hx = metrics.ox + (h.x + 0.5f) * metrics.cellSize
+                        val hy = metrics.oy + (h.y + 0.5f) * metrics.cellSize
+                        val col = when (result) {
+                            SnakeEngine.StepResult.ATE_GOLDEN -> GameJuice.AMBER
+                            SnakeEngine.StepResult.ATE_FROST -> GameJuice.CYAN
+                            else -> GameJuice.PINK
+                        }
+                        val ptsLabel = when (result) {
+                            SnakeEngine.StepResult.ATE_GOLDEN -> "+30 GOLDEN"
+                            SnakeEngine.StepResult.ATE_FROST -> "+15 FROST"
+                            else -> "+10"
+                        }
+                        juice.spawnBurst(hx, hy, col, count = 14, speedMin = 60f, speedMax = 190f, sizePx = 3.5f * density, gravity = 0f)
+                        juice.spawnPopup(hx, hy, ptsLabel, col, scale = 0.95f)
+                        if (engine.level > prevLevel) {
+                            prevLevel = engine.level
+                            GameSynthAudio.play(context, GameSynthAudio.SoundEvent.SnakeLevelUp)
+                            juice.spawnRing(hx, hy, GameJuice.EMERALD, startRadius = 6f, endRadius = 56f)
+                            juice.spawnPopup(metrics.ox + metrics.boardW * 0.5f, metrics.oy + metrics.boardH * 0.35f, "LEVEL ${engine.level}", GameJuice.EMERALD, scale = 1.2f)
+                        } else {
+                            val sfx = when (result) {
+                                SnakeEngine.StepResult.ATE_GOLDEN -> GameSynthAudio.SoundEvent.SnakeGolden
+                                SnakeEngine.StepResult.ATE_FROST -> GameSynthAudio.SoundEvent.SnakeFrost
+                                else -> GameSynthAudio.SoundEvent.SnakeEat
+                            }
+                            GameSynthAudio.play(context, sfx)
+                        }
+                        GameSynthAudio.vibrateIfEnabled(context, 16L)
+                        saveHighScoreIfAllowed()
+                        emitState()
+                    }
+                    SnakeEngine.StepResult.WON -> {
+                        GameSynthAudio.play(context, GameSynthAudio.SoundEvent.Victory2048)
+                        GameSynthAudio.vibrateIfEnabled(context, 36L)
+                        juice.spawnConfetti(metrics.ox + metrics.boardW * 0.5f, metrics.oy + metrics.boardH * 0.4f, count = 32)
+                        saveHighScoreIfAllowed()
+                        running = false
+                        emitState()
+                    }
+                    SnakeEngine.StepResult.COLLIDED_WALL,
+                    SnakeEngine.StepResult.COLLIDED_SELF -> {
+                        val h = headBefore ?: engine.body.first()
+                        val hx = metrics.ox + (h.x + 0.5f) * metrics.cellSize
+                        val hy = metrics.oy + (h.y + 0.5f) * metrics.cellSize
+                        juice.spawnBurst(hx, hy, GameJuice.RED, count = 24, speedMin = 80f, speedMax = 260f, sizePx = 4.5f * density, gravity = 180f)
+                        juice.triggerShake(7f * density, 0.22f)
+                        GameSynthAudio.play(context, GameSynthAudio.SoundEvent.SnakeCrash)
+                        GameSynthAudio.vibrateIfEnabled(context, 42L)
+                        saveHighScoreIfAllowed()
+                        running = false
+                        emitState()
+                    }
+                    else -> Unit
                 }
-                SnakeEngine.StepResult.WON -> {
-                    CrosshairOverlayController.vibrateTick(context, 36L)
-                    saveHighScoreIfAllowed()
-                    running = false
-                    emitState()
-                }
-                SnakeEngine.StepResult.COLLIDED_WALL,
-                SnakeEngine.StepResult.COLLIDED_SELF -> {
-                    CrosshairOverlayController.vibrateTick(context, 40L)
-                    saveHighScoreIfAllowed()
-                    running = false
-                    emitState()
-                }
-                else -> Unit
             }
         }
         invalidate()
-        if (running) scheduleNextFrame()
+        if (running && (!engine.gameOver || juice.hasActiveEffects())) {
+            scheduleNextFrame()
+        }
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        if (running) scheduleNextFrame()
+        if (running && !paused) scheduleNextFrame()
     }
 
     override fun onDetachedFromWindow() {
@@ -1582,11 +2407,7 @@ class SnakeGameView(
 
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         super.onWindowFocusChanged(hasWindowFocus)
-        if (!hasWindowFocus) {
-            pause()
-        } else if (!engine.gameOver) {
-            resume()
-        }
+        if (!hasWindowFocus) pause() else if (!paused && !engine.gameOver) resume()
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
@@ -1619,6 +2440,9 @@ class SnakeGameView(
                 parent?.requestDisallowInterceptTouchEvent(true)
                 if (engine.gameOver) {
                     restartGame()
+                } else if (paused) {
+                    paused = false
+                    resume()
                 } else if (!running) {
                     resume()
                 }
@@ -1662,11 +2486,9 @@ class SnakeGameView(
         onStateChanged(engine.score, engine.bestScore, speedPct, engine.gameOver, engine.won)
     }
 
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        val density = resources.displayMetrics.density
-        if (width <= 0 || height <= 0) return
+    private data class BoardMetrics(val ox: Float, val oy: Float, val cellSize: Float, val boardW: Float, val boardH: Float)
 
+    private fun boardMetrics(density: Float): BoardMetrics {
         val pad = 6f * density
         val availW = (width - pad * 2f).coerceAtLeast(10f)
         val availH = (height - pad * 2f).coerceAtLeast(10f)
@@ -1675,70 +2497,139 @@ class SnakeGameView(
         val boardH = cellSize * engine.rows
         val ox = (width - boardW) * 0.5f
         val oy = (height - boardH) * 0.5f
+        return BoardMetrics(ox, oy, cellSize, boardW, boardH)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val density = resources.displayMetrics.density
+        if (width <= 0 || height <= 0) return
+
+        val m = boardMetrics(density)
+        canvas.save()
+        canvas.translate(juice.shakeOffsetX, juice.shakeOffsetY)
 
         bgPaint.color = Color.parseColor(if (darkMode) "#05070B" else "#FFFFFF")
-        rect.set(ox, oy, ox + boardW, oy + boardH)
+        rect.set(m.ox, m.oy, m.ox + m.boardW, m.oy + m.boardH)
         canvas.drawRoundRect(rect, 14f * density, 14f * density, bgPaint)
 
         gridPaint.strokeWidth = 1f * density
         gridPaint.color = Color.parseColor(if (darkMode) "#131926" else "#E2E8F0")
         for (c in 1 until engine.cols) {
-            val x = ox + c * cellSize
-            canvas.drawLine(x, oy, x, oy + boardH, gridPaint)
+            val x = m.ox + c * m.cellSize
+            canvas.drawLine(x, m.oy, x, m.oy + m.boardH, gridPaint)
         }
         for (r in 1 until engine.rows) {
-            val y = oy + r * cellSize
-            canvas.drawLine(ox, y, ox + boardW, y, gridPaint)
+            val y = m.oy + r * m.cellSize
+            canvas.drawLine(m.ox, y, m.ox + m.boardW, y, gridPaint)
         }
-        // Border
-        gridPaint.strokeWidth = 1.6f * density
-        gridPaint.color = Color.parseColor(if (darkMode) "#262D40" else "#CBD5E1")
+        // Border reflects wrap-around vs solid walls + frost tint
+        gridPaint.strokeWidth = 1.8f * density
+        gridPaint.color = when {
+            engine.frostTicksLeft > 0 -> Color.parseColor("#38BDF8")
+            engine.wallsWrapAround -> Color.parseColor("#10B981")
+            else -> Color.parseColor(if (darkMode) "#262D40" else "#CBD5E1")
+        }
         canvas.drawRoundRect(rect, 14f * density, 14f * density, gridPaint)
 
         // Food gem
         engine.food?.let { f ->
-            val fx = ox + (f.x + 0.5f) * cellSize
-            val fy = oy + (f.y + 0.5f) * cellSize
+            val fx = m.ox + (f.x + 0.5f) * m.cellSize
+            val fy = m.oy + (f.y + 0.5f) * m.cellSize
             val pulse = 0.34f + 0.06f * kotlin.math.sin(pulsePhase)
-            foodPaint.color = Color.parseColor(if (darkMode) "#EC4899" else "#E11D48")
-            canvas.drawCircle(fx, fy, cellSize * pulse, foodPaint)
             foodPaint.color = Color.argb(75, 236, 72, 153)
-            canvas.drawCircle(fx, fy, cellSize * (pulse + 0.14f), foodPaint)
+            canvas.drawCircle(fx, fy, m.cellSize * (pulse + 0.14f), foodPaint)
+            foodPaint.color = Color.parseColor(if (darkMode) "#EC4899" else "#E11D48")
+            canvas.drawCircle(fx, fy, m.cellSize * pulse, foodPaint)
         }
 
-        // Snake segments
+        // Timed Bonus Food (Golden Star or Frost Berry)
+        engine.bonusFood?.let { bf ->
+            val bfx = m.ox + (bf.x + 0.5f) * m.cellSize
+            val bfy = m.oy + (bf.y + 0.5f) * m.cellSize
+            val bColor = if (engine.bonusKind == SnakeEngine.BonusKind.GOLDEN_STAR) Color.parseColor("#F59E0B") else Color.parseColor("#38BDF8")
+            foodPaint.color = Color.argb(70, Color.red(bColor), Color.green(bColor), Color.blue(bColor))
+            canvas.drawCircle(bfx, bfy, m.cellSize * 0.46f, foodPaint)
+            foodPaint.color = bColor
+            canvas.drawCircle(bfx, bfy, m.cellSize * 0.28f, foodPaint)
+        }
+
+        // Sub-cell interpolated smooth snake ribbon
+        val interp = if (countdownSec > 0f || engine.gameOver) 1f
+        else (tickAccumMs.toFloat() / engine.tickIntervalMs().toFloat()).coerceIn(0f, 1f)
         val body = engine.body
-        for (i in body.indices.reversed()) {
-            val seg = body[i]
-            val inset = if (i == 0) cellSize * 0.07f else cellSize * 0.12f
-            val left = ox + seg.x * cellSize + inset
-            val top = oy + seg.y * cellSize + inset
-            rect.set(left, top, left + cellSize - inset * 2f, top + cellSize - inset * 2f)
-            snakePaint.color = when {
-                i == 0 -> Color.parseColor("#06B6D4")
-                i % 2 == 0 -> Color.parseColor(if (darkMode) "#0891B2" else "#0284C7")
-                else -> Color.parseColor(if (darkMode) "#10B981" else "#059669")
-            }
-            canvas.drawRoundRect(rect, cellSize * 0.28f, cellSize * 0.28f, snakePaint)
-            if (i == 0) {
-                // Orientation eyes
-                val ecx = rect.centerX()
-                val ecy = rect.centerY()
-                val eyeOffset = cellSize * 0.17f
-                val eyeR = (cellSize * 0.08f).coerceAtLeast(1.8f)
-                snakePaint.color = Color.parseColor("#000000")
-                val dx = engine.direction.dx * eyeOffset * 0.7f
-                val dy = engine.direction.dy * eyeOffset * 0.7f
-                val px = -engine.direction.dy * eyeOffset
-                val py = engine.direction.dx * eyeOffset
-                canvas.drawCircle(ecx + dx + px, ecy + dy + py, eyeR, snakePaint)
-                canvas.drawCircle(ecx + dx - px, ecy + dy - py, eyeR, snakePaint)
-            }
+        val prev = engine.prevBody
+        val pts = ArrayList<Pair<Float, Float>>(body.size)
+        for (i in body.indices) {
+            val cur = body[i]
+            val p = prev.getOrElse(i) { cur }
+            // Skip wrap jump interpolation
+            val useInterp = abs(cur.x - p.x) <= 1 && abs(cur.y - p.y) <= 1
+            val ix = if (useInterp) p.x + (cur.x - p.x) * interp else cur.x.toFloat()
+            val iy = if (useInterp) p.y + (cur.y - p.y) * interp else cur.y.toFloat()
+            pts.add((m.ox + (ix + 0.5f) * m.cellSize) to (m.oy + (iy + 0.5f) * m.cellSize))
         }
 
-        if (engine.gameOver) {
+        // Connect adjacent segments cleanly (tapering toward tail)
+        for (i in pts.size - 1 downTo 1) {
+            val (x1, y1) = pts[i]
+            val (x0, y0) = pts[i - 1]
+            if (abs(x1 - x0) <= m.cellSize * 1.6f && abs(y1 - y0) <= m.cellSize * 1.6f) {
+                val t = i.toFloat() / max(1, pts.size - 1)
+                snakePaint.strokeWidth = m.cellSize * (0.76f - 0.30f * t)
+                snakePaint.color = when {
+                    engine.frostTicksLeft > 0 -> Color.parseColor("#38BDF8")
+                    i % 2 == 0 -> Color.parseColor(if (darkMode) "#0891B2" else "#0284C7")
+                    else -> Color.parseColor(if (darkMode) "#10B981" else "#059669")
+                }
+                canvas.drawLine(x1, y1, x0, y0, snakePaint)
+            }
+        }
+        // Head circle + animated tongue flick + eyes
+        if (pts.isNotEmpty()) {
+            val (hx, hy) = pts[0]
+            val headR = m.cellSize * 0.44f
+            // Tongue flick every 1.4s
+            if (kotlin.math.sin(pulsePhase * 1.5f) > 0.3f && !engine.gameOver) {
+                val tx = hx + engine.direction.dx * headR * 1.45f
+                val ty = hy + engine.direction.dy * headR * 1.45f
+                gridPaint.color = Color.parseColor("#EC4899")
+                gridPaint.strokeWidth = 2f * density
+                canvas.drawLine(hx, hy, tx, ty, gridPaint)
+            }
+            snakePaint.color = Color.parseColor("#06B6D4")
+            canvas.drawCircle(hx, hy, headR, snakePaint)
+            val eyeOffset = m.cellSize * 0.17f
+            val eyeR = (m.cellSize * 0.085f).coerceAtLeast(1.8f)
+            snakePaint.color = Color.BLACK
+            val dx = engine.direction.dx * eyeOffset * 0.65f
+            val dy = engine.direction.dy * eyeOffset * 0.65f
+            val px = -engine.direction.dy * eyeOffset
+            val py = engine.direction.dx * eyeOffset
+            canvas.drawCircle(hx + dx + px, hy + dy + py, eyeR, snakePaint)
+            canvas.drawCircle(hx + dx - px, hy + dy - py, eyeR, snakePaint)
+        }
+
+        juice.draw(canvas, density)
+
+        if (countdownSec > 0f && !engine.gameOver) {
+            val ceiled = kotlin.math.ceil(countdownSec.toDouble()).toInt()
+            textPaint.color = Color.parseColor("#06B6D4")
+            textPaint.textSize = 36f * density
+            canvas.drawText(if (ceiled <= 0) "GO!" else ceiled.toString(), m.ox + m.boardW * 0.5f, m.oy + m.boardH * 0.5f, textPaint)
+        } else if (paused && !engine.gameOver) {
+            bgPaint.color = Color.argb(170, 0, 0, 0)
+            rect.set(m.ox, m.oy, m.ox + m.boardW, m.oy + m.boardH)
+            canvas.drawRoundRect(rect, 14f * density, 14f * density, bgPaint)
+            textPaint.color = Color.parseColor("#F8FAFC")
+            textPaint.textSize = 20f * density
+            canvas.drawText("PAUSED", rect.centerX(), rect.centerY() - 6f * density, textPaint)
+            textPaint.color = Color.parseColor("#06B6D4")
+            textPaint.textSize = 12f * density
+            canvas.drawText("Tap to resume", rect.centerX(), rect.centerY() + 18f * density, textPaint)
+        } else if (engine.gameOver) {
             bgPaint.color = Color.argb(190, 0, 0, 0)
-            rect.set(ox, oy, ox + boardW, oy + boardH)
+            rect.set(m.ox, m.oy, m.ox + m.boardW, m.oy + m.boardH)
             canvas.drawRoundRect(rect, 14f * density, 14f * density, bgPaint)
             textPaint.color = Color.parseColor("#F8FAFC")
             textPaint.textSize = 20f * density
@@ -1747,17 +2638,18 @@ class SnakeGameView(
             textPaint.textSize = 12f * density
             canvas.drawText("Tap to play again", rect.centerX(), rect.centerY() + 18f * density, textPaint)
         }
+        canvas.restore()
     }
 
     companion object {
         const val KEY_SNAKE_HIGH_SCORE = "snake_high_score"
+        const val KEY_SNAKE_WRAP_WALLS = "snake_wrap_walls"
     }
 }
 
 /**
- * Choreographer-driven 60/120Hz Doodle Marble Drop Canvas view.
- * Touch-only aim & drop (zero accelerometer/sensors), fixed-timestep dt clamping (<= 50ms),
- * AMOLED/Light parity, isolated high-score persistence, and 0 MB standby teardown.
+ * Choreographer-driven 60/120Hz Doodle Marble Drop Canvas view with 3 board layouts,
+ * Golden 3x Fever mode, ring-buffer velocity trails, spring bumpers, confetti & audio synth.
  */
 @SuppressLint("ViewConstructor")
 class MarbleDropView(
@@ -1767,19 +2659,21 @@ class MarbleDropView(
     private val onStateChanged: (score: Int, highScore: Int, combo: Int, active: Int, queued: Int) -> Unit
 ) : View(context), Choreographer.FrameCallback {
 
-    private data class FloatingPopup(var x: Float, var y: Float, val text: String, var life: Float, val colorHex: String)
+    private data class TrailPt(val x: Float, val y: Float)
 
     private val engine = MarbleDropEngine()
+    private val juice = GameJuice()
     private val prefs = context.applicationContext.getSharedPreferences(
         CrosshairOverlayController.PREFS_NAME,
         Context.MODE_PRIVATE
     )
-    private val popups = ArrayList<FloatingPopup>()
+    private val trails = HashMap<Int, ArrayDeque<TrailPt>>()
     private var running = false
     private var frameScheduled = false
     private var lastFrameNanos = 0L
     private var lastPegCount = 0
     private var lastPegHapticMs = 0L
+    private var wasFever = false
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
@@ -1804,17 +2698,31 @@ class MarbleDropView(
         invalidate()
     }
 
+    fun currentLayout(): MarbleDropEngine.BoardLayout = engine.layout
+
+    fun setBoardLayout(layout: MarbleDropEngine.BoardLayout) {
+        engine.setBoardLayout(layout)
+        trails.clear()
+        juice.clear()
+        lastPegCount = 0
+        wasFever = false
+        emitState()
+        invalidate()
+    }
+
     fun resetGame() {
         engine.reset(keepHighScore = !readOnlyDecoy)
-        popups.clear()
+        trails.clear()
+        juice.clear()
         lastPegCount = 0
+        wasFever = false
         emitState()
         invalidate()
     }
 
     fun resume() {
         running = true
-        if (engine.activeCount() > 0 || engine.queuedCount() > 0 || popups.isNotEmpty()) {
+        if (engine.activeCount() > 0 || engine.queuedCount() > 0 || juice.hasActiveEffects() || engine.isFeverActive()) {
             scheduleNextFrame()
         }
     }
@@ -1827,7 +2735,8 @@ class MarbleDropView(
 
     fun release() {
         pause()
-        popups.clear()
+        trails.clear()
+        juice.clear()
     }
 
     private fun scheduleNextFrame() {
@@ -1845,58 +2754,76 @@ class MarbleDropView(
     override fun doFrame(frameTimeNanos: Long) {
         frameScheduled = false
         if (!running || !isAttachedToWindow) return
-        if (lastFrameNanos == 0L) {
-            lastFrameNanos = frameTimeNanos
-        }
+        if (lastFrameNanos == 0L) lastFrameNanos = frameTimeNanos
         val dtSec = ((frameTimeNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0f, 0.050f)
         lastFrameNanos = frameTimeNanos
 
         val events = engine.step(dtSec)
+        val (ox, oy, scale) = computeTransform()
+        val density = resources.displayMetrics.density
+
+        if (engine.isFeverActive() && !wasFever) {
+            wasFever = true
+            GameSynthAudio.play(context, GameSynthAudio.SoundEvent.FeverStart)
+            juice.spawnConfetti(ox + engine.feverPegX * scale, oy + engine.feverPegY * scale, count = 24)
+            juice.spawnPopup(ox + engine.feverPegX * scale, oy + engine.feverPegY * scale, "3x FEVER!", GameJuice.AMBER, scale = 1.15f)
+        } else if (!engine.isFeverActive()) {
+            wasFever = false
+        }
+
         if (engine.pegHitCount > lastPegCount) {
             lastPegCount = engine.pegHitCount
             val nowMs = SystemClock.elapsedRealtime()
-            if (nowMs - lastPegHapticMs >= 75L) {
+            if (nowMs - lastPegHapticMs >= 55L) {
                 lastPegHapticMs = nowMs
-                CrosshairOverlayController.vibrateTick(context, 8L)
+                GameSynthAudio.play(context, GameSynthAudio.SoundEvent.PegPing(engine.aimX / engine.fieldWidth))
+                GameSynthAudio.vibrateIfEnabled(context, 8L)
             }
         }
         if (events.isNotEmpty()) {
             saveHighScoreIfAllowed()
             for (ev in events) {
-                val color = when {
-                    ev.basePoints >= 100 -> "#10B981"
-                    ev.basePoints >= 30 -> "#06B6D4"
-                    else -> "#94A3B8"
+                val colorInt = when {
+                    ev.basePoints >= 100 -> GameJuice.EMERALD
+                    ev.basePoints >= 30 -> GameJuice.CYAN
+                    else -> Color.parseColor("#94A3B8")
                 }
-                val label = if (ev.combo > 1) "+${ev.awardedPoints} x${ev.combo}" else "+${ev.awardedPoints}"
-                popups.add(FloatingPopup(ev.x, engine.bucketTopY - 4f, label, 1.0f, color))
-                CrosshairOverlayController.vibrateTick(context, if (ev.basePoints >= 100) 28L else 14L)
+                val bx = ox + ev.x * scale
+                val by = oy + (engine.bucketTopY - 4f) * scale
+                val label = if (ev.feverTriggered) "+${ev.awardedPoints} 3x" else if (ev.combo > 1) "+${ev.awardedPoints} x${ev.combo}" else "+${ev.awardedPoints}"
+                juice.spawnPopup(bx, by, label, colorInt, scale = if (ev.basePoints >= 100) 1.12f else 0.95f)
+                if (ev.basePoints >= 100) {
+                    juice.spawnConfetti(bx, by, count = 18)
+                }
+                GameSynthAudio.play(context, GameSynthAudio.SoundEvent.BucketHit(max(1, ev.combo)))
+                GameSynthAudio.vibrateIfEnabled(context, if (ev.basePoints >= 100) 26L else 14L)
             }
             emitState()
         }
 
-        val pIt = popups.iterator()
-        while (pIt.hasNext()) {
-            val p = pIt.next()
-            p.y -= dtSec * 24f
-            p.life -= dtSec * 1.15f
-            if (p.life <= 0f) pIt.remove()
+        // Track ring-buffer velocity trails
+        val activeIds = HashSet<Int>()
+        for (m in engine.activeMarbles()) {
+            activeIds.add(m.id)
+            val q = trails.getOrPut(m.id) { ArrayDeque(8) }
+            if (q.size >= 8) q.removeFirst()
+            q.addLast(TrailPt(m.x, m.y))
         }
+        trails.keys.retainAll(activeIds)
 
+        juice.step(dtSec)
         invalidate()
         val anyFlashing = engine.pegs.any { it.hitFlash > 0f }
-        if (running && (engine.activeCount() > 0 || engine.queuedCount() > 0 || popups.isNotEmpty() || anyFlashing)) {
+        if (running && (engine.activeCount() > 0 || engine.queuedCount() > 0 || juice.hasActiveEffects() || anyFlashing || engine.isFeverActive())) {
             scheduleNextFrame()
         } else {
-            lastFrameNanos = 0L
+            scheduleNextFrame() // keep moving fever peg alive smoothly while tab visible
         }
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        if (running && (engine.activeCount() > 0 || engine.queuedCount() > 0)) {
-            scheduleNextFrame()
-        }
+        if (running) scheduleNextFrame()
     }
 
     override fun onDetachedFromWindow() {
@@ -1923,7 +2850,7 @@ class MarbleDropView(
             MotionEvent.ACTION_UP -> {
                 engine.setAimX(normX)
                 if (engine.queueDrop(normX)) {
-                    CrosshairOverlayController.vibrateTick(context, 12L)
+                    GameSynthAudio.vibrateIfEnabled(context, 12L)
                     running = true
                     emitState()
                     scheduleNextFrame()
@@ -1977,36 +2904,53 @@ class MarbleDropView(
         rect.set(ox, oy, ox + fw, oy + fh)
         canvas.drawRoundRect(rect, 14f * density, 14f * density, bgPaint)
 
-        strokePaint.strokeWidth = 1.6f * density
-        strokePaint.color = Color.parseColor(if (darkMode) "#262D40" else "#CBD5E1")
+        strokePaint.strokeWidth = 1.8f * density
+        strokePaint.color = if (engine.isFeverActive()) Color.parseColor("#F59E0B") else Color.parseColor(if (darkMode) "#262D40" else "#CBD5E1")
         canvas.drawRoundRect(rect, 14f * density, 14f * density, strokePaint)
 
-        // Aim guide line + preview marble at top
+        // Ball queue capacity pips top-left
+        val remaining = (engine.maxActiveMarbles + engine.maxPendingQueue) - (engine.activeCount() + engine.queuedCount())
+        for (i in 0 until (engine.maxActiveMarbles + engine.maxPendingQueue)) {
+            marblePaint.color = if (i < remaining) Color.parseColor("#06B6D4") else Color.parseColor(if (darkMode) "#1E293B" else "#CBD5E1")
+            canvas.drawCircle(ox + 12f * density + i * 9f * density, oy + 12f * density, 3f * density, marblePaint)
+        }
+        if (engine.isFeverActive()) {
+            textPaint.textSize = 10f * density
+            textPaint.color = Color.parseColor("#F59E0B")
+            canvas.drawText("3x FEVER ${engine.feverTimerSec.roundToInt()}s", ox + fw - 44f * density, oy + 15f * density, textPaint)
+        }
+
+        // Trajectory preview + aim marble
         val aimPxX = ox + engine.aimX * scale
         val aimPxY = oy + 10f * scale
         strokePaint.strokeWidth = 1.2f * density
-        strokePaint.color = Color.argb(95, 6, 182, 212)
-        var dashY = aimPxY + engine.marbleRadius * scale * 1.4f
-        val maxDashY = oy + 24f * scale
-        while (dashY < maxDashY) {
-            canvas.drawLine(aimPxX, dashY, aimPxX, min(dashY + 4f * density, maxDashY), strokePaint)
-            dashY += 8f * density
+        strokePaint.color = Color.argb(90, 6, 182, 212)
+        val preview = engine.previewTrajectory(engine.aimX, 10)
+        for (idx in preview.indices step 2) {
+            val (px, py) = preview[idx]
+            canvas.drawCircle(ox + px * scale, oy + py * scale, 1.5f * density, strokePaint)
         }
         marblePaint.color = Color.argb(190, 6, 182, 212)
         canvas.drawCircle(aimPxX, aimPxY, engine.marbleRadius * scale, marblePaint)
+
+        // Moving Golden 3x Fever Peg
+        val fpx = ox + engine.feverPegX * scale
+        val fpy = oy + engine.feverPegY * scale
+        val fpr = engine.feverPegRadius * scale
+        pegPaint.color = Color.argb(85, 245, 158, 11)
+        canvas.drawCircle(fpx, fpy, fpr * 1.6f, pegPaint)
+        pegPaint.color = Color.parseColor("#F59E0B")
+        canvas.drawCircle(fpx, fpy, fpr, pegPaint)
 
         // Pegs
         for (peg in engine.pegs) {
             val px = ox + peg.x * scale
             val py = oy + peg.y * scale
             val pr = peg.radius * scale
-            pegPaint.color = if (peg.hitFlash > 0.05f) {
-                Color.argb(
-                    (180 + (75 * peg.hitFlash).roundToInt()).coerceAtMost(255),
-                    6, 182, 212
-                )
-            } else {
-                Color.parseColor(if (darkMode) "#334155" else "#94A3B8")
+            pegPaint.color = when {
+                peg.hitFlash > 0.05f -> Color.argb((180 + (75 * peg.hitFlash).roundToInt()).coerceAtMost(255), 6, 182, 212)
+                peg.spring -> Color.parseColor("#EC4899")
+                else -> Color.parseColor(if (darkMode) "#334155" else "#94A3B8")
             }
             canvas.drawCircle(px, py, pr, pegPaint)
             if (peg.hitFlash > 0.1f) {
@@ -2021,16 +2965,18 @@ class MarbleDropView(
         val btBot = oy + fh - 3f * density
         textPaint.textSize = (11f * density).coerceAtLeast(10f)
         for (i in engine.bucketPoints.indices) {
-            val pts = engine.bucketPoints[i]
+            val pts = engine.bucketPoints[i] * (if (engine.isFeverActive()) 3 else 1)
             val bx = ox + i * bw * scale
             val fillHex = when {
-                pts >= 100 -> if (darkMode) "#062A20" else "#D1FAE5"
-                pts >= 30 -> if (darkMode) "#071B24" else "#ECFEFF"
+                engine.isFeverActive() -> if (darkMode) "#2A1B06" else "#FEF3C7"
+                engine.bucketPoints[i] >= 100 -> if (darkMode) "#062A20" else "#D1FAE5"
+                engine.bucketPoints[i] >= 30 -> if (darkMode) "#071B24" else "#ECFEFF"
                 else -> if (darkMode) "#111520" else "#F1F5F9"
             }
             val labelHex = when {
-                pts >= 100 -> if (darkMode) "#10B981" else "#059669"
-                pts >= 30 -> if (darkMode) "#06B6D4" else "#0891B2"
+                engine.isFeverActive() -> "#F59E0B"
+                engine.bucketPoints[i] >= 100 -> if (darkMode) "#10B981" else "#059669"
+                engine.bucketPoints[i] >= 30 -> if (darkMode) "#06B6D4" else "#0891B2"
                 else -> if (darkMode) "#94A3B8" else "#475569"
             }
             bgPaint.color = Color.parseColor(fillHex)
@@ -2041,8 +2987,19 @@ class MarbleDropView(
             canvas.drawText(pts.toString(), rect.centerX(), baseline, textPaint)
         }
 
-        // Active marbles
+        // Trails & Active Marbles
         for (m in engine.activeMarbles()) {
+            val q = trails[m.id]
+            if (q != null && q.size > 1) {
+                var idx = 0
+                val n = q.size
+                for (pt in q) {
+                    val f = (idx + 1).toFloat() / n.toFloat()
+                    marblePaint.color = Color.argb((75 * f).roundToInt(), 56, 189, 248)
+                    canvas.drawCircle(ox + pt.x * scale, oy + pt.y * scale, engine.marbleRadius * scale * (0.4f + 0.5f * f), marblePaint)
+                    idx++
+                }
+            }
             val mx = ox + m.x * scale
             val my = oy + m.y * scale
             val mr = engine.marbleRadius * scale
@@ -2054,13 +3011,7 @@ class MarbleDropView(
             canvas.drawCircle(mx - mr * 0.28f, my - mr * 0.28f, mr * 0.25f, marblePaint)
         }
 
-        // Score popups
-        textPaint.textSize = 12f * density
-        for (p in popups) {
-            val col = Color.parseColor(p.colorHex)
-            textPaint.color = Color.argb((255 * p.life).roundToInt().coerceIn(0, 255), Color.red(col), Color.green(col), Color.blue(col))
-            canvas.drawText(p.text, ox + p.x * scale, oy + p.y * scale, textPaint)
-        }
+        juice.draw(canvas, density)
     }
 
     companion object {

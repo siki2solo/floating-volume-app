@@ -1156,8 +1156,8 @@ object PureArchiveEngine {
             val ustarMagic = readTarString(headerBuf, 257, 5)
             val prefix = if (ustarMagic == "ustar") readTarString(headerBuf, 345, 155) else ""
             val combinedName = when {
-                !pendingPaxPath.isNullOrEmpty() -> pendingPaxPath!!
-                !pendingLongName.isNullOrEmpty() -> pendingLongName!!
+                !pendingPaxPath.isNullOrEmpty() -> pendingPaxPath.orEmpty()
+                !pendingLongName.isNullOrEmpty() -> pendingLongName.orEmpty()
                 prefix.isNotEmpty() -> "$prefix/$baseName"
                 else -> baseName
             }
@@ -2093,7 +2093,8 @@ object PureArchiveEngine {
                     }
                     ZipEncryptionKind.WINZIP_AES -> {
                         val pw = password ?: throw ArchiveEncryptedException("Password required for AES-256 ZIP")
-                        decryptWinZipAesPayload(compBytes, entry.aesMeta!!, pw, entry.crc32)
+                        val meta = entry.aesMeta ?: throw IOException("Missing AES metadata for ${entry.name}")
+                        decryptWinZipAesPayload(compBytes, meta, pw, entry.crc32)
                     }
                     ZipEncryptionKind.ZIPCRYPTO -> {
                         val pw = password ?: throw ArchiveEncryptedException("Password required for encrypted ZIP")
@@ -2378,7 +2379,7 @@ object PureArchiveEngine {
         } catch (s: ArchiveSecurityException) {
             ArchiveOperationResult(false, ArchiveFormat.ZIP, count, totalBytes, errorCode = ErrorCode.ZIP_SLIP, message = s.message ?: "Unsafe path")
         } catch (t: Throwable) {
-            val cause = if (t is java.util.concurrent.ExecutionException && t.cause != null) t.cause!! else t
+            val cause = (t as? java.util.concurrent.ExecutionException)?.cause ?: t
             if (cause is ArchiveCanceledException) {
                 ArchiveOperationResult(false, ArchiveFormat.ZIP, count, totalBytes, errorCode = ErrorCode.CANCELED, message = "Compression canceled")
             } else {
@@ -2412,7 +2413,8 @@ object PureArchiveEngine {
         var uncompBytes = 0L
         var compBytes = 0L
         try {
-            src.openStream!!.invoke().use { inp ->
+            val openFn = src.openStream ?: throw IOException("Missing stream for ${src.archivePath}")
+            openFn.invoke().use { inp ->
                 while (true) {
                     if (cancelFlag.get()) throw ArchiveCanceledException()
                     val r = inp.read(inBuf)

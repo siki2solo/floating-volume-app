@@ -47,7 +47,15 @@ object SketchIcons {
         VIDEO,
         PIXEL_ART,
         BANNER,
-        GESTURE
+        GESTURE,
+        SYMMETRY,
+        REFERENCE,
+        ADJUST,
+        FAVORITE,
+        DUPLICATE,
+        MERGE,
+        ALPHA_LOCK,
+        LOCK
     }
 
     fun create(kind: Kind, color: Int): Drawable = SketchVectorDrawable(kind, color)
@@ -380,6 +388,79 @@ object SketchIcons {
                     path.moveTo(cx, cy)
                     path.lineTo(cx, cy + s * 0.28f)
                     canvas.drawPath(path, strokePaint)
+                }
+                Kind.SYMMETRY -> {
+                    canvas.drawLine(cx, cy - s * 0.30f, cx, cy + s * 0.30f, strokePaint)
+                    path.moveTo(cx - s * 0.08f, cy - s * 0.18f)
+                    path.lineTo(cx - s * 0.30f, cy)
+                    path.lineTo(cx - s * 0.08f, cy + s * 0.18f)
+                    path.close()
+                    canvas.drawPath(path, strokePaint)
+                    path.reset()
+                    path.moveTo(cx + s * 0.08f, cy - s * 0.18f)
+                    path.lineTo(cx + s * 0.30f, cy)
+                    path.lineTo(cx + s * 0.08f, cy + s * 0.18f)
+                    path.close()
+                    canvas.drawPath(path, fillPaint)
+                }
+                Kind.REFERENCE -> {
+                    rect.set(cx - s * 0.28f, cy - s * 0.22f, cx + s * 0.28f, cy + s * 0.22f)
+                    canvas.drawRoundRect(rect, s * 0.06f, s * 0.06f, strokePaint)
+                    canvas.drawCircle(cx + s * 0.12f, cy - s * 0.06f, s * 0.07f, fillPaint)
+                    canvas.drawLine(cx - s * 0.18f, cy + s * 0.08f, cx + s * 0.02f, cy - s * 0.06f, strokePaint)
+                }
+                Kind.ADJUST -> {
+                    canvas.drawLine(cx - s * 0.26f, cy - s * 0.18f, cx + s * 0.26f, cy - s * 0.18f, strokePaint)
+                    canvas.drawCircle(cx - s * 0.08f, cy - s * 0.18f, s * 0.08f, fillPaint)
+                    canvas.drawLine(cx - s * 0.26f, cy, cx + s * 0.26f, cy, strokePaint)
+                    canvas.drawCircle(cx + s * 0.12f, cy, s * 0.08f, fillPaint)
+                    canvas.drawLine(cx - s * 0.26f, cy + s * 0.18f, cx + s * 0.26f, cy + s * 0.18f, strokePaint)
+                    canvas.drawCircle(cx - s * 0.02f, cy + s * 0.18f, s * 0.08f, fillPaint)
+                }
+                Kind.FAVORITE -> {
+                    for (i in 0 until 10) {
+                        val a = Math.toRadians(i * 36.0 - 90.0)
+                        val r = if (i % 2 == 0) s * 0.30f else s * 0.13f
+                        val px = cx + (Math.cos(a) * r).toFloat()
+                        val py = cy + (Math.sin(a) * r).toFloat()
+                        if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                    }
+                    path.close()
+                    canvas.drawPath(path, strokePaint)
+                }
+                Kind.DUPLICATE -> {
+                    rect.set(cx - s * 0.26f, cy - s * 0.14f, cx + s * 0.10f, cy + s * 0.26f)
+                    canvas.drawRoundRect(rect, s * 0.05f, s * 0.05f, strokePaint)
+                    rect.set(cx - s * 0.10f, cy - s * 0.26f, cx + s * 0.26f, cy + s * 0.14f)
+                    canvas.drawRoundRect(rect, s * 0.05f, s * 0.05f, strokePaint)
+                }
+                Kind.MERGE -> {
+                    canvas.drawLine(cx, cy - s * 0.28f, cx, cy + s * 0.10f, strokePaint)
+                    path.moveTo(cx - s * 0.16f, cy - s * 0.06f)
+                    path.lineTo(cx, cy + s * 0.12f)
+                    path.lineTo(cx + s * 0.16f, cy - s * 0.06f)
+                    canvas.drawPath(path, strokePaint)
+                    canvas.drawLine(cx - s * 0.24f, cy + s * 0.26f, cx + s * 0.24f, cy + s * 0.26f, strokePaint)
+                }
+                Kind.ALPHA_LOCK -> {
+                    val step = s * 0.15f
+                    for (r in -1..1) {
+                        for (c in -1..1) {
+                            rect.set(
+                                cx + c * step - step * 0.42f,
+                                cy + r * step - step * 0.42f,
+                                cx + c * step + step * 0.42f,
+                                cy + r * step + step * 0.42f
+                            )
+                            canvas.drawRect(rect, if ((r + c) % 2 == 0) fillPaint else strokePaint)
+                        }
+                    }
+                }
+                Kind.LOCK -> {
+                    rect.set(cx - s * 0.22f, cy - s * 0.04f, cx + s * 0.22f, cy + s * 0.28f)
+                    canvas.drawRoundRect(rect, s * 0.06f, s * 0.06f, strokePaint)
+                    rect.set(cx - s * 0.14f, cy - s * 0.26f, cx + s * 0.14f, cy - s * 0.02f)
+                    canvas.drawArc(rect, 180f, 180f, false, strokePaint)
                 }
             }
         }

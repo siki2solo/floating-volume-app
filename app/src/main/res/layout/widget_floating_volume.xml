@@ -67,7 +67,7 @@
         <TextView
             android:id="@+id/btnWidgetOverlay"
             android:layout_width="0dp"
-            android:layout_height="34dp"
+            android:layout_height="48dp"
             android:layout_marginEnd="6dp"
             android:layout_weight="1.15"
             android:background="@drawable/bg_widget_chip_dark"
@@ -82,7 +82,7 @@
         <TextView
             android:id="@+id/btnWidgetPreset"
             android:layout_width="0dp"
-            android:layout_height="34dp"
+            android:layout_height="48dp"
             android:layout_marginEnd="6dp"
             android:layout_weight="0.9"
             android:background="@drawable/bg_widget_chip_dark"
@@ -97,7 +97,7 @@
         <TextView
             android:id="@+id/btnWidgetTimer"
             android:layout_width="0dp"
-            android:layout_height="34dp"
+            android:layout_height="48dp"
             android:layout_weight="1"
             android:background="@drawable/bg_widget_chip_dark"
             android:ellipsize="end"

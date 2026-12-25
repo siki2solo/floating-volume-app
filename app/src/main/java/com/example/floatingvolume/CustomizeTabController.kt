@@ -188,6 +188,7 @@ class CustomizeTabController(
         btnResetCustomizePanel = activity.findViewById(R.id.btnResetCustomizePanel)
 
         setupPreviewSlimeOrb()
+        initV72CustomizeExtensions()
         wireMasterSwitches()
         wireV60AgentControls()
         wireScopedResets()
@@ -195,6 +196,347 @@ class CustomizeTabController(
         prefs.registerOnSharedPreferenceChangeListener(prefListener)
         refresh()
         refreshPreviewTelemetryAsync()
+    }
+
+    private var switchV72DualHandle: Switch? = null
+    private var switchV72AppSnapMemory: Switch? = null
+    private var tvV72ColorHexLabel: TextView? = null
+    private var switchV72DuskDawn: Switch? = null
+    private var switchV72ShakeExtend: Switch? = null
+    private var tvV72PanelExtrasMeta: TextView? = null
+
+    private fun initV72CustomizeExtensions() {
+        val handleBody = layoutCustomizeHandleBody as? ViewGroup
+        if (handleBody != null && handleBody.findViewWithTag<View>("v72_handle_extras") == null) {
+            val hCard = LinearLayout(activity).apply {
+                tag = "v72_handle_extras"
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor(if (isDarkTheme) "#14141D" else "#F8FAFC"))
+                    cornerRadius = dp(14).toFloat()
+                    setStroke(dp(1), Color.parseColor(if (isDarkTheme) "#242434" else "#CBD5E1"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(10); bottomMargin = dp(6) }
+            }
+            val title = TextView(activity).apply {
+                text = "Handle Studio v7.2 (Dual Handle & HSV Accent)"
+                textSize = 12.5f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setTextColor(Color.parseColor(if (isDarkTheme) "#F8FAFC" else "#0F172A"))
+            }
+            hCard.addView(title)
+
+            val swDual = Switch(activity).apply {
+                text = "Dual Edge Handle (opposite edge mirror)"
+                minHeight = dp(48)
+                setTextColor(Color.parseColor(if (isDarkTheme) "#CBD5E1" else "#334155"))
+                isChecked = prefs.getBoolean(FloatingVolumeService.KEY_DUAL_HANDLE_ENABLED, false)
+                setOnCheckedChangeListener { _, checked ->
+                    if (!isUpdatingSwitches) {
+                        prefs.edit().putBoolean(FloatingVolumeService.KEY_DUAL_HANDLE_ENABLED, checked).apply()
+                        onFullResync()
+                    }
+                }
+            }
+            hCard.addView(swDual)
+
+            val swSnap = Switch(activity).apply {
+                text = "Per-App Vertical Snap Memory"
+                minHeight = dp(48)
+                setTextColor(Color.parseColor(if (isDarkTheme) "#CBD5E1" else "#334155"))
+                isChecked = prefs.getBoolean(FloatingVolumeService.KEY_PER_APP_SNAP_MEMORY, false)
+                setOnCheckedChangeListener { _, checked ->
+                    if (!isUpdatingSwitches) {
+                        prefs.edit().putBoolean(FloatingVolumeService.KEY_PER_APP_SNAP_MEMORY, checked).apply()
+                    }
+                }
+            }
+            hCard.addView(swSnap)
+
+            val curColor = runCatching {
+                prefs.getInt(FloatingVolumeService.KEY_OVERLAY_COLOR, Color.parseColor("#00E5FF"))
+            }.getOrDefault(Color.parseColor("#00E5FF"))
+            val hsv = FloatArray(3).also { Color.colorToHSV(curColor, it) }
+            val tvHex = TextView(activity).apply {
+                text = String.format("HSV Accent #%06X", 0xFFFFFF and curColor)
+                textSize = 11.5f
+                setTextColor(Color.parseColor(if (isDarkTheme) "#94A3B8" else "#475569"))
+                setPadding(0, dp(4), 0, dp(2))
+            }
+            hCard.addView(tvHex)
+
+            val sbHue = android.widget.SeekBar(activity).apply {
+                max = 360
+                progress = hsv[0].toInt().coerceIn(0, 360)
+                minHeight = dp(48)
+            }
+            val sbSat = android.widget.SeekBar(activity).apply {
+                max = 100
+                progress = (hsv[1] * 100f).toInt().coerceIn(0, 100)
+                minHeight = dp(48)
+            }
+            fun applyHsvAccent() {
+                val c = Color.HSVToColor(floatArrayOf(sbHue.progress.toFloat(), sbSat.progress / 100f, 1f))
+                prefs.edit().putInt(FloatingVolumeService.KEY_OVERLAY_COLOR, c).apply()
+                tvHex.text = String.format("HSV Accent #%06X", 0xFFFFFF and c)
+                updateHandlePreview()
+                updatePanelPreview()
+                onFullResync()
+            }
+            val hsvListener = object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: android.widget.SeekBar?, p: Int, fromUser: Boolean) {
+                    if (fromUser) applyHsvAccent()
+                }
+                override fun onStartTrackingTouch(sb: android.widget.SeekBar?) = Unit
+                override fun onStopTrackingTouch(sb: android.widget.SeekBar?) = Unit
+            }
+            sbHue.setOnSeekBarChangeListener(hsvListener)
+            sbSat.setOnSeekBarChangeListener(hsvListener)
+            hCard.addView(sbHue)
+            hCard.addView(sbSat)
+
+            val btnSysAccent = TextView(activity).apply {
+                text = "Match System Dynamic Accent"
+                gravity = Gravity.CENTER
+                minHeight = dp(48)
+                textSize = 12f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setOnClickListener {
+                    val dynColor = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        runCatching { activity.getColor(android.R.color.system_accent1_500) }.getOrDefault(Color.parseColor("#00E5FF"))
+                    } else {
+                        Color.parseColor("#00E5FF")
+                    }
+                    prefs.edit().putInt(FloatingVolumeService.KEY_OVERLAY_COLOR, dynColor).apply()
+                    Color.colorToHSV(dynColor, hsv)
+                    sbHue.progress = hsv[0].toInt().coerceIn(0, 360)
+                    sbSat.progress = (hsv[1] * 100f).toInt().coerceIn(0, 100)
+                    tvHex.text = String.format("Dynamic #%06X", 0xFFFFFF and dynColor)
+                    onFullResync()
+                    refresh()
+                }
+            }
+            styleSimplePill(btnSysAccent, false)
+            hCard.addView(btnSysAccent, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)).apply { topMargin = dp(4) })
+
+            handleBody.addView(hCard)
+            switchV72DualHandle = swDual
+            switchV72AppSnapMemory = swSnap
+            tvV72ColorHexLabel = tvHex
+        }
+
+        val panelBody = layoutCustomizePanelBody as? ViewGroup
+        if (panelBody != null && panelBody.findViewWithTag<View>("v72_panel_extras") == null) {
+            val pCard = LinearLayout(activity).apply {
+                tag = "v72_panel_extras"
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor(if (isDarkTheme) "#14141D" else "#F8FAFC"))
+                    cornerRadius = dp(14).toFloat()
+                    setStroke(dp(1), Color.parseColor(if (isDarkTheme) "#242434" else "#CBD5E1"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(10); bottomMargin = dp(6) }
+            }
+            val pTitle = TextView(activity).apply {
+                text = "Panel Skin, Extra Dim & Sleep Curve v7.2"
+                textSize = 12.5f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setTextColor(Color.parseColor(if (isDarkTheme) "#F8FAFC" else "#0F172A"))
+            }
+            val pMeta = TextView(activity).apply {
+                textSize = 11f
+                setTextColor(Color.parseColor(if (isDarkTheme) "#94A3B8" else "#475569"))
+                setPadding(0, dp(2), 0, dp(6))
+            }
+            pCard.addView(pTitle)
+            pCard.addView(pMeta)
+
+            val sbRadius = android.widget.SeekBar(activity).apply {
+                max = 22 // 8..30dp
+                progress = (prefs.getInt(FloatingVolumeService.KEY_PANEL_CORNER_RADIUS_DP, 22) - 8).coerceIn(0, 22)
+                minHeight = dp(48)
+                setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(sb: android.widget.SeekBar?, p: Int, fromUser: Boolean) {
+                        if (fromUser) {
+                            prefs.edit().putInt(FloatingVolumeService.KEY_PANEL_CORNER_RADIUS_DP, 8 + p).apply()
+                            updatePanelPreview()
+                            onFullResync()
+                        }
+                    }
+                    override fun onStartTrackingTouch(sb: android.widget.SeekBar?) = Unit
+                    override fun onStopTrackingTouch(sb: android.widget.SeekBar?) = Unit
+                })
+            }
+            pCard.addView(sbRadius)
+
+            val sbOpacity = android.widget.SeekBar(activity).apply {
+                max = 50 // 50..100%
+                progress = (prefs.getInt(FloatingVolumeService.KEY_PANEL_OPACITY_PCT, 95) - 50).coerceIn(0, 50)
+                minHeight = dp(48)
+                setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(sb: android.widget.SeekBar?, p: Int, fromUser: Boolean) {
+                        if (fromUser) {
+                            prefs.edit().putInt(FloatingVolumeService.KEY_PANEL_OPACITY_PCT, 50 + p).apply()
+                            updatePanelPreview()
+                            onFullResync()
+                        }
+                    }
+                    override fun onStartTrackingTouch(sb: android.widget.SeekBar?) = Unit
+                    override fun onStopTrackingTouch(sb: android.widget.SeekBar?) = Unit
+                })
+            }
+            pCard.addView(sbOpacity)
+
+            val toggleRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+            val btnOrient = TextView(activity).apply {
+                gravity = Gravity.CENTER
+                minHeight = dp(48)
+                textSize = 11.5f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setOnClickListener {
+                    val cur = prefs.getString(FloatingVolumeService.KEY_PANEL_ORIENTATION, "vertical") ?: "vertical"
+                    val next = if (cur == "vertical") "horizontal" else "vertical"
+                    prefs.edit().putString(FloatingVolumeService.KEY_PANEL_ORIENTATION, next).apply()
+                    text = "Orient: ${next.replaceFirstChar { it.uppercase() }}"
+                    updatePanelPreview()
+                    onFullResync()
+                }
+            }
+            val btnDbReadout = TextView(activity).apply {
+                gravity = Gravity.CENTER
+                minHeight = dp(48)
+                textSize = 11.5f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setOnClickListener {
+                    val cur = prefs.getString(FloatingVolumeService.KEY_PANEL_DB_READOUT, "pct") ?: "pct"
+                    val next = if (cur == "pct") "db" else "pct"
+                    prefs.edit().putString(FloatingVolumeService.KEY_PANEL_DB_READOUT, next).apply()
+                    text = if (next == "db") "Readout: dB" else "Readout: %"
+                    onFullResync()
+                }
+            }
+            btnOrient.text = "Orient: ${(prefs.getString(FloatingVolumeService.KEY_PANEL_ORIENTATION, "vertical") ?: "vertical").replaceFirstChar { it.uppercase() }}"
+            btnDbReadout.text = if (prefs.getString(FloatingVolumeService.KEY_PANEL_DB_READOUT, "pct") == "db") "Readout: dB" else "Readout: %"
+            styleSimplePill(btnOrient, false)
+            styleSimplePill(btnDbReadout, false)
+            toggleRow.addView(btnOrient, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(6) })
+            toggleRow.addView(btnDbReadout, LinearLayout.LayoutParams(0, dp(48), 1f))
+            pCard.addView(toggleRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)).apply { bottomMargin = dp(6) })
+
+            val dimPresetRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+            val dimPresets = listOf(
+                Triple("Warm", 42, 70),
+                Triple("OLED", 65, 5),
+                Triple("LowBlue", 35, 55),
+                Triple("RedNight", 55, 95)
+            )
+            dimPresets.forEachIndexed { idx, (label, op, warm) ->
+                val pBtn = TextView(activity).apply {
+                    text = label
+                    gravity = Gravity.CENTER
+                    minHeight = dp(48)
+                    textSize = 11f
+                    setTypeface(null, android.graphics.Typeface.BOLD)
+                    setOnClickListener {
+                        prefs.edit()
+                            .putBoolean(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED, true)
+                            .putInt(FloatingVolumeService.KEY_EXTRA_DIM_OPACITY_PCT, op)
+                            .putInt(FloatingVolumeService.KEY_EXTRA_DIM_WARMTH_PCT, warm)
+                            .apply()
+                        updatePanelPreview()
+                        onFullResync()
+                    }
+                }
+                styleSimplePill(pBtn, false)
+                dimPresetRow.addView(pBtn, LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+                    if (idx < dimPresets.size - 1) marginEnd = dp(4)
+                })
+            }
+            pCard.addView(dimPresetRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)).apply { bottomMargin = dp(6) })
+
+            val swDusk = Switch(activity).apply {
+                text = "Extra Dim Dusk-to-Dawn (19:00–06:30)"
+                minHeight = dp(48)
+                setTextColor(Color.parseColor(if (isDarkTheme) "#CBD5E1" else "#334155"))
+                isChecked = prefs.getBoolean(FloatingVolumeService.KEY_EXTRA_DIM_DUSK_DAWN, false)
+                setOnCheckedChangeListener { _, checked ->
+                    if (!isUpdatingSwitches) {
+                        prefs.edit().putBoolean(FloatingVolumeService.KEY_EXTRA_DIM_DUSK_DAWN, checked).apply()
+                        onFullResync()
+                    }
+                }
+            }
+            pCard.addView(swDusk)
+
+            val sleepCfgRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+            val btnCurve = TextView(activity).apply {
+                gravity = Gravity.CENTER
+                minHeight = dp(48)
+                textSize = 11f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setOnClickListener {
+                    val cur = prefs.getString(FloatingVolumeService.KEY_SLEEP_TIMER_FADE_CURVE, "linear") ?: "linear"
+                    val next = if (cur == "linear") "exponential" else "linear"
+                    prefs.edit().putString(FloatingVolumeService.KEY_SLEEP_TIMER_FADE_CURVE, next).apply()
+                    text = "Fade: ${next.replaceFirstChar { it.uppercase() }}"
+                }
+            }
+            val btnEndAct = TextView(activity).apply {
+                gravity = Gravity.CENTER
+                minHeight = dp(48)
+                textSize = 11f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setOnClickListener {
+                    val opts = listOf("pause", "pause_lock", "mute_pause")
+                    val cur = prefs.getString(FloatingVolumeService.KEY_SLEEP_TIMER_END_ACTION, "pause") ?: "pause"
+                    val next = opts[(opts.indexOf(cur) + 1) % opts.size]
+                    prefs.edit().putString(FloatingVolumeService.KEY_SLEEP_TIMER_END_ACTION, next).apply()
+                    text = when (next) {
+                        "pause_lock" -> "End: Pause+Lock"
+                        "mute_pause" -> "End: Mute+Pause"
+                        else -> "End: Pause"
+                    }
+                }
+            }
+            btnCurve.text = "Fade: ${(prefs.getString(FloatingVolumeService.KEY_SLEEP_TIMER_FADE_CURVE, "linear") ?: "linear").replaceFirstChar { it.uppercase() }}"
+            btnEndAct.text = when (prefs.getString(FloatingVolumeService.KEY_SLEEP_TIMER_END_ACTION, "pause")) {
+                "pause_lock" -> "End: Pause+Lock"
+                "mute_pause" -> "End: Mute+Pause"
+                else -> "End: Pause"
+            }
+            styleSimplePill(btnCurve, false)
+            styleSimplePill(btnEndAct, false)
+            sleepCfgRow.addView(btnCurve, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(6) })
+            sleepCfgRow.addView(btnEndAct, LinearLayout.LayoutParams(0, dp(48), 1f))
+            pCard.addView(sleepCfgRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)).apply { bottomMargin = dp(4) })
+
+            val swShake = Switch(activity).apply {
+                text = "Shake to Extend Sleep Timer (+10m, active timer only)"
+                minHeight = dp(48)
+                setTextColor(Color.parseColor(if (isDarkTheme) "#CBD5E1" else "#334155"))
+                isChecked = prefs.getBoolean(FloatingVolumeService.KEY_SLEEP_TIMER_SHAKE_EXTEND, false)
+                setOnCheckedChangeListener { _, checked ->
+                    if (!isUpdatingSwitches) {
+                        prefs.edit().putBoolean(FloatingVolumeService.KEY_SLEEP_TIMER_SHAKE_EXTEND, checked).apply()
+                        onFullResync()
+                    }
+                }
+            }
+            pCard.addView(swShake)
+
+            panelBody.addView(pCard)
+            switchV72DuskDawn = swDusk
+            switchV72ShakeExtend = swShake
+            tvV72PanelExtrasMeta = pMeta
+        }
     }
 
     private fun wireV60AgentControls() {
@@ -951,22 +1293,22 @@ class CustomizeTabController(
         val showAll = prefs.getBoolean(FloatingVolumeService.KEY_SHOW_ALL_STREAMS, true)
         val dimOn = prefs.getBoolean(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED, false)
         val warmth = prefs.getInt(FloatingVolumeService.KEY_EXTRA_DIM_WARMTH_PCT, 0)
+        val customRadiusDp = prefs.getInt(FloatingVolumeService.KEY_PANEL_CORNER_RADIUS_DP, 22).coerceIn(8, 30)
+        val customOpacityPct = prefs.getInt(FloatingVolumeService.KEY_PANEL_OPACITY_PCT, 95).coerceIn(50, 100)
         val accent = runCatching {
             prefs.getInt(FloatingVolumeService.KEY_OVERLAY_COLOR, Color.parseColor("#00E5FF"))
         }.getOrDefault(Color.parseColor("#00E5FF"))
 
-        val radiusDp = when (skin.lowercase()) {
-            "ios", "liquid_glass" -> 18
-            "nothing", "nothing_dot" -> 8
-            else -> 14
-        }
+        val radiusDp = customRadiusDp.coerceIn(6, 28)
         val bgHex = when (skin.lowercase()) {
             "liquid_glass" -> if (isDarkTheme) "#1A222B" else "#E2F1F8"
             "nothing", "nothing_dot" -> if (isDarkTheme) "#0B0B0E" else "#F8FAFC"
             else -> if (isDarkTheme) "#14141C" else "#FFFFFF"
         }
+        val basePanelCol = Color.parseColor(bgHex)
+        val alphaCol = Color.argb(((customOpacityPct / 100f) * 255).toInt().coerceIn(110, 255), Color.red(basePanelCol), Color.green(basePanelCol), Color.blue(basePanelCol))
         previewPanelCard?.background = GradientDrawable().apply {
-            setColor(Color.parseColor(bgHex))
+            setColor(alphaCol)
             cornerRadius = dp(radiusDp).toFloat()
             setStroke(dp(1), if (skin.lowercase().contains("nothing")) Color.parseColor("#FF3B30") else accent)
         }
@@ -991,7 +1333,12 @@ class CustomizeTabController(
             else -> "Android 14"
         }
         val mixerText = if (showAll) "4-Stream Mixer" else "Single Stream"
-        tvPreviewPanelMeta?.text = "$skinLabel · $mixerText" + if (dimOn) " · Dim On" else ""
+        tvPreviewPanelMeta?.text = "$skinLabel · $mixerText · R${customRadiusDp}dp" + if (dimOn) " · Dim On" else ""
+        tvV72PanelExtrasMeta?.text = "Radius: ${customRadiusDp}dp · Opacity: ${customOpacityPct}% · ${prefs.getString(FloatingVolumeService.KEY_PANEL_ORIENTATION, "vertical")?.replaceFirstChar { it.uppercase() } ?: "Vertical"}"
+        switchV72DualHandle?.isChecked = prefs.getBoolean(FloatingVolumeService.KEY_DUAL_HANDLE_ENABLED, false)
+        switchV72AppSnapMemory?.isChecked = prefs.getBoolean(FloatingVolumeService.KEY_PER_APP_SNAP_MEMORY, false)
+        switchV72DuskDawn?.isChecked = prefs.getBoolean(FloatingVolumeService.KEY_EXTRA_DIM_DUSK_DAWN, false)
+        switchV72ShakeExtend?.isChecked = prefs.getBoolean(FloatingVolumeService.KEY_SLEEP_TIMER_SHAKE_EXTEND, false)
     }
 
     fun detach() {

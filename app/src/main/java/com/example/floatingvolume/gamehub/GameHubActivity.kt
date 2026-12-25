@@ -64,8 +64,10 @@ class GameHubActivity : AppCompatActivity() {
     private var touchTestView: TouchTestView? = null
     private var game2048View: Game2048View? = null
     private var reactionView: ReactionGameView? = null
-    private var snakeView: SnakeGameView? = null
+  private var snakeView: SnakeGameView? = null
     private var marbleView: MarbleDropView? = null
+    private var brickBreakerView: BrickBreakerView? = null
+    private var reactionDuelView: ReactionDuelView? = null
 
     private var utilitiesStatusRefresh: (() -> Unit)? = null
 
@@ -120,7 +122,7 @@ class GameHubActivity : AppCompatActivity() {
             }
         })
 
-        val initialTab = intent.getIntExtra(EXTRA_INITIAL_TAB, 0).coerceIn(0, 5)
+        val initialTab = intent.getIntExtra(EXTRA_INITIAL_TAB, 0).coerceIn(0, 6)
         selectTab(initialTab)
     }
 
@@ -139,6 +141,7 @@ class GameHubActivity : AppCompatActivity() {
         utilitiesStatusRefresh?.invoke()
         if (activeTab == 4) snakeView?.resume()
         if (activeTab == 5) marbleView?.resume()
+        if (activeTab == 6) brickBreakerView?.resume()
     }
 
     override fun onPause() {
@@ -147,6 +150,8 @@ class GameHubActivity : AppCompatActivity() {
         reactionView?.pause()
         snakeView?.pause()
         marbleView?.pause()
+        brickBreakerView?.pause()
+        GameSynthAudio.releaseAll()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -155,9 +160,11 @@ class GameHubActivity : AppCompatActivity() {
             reactionView?.pause()
             snakeView?.pause()
             marbleView?.pause()
+            brickBreakerView?.pause()
         } else {
             if (activeTab == 4) snakeView?.resume()
             if (activeTab == 5) marbleView?.resume()
+            if (activeTab == 6) brickBreakerView?.resume()
         }
     }
 
@@ -173,14 +180,20 @@ class GameHubActivity : AppCompatActivity() {
         CrosshairOverlayController.removeStateListener(overlayStateListener)
         unregisterScreenOffReceiver()
         touchTestView?.release()
+        game2048View?.release()
         reactionView?.release()
         snakeView?.release()
         marbleView?.release()
+        brickBreakerView?.release()
+        reactionDuelView?.release()
+        GameSynthAudio.releaseAll()
         touchTestView = null
         game2048View = null
         reactionView = null
         snakeView = null
         marbleView = null
+        brickBreakerView = null
+        reactionDuelView = null
         super.onDestroy()
     }
 
@@ -228,7 +241,7 @@ class GameHubActivity : AppCompatActivity() {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), dp(6), dp(14), dp(6))
+            setPadding(dp(8), dp(6), dp(10), dp(6))
             minimumHeight = dp(56)
         }
 
@@ -254,12 +267,12 @@ class GameHubActivity : AppCompatActivity() {
 
         val titleCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), 0, dp(8), 0)
+            setPadding(dp(10), 0, dp(6), 0)
         }
         titleCol.addView(
             TextView(this).apply {
                 text = "Ferrite Game Hub"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
                 setTextColor(Color.parseColor(textPrimaryHex()))
                 typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
                 maxLines = 1
@@ -267,7 +280,7 @@ class GameHubActivity : AppCompatActivity() {
         )
         titleCol.addView(
             TextView(this).apply {
-                text = if (duressDecoy) "Utility mode" else "Overlays · Screen Test · Mini-Games"
+                text = if (duressDecoy) "Utility mode" else "Overlays · Screen Test · Arcade"
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 setTextColor(Color.parseColor(textSecondaryHex()))
                 maxLines = 1
@@ -275,12 +288,74 @@ class GameHubActivity : AppCompatActivity() {
         )
         row.addView(titleCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
+        // SFX Mute Toggle (44x48 touch target)
+        val sfxBtn = FrameLayout(this).apply {
+            isClickable = true
+            isFocusable = true
+            contentDescription = "Toggle game sound effects"
+        }
+        val sfxIcon = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
+        sfxBtn.addView(sfxIcon, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+        fun paintSfxBtn() {
+            val on = GameSynthAudio.isSfxEnabled(this)
+            sfxBtn.background = pillDrawable(
+                if (on) (if (darkMode) "#071B24" else "#ECFEFF") else (if (darkMode) "#0E0E12" else "#FFFFFF"),
+                if (on) "#06B6D4" else strokeHex(),
+                10f
+            )
+            sfxIcon.setImageDrawable(
+                GameHubIcons.create(
+                    if (on) GameHubIcons.Kind.SFX_ON else GameHubIcons.Kind.SFX_OFF,
+                    Color.parseColor(if (on) "#06B6D4" else textSecondaryHex())
+                )
+            )
+        }
+        paintSfxBtn()
+        sfxBtn.setOnClickListener {
+            val next = !GameSynthAudio.isSfxEnabled(this)
+            GameSynthAudio.setSfxEnabled(this, next)
+            paintSfxBtn()
+            if (next) GameSynthAudio.play(this, GameSynthAudio.SoundEvent.CountdownGo)
+        }
+        row.addView(sfxBtn, LinearLayout.LayoutParams(dp(44), dp(48)).apply { marginEnd = dp(4) })
+
+        // Haptics Toggle (44x48 touch target)
+        val hapticsBtn = FrameLayout(this).apply {
+            isClickable = true
+            isFocusable = true
+            contentDescription = "Toggle game haptics"
+        }
+        val hapticsIcon = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
+        hapticsBtn.addView(hapticsIcon, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+        fun paintHapticsBtn() {
+            val on = GameSynthAudio.isHapticsEnabled(this)
+            hapticsBtn.background = pillDrawable(
+                if (on) (if (darkMode) "#062A20" else "#ECFDF5") else (if (darkMode) "#0E0E12" else "#FFFFFF"),
+                if (on) "#10B981" else strokeHex(),
+                10f
+            )
+            hapticsIcon.setImageDrawable(
+                GameHubIcons.create(
+                    GameHubIcons.Kind.HAPTICS,
+                    Color.parseColor(if (on) "#10B981" else textSecondaryHex())
+                )
+            )
+        }
+        paintHapticsBtn()
+        hapticsBtn.setOnClickListener {
+            val next = !GameSynthAudio.isHapticsEnabled(this)
+            GameSynthAudio.setHapticsEnabled(this, next)
+            paintHapticsBtn()
+            if (next) GameSynthAudio.vibrateIfEnabled(this, 18L)
+        }
+        row.addView(hapticsBtn, LinearLayout.LayoutParams(dp(44), dp(48)).apply { marginEnd = dp(6) })
+
         modeBadgeText = TextView(this).apply {
             text = if (isGamingPresetActive(this@GameHubActivity) && !duressDecoy) "GAME ON" else "READY"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             typeface = Typeface.create("monospace", Typeface.BOLD)
             fontFeatureSettings = "tnum"
-            setPadding(dp(10), dp(5), dp(10), dp(5))
+            setPadding(dp(9), dp(5), dp(9), dp(5))
             setTextColor(Color.parseColor("#06B6D4"))
             background = pillDrawable(if (darkMode) "#071B24" else "#ECFEFF", "#06B6D4", 12f)
         }
@@ -302,7 +377,8 @@ class GameHubActivity : AppCompatActivity() {
             Triple("2048", GameHubIcons.Kind.GAME_2048, 2),
             Triple("React", GameHubIcons.Kind.REACTION, 3),
             Triple("Snake", GameHubIcons.Kind.SNAKE, 4),
-            Triple("Drop", GameHubIcons.Kind.MARBLE_DROP, 5)
+            Triple("Drop", GameHubIcons.Kind.MARBLE_DROP, 5),
+            Triple("Bricks", GameHubIcons.Kind.BRICK_BREAKER, 6)
         )
         val btns = ArrayList<LinearLayout>()
         val labels = ArrayList<TextView>()
@@ -315,7 +391,7 @@ class GameHubActivity : AppCompatActivity() {
                 isClickable = true
                 isFocusable = true
                 minimumHeight = dp(48)
-                minimumWidth = dp(74)
+                minimumWidth = dp(72)
                 setPadding(dp(11), dp(6), dp(11), dp(6))
                 setOnClickListener { selectTab(idx) }
             }
@@ -364,7 +440,10 @@ class GameHubActivity : AppCompatActivity() {
         if (activeTab == 5 && idx != 5) {
             marbleView?.pause()
         }
-        activeTab = idx
+        if (activeTab == 6 && idx != 6) {
+            brickBreakerView?.pause()
+        }
+        activeTab = idx.coerceIn(0, 6)
 
         val kinds = listOf(
             GameHubIcons.Kind.CROSSHAIR,
@@ -372,10 +451,11 @@ class GameHubActivity : AppCompatActivity() {
             GameHubIcons.Kind.GAME_2048,
             GameHubIcons.Kind.REACTION,
             GameHubIcons.Kind.SNAKE,
-            GameHubIcons.Kind.MARBLE_DROP
+            GameHubIcons.Kind.MARBLE_DROP,
+            GameHubIcons.Kind.BRICK_BREAKER
         )
         tabButtons.forEachIndexed { i, btn ->
-            val selected = i == idx
+            val selected = i == activeTab
             val fg = if (selected) Color.parseColor("#06B6D4") else Color.parseColor(textSecondaryHex())
             btn.background = pillDrawable(
                 fillHex = if (selected) (if (darkMode) "#071B24" else "#ECFEFF") else (if (darkMode) "#0E0E12" else "#FFFFFF"),
@@ -387,13 +467,14 @@ class GameHubActivity : AppCompatActivity() {
         }
 
         contentHost.removeAllViews()
-        val view = when (idx) {
+        val view = when (activeTab) {
             0 -> buildUtilitiesTab()
             1 -> buildTouchTestTab()
             2 -> buildGame2048Tab()
             3 -> buildReactionTab()
             4 -> buildSnakeTab()
-            else -> buildMarbleDropTab()
+            5 -> buildMarbleDropTab()
+            else -> buildBrickBreakerTab()
         }
         contentHost.addView(
             view,
@@ -449,7 +530,145 @@ class GameHubActivity : AppCompatActivity() {
         gameCard.addView(gameRow)
         col.addView(gameCard, cardParams())
 
-        // Card 2: Floating Crosshair
+        // Card 2: 5-Card Arcade Launcher Deck
+        val arcadeCard = buildCard()
+        arcadeCard.addView(cardTitle("Arcade Games"))
+        arcadeCard.addView(cardSubtitle("Instant-launch offline mini-games (0 MB standby memory)"))
+
+        val hubPrefs = applicationContext.getSharedPreferences(CrosshairOverlayController.PREFS_NAME, Context.MODE_PRIVATE)
+        val best2048Text = TextView(this)
+        val bestReactText = TextView(this)
+        val bestSnakeText = TextView(this)
+        val bestMarbleText = TextView(this)
+        val bestBrickText = TextView(this)
+
+        fun refreshArcadeStats() {
+            val e2048 = Game2048Engine().apply {
+                deserialize(hubPrefs.getString(Game2048View.KEY_2048_STATE, null))
+            }
+            val eReact = ReactionTrainerEngine().apply {
+                deserialize(hubPrefs.getString(ReactionGameView.KEY_REACTION_STATS, null))
+            }
+            val snakeBest = hubPrefs.getInt(SnakeGameView.KEY_SNAKE_HIGH_SCORE, 0)
+            val marbleBest = hubPrefs.getInt(MarbleDropView.KEY_MARBLE_HIGH_SCORE, 0)
+            val brickBest = hubPrefs.getInt(BrickBreakerView.KEY_BRICK_HIGH_SCORE, 0)
+            val brickLvl = hubPrefs.getInt(BrickBreakerView.KEY_BRICK_MAX_LEVEL, 1)
+
+            best2048Text.text = "Best ${e2048.bestScore} · 4x4 / 5x5"
+            bestReactText.text = eReact.bestMs?.let { "Best ${it}ms · ${eReact.tierLabel()}" } ?: "3 reflex modes"
+            bestSnakeText.text = "Best $snakeBest · Golden & Frost"
+            bestMarbleText.text = "Best $marbleBest · 3x Fever"
+            bestBrickText.text = "Best $brickBest · Lv $brickLvl"
+        }
+        refreshArcadeStats()
+
+        fun deckCard(
+            title: String,
+            subView: TextView,
+            kind: GameHubIcons.Kind,
+            accentHex: String,
+            tabIdx: Int
+        ): LinearLayout {
+            return LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+                background = pillDrawable(if (darkMode) "#111520" else "#F8FAFC", accentHex, 12f)
+                isClickable = true
+                isFocusable = true
+                minimumHeight = dp(68)
+                setOnClickListener { selectTab(tabIdx) }
+                val top = LinearLayout(this@GameHubActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                top.addView(
+                    ImageView(this@GameHubActivity).apply {
+                        setImageDrawable(GameHubIcons.create(kind, Color.parseColor(accentHex)))
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                    },
+                    LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(6) }
+                )
+                top.addView(
+                    TextView(this@GameHubActivity).apply {
+                        text = title
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                        setTextColor(Color.parseColor(textPrimaryHex()))
+                    }
+                )
+                addView(top)
+                subView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                subView.typeface = Typeface.create("monospace", Typeface.NORMAL)
+                subView.fontFeatureSettings = "tnum"
+                subView.setTextColor(Color.parseColor(textSecondaryHex()))
+                subView.setPadding(0, dp(4), 0, 0)
+                addView(subView)
+            }
+        }
+
+        val deckRow1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, dp(6))
+        }
+        deckRow1.addView(
+            deckCard("2048", best2048Text, GameHubIcons.Kind.GAME_2048, "#06B6D4", 2),
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) }
+        )
+        deckRow1.addView(
+            deckCard("Reaction", bestReactText, GameHubIcons.Kind.REACTION, "#10B981", 3),
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(4) }
+        )
+        arcadeCard.addView(deckRow1)
+
+        val deckRow2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, dp(6))
+        }
+        deckRow2.addView(
+            deckCard("Neon Snake", bestSnakeText, GameHubIcons.Kind.SNAKE, "#22D3EE", 4),
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) }
+        )
+        deckRow2.addView(
+            deckCard("Marble Drop", bestMarbleText, GameHubIcons.Kind.MARBLE_DROP, "#F59E0B", 5),
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(4) }
+        )
+        arcadeCard.addView(deckRow2)
+
+        arcadeCard.addView(
+            deckCard("Brick Breaker", bestBrickText, GameHubIcons.Kind.BRICK_BREAKER, "#EC4899", 6),
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        )
+        col.addView(arcadeCard, cardParams())
+
+        // Card 2b: 2-Player Split-Screen Reaction Duel
+        val duelCard = buildCard()
+        duelCard.addView(cardTitle("2-Player Reaction Duel"))
+        duelCard.addView(cardSubtitle("Face-to-face split-screen duel with P2 rotated 180°"))
+        val duelBtn = actionButton("Launch 2P Duel", GameHubIcons.Kind.REACTION)
+        duelBtn.setOnClickListener { showReactionDuelModal() }
+        duelCard.addView(duelBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)).apply { topMargin = dp(8) })
+        col.addView(duelCard, cardParams())
+
+        // Card 2c: Trophy Case (12 Achievements)
+        val trophyCard = buildCard()
+        val unlockedCount = AchievementStore.loadUnlocked(this).size
+        trophyCard.addView(cardTitle("Trophy Case · $unlockedCount / ${AchievementEngine.ALL_ACHIEVEMENTS.size}"))
+        trophyCard.addView(cardSubtitle("Offline milestones unlocked across Arcade & Daily Seeds"))
+        val trophyBtn = actionButton("View All Trophies", GameHubIcons.Kind.GAME_2048)
+        trophyBtn.setOnClickListener { showTrophyCaseModal() }
+        trophyCard.addView(trophyBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)).apply { topMargin = dp(8) })
+        col.addView(trophyCard, cardParams())
+
+        // Card 2d: Offline Top-5 Leaderboards
+        val boardCard = buildCard()
+        boardCard.addView(cardTitle("Top-5 Leaderboards"))
+        boardCard.addView(cardSubtitle("Local high scores stored privately on this device"))
+        val boardBtn = actionButton("Open Rankings", GameHubIcons.Kind.BRICK_BREAKER)
+        boardBtn.setOnClickListener { showLeaderboardsModal() }
+        boardCard.addView(boardBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)).apply { topMargin = dp(8) })
+        col.addView(boardCard, cardParams())
+
+        // Card 3: Floating Crosshair
         val crossCard = buildCard()
         val crossHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -624,7 +843,7 @@ class GameHubActivity : AppCompatActivity() {
         }
         col.addView(crossCard, cardParams())
 
-        // Card 3: Touch-Lock Overlay
+        // Card 4: Touch-Lock Overlay
         val lockCard = buildCard()
         lockCard.addView(cardTitle("Touch-Lock Overlay"))
         lockCard.addView(cardSubtitle("Blocks accidental taps while watching or AFK. Hold bottom-right ring 2s or press Back to unlock."))
@@ -688,6 +907,7 @@ class GameHubActivity : AppCompatActivity() {
             val gamingActive = isGamingPresetActive(this)
             if (gameSwitch.isChecked != gamingActive) gameSwitch.isChecked = gamingActive
             refreshModeBadge()
+            refreshArcadeStats()
         }
         utilitiesStatusRefresh?.invoke()
 
@@ -762,12 +982,31 @@ class GameHubActivity : AppCompatActivity() {
         }
         val scoreText = metricChip("SCORE", "0")
         val bestText = metricChip("BEST", "0")
+        val chip4x4 = TextView(this).apply {
+            text = "4×4"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create("monospace", Typeface.BOLD)
+            isClickable = true
+            isFocusable = true
+        }
+        val chip5x5 = TextView(this).apply {
+            text = "5×5"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create("monospace", Typeface.BOLD)
+            isClickable = true
+            isFocusable = true
+        }
         statsRow.addView(scoreText.first, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-            marginEnd = dp(6)
+            marginEnd = dp(4)
         })
         statsRow.addView(bestText.first, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-            marginStart = dp(6)
+            marginStart = dp(4)
+            marginEnd = dp(6)
         })
+        statsRow.addView(chip4x4, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(4) })
+        statsRow.addView(chip5x5, LinearLayout.LayoutParams(dp(48), dp(48)))
         col.addView(statsRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
         val undoBtn = actionButton("Undo", GameHubIcons.Kind.UNDO)
@@ -784,6 +1023,30 @@ class GameHubActivity : AppCompatActivity() {
                 undoBtn.isEnabled = canUndo
             }
         )
+        fun paintSizeChips() {
+            val g = board.gridSize()
+            chip4x4.setTextColor(Color.parseColor(if (g == 4) "#06B6D4" else textSecondaryHex()))
+            chip4x4.background = pillDrawable(
+                if (g == 4) (if (darkMode) "#071B24" else "#ECFEFF") else (if (darkMode) "#0E0E12" else "#FFFFFF"),
+                if (g == 4) "#06B6D4" else strokeHex(),
+                10f
+            )
+            chip5x5.setTextColor(Color.parseColor(if (g == 5) "#06B6D4" else textSecondaryHex()))
+            chip5x5.background = pillDrawable(
+                if (g == 5) (if (darkMode) "#071B24" else "#ECFEFF") else (if (darkMode) "#0E0E12" else "#FFFFFF"),
+                if (g == 5) "#06B6D4" else strokeHex(),
+                10f
+            )
+        }
+        paintSizeChips()
+        chip4x4.setOnClickListener {
+            board.setGridSize(4)
+            paintSizeChips()
+        }
+        chip5x5.setOnClickListener {
+            board.setGridSize(5)
+            paintSizeChips()
+        }
         game2048View = board
         undoBtn.setOnClickListener { board.undoMove() }
         resetBtn.setOnClickListener { board.restartGame() }
@@ -798,8 +1061,15 @@ class GameHubActivity : AppCompatActivity() {
         col.addView(boardHolder, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
         val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        btnRow.addView(undoBtn, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(6) })
-        btnRow.addView(resetBtn, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginStart = dp(6) })
+        val dailyBtn = actionButton("Daily Seed", GameHubIcons.Kind.GAME_2048)
+        dailyBtn.setOnClickListener {
+            val today = AchievementEngine.computeTodayYyyyMmDd()
+            board.startDailyChallenge(today)
+            dailyBtn.text = "Daily $today"
+        }
+        btnRow.addView(undoBtn, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(4) })
+        btnRow.addView(dailyBtn, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginStart = dp(2); marginEnd = dp(2) })
+        btnRow.addView(resetBtn, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginStart = dp(4) })
         col.addView(btnRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)))
         return col
     }
@@ -818,7 +1088,22 @@ class GameHubActivity : AppCompatActivity() {
         statsRow.addView(bestChip.first, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(4) })
         col.addView(statsRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
-        val rv = ReactionGameView(
+        val modeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        val subStatsText = TextView(this).apply {
+            text = "Med: — · Tier: Unranked · False: 0"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.create("monospace", Typeface.BOLD)
+            fontFeatureSettings = "tnum"
+            setTextColor(Color.parseColor(textSecondaryHex()))
+            setPadding(0, dp(6), 0, 0)
+        }
+
+        lateinit var rv: ReactionGameView
+        rv = ReactionGameView(
             context = this,
             darkMode = darkMode,
             readOnlyDecoy = duressDecoy,
@@ -826,14 +1111,61 @@ class GameHubActivity : AppCompatActivity() {
                 lastChip.second.text = if (lastMs != null) "${lastMs}ms" else "—"
                 avgChip.second.text = if (avg5Ms != null) "${avg5Ms}ms" else "—"
                 bestChip.second.text = if (bestMs != null) "${bestMs}ms" else "—"
+                val med = rv.medianMs()?.let { "${it}ms" } ?: "—"
+                subStatsText.text = "Med: $med · ${rv.tierLabel()} · False: ${rv.falseStarts()}"
+                if (!duressDecoy && lastMs != null && lastMs > 0) {
+                    AchievementStore.recordMetric(this, "reaction", lastMs, 0)
+                    LeaderboardStore.submitScore(this, LeaderboardStore.BOARD_REACTION, lastMs, rv.mode.label)
+                }
             }
         )
         reactionView = rv
+
+        val modeChips = ArrayList<TextView>()
+        ReactionGameView.Mode.values().forEach { m ->
+            val chip = TextView(this).apply {
+                text = m.label
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    rv.setMode(m)
+                    ReactionGameView.Mode.values().forEachIndexed { idx, opt ->
+                        val active = opt == rv.mode
+                        modeChips[idx].setTextColor(Color.parseColor(if (active) "#06B6D4" else textSecondaryHex()))
+                        modeChips[idx].background = pillDrawable(
+                            if (active) (if (darkMode) "#071B24" else "#ECFEFF") else (if (darkMode) "#0E0E12" else "#FFFFFF"),
+                            if (active) "#06B6D4" else strokeHex(),
+                            10f
+                        )
+                    }
+                }
+            }
+            modeChips.add(chip)
+            modeRow.addView(chip, LinearLayout.LayoutParams(0, dp(40), 1f).apply {
+                marginStart = dp(2)
+                marginEnd = dp(2)
+            })
+        }
+        ReactionGameView.Mode.values().forEachIndexed { idx, opt ->
+            val active = opt == rv.mode
+            modeChips[idx].setTextColor(Color.parseColor(if (active) "#06B6D4" else textSecondaryHex()))
+            modeChips[idx].background = pillDrawable(
+                if (active) (if (darkMode) "#071B24" else "#ECFEFF") else (if (darkMode) "#0E0E12" else "#FFFFFF"),
+                if (active) "#06B6D4" else strokeHex(),
+                10f
+            )
+        }
+        col.addView(modeRow)
+        col.addView(subStatsText)
+
         col.addView(
             rv,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
-                topMargin = dp(14)
-                bottomMargin = dp(14)
+                topMargin = dp(10)
+                bottomMargin = dp(12)
             }
         )
 
@@ -846,7 +1178,7 @@ class GameHubActivity : AppCompatActivity() {
     private fun buildSnakeTab(): View {
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(16))
+            setPadding(dp(14), dp(10), dp(14), dp(14))
         }
         val statsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val scoreChip = metricChip("SCORE", "0")
@@ -861,10 +1193,14 @@ class GameHubActivity : AppCompatActivity() {
             context = this,
             darkMode = darkMode,
             readOnlyDecoy = duressDecoy,
-            onStateChanged = { score, best, speedPct, _, _ ->
+            onStateChanged = { score, best, speedPct, _, gameOver ->
                 scoreChip.second.text = score.toString()
                 bestChip.second.text = best.toString()
                 speedChip.second.text = "$speedPct%"
+                if (!duressDecoy && gameOver && score > 0) {
+                    AchievementStore.recordMetric(this, "snake", score, speedPct)
+                    LeaderboardStore.submitScore(this, LeaderboardStore.BOARD_SNAKE, score, "Speed $speedPct%")
+                }
             }
         )
         snakeView?.release()
@@ -872,14 +1208,124 @@ class GameHubActivity : AppCompatActivity() {
         col.addView(
             sv,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
-                topMargin = dp(12)
-                bottomMargin = dp(12)
+                topMargin = dp(10)
+                bottomMargin = dp(10)
             }
         )
 
+        var showDpad = false
+        val dpadRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            setPadding(0, 0, 0, dp(8))
+        }
+        listOf(
+            "LEFT" to SnakeEngine.Direction.LEFT,
+            "UP" to SnakeEngine.Direction.UP,
+            "DOWN" to SnakeEngine.Direction.DOWN,
+            "RIGHT" to SnakeEngine.Direction.RIGHT
+        ).forEach { (lbl, dir) ->
+            val b = TextView(this).apply {
+                text = lbl
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.create("monospace", Typeface.BOLD)
+                setTextColor(Color.parseColor(textPrimaryHex()))
+                background = pillDrawable(if (darkMode) "#111520" else "#FFFFFF", "#06B6D4", 10f)
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { sv.steer(dir) }
+            }
+            dpadRow.addView(b, LinearLayout.LayoutParams(0, dp(44), 1f).apply {
+                marginStart = dp(3)
+                marginEnd = dp(3)
+            })
+        }
+        col.addView(dpadRow)
+
+        val ctrlRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val pauseBtn = FrameLayout(this).apply {
+            isClickable = true
+            isFocusable = true
+            contentDescription = "Pause or resume Snake"
+        }
+        val pauseIcon = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
+        pauseBtn.addView(pauseIcon, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+        fun paintPause() {
+            val p = sv.isPaused()
+            pauseBtn.background = pillDrawable(if (darkMode) "#0E0E12" else "#FFFFFF", strokeHex(), 12f)
+            pauseIcon.setImageDrawable(
+                GameHubIcons.create(
+                    if (p) GameHubIcons.Kind.PLAY else GameHubIcons.Kind.PAUSE,
+                    Color.parseColor("#06B6D4")
+                )
+            )
+        }
+        paintPause()
+        pauseBtn.setOnClickListener {
+            sv.togglePause()
+            paintPause()
+        }
+
+        val wrapChip = TextView(this).apply {
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.create("monospace", Typeface.BOLD)
+            isClickable = true
+            isFocusable = true
+        }
+        fun paintWrap() {
+            val w = sv.isWrapWalls()
+            wrapChip.text = if (w) "Wrap" else "Walls"
+            wrapChip.setTextColor(Color.parseColor(if (w) "#10B981" else textPrimaryHex()))
+            wrapChip.background = pillDrawable(
+                if (w) (if (darkMode) "#062A20" else "#ECFDF5") else (if (darkMode) "#0E0E12" else "#FFFFFF"),
+                if (w) "#10B981" else strokeHex(),
+                12f
+            )
+        }
+        paintWrap()
+        wrapChip.setOnClickListener {
+            sv.setWrapWalls(!sv.isWrapWalls())
+            paintWrap()
+        }
+
+        val dpadToggle = TextView(this).apply {
+            text = "D-Pad"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.create("monospace", Typeface.BOLD)
+            isClickable = true
+            isFocusable = true
+        }
+        fun paintDpad() {
+            dpadToggle.setTextColor(Color.parseColor(if (showDpad) "#06B6D4" else textSecondaryHex()))
+            dpadToggle.background = pillDrawable(
+                if (showDpad) (if (darkMode) "#071B24" else "#ECFEFF") else (if (darkMode) "#0E0E12" else "#FFFFFF"),
+                if (showDpad) "#06B6D4" else strokeHex(),
+                12f
+            )
+        }
+        paintDpad()
+        dpadToggle.setOnClickListener {
+            showDpad = !showDpad
+            dpadRow.visibility = if (showDpad) View.VISIBLE else View.GONE
+            paintDpad()
+        }
+
         val restartBtn = actionButton("Restart", GameHubIcons.Kind.RESET)
-        restartBtn.setOnClickListener { sv.restartGame() }
-        col.addView(restartBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)))
+        restartBtn.setOnClickListener {
+            sv.restartGame()
+            paintPause()
+        }
+
+        ctrlRow.addView(pauseBtn, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(4) })
+        ctrlRow.addView(wrapChip, LinearLayout.LayoutParams(0, dp(48), 0.9f).apply { marginEnd = dp(4) })
+        ctrlRow.addView(dpadToggle, LinearLayout.LayoutParams(0, dp(48), 0.9f).apply { marginEnd = dp(4) })
+        ctrlRow.addView(restartBtn, LinearLayout.LayoutParams(0, dp(48), 1.3f))
+        col.addView(ctrlRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)))
+
         sv.resume()
         return col
     }
@@ -887,7 +1333,7 @@ class GameHubActivity : AppCompatActivity() {
     private fun buildMarbleDropTab(): View {
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(16))
+            setPadding(dp(14), dp(10), dp(14), dp(14))
         }
         val statsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val scoreChip = metricChip("SCORE", "0")
@@ -898,28 +1344,77 @@ class GameHubActivity : AppCompatActivity() {
         statsRow.addView(comboChip.first, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(4) })
         col.addView(statsRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
-        val mv = MarbleDropView(
+        lateinit var mv: MarbleDropView
+        mv = MarbleDropView(
             context = this,
             darkMode = darkMode,
             readOnlyDecoy = duressDecoy,
-            onStateChanged = { score, high, combo, _, _ ->
+            onStateChanged = { score, high, combo, _, gameOver ->
                 scoreChip.second.text = score.toString()
                 bestChip.second.text = high.toString()
                 comboChip.second.text = "x${maxOf(1, combo)}"
+                if (!duressDecoy && gameOver && score > 0) {
+                    AchievementStore.recordMetric(this, "marble", score, combo)
+                    LeaderboardStore.submitScore(this, LeaderboardStore.BOARD_MARBLE, score, "x${maxOf(1, combo)} combo")
+                }
             }
         )
         marbleView?.release()
         marbleView = mv
+
+        val layoutRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        val layoutChips = ArrayList<TextView>()
+        MarbleDropEngine.BoardLayout.values().forEach { bl ->
+            val chip = TextView(this).apply {
+                text = bl.label
+                gravity = Gravity.CENTER
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    mv.setBoardLayout(bl)
+                    MarbleDropEngine.BoardLayout.values().forEachIndexed { idx, opt ->
+                        val active = opt == mv.currentLayout()
+                        layoutChips[idx].setTextColor(Color.parseColor(if (active) "#F59E0B" else textSecondaryHex()))
+                        layoutChips[idx].background = pillDrawable(
+                            if (active) (if (darkMode) "#2A1B06" else "#FEF3C7") else (if (darkMode) "#0E0E12" else "#FFFFFF"),
+                            if (active) "#F59E0B" else strokeHex(),
+                            10f
+                        )
+                    }
+                }
+            }
+            layoutChips.add(chip)
+            layoutRow.addView(chip, LinearLayout.LayoutParams(0, dp(40), 1f).apply {
+                marginStart = dp(2)
+                marginEnd = dp(2)
+            })
+        }
+        MarbleDropEngine.BoardLayout.values().forEachIndexed { idx, opt ->
+            val active = opt == mv.currentLayout()
+            layoutChips[idx].setTextColor(Color.parseColor(if (active) "#F59E0B" else textSecondaryHex()))
+            layoutChips[idx].background = pillDrawable(
+                if (active) (if (darkMode) "#2A1B06" else "#FEF3C7") else (if (darkMode) "#0E0E12" else "#FFFFFF"),
+                if (active) "#F59E0B" else strokeHex(),
+                10f
+            )
+        }
+        col.addView(layoutRow)
+
         col.addView(
             mv,
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
-                topMargin = dp(12)
-                bottomMargin = dp(12)
+                topMargin = dp(10)
+                bottomMargin = dp(10)
             }
         )
 
         val hintText = TextView(this).apply {
-            text = "Drag to aim · Release to drop (touch only)"
+            text = "Drag to aim · Hit moving Golden peg for 3x Fever"
             gravity = Gravity.CENTER
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.create("monospace", Typeface.NORMAL)
@@ -933,6 +1428,286 @@ class GameHubActivity : AppCompatActivity() {
         col.addView(resetBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)))
         mv.resume()
         return col
+    }
+
+    private fun buildBrickBreakerTab(): View {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(14))
+        }
+        val statsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val scoreChip = metricChip("SCORE", "0")
+        val bestChip = metricChip("BEST", "0")
+        val lvlChip = metricChip("LVL", "1")
+        val livesChip = metricChip("LIVES", "3")
+        statsRow.addView(scoreChip.first, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.1f).apply { marginEnd = dp(3) })
+        statsRow.addView(bestChip.first, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.1f).apply { marginStart = dp(3); marginEnd = dp(3) })
+        statsRow.addView(lvlChip.first, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.8f).apply { marginStart = dp(3); marginEnd = dp(3) })
+        statsRow.addView(livesChip.first, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.8f).apply { marginStart = dp(3) })
+        col.addView(statsRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+
+        val levelScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            setPadding(0, dp(8), 0, 0)
+        }
+        val levelRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        levelScroll.addView(levelRow)
+        col.addView(levelScroll)
+
+        lateinit var bv: BrickBreakerView
+        fun rebuildLevelChips() {
+            levelRow.removeAllViews()
+            val maxLvl = bv.maxUnlockedLevel().coerceIn(1, 16)
+            val curLvl = bv.currentLevel()
+            for (l in 1..maxLvl) {
+                val active = l == curLvl
+                val chip = TextView(this).apply {
+                    text = "L$l"
+                    gravity = Gravity.CENTER
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    typeface = Typeface.create("monospace", Typeface.BOLD)
+                    setPadding(dp(12), dp(6), dp(12), dp(6))
+                    setTextColor(Color.parseColor(if (active) "#EC4899" else textSecondaryHex()))
+                    background = pillDrawable(
+                        if (active) (if (darkMode) "#280B1A" else "#FCE7F3") else (if (darkMode) "#0E0E12" else "#FFFFFF"),
+                        if (active) "#EC4899" else strokeHex(),
+                        10f
+                    )
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        bv.selectLevel(l)
+                        rebuildLevelChips()
+                    }
+                }
+                levelRow.addView(chip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(38)).apply {
+                    marginEnd = dp(4)
+                })
+            }
+        }
+
+        bv = BrickBreakerView(
+            context = this,
+            darkMode = darkMode,
+            readOnlyDecoy = duressDecoy,
+            onStateChanged = { score, best, level, lives, _ ->
+                scoreChip.second.text = score.toString()
+                bestChip.second.text = best.toString()
+                lvlChip.second.text = level.toString()
+                livesChip.second.text = lives.toString()
+                rebuildLevelChips()
+            }
+        )
+        brickBreakerView?.release()
+        brickBreakerView = bv
+        rebuildLevelChips()
+
+        col.addView(
+            bv,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                topMargin = dp(8)
+                bottomMargin = dp(10)
+            }
+        )
+
+        val ctrlRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val pauseBtn = FrameLayout(this).apply {
+            isClickable = true
+            isFocusable = true
+            contentDescription = "Pause or resume Brick Breaker"
+        }
+        val pauseIcon = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
+        pauseBtn.addView(pauseIcon, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+        fun paintPause() {
+            val p = bv.isPaused()
+            pauseBtn.background = pillDrawable(if (darkMode) "#0E0E12" else "#FFFFFF", strokeHex(), 12f)
+            pauseIcon.setImageDrawable(
+                GameHubIcons.create(
+                    if (p) GameHubIcons.Kind.PLAY else GameHubIcons.Kind.PAUSE,
+                    Color.parseColor("#EC4899")
+                )
+            )
+        }
+        paintPause()
+        pauseBtn.setOnClickListener {
+            bv.togglePause()
+            paintPause()
+        }
+
+        val dailyBtn = actionButton("Daily Seed", GameHubIcons.Kind.BRICK_BREAKER)
+        dailyBtn.setOnClickListener {
+            val today = AchievementEngine.computeTodayYyyyMmDd()
+            bv.startDailyChallenge(today)
+            dailyBtn.text = "Daily $today"
+            paintPause()
+        }
+
+        val restartBtn = actionButton("New Game", GameHubIcons.Kind.RESET)
+        restartBtn.setOnClickListener {
+            bv.restartGame()
+            dailyBtn.text = "Daily Seed"
+            paintPause()
+        }
+
+        ctrlRow.addView(pauseBtn, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(6) })
+        ctrlRow.addView(dailyBtn, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(6) })
+        ctrlRow.addView(restartBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
+        col.addView(ctrlRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)))
+
+        bv.resume()
+        return col
+    }
+
+    private fun showReactionDuelModal() {
+        val d = android.app.Dialog(this)
+        d.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        d.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = pillDrawable(if (darkMode) "#0E0E12" else "#FFFFFF", strokeHex(), 16f)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        val duel = ReactionDuelView(
+            context = this,
+            darkMode = darkMode,
+            readOnlyDecoy = duressDecoy,
+            onMatchEvent = { _, _, matchWinner, _ ->
+                if (!duressDecoy && matchWinner != ReactionDuelEngine.Player.NONE) {
+                    AchievementStore.recordMetric(this, "duel", 1, 0)
+                }
+            }
+        )
+        reactionDuelView?.release()
+        reactionDuelView = duel
+        box.addView(duel, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(420)))
+        val closeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(8), 0, 0) }
+        val resetBtn = actionButton("Reset", GameHubIcons.Kind.RESET)
+        resetBtn.setOnClickListener { duel.resetDuel() }
+        val closeBtn = actionButton("Close", GameHubIcons.Kind.CLOSE)
+        closeBtn.setOnClickListener { d.dismiss() }
+        closeRow.addView(resetBtn, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(6) })
+        closeRow.addView(closeBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
+        box.addView(closeRow)
+        d.setOnDismissListener {
+            duel.release()
+            if (reactionDuelView === duel) reactionDuelView = null
+        }
+        d.setContentView(box)
+        d.window?.setLayout((resources.displayMetrics.widthPixels * 0.94f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+        d.show()
+    }
+
+    private fun showTrophyCaseModal() {
+        val unlocked = AchievementStore.loadUnlocked(this)
+        val d = android.app.Dialog(this)
+        d.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        d.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = pillDrawable(if (darkMode) "#0E0E12" else "#FFFFFF", strokeHex(), 16f)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        box.addView(cardTitle("Trophy Case (${unlocked.size} / ${AchievementEngine.ALL_ACHIEVEMENTS.size})"))
+        val scroll = ScrollView(this)
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(8), 0, dp(8)) }
+        AchievementEngine.ALL_ACHIEVEMENTS.forEach { ach ->
+            val got = ach.id in unlocked
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                background = pillDrawable(if (darkMode) "#111520" else "#F8FAFC", if (got) "#10B981" else strokeHex(), 10f)
+            }
+            row.addView(TextView(this).apply {
+                text = (if (got) "[UNLOCKED] " else "[LOCKED] ") + ach.title + " · " + ach.category
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                setTextColor(Color.parseColor(if (got) "#10B981" else textPrimaryHex()))
+            })
+            row.addView(TextView(this).apply {
+                text = ach.description
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setTextColor(Color.parseColor(textSecondaryHex()))
+            })
+            list.addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
+        }
+        scroll.addView(list)
+        box.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(340)))
+        val closeBtn = actionButton("Done", GameHubIcons.Kind.CLOSE)
+        closeBtn.setOnClickListener { d.dismiss() }
+        box.addView(closeBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)))
+        d.setContentView(box)
+        d.window?.setLayout((resources.displayMetrics.widthPixels * 0.92f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+        d.show()
+    }
+
+    private fun showLeaderboardsModal() {
+        val boards = listOf(
+            LeaderboardStore.BOARD_2048 to "2048",
+            LeaderboardStore.BOARD_REACTION to "Reaction (ms)",
+            LeaderboardStore.BOARD_SNAKE to "Snake",
+            LeaderboardStore.BOARD_MARBLE to "Marble",
+            LeaderboardStore.BOARD_BRICK to "Bricks"
+        )
+        val d = android.app.Dialog(this)
+        d.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        d.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = pillDrawable(if (darkMode) "#0E0E12" else "#FFFFFF", strokeHex(), 16f)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        box.addView(cardTitle("Offline Top-5 Leaderboards"))
+        val tabs = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; setPadding(0, dp(8), 0, dp(8)) }
+        val tabRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        tabs.addView(tabRow)
+        box.addView(tabs)
+        val rowsHost = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        box.addView(rowsHost, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(240)))
+
+        fun renderBoard(boardId: String, label: String) {
+            rowsHost.removeAllViews()
+            val entries = LeaderboardStore.loadTop5(this, boardId)
+            if (entries.isEmpty()) {
+                rowsHost.addView(cardSubtitle("No scores recorded yet for $label."))
+                return
+            }
+            entries.forEachIndexed { idx, e ->
+                val suffix = if (boardId == LeaderboardStore.BOARD_REACTION) " ms" else ""
+                val tag = if (e.isDaily) " · DAILY" else ""
+                val tv = TextView(this).apply {
+                    text = "#${idx + 1}   ${e.score}$suffix   (${e.detail}$tag)"
+                    typeface = Typeface.create("monospace", Typeface.BOLD)
+                    fontFeatureSettings = "tnum"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                    setTextColor(Color.parseColor(textPrimaryHex()))
+                    setPadding(dp(10), dp(10), dp(10), dp(10))
+                    background = pillDrawable(if (darkMode) "#111520" else "#F8FAFC", strokeHex(), 10f)
+                }
+                rowsHost.addView(tv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
+            }
+        }
+
+        boards.forEachIndexed { i, (id, label) ->
+            val chip = TextView(this).apply {
+                text = label
+                gravity = Gravity.CENTER
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                setTextColor(Color.parseColor("#06B6D4"))
+                background = pillDrawable(if (darkMode) "#111520" else "#F8FAFC", strokeHex(), 10f)
+                isClickable = true; isFocusable = true
+                setOnClickListener { renderBoard(id, label) }
+            }
+            tabRow.addView(chip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(40)).apply { marginEnd = dp(6) })
+            if (i == 0) renderBoard(id, label)
+        }
+        val closeBtn = actionButton("Done", GameHubIcons.Kind.CLOSE)
+        closeBtn.setOnClickListener { d.dismiss() }
+        box.addView(closeBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(48)))
+        d.setContentView(box)
+        d.window?.setLayout((resources.displayMetrics.widthPixels * 0.92f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+        d.show()
     }
 
     private fun buildPermissionRow(): View {

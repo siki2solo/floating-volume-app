@@ -137,12 +137,39 @@ class AsmChatPanelController(
         runCatching { dialog.show() }.onFailure { activeDialogs.remove(dialog) }
     }
 
+    fun openActiveModelStudio() {
+        val activeName = orchestrator.getRuntimeCapabilitiesReadout().substringBefore(" |").ifBlank { "Active Model" }
+        val installed = modelManager.listInstalledModels()
+        val target = installed.firstOrNull { it.isActive } ?: installed.firstOrNull()
+        val meta = target?.let { LocalModelManager.inspectModelFile(File(it.path)) }
+            ?: ModelMetadataReport(ModelContainerFormat.LITERT_LM, validHeader = true)
+        ModelStudioSheet.show(
+            context = context,
+            modelTitle = target?.name ?: activeName,
+            modelKey = target?.name ?: "default_studio",
+            format = meta.format,
+            capabilities = meta.capabilities,
+            isDark = isDarkTheme,
+            orchestrator = orchestrator
+        )
+    }
+
+    fun openModelCompareSheet() {
+        ModelCompareSheet.show(
+            context = context,
+            installedModels = modelManager.listInstalledModels(),
+            isDark = isDarkTheme,
+            orchestrator = orchestrator
+        )
+    }
+
+    private val mcpBridgeClient = LocalMcpBridgeClient()
     private val agentToolEngine = AgentToolEngine(
         context = context,
         prefs = prefs,
         ragStore = store,
         salienceSensor = SlimeSalienceSensor(),
-        mcpClient = LocalMcpBridgeClient()
+        mcpClient = mcpBridgeClient
     )
     private val reactUiHelper = ChatReActUiHelper(context) { isDarkTheme }
     private val historySheetController by lazy {
@@ -229,6 +256,7 @@ class AsmChatPanelController(
     private var isGenerating: Boolean = false
     private var isListeningMic: Boolean = false
     private val isRecordingAudioFlag = AtomicBoolean(false)
+    private var lastTtftMs: Long = 0L
     private var currentCtx: Int = 2048
     private var currentThreads: Int = 3
 
@@ -889,6 +917,9 @@ class AsmChatPanelController(
             ttsAutoRead = !ttsAutoRead
             updateToggleLabels()
         }
+        val btnExportMd = makeActionChip("⤵ .md", colorCyan) {
+            onExportSingleChat(activeSession, DataExportHubController.SingleChatFormat.MARKDOWN)
+        }
         tvRamMetrics = TextView(context).apply {
             text = "0/${currentCtx} tok · ~64MB"
             setTextColor(colorMuted)
@@ -905,6 +936,7 @@ class AsmChatPanelController(
         actionStripRow.addView(btnVoiceLoopToggle, wrapMarginEnd(6))
         actionStripRow.addView(btnThinkToggle, wrapMarginEnd(6))
         actionStripRow.addView(btnTtsToggle, wrapMarginEnd(6))
+        actionStripRow.addView(btnExportMd, wrapMarginEnd(6))
         actionStripRow.addView(tvRamMetrics)
         chatActionStripScroll.addView(actionStripRow)
         telemetryCard.addView(chatActionStripScroll)
@@ -1058,6 +1090,34 @@ class AsmChatPanelController(
         inputRow.addView(etPrompt)
         inputRow.addView(btnSendStop)
 
+        // Compact Slash Commands Strip (/sum, /ocr, /tldr, /fix, /translate)
+        val slashScroll = HorizontalScrollView(context).apply { isHorizontalScrollBarEnabled = false }
+        val slashRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        listOf(
+            "/sum" to "Summarize concisely in 3 bullets: ",
+            "/ocr" to "Read & organize the attached screenshot or OCR text: ",
+            "/tldr" to "TL;DR key takeaways & next actions: ",
+            "/fix" to "Check and fix mistakes/grammar clearly: ",
+            "/translate" to "Translate clearly into English: "
+        ).forEach { (cmd, template) ->
+            slashRow.addView(makeActionChip(cmd, colorCyan) {
+                if (cmd == "/ocr" && pendingOcrBitmap == null && pendingOcrAttachment == null) {
+                    attachLastSmartScreenshot()
+                }
+                val existing = etPrompt.text.toString().trim()
+                val nextText = if (existing.isEmpty()) template else "$template$existing"
+                etPrompt.setText(nextText)
+                etPrompt.setSelection(nextText.length)
+            }, wrapMarginEnd(6))
+        }
+        slashScroll.addView(slashRow)
+
+        composerCard.addView(slashScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            bottomMargin = dp(6)
+        })
         composerCard.addView(attachScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             bottomMargin = dp(6)
         })
@@ -2610,6 +2670,8 @@ class AsmChatPanelController(
             )
 
             var finalTps = 0f
+            val streamStartMs = SystemClock.uptimeMillis()
+            lastTtftMs = 0L
             val stepRawBuf = StringBuilder()
             var lastRawFull = ""
 
@@ -2638,9 +2700,22 @@ class AsmChatPanelController(
                             visionBudget = visionBudget,
                             imageBitmap = if (stepIndex == 1) attachedBmp else null,
                             audioWavBytes = if (stepIndex == 1) attachedWav else null,
-                            onToken = { piece, _ ->
+                            onToken = { piece, tokPerSec ->
+                                if (lastTtftMs == 0L) {
+                                    lastTtftMs = (SystemClock.uptimeMillis() - streamStartMs).coerceAtLeast(1L)
+                                }
                                 stepRawBuf.append(piece)
                                 onChunk(piece)
+                                if (tokPerSec > 0f && ::tvRamMetrics.isInitialized) {
+                                    postUiSafe {
+                                        tvRamMetrics.text = String.format(
+                                            Locale.US,
+                                            "TTFT %dms · %.1f tok/s",
+                                            lastTtftMs,
+                                            tokPerSec
+                                        )
+                                    }
+                                }
                             }
                         )
                         res.fold(
@@ -2783,6 +2858,14 @@ class AsmChatPanelController(
         btnSendStop.text = "Send"
         btnSendStop.background = makeRoundDrawable(colorAccent, colorAccent, 12)
         updateModelStatusPill(orchestrator.isModelLoaded())
+        if (::tvRamMetrics.isInitialized && (lastTtftMs > 0L || finalTps > 0f)) {
+            tvRamMetrics.text = String.format(
+                Locale.US,
+                "TTFT %dms · %.1f tok/s",
+                lastTtftMs,
+                finalTps
+            )
+        }
         streamingCardRef = null
         streamingStepBadge = null
         streamingBubbleText = null
@@ -3358,6 +3441,69 @@ class AsmChatPanelController(
         if (::tvKvLockHint.isInitialized) {
             tvKvLockHint.visibility = if (snap.isDeltaNetLocked) View.VISIBLE else View.GONE
         }
+
+        // 5. Idle Auto-Unload Timer (0 MB standby when inactive)
+        enginePillHost.addView(makeSectionLabel("Idle Model Auto-Unload (Saves RAM)"))
+        val curIdleMins = modelManager.getIdleAutoUnloadMinutes()
+        enginePillHost.addView(makeSingleLinePillRow(
+            options = listOf(
+                "2" to "2m",
+                "5" to "5m",
+                "15" to "15m",
+                "0" to "Never"
+            ),
+            activeKey = curIdleMins.toString()
+        ) { chosen ->
+            modelManager.setIdleAutoUnloadMinutes(chosen.toIntOrNull() ?: 5)
+            refreshEngineSettingsPills(orchestrator.getSnapshot())
+        })
+
+        // 6. Voice Loop Mic Mode & TTS Speed + MCP Audit Log
+        enginePillHost.addView(makeSectionLabel("Voice Loop Mic & TTS Speed"))
+        val curMicMode = AgentVoiceLoopController.getMicMode(prefs).id
+        enginePillHost.addView(makeSingleLinePillRow(
+            options = listOf(
+                AgentVoiceLoopController.MicMode.TOGGLE.id to "Tap Toggle",
+                AgentVoiceLoopController.MicMode.PUSH_TO_TALK.id to "Push-to-Talk"
+            ),
+            activeKey = curMicMode
+        ) { chosen ->
+            prefs.edit().putString(AgentVoiceLoopController.KEY_VOICE_MIC_MODE, chosen).apply()
+            refreshEngineSettingsPills(orchestrator.getSnapshot())
+        })
+        val curTtsRate = prefs.getFloat(AgentVoiceLoopController.KEY_TTS_RATE, 1.0f)
+        val activeRateKey = when {
+            curTtsRate < 0.95f -> "0.9"
+            curTtsRate > 1.10f -> "1.2"
+            else -> "1.0"
+        }
+        enginePillHost.addView(makeSingleLinePillRow(
+            options = listOf("0.9" to "TTS 0.9x", "1.0" to "TTS 1.0x", "1.2" to "TTS 1.2x"),
+            activeKey = activeRateKey
+        ) { chosen ->
+            val r = chosen.toFloatOrNull() ?: 1.0f
+            voiceLoopController.setTtsRatePitch(r, 1.0f)
+            refreshEngineSettingsPills(orchestrator.getSnapshot())
+        })
+        enginePillHost.addView(makeActionChip("Inspect MCP Audit Log (${mcpBridgeClient.getAuditLog().size})", colorCyan) {
+            val entries = mcpBridgeClient.getAuditLog()
+            val msg = if (entries.isEmpty()) {
+                "No MCP bridge calls recorded yet."
+            } else {
+                entries.joinToString("\n") { e ->
+                    "[${if (e.ok) "OK" else "FAIL"}] ${e.method} (${e.toolName}): ${e.detail}"
+                }
+            }
+            FerriteDialogCompat.showDialog(
+                context = context,
+                title = "MCP Tool Call Audit (Redacted)",
+                message = msg,
+                positiveText = "Close",
+                neutralText = if (entries.isNotEmpty()) "Clear Log" else null,
+                onNeutral = { mcpBridgeClient.clearAuditLog() },
+                isDark = isDarkTheme
+            )
+        })
     }
 
     private fun rebuildModelFilterBar() {
@@ -3571,7 +3717,13 @@ class AsmChatPanelController(
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
+            val tierBadge = modelManager.recommendModelTier(
+                preset,
+                orchestrator.readTotalRamMb(),
+                freeDiskBytes / (1024L * 1024L)
+            )
             tagRow.addView(makeBadgeView(preset.roleTag, roleTagColor(preset.roleTag)), wrapMarginEnd(6))
+            tagRow.addView(makeBadgeView("${tierBadge.label} · ${tierBadge.speedHint}", colorCyan), wrapMarginEnd(6))
             tagRow.addView(makeBadgeView(fitLabel, fitColor), wrapMarginEnd(6))
             tagRow.addView(
                 makeBadgeView(

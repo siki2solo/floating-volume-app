@@ -19,11 +19,11 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.media.ExifInterface
 import android.net.Uri
-import android.os.Build
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.ArrayDeque
 import java.util.UUID
+import java.util.concurrent.ExecutorService
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.hypot
@@ -34,7 +34,12 @@ import kotlin.math.sin
 
 /**
  * Core document & raster drawing engine for Ferrite Sketch.
- * Allocated strictly while SketchMiniActivity is alive; call dispose() onDestroy() for 0 MB standby RAM.
+ * Features:
+ * - Layer blend modes, alpha lock, layer lock, & undoable layer ops
+ * - Lazy dirty-tile undo backup & dirty-tile cache invalidation (zero per-move allocs)
+ * - Symmetry drawing (Off / Mirror X / Mirror Y / Quad)
+ * - Background-offloaded scanline flood fill & speedpaint JPEG disk spill
+ * - Optional non-exported Reference Image overlay & live interactive Text/Image transform staging
  */
 class SketchEngine(
     private val cacheRootDir: File,
@@ -59,7 +64,8 @@ class SketchEngine(
         IMAGE,
         BLUR,
         LIQUIFY,
-        MOSAIC
+        MOSAIC,
+        BEZIER
     }
 
     enum class GridMode { OFF, CELLS, CROSSES, DOTS, HEX, LINES }
@@ -68,12 +74,35 @@ class SketchEngine(
     enum class ShapeKind { RECT, ROUNDED_RECT, OVAL, TRIANGLE }
     enum class SelectionMode { RECT, ELLIPSE, FREEHAND, POLY_LASSO }
 
+    enum class LayerBlendMode(val label: String) {
+        NORMAL("Normal"),
+        MULTIPLY("Multiply"),
+        SCREEN("Screen"),
+        OVERLAY("Overlay"),
+        DARKEN("Darken"),
+        LIGHTEN("Lighten"),
+        ADD("Add");
+
+        fun porterDuffMode(): PorterDuff.Mode = when (this) {
+            NORMAL -> PorterDuff.Mode.SRC_OVER
+            MULTIPLY -> PorterDuff.Mode.MULTIPLY
+            SCREEN -> PorterDuff.Mode.SCREEN
+            OVERLAY -> PorterDuff.Mode.OVERLAY
+            DARKEN -> PorterDuff.Mode.DARKEN
+            LIGHTEN -> PorterDuff.Mode.LIGHTEN
+            ADD -> PorterDuff.Mode.ADD
+        }
+    }
+
     class Layer(
         val id: String = UUID.randomUUID().toString(),
         var name: String,
         var bitmap: Bitmap,
         var opacity: Int = 255,
-        var visible: Boolean = true
+        var visible: Boolean = true,
+        var blendMode: LayerBlendMode = LayerBlendMode.NORMAL,
+        var alphaLock: Boolean = false,
+        var locked: Boolean = false
     )
 
     data class SelectionBuffer(
@@ -85,7 +114,44 @@ class SketchEngine(
         var rotationDeg: Float = 0f
     )
 
-    data class SpeedpaintFrame(val width: Int, val height: Int, val jpegBytes: ByteArray)
+    data class ReferenceOverlay(
+        var bitmap: Bitmap,
+        var centerX: Float,
+        var centerY: Float,
+        var scale: Float = 1f,
+        var alphaPct: Int = 55,
+        var visible: Boolean = true
+    )
+
+    data class PendingTextOverlay(
+        var text: String,
+        var centerX: Float,
+        var centerY: Float,
+        var scale: Float = 1f,
+        var rotationDeg: Float = 0f
+    )
+
+    data class PendingImageOverlay(
+        var bitmap: Bitmap,
+        var centerX: Float,
+        var centerY: Float,
+        var scale: Float = 1f,
+        var rotationDeg: Float = 0f,
+        var roundedCorners: Boolean = false,
+        var alphaPct: Int = 100
+    )
+
+    data class PreparedFillJob(
+        val layerId: String,
+        val seedX: Int,
+        val seedY: Int,
+        val fillColor: Int,
+        val tolerance: Int,
+        val refPx: IntArray,
+        val dstBefore: IntArray,
+        val w: Int,
+        val h: Int
+    )
 
     var canvasWidth: Int = initialWidth.coerceIn(8, 4096)
         private set
@@ -102,6 +168,13 @@ class SketchEngine(
     var gridMode: GridMode = GridMode.OFF
     var gridSizePx: Int = 64
     var gridContrastPct: Int = 32
+    var symmetryMode: SketchBrushEngine.SymmetryMode = SketchBrushEngine.SymmetryMode.OFF
+    var perspectiveMode: SketchBrushEngine.PerspectiveMode = SketchBrushEngine.PerspectiveMode.OFF
+    var perspectiveSnapEnabled: Boolean = false
+    var vp1X: Float = initialWidth * 0.25f
+    var vp1Y: Float = initialHeight * 0.45f
+    var vp2X: Float = initialWidth * 0.78f
+    var vp2Y: Float = initialHeight * 0.45f
 
     // Pixel-art mode
     var pixelArtMode: Boolean = false
@@ -138,15 +211,22 @@ class SketchEngine(
     var textAlign: Paint.Align = Paint.Align.CENTER
     var activeTypeface: Typeface = Typeface.DEFAULT_BOLD
 
-    // Active selection floating layer
+    // Active transform overlays
     var selection: SelectionBuffer? = null
         private set
     val polyLassoPoints: MutableList<Pair<Float, Float>> = mutableListOf()
+    var pendingText: PendingTextOverlay? = null
+    var pendingImage: PendingImageOverlay? = null
+    var referenceOverlay: ReferenceOverlay? = null
 
     // Viewport matrix (single source of truth)
     val viewportMatrix: Matrix = Matrix()
     val inverseMatrix: Matrix = Matrix()
     var rotationLocked: Boolean = false
+
+    // Optional background worker for speedpaint spill & budget enforcement
+    var backgroundExecutor: ExecutorService? = null
+    var onLayerLockedWarning: (() -> Unit)? = null
 
     // Dirty-rect undo store
     val undoStore = SketchUndoStore(cacheRootDir)
@@ -166,12 +246,32 @@ class SketchEngine(
         }
     }
 
-    // Speedpaint recorded snapshots (bounded low-res JPEGs)
-    private val speedpaintFrames = mutableListOf<SpeedpaintFrame>()
-    private val maxSpeedpaintFrames = 180
+    // Reusable stroke/composite drawing objects (zero per-move heap allocations)
+    private val compositePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val stampPath = Path()
+    private val stampRect = RectF()
+    private val stampCanvas = Canvas()
+    private val xferClear = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+    private val xferSrcAtop = PorterDuffXfermode(PorterDuff.Mode.SRC_ATOP)
+    private val xferDarken = PorterDuffXfermode(PorterDuff.Mode.DARKEN)
+    private val xferLighten = PorterDuffXfermode(PorterDuff.Mode.LIGHTEN)
+    private val xferScreen = PorterDuffXfermode(PorterDuff.Mode.SCREEN)
+    private val blendModeXferCache = HashMap<LayerBlendMode, PorterDuffXfermode>(8)
+    private val blurFilterCache = object : LinkedHashMap<Int, BlurMaskFilter>(12, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, BlurMaskFilter>?): Boolean = size > 12
+    }
 
-    // Working stroke snapshot for dirty-rect diff
-    private var pendingStrokeBefore: Bitmap? = null
+    // Disk-spilled speedpaint frames (zero JPEG heap accumulation)
+    private val speedpaintDir = File(cacheRootDir, "ferrite_sketch_sp_" + UUID.randomUUID().toString().take(8)).apply {
+        mkdirs()
+    }
+    private val speedpaintFiles = java.util.Collections.synchronizedList(mutableListOf<File>())
+    private var speedpaintSeq = 0
+    private val maxSpeedpaintFrames = 240
+
+    // Lazy dirty-tile backup for current stroke (replaces full-bitmap copy on beginStroke)
+    private val backedUpTiles = HashMap<Long, Bitmap>()
     private var pendingStrokeRect: SketchUndoPolicy.DirtyRect? = null
     private var pendingStrokeLayerId: String? = null
     private var strokeSeedCounter = 1
@@ -194,6 +294,14 @@ class SketchEngine(
         )
     }
 
+    private fun tileKey(tx: Int, ty: Int): Long =
+        (tx.toLong() shl 32) or (ty.toLong() and 0xFFFFFFFFL)
+
+    private fun xferForBlend(mode: LayerBlendMode): PorterDuffXfermode? {
+        if (mode == LayerBlendMode.NORMAL) return null
+        return blendModeXferCache.getOrPut(mode) { PorterDuffXfermode(mode.porterDuffMode()) }
+    }
+
     private fun createBlankLayer(name: String): Layer {
         val bmp = Bitmap.createBitmap(canvasWidth, canvasHeight, Bitmap.Config.ARGB_8888)
         return Layer(name = name, bitmap = bmp)
@@ -208,18 +316,20 @@ class SketchEngine(
             compositeDirty = true
         }
         if (compositeDirty) {
-            val c = Canvas(comp)
-            c.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-            val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-            if (pixelArtMode && !pixelArtAntiAlias) p.isFilterBitmap = false
-            layers.forEach { layer ->
+            stampCanvas.setBitmap(comp)
+            stampCanvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+            compositePaint.isFilterBitmap = !(pixelArtMode && !pixelArtAntiAlias)
+            for (i in layers.indices) {
+                val layer = layers[i]
                 if (layer.visible && !layer.bitmap.isRecycled) {
-                    p.alpha = layer.opacity.coerceIn(0, 255)
-                    c.drawBitmap(layer.bitmap, 0f, 0f, p)
+                    compositePaint.alpha = layer.opacity.coerceIn(0, 255)
+                    compositePaint.xfermode = xferForBlend(layer.blendMode)
+                    stampCanvas.drawBitmap(layer.bitmap, 0f, 0f, compositePaint)
                 }
             }
+            compositePaint.xfermode = null
+            compositePaint.alpha = 255
             compositeDirty = false
-            syncMemoryAccounting()
         }
         return comp
     }
@@ -233,6 +343,32 @@ class SketchEngine(
         }
         c.drawBitmap(getCompositeBitmap(), 0f, 0f, null)
         return out
+    }
+
+    fun renderThumbnailJpeg(maxEdge: Int = 256): ByteArray? {
+        return runCatching {
+            val comp = renderFlattenedWithBackground()
+            val scale = min(maxEdge.toFloat() / comp.width, maxEdge.toFloat() / comp.height).coerceAtMost(1f)
+            val tw = (comp.width * scale).roundToInt().coerceAtLeast(32)
+            val th = (comp.height * scale).roundToInt().coerceAtLeast(32)
+            val thumb = Bitmap.createScaledBitmap(comp, tw, th, true)
+            if (thumb !== comp) comp.recycle()
+            val bos = ByteArrayOutputStream()
+            thumb.compress(Bitmap.CompressFormat.JPEG, 78, bos)
+            thumb.recycle()
+            bos.toByteArray()
+        }.getOrNull()
+    }
+
+    fun renderLayerThumbnail(layerIndex: Int, sizePx: Int = 96): Bitmap? {
+        val layer = layers.getOrNull(layerIndex) ?: return null
+        if (layer.bitmap.isRecycled) return null
+        return runCatching {
+            val scale = min(sizePx.toFloat() / canvasWidth, sizePx.toFloat() / canvasHeight).coerceAtMost(1f)
+            val tw = (canvasWidth * scale).roundToInt().coerceAtLeast(16)
+            val th = (canvasHeight * scale).roundToInt().coerceAtLeast(16)
+            Bitmap.createScaledBitmap(layer.bitmap, tw, th, true)
+        }.getOrNull()
     }
 
     fun obtainTile(tx: Int, ty: Int): Bitmap {
@@ -251,8 +387,25 @@ class SketchEngine(
             c.drawBitmap(comp, Rect(srcLeft, srcTop, srcLeft + srcW, srcTop + srcH), Rect(0, 0, srcW, srcH), null)
         }
         tileCache[key] = bmp
-        syncMemoryAccounting()
         return bmp
+    }
+
+    fun invalidateDirtyTiles(rect: SketchUndoPolicy.DirtyRect?) {
+        compositeDirty = true
+        if (rect == null) {
+            invalidateTilesAndComposite()
+            return
+        }
+        val minTx = (rect.left / tileSizePx).coerceAtLeast(0)
+        val maxTx = ((rect.right - 1).coerceAtLeast(rect.left) / tileSizePx).coerceAtLeast(0)
+        val minTy = (rect.top / tileSizePx).coerceAtLeast(0)
+        val maxTy = ((rect.bottom - 1).coerceAtLeast(rect.top) / tileSizePx).coerceAtLeast(0)
+        for (ty in minTy..maxTy) {
+            for (tx in minTx..maxTx) {
+                val key = "$tx:$ty:$canvasWidth:$canvasHeight"
+                tileCache.remove(key)?.let { recycleOrPoolTile(it) }
+            }
+        }
     }
 
     private fun invalidateTilesAndComposite() {
@@ -322,19 +475,66 @@ class SketchEngine(
         val x = cx.toInt()
         val y = cy.toInt()
         if (x !in 0 until canvasWidth || y !in 0 until canvasHeight) return null
+        val ref = referenceOverlay
         val c = getCompositeBitmap().getPixel(x, y)
+        if (Color.alpha(c) == 0 && ref != null && ref.visible && !ref.bitmap.isRecycled) {
+            val rx = ((x - ref.centerX) / ref.scale + ref.bitmap.width / 2f).roundToInt()
+            val ry = ((y - ref.centerY) / ref.scale + ref.bitmap.height / 2f).roundToInt()
+            if (rx in 0 until ref.bitmap.width && ry in 0 until ref.bitmap.height) {
+                val rc = ref.bitmap.getPixel(rx, ry)
+                if (Color.alpha(rc) > 20) return rc
+            }
+        }
         return if (Color.alpha(c) == 0) backgroundColor else c
     }
 
-    // ---- Stroke lifecycle & Brush Tip Engine rendering ----
+    private fun checkActiveLayerEditable(): Boolean {
+        if (activeLayer.locked) {
+            onLayerLockedWarning?.invoke()
+            return false
+        }
+        return true
+    }
+
+    // ---- Lazy dirty-tile stroke backup & Brush Tip Engine rendering ----
+
+    private fun clearBackedUpTiles() {
+        backedUpTiles.values.forEach { if (!it.isRecycled) it.recycle() }
+        backedUpTiles.clear()
+    }
+
+    private fun ensureTilesBackedUp(rect: SketchUndoPolicy.DirtyRect, layer: Layer) {
+        val minTx = (rect.left / tileSizePx).coerceAtLeast(0)
+        val maxTx = ((rect.right - 1).coerceAtLeast(rect.left) / tileSizePx).coerceAtLeast(0)
+        val minTy = (rect.top / tileSizePx).coerceAtLeast(0)
+        val maxTy = ((rect.bottom - 1).coerceAtLeast(rect.top) / tileSizePx).coerceAtLeast(0)
+        for (ty in minTy..maxTy) {
+            for (tx in minTx..maxTx) {
+                val key = tileKey(tx, ty)
+                if (backedUpTiles.containsKey(key)) continue
+                val sx = tx * tileSizePx
+                val sy = ty * tileSizePx
+                val tw = (canvasWidth - sx).coerceIn(1, tileSizePx)
+                val th = (canvasHeight - sy).coerceIn(1, tileSizePx)
+                val tileBmp = Bitmap.createBitmap(layer.bitmap, sx, sy, tw, th)
+                backedUpTiles[key] = tileBmp
+            }
+        }
+    }
 
     fun beginStroke() {
-        val layer = activeLayer
-        pendingStrokeBefore?.let { if (!it.isRecycled) it.recycle() }
-        pendingStrokeBefore = layer.bitmap.copy(Bitmap.Config.ARGB_8888, false)
+        clearBackedUpTiles()
         pendingStrokeRect = null
-        pendingStrokeLayerId = layer.id
+        pendingStrokeLayerId = activeLayer.id
         hasStabPoint = false
+    }
+
+    private fun blurFilterForRadius(radiusPx: Float): BlurMaskFilter? {
+        val r = radiusPx.coerceAtLeast(1f)
+        val key = (r * 2f).roundToInt()
+        return blurFilterCache.getOrPut(key) {
+            BlurMaskFilter(r, BlurMaskFilter.Blur.NORMAL)
+        }
     }
 
     fun drawBrushSegment(
@@ -344,9 +544,12 @@ class SketchEngine(
         speedPxPerMs: Float,
         touchSize01: Float,
         isStrokeStart: Boolean,
-        overrideTool: Tool = activeTool
+        overrideTool: Tool = activeTool,
+        tiltRad: Float = 0f,
+        orientationRad: Float = 0f
     ) {
         val layer = activeLayer
+        if (!checkActiveLayerEditable()) return
         val useTip = if (pixelArtMode) {
             activeTip.copy(shape = SketchBrushEngine.StampShape.SQUARE, blurSteps = 0, spacingPct = 10f)
         } else activeTip
@@ -373,74 +576,119 @@ class SketchEngine(
         )
         strokeSeedCounter += samples.size + 1
 
-        val c = Canvas(layer.bitmap)
+        stampCanvas.setBitmap(layer.bitmap)
         val aa = if (pixelArtMode) pixelArtAntiAlias else true
-        val paint = Paint(if (aa) Paint.ANTI_ALIAS_FLAG else 0).apply {
-            color = if (overrideTool == Tool.ERASER) Color.BLACK else activeColor
-            style = Paint.Style.FILL
-            xfermode = when (overrideTool) {
-                Tool.ERASER -> PorterDuffXfermode(PorterDuff.Mode.CLEAR)
-                Tool.RECOLOR -> PorterDuffXfermode(PorterDuff.Mode.SRC_ATOP)
-                else -> when (useTip.blendMode) {
-                    SketchBrushEngine.BlendMode.SRC_OVER -> null
-                    SketchBrushEngine.BlendMode.DARKEN -> PorterDuffXfermode(PorterDuff.Mode.DARKEN)
-                    SketchBrushEngine.BlendMode.LIGHTEN -> PorterDuffXfermode(PorterDuff.Mode.LIGHTEN)
-                    SketchBrushEngine.BlendMode.SCREEN -> PorterDuffXfermode(PorterDuff.Mode.SCREEN)
+        strokePaint.isAntiAlias = aa
+        strokePaint.color = if (overrideTool == Tool.ERASER) Color.BLACK else activeColor
+        strokePaint.style = Paint.Style.FILL
+        strokePaint.xfermode = when {
+            overrideTool == Tool.ERASER -> xferClear
+            layer.alphaLock || overrideTool == Tool.RECOLOR -> xferSrcAtop
+            else -> when (useTip.blendMode) {
+                SketchBrushEngine.BlendMode.SRC_OVER -> null
+                SketchBrushEngine.BlendMode.DARKEN -> xferDarken
+                SketchBrushEngine.BlendMode.LIGHTEN -> xferLighten
+                SketchBrushEngine.BlendMode.SCREEN -> xferScreen
+            }
+        }
+        strokePaint.maskFilter = if (useTip.blurSteps > 0 && overrideTool != Tool.ERASER) {
+            blurFilterForRadius((baseDia * 0.14f * useTip.blurSteps).coerceAtLeast(1f))
+        } else null
+
+        var strokeDirty: SketchUndoPolicy.DirtyRect? = null
+        val sym = symmetryMode
+        for (i in samples.indices) {
+            val s = samples[i]
+            strokePaint.alpha = (s.opacity01 * 255f).roundToInt().coerceIn(2, 255)
+            val pad = (s.diameter * 0.9f + useTip.blurSteps * 4f + 4f).toInt()
+            val effectiveAngle = if (tiltRad > 0.08f && (useTip.shape == SketchBrushEngine.StampShape.CALLIGRAPHY || useTip.shape == SketchBrushEngine.StampShape.OVAL_CHISEL)) {
+                SketchBrushEngine.computeTiltBrushAngle(s.angleDeg, tiltRad, orientationRad)
+            } else s.angleDeg
+            if (sym == SketchBrushEngine.SymmetryMode.OFF) {
+                val dRect = SketchUndoPolicy.clampRect(
+                    (s.x - pad).toInt(), (s.y - pad).toInt(),
+                    (s.x + pad).toInt(), (s.y + pad).toInt(),
+                    canvasWidth, canvasHeight
+                )
+                if (dRect != null) {
+                    ensureTilesBackedUp(dRect, layer)
+                    strokeDirty = SketchUndoPolicy.unionRects(strokeDirty, dRect)
+                }
+                drawStamp(stampCanvas, useTip.shape, s.x, s.y, s.diameter, effectiveAngle, strokePaint)
+            } else {
+                val pts = SketchBrushEngine.mirrorPoints(s.x, s.y, canvasWidth, canvasHeight, sym)
+                for (pIdx in pts.indices) {
+                    val mx = pts[pIdx].first
+                    val my = pts[pIdx].second
+                    val flippedAngle = when {
+                        pIdx == 1 && (sym == SketchBrushEngine.SymmetryMode.MIRROR_X || sym == SketchBrushEngine.SymmetryMode.QUAD) -> -effectiveAngle
+                        pIdx == 2 && sym == SketchBrushEngine.SymmetryMode.MIRROR_Y -> -effectiveAngle
+                        pIdx == 2 && sym == SketchBrushEngine.SymmetryMode.QUAD -> 180f - effectiveAngle
+                        pIdx == 3 -> 180f + effectiveAngle
+                        else -> effectiveAngle
+                    }
+                    val dRect = SketchUndoPolicy.clampRect(
+                        (mx - pad).toInt(), (my - pad).toInt(),
+                        (mx + pad).toInt(), (my + pad).toInt(),
+                        canvasWidth, canvasHeight
+                    )
+                    if (dRect != null) {
+                        ensureTilesBackedUp(dRect, layer)
+                        strokeDirty = SketchUndoPolicy.unionRects(strokeDirty, dRect)
+                    }
+                    drawStamp(stampCanvas, useTip.shape, mx, my, s.diameter, flippedAngle, strokePaint)
                 }
             }
-            if (useTip.blurSteps > 0 && overrideTool != Tool.ERASER) {
-                maskFilter = BlurMaskFilter((baseDia * 0.14f * useTip.blurSteps).coerceAtLeast(1f), BlurMaskFilter.Blur.NORMAL)
-            }
         }
-
-        samples.forEach { s ->
-            paint.alpha = (s.opacity01 * 255f).roundToInt().coerceIn(2, 255)
-            drawStamp(c, useTip.shape, s, paint)
-            val pad = (s.diameter * 0.9f + useTip.blurSteps * 4f + 4f).toInt()
-            val dRect = SketchUndoPolicy.clampRect(
-                (s.x - pad).toInt(), (s.y - pad).toInt(),
-                (s.x + pad).toInt(), (s.y + pad).toInt(),
-                canvasWidth, canvasHeight
-            )
-            pendingStrokeRect = SketchUndoPolicy.unionRects(pendingStrokeRect, dRect)
-        }
-        invalidateTilesAndComposite()
+        pendingStrokeRect = SketchUndoPolicy.unionRects(pendingStrokeRect, strokeDirty)
+        invalidateDirtyTiles(strokeDirty)
     }
 
-    private fun drawStamp(canvas: Canvas, shape: SketchBrushEngine.StampShape, s: SketchBrushEngine.StampSample, paint: Paint) {
-        val r = (s.diameter / 2f).coerceAtLeast(0.5f)
+    private fun drawStamp(
+        canvas: Canvas,
+        shape: SketchBrushEngine.StampShape,
+        x: Float,
+        y: Float,
+        diameter: Float,
+        angleDeg: Float,
+        paint: Paint
+    ) {
+        val r = (diameter / 2f).coerceAtLeast(0.5f)
         canvas.save()
-        canvas.translate(s.x, s.y)
-        canvas.rotate(s.angleDeg)
+        canvas.translate(x, y)
+        canvas.rotate(angleDeg)
         when (shape) {
             SketchBrushEngine.StampShape.CIRCLE,
             SketchBrushEngine.StampShape.SOFT_CIRCLE -> canvas.drawCircle(0f, 0f, r, paint)
-            SketchBrushEngine.StampShape.OVAL_CHISEL -> canvas.drawOval(RectF(-r, -r * 0.45f, r, r * 0.45f), paint)
+            SketchBrushEngine.StampShape.OVAL_CHISEL -> {
+                stampRect.set(-r, -r * 0.45f, r, r * 0.45f)
+                canvas.drawOval(stampRect, paint)
+            }
             SketchBrushEngine.StampShape.SQUARE -> canvas.drawRect(-r, -r, r, r, paint)
             SketchBrushEngine.StampShape.CALLIGRAPHY -> canvas.drawRect(-r, -r * 0.24f, r, r * 0.24f, paint)
             SketchBrushEngine.StampShape.DIAMOND -> {
-                val p = Path().apply {
-                    moveTo(0f, -r); lineTo(r * 0.85f, 0f); lineTo(0f, r); lineTo(-r * 0.85f, 0f); close()
-                }
-                canvas.drawPath(p, paint)
+                stampPath.reset()
+                stampPath.moveTo(0f, -r); stampPath.lineTo(r * 0.85f, 0f)
+                stampPath.lineTo(0f, r); stampPath.lineTo(-r * 0.85f, 0f); stampPath.close()
+                canvas.drawPath(stampPath, paint)
             }
             SketchBrushEngine.StampShape.TRIANGLE -> {
-                val p = Path().apply {
-                    moveTo(0f, -r); lineTo(r, r * 0.85f); lineTo(-r, r * 0.85f); close()
-                }
-                canvas.drawPath(p, paint)
+                stampPath.reset()
+                stampPath.moveTo(0f, -r); stampPath.lineTo(r, r * 0.85f)
+                stampPath.lineTo(-r, r * 0.85f); stampPath.close()
+                canvas.drawPath(stampPath, paint)
             }
             SketchBrushEngine.StampShape.STAR -> {
-                val p = Path()
+                stampPath.reset()
                 for (i in 0 until 10) {
                     val ang = Math.toRadians(i * 36.0 - 90.0)
                     val rad = if (i % 2 == 0) r else r * 0.42f
                     val px = (cos(ang) * rad).toFloat()
                     val py = (sin(ang) * rad).toFloat()
-                    if (i == 0) p.moveTo(px, py) else p.lineTo(px, py)
+                    if (i == 0) stampPath.moveTo(px, py) else stampPath.lineTo(px, py)
                 }
-                p.close()
-                canvas.drawPath(p, paint)
+                stampPath.close()
+                canvas.drawPath(stampPath, paint)
             }
             SketchBrushEngine.StampShape.SCATTER_DOTS -> {
                 val dr = (r * 0.28f).coerceAtLeast(1f)
@@ -453,129 +701,183 @@ class SketchEngine(
     }
 
     fun endStroke(label: String = activeTool.name) {
-        val beforeBmp = pendingStrokeBefore
         val rect = pendingStrokeRect
         val layerId = pendingStrokeLayerId
-        pendingStrokeBefore = null
         pendingStrokeRect = null
         pendingStrokeLayerId = null
         hasStabPoint = false
 
-        if (beforeBmp != null && rect != null && layerId != null && rect.isValid()) {
+        if (rect != null && layerId != null && rect.isValid() && backedUpTiles.isNotEmpty()) {
             val layer = layers.firstOrNull { it.id == layerId }
-            if (layer != null) {
+            if (layer != null && !layer.bitmap.isRecycled) {
                 val len = rect.width * rect.height
                 val beforePx = IntArray(len)
                 val afterPx = IntArray(len)
-                beforeBmp.getPixels(beforePx, 0, rect.width, rect.left, rect.top, rect.width, rect.height)
                 layer.bitmap.getPixels(afterPx, 0, rect.width, rect.left, rect.top, rect.width, rect.height)
+                // Assemble beforePx directly from backed-up 256x256 tiles covering rect
+                val minTx = rect.left / tileSizePx
+                val maxTx = (rect.right - 1) / tileSizePx
+                val minTy = rect.top / tileSizePx
+                val maxTy = (rect.bottom - 1) / tileSizePx
+                for (ty in minTy..maxTy) {
+                    for (tx in minTx..maxTx) {
+                        val tile = backedUpTiles[tileKey(tx, ty)] ?: continue
+                        if (tile.isRecycled) continue
+                        val sx = tx * tileSizePx
+                        val sy = ty * tileSizePx
+                        val ix0 = max(rect.left, sx)
+                        val iy0 = max(rect.top, sy)
+                        val ix1 = min(rect.right, sx + tile.width)
+                        val iy1 = min(rect.bottom, sy + tile.height)
+                        val cw = ix1 - ix0
+                        val ch = iy1 - iy0
+                        if (cw > 0 && ch > 0) {
+                            tile.getPixels(
+                                beforePx,
+                                (iy0 - rect.top) * rect.width + (ix0 - rect.left),
+                                rect.width,
+                                ix0 - sx,
+                                iy0 - sy,
+                                cw,
+                                ch
+                            )
+                        }
+                    }
+                }
                 undoStore.pushDiff(label, layerId, rect, beforePx, afterPx)
-                recordSpeedpaintFrame()
-                memoryManager.enforceBudget()
-                syncMemoryAccounting()
+                clearBackedUpTiles()
+                schedulePostEditMaintenance()
+                return
             }
         }
-        beforeBmp?.let { if (!it.isRecycled) it.recycle() }
+        clearBackedUpTiles()
+    }
+
+    private fun schedulePostEditMaintenance() {
+        syncMemoryAccounting()
+        val quickThumb = captureSpeedpaintThumbBitmap()
+        val exec = backgroundExecutor
+        if (exec != null && !exec.isShutdown) {
+            runCatching {
+                exec.execute {
+                    spillSpeedpaintBitmap(quickThumb)
+                    memoryManager.enforceBudget()
+                }
+            }.onFailure {
+                spillSpeedpaintBitmap(quickThumb)
+                memoryManager.enforceBudget()
+            }
+        } else {
+            spillSpeedpaintBitmap(quickThumb)
+            memoryManager.enforceBudget()
+        }
     }
 
     fun undo(): Boolean {
-        val entry = undoStore.popUndo() ?: return false
+        val entry = undoStore.peekUndo() ?: return false
         val patch = undoStore.readPatch(entry) ?: return false
         val layer = layers.firstOrNull { it.id == entry.layerId } ?: return false
+        if (layer.bitmap.isRecycled) return false
         layer.bitmap.setPixels(patch.beforePixels, 0, patch.width, entry.rect.left, entry.rect.top, patch.width, patch.height)
-        invalidateTilesAndComposite()
+        undoStore.commitUndoPop(entry)
+        invalidateDirtyTiles(entry.rect)
         syncMemoryAccounting()
         return true
     }
 
     fun redo(): Boolean {
-        val entry = undoStore.popRedo() ?: return false
+        val entry = undoStore.peekRedo() ?: return false
         val patch = undoStore.readPatch(entry) ?: return false
         val layer = layers.firstOrNull { it.id == entry.layerId } ?: return false
+        if (layer.bitmap.isRecycled) return false
         layer.bitmap.setPixels(patch.afterPixels, 0, patch.width, entry.rect.left, entry.rect.top, patch.width, patch.height)
-        invalidateTilesAndComposite()
+        undoStore.commitRedoPop(entry)
+        invalidateDirtyTiles(entry.rect)
         syncMemoryAccounting()
         return true
     }
 
     fun clearActiveLayer() {
+        val layer = activeLayer
+        if (!checkActiveLayerEditable()) return
         val fullRect = SketchUndoPolicy.DirtyRect(0, 0, canvasWidth, canvasHeight)
         val before = IntArray(canvasWidth * canvasHeight)
         val after = IntArray(canvasWidth * canvasHeight)
-        activeLayer.bitmap.getPixels(before, 0, canvasWidth, 0, 0, canvasWidth, canvasHeight)
-        Canvas(activeLayer.bitmap).drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
-        undoStore.pushDiff("Clear Layer", activeLayer.id, fullRect, before, after)
+        layer.bitmap.getPixels(before, 0, canvasWidth, 0, 0, canvasWidth, canvasHeight)
+        Canvas(layer.bitmap).drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+        undoStore.pushDiff("Clear Layer", layer.id, fullRect, before, after)
         invalidateTilesAndComposite()
-        recordSpeedpaintFrame()
-        memoryManager.enforceBudget()
-        syncMemoryAccounting()
+        schedulePostEditMaintenance()
     }
 
-    // ---- Flood Fill, Lasso Fill, Lines, Arrows, Shapes, Blur, Liquify, Mosaic ----
+    // ---- Scanline Flood Fill (Background-friendly + Sync wrapper), Lasso Fill, Lines, Arrows, Shapes, Effects ----
 
-    fun floodFill(cx: Float, cy: Float) {
+    fun prepareFloodFillJob(cx: Float, cy: Float): PreparedFillJob? {
+        val layer = activeLayer
+        if (!checkActiveLayerEditable()) return null
         val sx = cx.toInt()
         val sy = cy.toInt()
-        if (sx !in 0 until canvasWidth || sy !in 0 until canvasHeight) return
+        if (sx !in 0 until canvasWidth || sy !in 0 until canvasHeight) return null
         val w = canvasWidth; val h = canvasHeight
-        val targetLayer = activeLayer
-        val refBmp = if (fillAllLayersOutline) getCompositeBitmap() else targetLayer.bitmap
+        val refBmp = if (fillAllLayersOutline) getCompositeBitmap() else layer.bitmap
         val refPx = IntArray(w * h)
         refBmp.getPixels(refPx, 0, w, 0, 0, w, h)
         val dstBefore = IntArray(w * h)
-        targetLayer.bitmap.getPixels(dstBefore, 0, w, 0, 0, w, h)
-        val dstAfter = dstBefore.copyOf()
+        layer.bitmap.getPixels(dstBefore, 0, w, 0, 0, w, h)
+        return PreparedFillJob(layer.id, sx, sy, activeColor, fillTolerance, refPx, dstBefore, w, h)
+    }
 
-        val seedColor = refPx[sy * w + sx]
-        val fillColor = activeColor
-        if (SketchBrushEngine.colorsWithinTolerance(seedColor, fillColor, 0) && !fillAllLayersOutline) return
-
-        val visited = BooleanArray(w * h)
-        val queue = ArrayDeque<Int>()
-        queue.add(sy * w + sx)
-        visited[sy * w + sx] = true
-        var minX = sx; var maxX = sx; var minY = sy; var maxY = sy
-
-        while (queue.isNotEmpty()) {
-            val idx = queue.removeFirst()
-            val x = idx % w
-            val y = idx / w
-            dstAfter[idx] = fillColor
-            if (x < minX) minX = x; if (x > maxX) maxX = x
-            if (y < minY) minY = y; if (y > maxY) maxY = y
-
-            if (x > 0 && !visited[idx - 1] && SketchBrushEngine.colorsWithinTolerance(refPx[idx - 1], seedColor, fillTolerance)) {
-                visited[idx - 1] = true; queue.add(idx - 1)
-            }
-            if (x + 1 < w && !visited[idx + 1] && SketchBrushEngine.colorsWithinTolerance(refPx[idx + 1], seedColor, fillTolerance)) {
-                visited[idx + 1] = true; queue.add(idx + 1)
-            }
-            if (y > 0 && !visited[idx - w] && SketchBrushEngine.colorsWithinTolerance(refPx[idx - w], seedColor, fillTolerance)) {
-                visited[idx - w] = true; queue.add(idx - w)
-            }
-            if (y + 1 < h && !visited[idx + w] && SketchBrushEngine.colorsWithinTolerance(refPx[idx + w], seedColor, fillTolerance)) {
-                visited[idx + w] = true; queue.add(idx + w)
-            }
-        }
-        val rw = maxX - minX + 1
-        val rh = maxY - minY + 1
-        val rect = SketchUndoPolicy.DirtyRect(minX, minY, rw, rh)
+    fun computeFloodFillPatch(job: PreparedFillJob): Triple<SketchUndoPolicy.DirtyRect, IntArray, Pair<IntArray, IntArray>>? {
+        val dstAfter = job.dstBefore.copyOf()
+        val bounds = SketchBrushEngine.scanlineFloodFill(
+            refPx = job.refPx,
+            dstPx = dstAfter,
+            w = job.w,
+            h = job.h,
+            seedX = job.seedX,
+            seedY = job.seedY,
+            fillColor = job.fillColor,
+            tolerance0To255 = job.tolerance
+        ) ?: return null
+        val rw = bounds.width
+        val rh = bounds.height
+        val rect = SketchUndoPolicy.DirtyRect(bounds.minX, bounds.minY, rw, rh)
         val bPatch = IntArray(rw * rh)
         val aPatch = IntArray(rw * rh)
         for (ry in 0 until rh) {
-            System.arraycopy(dstBefore, (minY + ry) * w + minX, bPatch, ry * rw, rw)
-            System.arraycopy(dstAfter, (minY + ry) * w + minX, aPatch, ry * rw, rw)
+            val rowIdx = (bounds.minY + ry) * job.w + bounds.minX
+            System.arraycopy(job.dstBefore, rowIdx, bPatch, ry * rw, rw)
+            System.arraycopy(dstAfter, rowIdx, aPatch, ry * rw, rw)
         }
-        targetLayer.bitmap.setPixels(dstAfter, 0, w, 0, 0, w, h)
-        undoStore.pushDiff("Flood Fill", targetLayer.id, rect, bPatch, aPatch)
-        invalidateTilesAndComposite()
-        recordSpeedpaintFrame()
-        memoryManager.enforceBudget()
-        syncMemoryAccounting()
+        return Triple(rect, aPatch, Pair(bPatch, aPatch))
+    }
+
+    fun applyFloodFillPatch(layerId: String, rect: SketchUndoPolicy.DirtyRect, afterPatch: IntArray, beforePatch: IntArray) {
+        val layer = layers.firstOrNull { it.id == layerId } ?: return
+        if (layer.bitmap.isRecycled) return
+        if (layer.alphaLock) {
+            // Respect alphaLock by keeping alpha of existing non-zero pixels only
+            val cur = IntArray(afterPatch.size)
+            layer.bitmap.getPixels(cur, 0, rect.width, rect.left, rect.top, rect.width, rect.height)
+            for (i in cur.indices) {
+                if (Color.alpha(cur[i]) == 0) afterPatch[i] = cur[i]
+            }
+        }
+        layer.bitmap.setPixels(afterPatch, 0, rect.width, rect.left, rect.top, rect.width, rect.height)
+        undoStore.pushDiff("Flood Fill", layer.id, rect, beforePatch, afterPatch)
+        invalidateDirtyTiles(rect)
+        schedulePostEditMaintenance()
+    }
+
+    fun floodFill(cx: Float, cy: Float) {
+        val job = prepareFloodFillJob(cx, cy) ?: return
+        val res = computeFloodFillPatch(job) ?: return
+        applyFloodFillPatch(job.layerId, res.first, res.second, res.third.first)
     }
 
     fun applyLassoFill(points: List<Pair<Float, Float>>, erase: Boolean) {
-        if (points.size < 3) return
+        val layer = activeLayer
+        if (!checkActiveLayerEditable() || points.size < 3) return
         beginStroke()
         val path = Path().apply {
             moveTo(points.first().first, points.first().second)
@@ -584,82 +886,114 @@ class SketchEngine(
         }
         val b = RectF()
         path.computeBounds(b, true)
+        val rect = SketchUndoPolicy.clampRect(b.left.toInt() - 4, b.top.toInt() - 4, b.right.toInt() + 4, b.bottom.toInt() + 4, canvasWidth, canvasHeight)
+        if (rect != null) ensureTilesBackedUp(rect, layer)
         val paint = Paint(if (pixelArtMode && !pixelArtAntiAlias) 0 else Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
             if (erase) {
-                xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+                xfermode = xferClear
             } else {
                 color = activeColor
                 alpha = (brushOpacityPct * 255 / 100).coerceIn(1, 255)
+                if (layer.alphaLock) xfermode = xferSrcAtop
             }
         }
-        Canvas(activeLayer.bitmap).drawPath(path, paint)
-        pendingStrokeRect = SketchUndoPolicy.clampRect(b.left.toInt() - 4, b.top.toInt() - 4, b.right.toInt() + 4, b.bottom.toInt() + 4, canvasWidth, canvasHeight)
-        invalidateTilesAndComposite()
+        Canvas(layer.bitmap).drawPath(path, paint)
+        pendingStrokeRect = rect
+        invalidateDirtyTiles(rect)
         endStroke(if (erase) "Lasso Erase" else "Lasso Fill")
     }
 
     fun commitLine(x0: Float, y0: Float, x1: Float, y1: Float) {
+        val layer = activeLayer
+        if (!checkActiveLayerEditable()) return
         beginStroke()
-        val c = Canvas(activeLayer.bitmap)
+        val c = Canvas(layer.bitmap)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = activeColor
             strokeWidth = brushSizePx.coerceAtLeast(1f)
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
             alpha = (brushOpacityPct * 255 / 100).coerceIn(1, 255)
+            if (layer.alphaLock) xfermode = xferSrcAtop
             when (lineStyle) {
                 LineStyle.DASHED -> pathEffect = DashPathEffect(floatArrayOf(strokeWidth * 3f, strokeWidth * 2f), 0f)
                 LineStyle.DOTTED -> pathEffect = DashPathEffect(floatArrayOf(strokeWidth * 0.6f, strokeWidth * 2.2f), 0f)
                 else -> Unit
             }
         }
-        if (lineStyle == LineStyle.CIRCLES) {
-            val d = hypot(x1 - x0, y1 - y0)
-            val step = (brushSizePx * 1.9f).coerceAtLeast(6f)
-            val count = (d / step).roundToInt().coerceAtLeast(1)
-            paint.style = Paint.Style.FILL
-            for (i in 0..count) {
-                val t = i.toFloat() / count.toFloat()
-                c.drawCircle(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, brushSizePx * 0.55f, paint)
+        val pts0 = SketchBrushEngine.mirrorPoints(x0, y0, canvasWidth, canvasHeight, symmetryMode)
+        val pts1 = SketchBrushEngine.mirrorPoints(x1, y1, canvasWidth, canvasHeight, symmetryMode)
+        val pad = (brushSizePx * 2f + 48f).toInt()
+        var dirty: SketchUndoPolicy.DirtyRect? = null
+        for (idx in pts0.indices) {
+            val sx = pts0[idx].first; val sy = pts0[idx].second
+            val ex = pts1[idx].first; val ey = pts1[idx].second
+            val dRect = SketchUndoPolicy.clampRect(
+                (min(sx, ex) - pad).toInt(), (min(sy, ey) - pad).toInt(),
+                (max(sx, ex) + pad).toInt(), (max(sy, ey) + pad).toInt(),
+                canvasWidth, canvasHeight
+            )
+            if (dRect != null) {
+                ensureTilesBackedUp(dRect, layer)
+                dirty = SketchUndoPolicy.unionRects(dirty, dRect)
             }
-        } else {
-            c.drawLine(x0, y0, x1, y1, paint)
-            if (lineStyle == LineStyle.DIMENSION) {
-                val txt = SketchBrushEngine.formatDimensionPx(x0, y0, x1, y1)
-                val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = activeColor
-                    textSize = (brushSizePx * 2.6f).coerceIn(20f, 56f)
-                    typeface = Typeface.MONOSPACE
-                    textAlign = Paint.Align.CENTER
+            if (lineStyle == LineStyle.CIRCLES) {
+                val d = hypot(ex - sx, ey - sy)
+                val step = (brushSizePx * 1.9f).coerceAtLeast(6f)
+                val count = (d / step).roundToInt().coerceAtLeast(1)
+                paint.style = Paint.Style.FILL
+                for (i in 0..count) {
+                    val t = i.toFloat() / count.toFloat()
+                    c.drawCircle(sx + (ex - sx) * t, sy + (ey - sy) * t, brushSizePx * 0.55f, paint)
                 }
-                c.drawText(txt, (x0 + x1) / 2f, (y0 + y1) / 2f - brushSizePx * 1.2f, tp)
+            } else {
+                paint.style = Paint.Style.STROKE
+                c.drawLine(sx, sy, ex, ey, paint)
+                if (lineStyle == LineStyle.DIMENSION && idx == 0) {
+                    val txt = SketchBrushEngine.formatDimensionPx(sx, sy, ex, ey)
+                    val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = activeColor
+                        textSize = (brushSizePx * 2.6f).coerceIn(20f, 56f)
+                        typeface = Typeface.MONOSPACE
+                        textAlign = Paint.Align.CENTER
+                    }
+                    c.drawText(txt, (sx + ex) / 2f, (sy + ey) / 2f - brushSizePx * 1.2f, tp)
+                }
             }
         }
-        val pad = (brushSizePx * 2f + 48f).toInt()
-        pendingStrokeRect = SketchUndoPolicy.clampRect(
-            (min(x0, x1) - pad).toInt(), (min(y0, y1) - pad).toInt(),
-            (max(x0, x1) + pad).toInt(), (max(y0, y1) + pad).toInt(),
-            canvasWidth, canvasHeight
-        )
-        invalidateTilesAndComposite()
+        pendingStrokeRect = dirty
+        invalidateDirtyTiles(dirty)
         endStroke("Line")
     }
 
     fun commitArrow(x0: Float, y0: Float, x1: Float, y1: Float) {
+        val layer = activeLayer
+        if (!checkActiveLayerEditable()) return
         val sx = if (arrowReverse) x1 else x0
         val sy = if (arrowReverse) y1 else y0
         val ex = if (arrowReverse) x0 else x1
         val ey = if (arrowReverse) y0 else y1
         beginStroke()
-        val c = Canvas(activeLayer.bitmap)
+        val c = Canvas(layer.bitmap)
         val sw = brushSizePx.coerceAtLeast(2f)
         val headLen = (sw * 3.8f).coerceAtLeast(16f)
+        val pad = (headLen + sw + 12f).toInt()
+        val rect = SketchUndoPolicy.clampRect(
+            (min(x0, x1) - pad).toInt(), (min(y0, y1) - pad).toInt(),
+            (max(x0, x1) + pad).toInt(), (max(y0, y1) + pad).toInt(),
+            canvasWidth, canvasHeight
+        )
+        if (rect != null) ensureTilesBackedUp(rect, layer)
         val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = activeColor; strokeWidth = sw; style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
+            if (layer.alphaLock) xfermode = xferSrcAtop
         }
-        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = activeColor; style = Paint.Style.FILL }
+        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = activeColor; style = Paint.Style.FILL
+            if (layer.alphaLock) xfermode = xferSrcAtop
+        }
         c.drawLine(sx, sy, ex, ey, strokePaint)
         fun drawHead(fx: Float, fy: Float, tx: Float, ty: Float) {
             val (p1, p2) = SketchBrushEngine.computeArrowHeadPoints(fx, fy, tx, ty, headLen)
@@ -673,25 +1007,30 @@ class SketchEngine(
         }
         drawHead(sx, sy, ex, ey)
         if (arrowStyle == ArrowStyle.DOUBLE_SIDED) drawHead(ex, ey, sx, sy)
-        val pad = (headLen + sw + 12f).toInt()
-        pendingStrokeRect = SketchUndoPolicy.clampRect(
-            (min(x0, x1) - pad).toInt(), (min(y0, y1) - pad).toInt(),
-            (max(x0, x1) + pad).toInt(), (max(y0, y1) + pad).toInt(),
-            canvasWidth, canvasHeight
-        )
-        invalidateTilesAndComposite()
+        pendingStrokeRect = rect
+        invalidateDirtyTiles(rect)
         endStroke("Arrow")
     }
 
     fun commitShape(rect: RectF) {
+        val layer = activeLayer
+        if (!checkActiveLayerEditable()) return
         beginStroke()
-        val c = Canvas(activeLayer.bitmap)
+        val c = Canvas(layer.bitmap)
         val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = activeColor
             strokeWidth = brushSizePx.coerceAtLeast(2f)
             style = if (shapeFilled) Paint.Style.FILL else Paint.Style.STROKE
             alpha = (brushOpacityPct * 255 / 100).coerceIn(1, 255)
+            if (layer.alphaLock) xfermode = xferSrcAtop
         }
+        val pad = (brushSizePx + 8f).toInt()
+        val dirty = SketchUndoPolicy.clampRect(
+            rect.left.toInt() - pad, rect.top.toInt() - pad,
+            rect.right.toInt() + pad, rect.bottom.toInt() + pad,
+            canvasWidth, canvasHeight
+        )
+        if (dirty != null) ensureTilesBackedUp(dirty, layer)
         when (shapeKind) {
             ShapeKind.RECT -> c.drawRect(rect, p)
             ShapeKind.ROUNDED_RECT -> {
@@ -709,41 +1048,113 @@ class SketchEngine(
                 c.drawPath(path, p)
             }
         }
-        val pad = (brushSizePx + 8f).toInt()
-        pendingStrokeRect = SketchUndoPolicy.clampRect(
-            rect.left.toInt() - pad, rect.top.toInt() - pad,
-            rect.right.toInt() + pad, rect.bottom.toInt() + pad,
-            canvasWidth, canvasHeight
-        )
-        invalidateTilesAndComposite()
+        pendingStrokeRect = dirty
+        invalidateDirtyTiles(dirty)
         endStroke("Shape")
     }
 
+    fun commitBezier(
+        p0: SketchBrushEngine.Point2D,
+        c1: SketchBrushEngine.Point2D,
+        c2: SketchBrushEngine.Point2D,
+        p1: SketchBrushEngine.Point2D
+    ) {
+        val layer = activeLayer
+        if (!checkActiveLayerEditable()) return
+        beginStroke()
+        val c = Canvas(layer.bitmap)
+        val sw = brushSizePx.coerceAtLeast(2f)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = activeColor
+            strokeWidth = sw
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            alpha = (brushOpacityPct * 255 / 100).coerceIn(1, 255)
+            if (layer.alphaLock) xfermode = xferSrcAtop
+        }
+        val minX = min(min(p0.x, c1.x), min(c2.x, p1.x)) - sw - 8f
+        val minY = min(min(p0.y, c1.y), min(c2.y, p1.y)) - sw - 8f
+        val maxX = max(max(p0.x, c1.x), max(c2.x, p1.x)) + sw + 8f
+        val maxY = max(max(p0.y, c1.y), max(c2.y, p1.y)) + sw + 8f
+        val dirty = SketchUndoPolicy.clampRect(minX.toInt(), minY.toInt(), maxX.toInt(), maxY.toInt(), canvasWidth, canvasHeight)
+        if (dirty != null) ensureTilesBackedUp(dirty, layer)
+        val path = Path().apply {
+            moveTo(p0.x, p0.y)
+            cubicTo(c1.x, c1.y, c2.x, c2.y, p1.x, p1.y)
+        }
+        c.drawPath(path, p)
+        pendingStrokeRect = dirty
+        invalidateDirtyTiles(dirty)
+        endStroke("Bezier")
+    }
+
+    fun applyComicGridTemplate(panelCount: Int, gutterPx: Float = 18f, marginPx: Float = 24f) {
+        val layer = activeLayer
+        if (!checkActiveLayerEditable()) return
+        val panels = SketchBrushEngine.computeComicPanels(canvasWidth, canvasHeight, panelCount, gutterPx, marginPx)
+        beginStroke()
+        val dirty = SketchUndoPolicy.clampRect(0, 0, canvasWidth, canvasHeight, canvasWidth, canvasHeight)
+        if (dirty != null) ensureTilesBackedUp(dirty, layer)
+        val c = Canvas(layer.bitmap)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = activeColor
+            strokeWidth = max(4f, brushSizePx * 0.55f).coerceAtMost(18f)
+            style = Paint.Style.STROKE
+            strokeJoin = Paint.Join.MITER
+            if (layer.alphaLock) xfermode = xferSrcAtop
+        }
+        for (rect in panels) {
+            c.drawRect(rect.left, rect.top, rect.right, rect.bottom, p)
+        }
+        pendingStrokeRect = dirty
+        invalidateDirtyTiles(dirty)
+        endStroke("Comic Grid $panelCount")
+    }
+
     fun applyLocalEffect(cx: Float, cy: Float, dx: Float, dy: Float) {
+        val layer = activeLayer
+        if (!checkActiveLayerEditable()) return
         val radius = (brushSizePx * 2.2f).coerceIn(14f, 120f).toInt()
         val rect = SketchUndoPolicy.clampRect(
             cx.toInt() - radius, cy.toInt() - radius,
             cx.toInt() + radius, cy.toInt() + radius,
             canvasWidth, canvasHeight
         ) ?: return
+        ensureTilesBackedUp(rect, layer)
         val w = rect.width; val h = rect.height
         val pixels = IntArray(w * h)
-        activeLayer.bitmap.getPixels(pixels, 0, w, rect.left, rect.top, w, h)
-        val out = pixels.copyOf()
+        layer.bitmap.getPixels(pixels, 0, w, rect.left, rect.top, w, h)
+        var out = pixels.copyOf()
 
         when (activeTool) {
             Tool.MOSAIC -> {
                 val blk = mosaicBlockPx.coerceIn(4, 48)
                 var by = 0
                 while (by < h) {
+                    val yEnd = min(h, by + blk)
                     var bx = 0
                     while (bx < w) {
-                        val sx = (bx + blk / 2).coerceAtMost(w - 1)
-                        val sy = (by + blk / 2).coerceAtMost(h - 1)
-                        val col = pixels[sy * w + sx]
-                        for (yy in by until min(h, by + blk)) {
-                            for (xx in bx until min(w, bx + blk)) {
-                                out[yy * w + xx] = col
+                        val xEnd = min(w, bx + blk)
+                        var aSum = 0L; var rSum = 0L; var gSum = 0L; var bSum = 0L; var cnt = 0L
+                        for (yy in by until yEnd) {
+                            val row = yy * w
+                            for (xx in bx until xEnd) {
+                                val c = pixels[row + xx]
+                                aSum += Color.alpha(c)
+                                rSum += Color.red(c)
+                                gSum += Color.green(c)
+                                bSum += Color.blue(c)
+                                cnt++
+                            }
+                        }
+                        val col = if (cnt > 0L) {
+                            Color.argb((aSum / cnt).toInt(), (rSum / cnt).toInt(), (gSum / cnt).toInt(), (bSum / cnt).toInt())
+                        } else pixels[by * w + bx]
+                        for (yy in by until yEnd) {
+                            val row = yy * w
+                            for (xx in bx until xEnd) {
+                                out[row + xx] = col
                             }
                         }
                         bx += blk
@@ -752,22 +1163,36 @@ class SketchEngine(
                 }
             }
             Tool.BLUR -> {
-                for (y in 1 until h - 1) {
-                    for (x in 1 until w - 1) {
-                        var a = 0; var r = 0; var g = 0; var b = 0
-                        for (oy in -1..1) {
-                            for (ox in -1..1) {
-                                val c = pixels[(y + oy) * w + (x + ox)]
-                                a += Color.alpha(c); r += Color.red(c); g += Color.green(c); b += Color.blue(c)
+                val passes = (1 + (effectStrength * 3f).roundToInt()).coerceIn(1, 4)
+                val kernelR = (1 + (effectStrength * 2f).roundToInt()).coerceIn(1, 3)
+                var srcBuf = pixels.copyOf()
+                var dstBuf = out
+                repeat(passes) {
+                    for (y in 0 until h) {
+                        for (x in 0 until w) {
+                            var a = 0; var r = 0; var g = 0; var b = 0; var cnt = 0
+                            val oy0 = max(0, y - kernelR); val oy1 = min(h - 1, y + kernelR)
+                            val ox0 = max(0, x - kernelR); val ox1 = min(w - 1, x + kernelR)
+                            for (oy in oy0..oy1) {
+                                val row = oy * w
+                                for (ox in ox0..ox1) {
+                                    val c = srcBuf[row + ox]
+                                    a += Color.alpha(c); r += Color.red(c); g += Color.green(c); b += Color.blue(c)
+                                    cnt++
+                                }
+                            }
+                            if (cnt > 0) {
+                                dstBuf[y * w + x] = Color.argb(a / cnt, r / cnt, g / cnt, b / cnt)
                             }
                         }
-                        out[y * w + x] = Color.argb(a / 9, r / 9, g / 9, b / 9)
                     }
+                    val tmp = srcBuf; srcBuf = dstBuf; dstBuf = tmp
                 }
+                out = srcBuf
             }
             Tool.LIQUIFY -> {
-                val shiftX = (dx * effectStrength).coerceIn(-radius * 0.4f, radius * 0.4f)
-                val shiftY = (dy * effectStrength).coerceIn(-radius * 0.4f, radius * 0.4f)
+                val shiftX = (dx * effectStrength).coerceIn(-radius * 0.45f, radius * 0.45f)
+                val shiftY = (dy * effectStrength).coerceIn(-radius * 0.45f, radius * 0.45f)
                 val crx = w / 2f; val cry = h / 2f; val maxR = max(crx, cry).coerceAtLeast(1f)
                 for (y in 0 until h) {
                     for (x in 0 until w) {
@@ -783,14 +1208,16 @@ class SketchEngine(
             }
             else -> return
         }
-        activeLayer.bitmap.setPixels(out, 0, w, rect.left, rect.top, w, h)
+        layer.bitmap.setPixels(out, 0, w, rect.left, rect.top, w, h)
         pendingStrokeRect = SketchUndoPolicy.unionRects(pendingStrokeRect, rect)
-        invalidateTilesAndComposite()
+        invalidateDirtyTiles(rect)
     }
 
-    // ---- Selection operations ----
+    // ---- Interactive Selection, Live Text & Live Image Transform Staging ----
 
     fun captureSelection(bounds: RectF, path: Path? = null) {
+        val layer = activeLayer
+        if (!checkActiveLayerEditable()) return
         commitSelection()
         val rect = SketchUndoPolicy.clampRect(bounds.left.toInt(), bounds.top.toInt(), bounds.right.toInt(), bounds.bottom.toInt(), canvasWidth, canvasHeight) ?: return
         val out = Bitmap.createBitmap(rect.width, rect.height, Bitmap.Config.ARGB_8888)
@@ -798,19 +1225,19 @@ class SketchEngine(
         c.save()
         c.translate(-rect.left.toFloat(), -rect.top.toFloat())
         if (path != null) c.clipPath(path)
-        c.drawBitmap(activeLayer.bitmap, 0f, 0f, null)
+        c.drawBitmap(layer.bitmap, 0f, 0f, null)
         c.restore()
 
-        // Clear captured area from active layer
         beginStroke()
-        val lc = Canvas(activeLayer.bitmap)
-        val clear = Paint().apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR) }
+        ensureTilesBackedUp(rect, layer)
+        val lc = Canvas(layer.bitmap)
+        val clear = Paint().apply { xfermode = xferClear }
         if (path != null) lc.drawPath(path, clear) else lc.drawRect(RectF(rect.left.toFloat(), rect.top.toFloat(), rect.right.toFloat(), rect.bottom.toFloat()), clear)
         pendingStrokeRect = rect
         endStroke("Cut Selection")
 
         selection = SelectionBuffer(out, RectF(rect.left.toFloat(), rect.top.toFloat(), rect.right.toFloat(), rect.bottom.toFloat()))
-        invalidateTilesAndComposite()
+        invalidateDirtyTiles(rect)
     }
 
     fun copySelectionInPlace() {
@@ -833,10 +1260,7 @@ class SketchEngine(
         val w = sel.bitmap.width; val h = sel.bitmap.height
         val px = IntArray(w * h)
         sel.bitmap.getPixels(px, 0, w, 0, 0, w, h)
-        val corner = px[0]
-        for (i in px.indices) {
-            if (SketchBrushEngine.colorsWithinTolerance(px[i], corner, tolerance)) px[i] = Color.TRANSPARENT
-        }
+        SketchBrushEngine.removeEdgeBackground(px, w, h, tolerance, Color.TRANSPARENT)
         sel.bitmap.setPixels(px, 0, w, 0, 0, w, h)
     }
 
@@ -856,16 +1280,25 @@ class SketchEngine(
 
     fun commitSelection() {
         val sel = selection ?: return
+        val layer = activeLayer
         selection = null
+        if (!checkActiveLayerEditable()) {
+            if (!sel.bitmap.isRecycled) sel.bitmap.recycle()
+            return
+        }
         beginStroke()
-        val c = Canvas(activeLayer.bitmap)
+        val rect = SketchUndoPolicy.DirtyRect(0, 0, canvasWidth, canvasHeight)
+        ensureTilesBackedUp(rect, layer)
+        val c = Canvas(layer.bitmap)
         c.save()
         c.translate(sel.bounds.centerX() + sel.translateX, sel.bounds.centerY() + sel.translateY)
         c.rotate(sel.rotationDeg)
         c.scale(sel.scale, sel.scale)
-        c.drawBitmap(sel.bitmap, -sel.bitmap.width / 2f, -sel.bitmap.height / 2f, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+        val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        if (layer.alphaLock) p.xfermode = xferSrcAtop
+        c.drawBitmap(sel.bitmap, -sel.bitmap.width / 2f, -sel.bitmap.height / 2f, p)
         c.restore()
-        pendingStrokeRect = SketchUndoPolicy.DirtyRect(0, 0, canvasWidth, canvasHeight)
+        pendingStrokeRect = rect
         sel.bitmap.recycle()
         invalidateTilesAndComposite()
         endStroke("Combine Selection")
@@ -877,9 +1310,40 @@ class SketchEngine(
         polyLassoPoints.clear()
     }
 
-    // ---- Text & Image insertion ----
+    // ---- Interactive Text staging & rendering ----
 
-    fun drawTextAt(text: String, cx: Float, cy: Float) {
+    fun startInteractiveText(text: String, cx: Float, cy: Float) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        lastText = clean
+        pendingText = PendingTextOverlay(clean, cx, cy, 1f, 0f)
+    }
+
+    fun measurePendingTextSize(pt: PendingTextOverlay): Pair<Float, Float> {
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = (textSizePx * pt.scale).coerceIn(12f, 360f)
+            typeface = activeTypeface
+        }
+        val tw = p.measureText(pt.text).coerceAtLeast(32f)
+        val fm = p.fontMetrics
+        val th = (fm.descent - fm.ascent).coerceAtLeast(24f)
+        return Pair(tw + textFramePaddingPx * 2f, th + textFramePaddingPx * 2f)
+    }
+
+    fun commitPendingText(): Boolean {
+        val pt = pendingText ?: return false
+        pendingText = null
+        drawTextAt(pt.text, pt.centerX, pt.centerY, pt.scale, pt.rotationDeg)
+        return true
+    }
+
+    fun discardPendingText() {
+        pendingText = null
+    }
+
+    fun drawTextAt(text: String, cx: Float, cy: Float, scaleFactor: Float = 1f, rotationDeg: Float = 0f) {
+        val layer = activeLayer
+        if (!checkActiveLayerEditable()) return
         val clean = text.trim()
         if (clean.isEmpty()) return
         lastText = clean
@@ -888,88 +1352,189 @@ class SketchEngine(
         if (textHistory.size > 12) textHistory.removeAt(textHistory.lastIndex)
 
         beginStroke()
-        val c = Canvas(activeLayer.bitmap)
+        val rect = SketchUndoPolicy.DirtyRect(0, 0, canvasWidth, canvasHeight)
+        ensureTilesBackedUp(rect, layer)
+        val c = Canvas(layer.bitmap)
+        c.save()
+        c.translate(cx, cy)
+        c.rotate(rotationDeg)
+        val sz = (textSizePx * scaleFactor).coerceIn(12f, 360f)
         val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = activeColor
-            textSize = textSizePx.coerceIn(12f, 260f)
+            textSize = sz
             typeface = activeTypeface
             textAlign = this@SketchEngine.textAlign
             style = Paint.Style.FILL
+            if (layer.alphaLock) xfermode = xferSrcAtop
         }
         val tw = p.measureText(clean)
         val fm = p.fontMetrics
-        val th = fm.descent - fm.ascent
+        val baselineOffset = -(fm.ascent + fm.descent) / 2f
         if (Color.alpha(textFrameColor) > 0) {
             val left = when (textAlign) {
-                Paint.Align.LEFT -> cx
-                Paint.Align.RIGHT -> cx - tw
-                else -> cx - tw / 2f
+                Paint.Align.LEFT -> 0f
+                Paint.Align.RIGHT -> -tw
+                else -> -tw / 2f
             }
-            val fp = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = textFrameColor; style = Paint.Style.FILL }
+            val fp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = textFrameColor
+                style = Paint.Style.FILL
+                if (layer.alphaLock) xfermode = xferSrcAtop
+            }
             c.drawRoundRect(
-                RectF(left - textFramePaddingPx, cy + fm.ascent - textFramePaddingPx, left + tw + textFramePaddingPx, cy + fm.descent + textFramePaddingPx),
+                RectF(left - textFramePaddingPx, baselineOffset + fm.ascent - textFramePaddingPx, left + tw + textFramePaddingPx, baselineOffset + fm.descent + textFramePaddingPx),
                 12f, 12f, fp
             )
         }
         if (textOutline) {
             val op = Paint(p).apply {
                 style = Paint.Style.STROKE
-                strokeWidth = (textSizePx * 0.10f).coerceAtLeast(3f)
+                strokeWidth = (sz * 0.10f).coerceAtLeast(3f)
                 color = if (Color.red(activeColor) + Color.green(activeColor) + Color.blue(activeColor) > 380) Color.BLACK else Color.WHITE
             }
-            c.drawText(clean, cx, cy, op)
+            c.drawText(clean, 0f, baselineOffset, op)
         }
-        c.drawText(clean, cx, cy, p)
-        pendingStrokeRect = SketchUndoPolicy.clampRect((cx - tw - 48f).toInt(), (cy - th - 48f).toInt(), (cx + tw + 48f).toInt(), (cy + th + 48f).toInt(), canvasWidth, canvasHeight)
+        c.drawText(clean, 0f, baselineOffset, p)
+        c.restore()
+        pendingStrokeRect = rect
         invalidateTilesAndComposite()
         endStroke("Text")
     }
 
-    fun insertImageFromUri(context: Context, uri: Uri, cropToFill: Boolean, roundedCorners: Boolean, removeBg: Boolean): Boolean {
+    // ---- Sampled URI Decode + Interactive Image Staging + EXIF ----
+
+    fun decodeSampledBitmapFromUri(context: Context, uri: Uri, maxEdge: Int = 4096): Bitmap? {
         return runCatching {
-            val raw = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) } ?: return false
-            val rotated = applyExifOrientation(context, uri, raw)
-            if (rotated !== raw) raw.recycle()
-
-            val scale = if (cropToFill) {
-                max(canvasWidth.toFloat() / rotated.width, canvasHeight.toFloat() / rotated.height)
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, boundsOpts) }
+            if (boundsOpts.outWidth <= 0 || boundsOpts.outHeight <= 0) return null
+            val targetMax = maxEdge.coerceIn(256, 4096)
+            val sample = SketchBrushEngine.computeSampleSize(boundsOpts.outWidth, boundsOpts.outHeight, targetMax)
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val raw = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }
+                ?: return null
+            val oriented = applyExifOrientation(context, uri, raw)
+            if (oriented !== raw && !raw.isRecycled) raw.recycle()
+            if (max(oriented.width, oriented.height) > targetMax) {
+                val s = targetMax.toFloat() / max(oriented.width, oriented.height).toFloat()
+                val nw = (oriented.width * s).roundToInt().coerceAtLeast(8)
+                val nh = (oriented.height * s).roundToInt().coerceAtLeast(8)
+                val capped = Bitmap.createScaledBitmap(oriented, nw, nh, true)
+                if (capped !== oriented && !oriented.isRecycled) oriented.recycle()
+                capped
             } else {
-                min(canvasWidth.toFloat() / rotated.width, canvasHeight.toFloat() / rotated.height)
+                oriented
             }
-            val dw = (rotated.width * scale).roundToInt().coerceAtLeast(8)
-            val dh = (rotated.height * scale).roundToInt().coerceAtLeast(8)
-            val scaled = Bitmap.createScaledBitmap(rotated, dw, dh, true)
-            if (scaled !== rotated) rotated.recycle()
+        }.getOrNull()
+    }
 
-            val mutable = scaled.copy(Bitmap.Config.ARGB_8888, true)
-            if (mutable !== scaled) scaled.recycle()
+    fun startInteractiveImageFromUri(
+        context: Context,
+        uri: Uri,
+        cropToFill: Boolean,
+        roundedCorners: Boolean,
+        removeBg: Boolean
+    ): Boolean {
+        discardPendingImage()
+        val decoded = decodeSampledBitmapFromUri(context, uri, max(max(canvasWidth, canvasHeight), 2048).coerceAtMost(4096))
+            ?: return false
+        val scale = if (cropToFill) {
+            max(canvasWidth.toFloat() / decoded.width, canvasHeight.toFloat() / decoded.height)
+        } else {
+            min(canvasWidth.toFloat() / decoded.width, canvasHeight.toFloat() / decoded.height)
+        }
+        val dw = (decoded.width * scale).roundToInt().coerceIn(8, 4096)
+        val dh = (decoded.height * scale).roundToInt().coerceIn(8, 4096)
+        val scaled = Bitmap.createScaledBitmap(decoded, dw, dh, true)
+        if (scaled !== decoded && !decoded.isRecycled) decoded.recycle()
+        val mut = if (scaled.isMutable) scaled else scaled.copy(Bitmap.Config.ARGB_8888, true).also {
+            if (!scaled.isRecycled) scaled.recycle()
+        }
+        if (removeBg) {
+            val px = IntArray(mut.width * mut.height)
+            mut.getPixels(px, 0, mut.width, 0, 0, mut.width, mut.height)
+            SketchBrushEngine.removeEdgeBackground(px, mut.width, mut.height, 34, Color.TRANSPARENT)
+            mut.setPixels(px, 0, mut.width, 0, 0, mut.width, mut.height)
+        }
+        pendingImage = PendingImageOverlay(
+            bitmap = mut,
+            centerX = canvasWidth / 2f,
+            centerY = canvasHeight / 2f,
+            scale = 1f,
+            rotationDeg = 0f,
+            roundedCorners = roundedCorners,
+            alphaPct = 100
+        )
+        return true
+    }
 
-            if (removeBg) {
-                val px = IntArray(mutable.width * mutable.height)
-                mutable.getPixels(px, 0, mutable.width, 0, 0, mutable.width, mutable.height)
-                val bg = px[0]
-                for (i in px.indices) if (SketchBrushEngine.colorsWithinTolerance(px[i], bg, 32)) px[i] = Color.TRANSPARENT
-                mutable.setPixels(px, 0, mutable.width, 0, 0, mutable.width, mutable.height)
+    fun commitPendingImage(): Boolean {
+        val img = pendingImage ?: return false
+        pendingImage = null
+        val layer = activeLayer
+        if (!checkActiveLayerEditable()) {
+            if (!img.bitmap.isRecycled) img.bitmap.recycle()
+            return false
+        }
+        beginStroke()
+        val rect = SketchUndoPolicy.DirtyRect(0, 0, canvasWidth, canvasHeight)
+        ensureTilesBackedUp(rect, layer)
+        val c = Canvas(layer.bitmap)
+        c.save()
+        c.translate(img.centerX, img.centerY)
+        c.rotate(img.rotationDeg)
+        c.scale(img.scale, img.scale)
+        val hw = img.bitmap.width / 2f
+        val hh = img.bitmap.height / 2f
+        if (img.roundedCorners) {
+            val clip = Path().apply {
+                addRoundRect(RectF(-hw, -hh, hw, hh), 48f, 48f, Path.Direction.CW)
             }
+            c.clipPath(clip)
+        }
+        val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            alpha = (img.alphaPct * 255 / 100).coerceIn(1, 255)
+            if (layer.alphaLock) xfermode = xferSrcAtop
+        }
+        c.drawBitmap(img.bitmap, -hw, -hh, p)
+        c.restore()
+        if (!img.bitmap.isRecycled) img.bitmap.recycle()
+        pendingStrokeRect = rect
+        invalidateTilesAndComposite()
+        endStroke("Insert Image")
+        return true
+    }
 
-            beginStroke()
-            val c = Canvas(activeLayer.bitmap)
-            val dx = (canvasWidth - mutable.width) / 2f
-            val dy = (canvasHeight - mutable.height) / 2f
-            if (roundedCorners) {
-                val clip = Path().apply {
-                    addRoundRect(RectF(dx, dy, dx + mutable.width, dy + mutable.height), 48f, 48f, Path.Direction.CW)
-                }
-                c.save(); c.clipPath(clip); c.drawBitmap(mutable, dx, dy, null); c.restore()
-            } else {
-                c.drawBitmap(mutable, dx, dy, null)
-            }
-            mutable.recycle()
-            pendingStrokeRect = SketchUndoPolicy.DirtyRect(0, 0, canvasWidth, canvasHeight)
-            invalidateTilesAndComposite()
-            endStroke("Insert Image")
-            true
-        }.getOrDefault(false)
+    fun discardPendingImage() {
+        pendingImage?.bitmap?.let { if (!it.isRecycled) it.recycle() }
+        pendingImage = null
+    }
+
+    fun insertImageFromUri(context: Context, uri: Uri, cropToFill: Boolean, roundedCorners: Boolean, removeBg: Boolean): Boolean {
+        if (!startInteractiveImageFromUri(context, uri, cropToFill, roundedCorners, removeBg)) return false
+        return commitPendingImage()
+    }
+
+    fun setReferenceImageFromUri(context: Context, uri: Uri): Boolean {
+        clearReferenceImage()
+        val bmp = decodeSampledBitmapFromUri(context, uri, 2048) ?: return false
+        referenceOverlay = ReferenceOverlay(
+            bitmap = bmp,
+            centerX = canvasWidth / 2f,
+            centerY = canvasHeight / 2f,
+            scale = min(canvasWidth.toFloat() / bmp.width, canvasHeight.toFloat() / bmp.height).coerceAtMost(1f) * 0.8f,
+            alphaPct = 55,
+            visible = true
+        )
+        return true
+    }
+
+    fun clearReferenceImage() {
+        referenceOverlay?.bitmap?.let { if (!it.isRecycled) it.recycle() }
+        referenceOverlay = null
     }
 
     private fun applyExifOrientation(context: Context, uri: Uri, bmp: Bitmap): Bitmap {
@@ -978,16 +1543,15 @@ class SketchEngine(
                 ExifInterface(stream).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
             }
         }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
-        val m = Matrix()
-        when (orientation) {
-            ExifInterface.ORIENTATION_ROTATE_90 -> m.postRotate(90f)
-            ExifInterface.ORIENTATION_ROTATE_180 -> m.postRotate(180f)
-            ExifInterface.ORIENTATION_ROTATE_270 -> m.postRotate(270f)
-            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> m.postScale(-1f, 1f)
-            ExifInterface.ORIENTATION_FLIP_VERTICAL -> m.postScale(1f, -1f)
-            else -> return bmp
+        val spec = SketchBrushEngine.exifTransformForOrientation(orientation)
+        if (spec.isIdentity) return bmp
+        val m = Matrix().apply {
+            if (spec.rotateDeg != 0f) postRotate(spec.rotateDeg)
+            if (spec.scaleX != 1f || spec.scaleY != 1f) postScale(spec.scaleX, spec.scaleY)
         }
-        return Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+        val transformed = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+        if (transformed !== bmp && !bmp.isRecycled) bmp.recycle()
+        return transformed
     }
 
     // ---- Layer manager ----
@@ -1019,11 +1583,36 @@ class SketchEngine(
         return true
     }
 
+    fun isLayerEmpty(index: Int): Boolean {
+        val l = layers.getOrNull(index) ?: return true
+        if (l.bitmap.isRecycled) return true
+        val row = IntArray(l.bitmap.width)
+        val step = (l.bitmap.height / 32).coerceAtLeast(1)
+        var y = 0
+        while (y < l.bitmap.height) {
+            l.bitmap.getPixels(row, 0, l.bitmap.width, 0, y, l.bitmap.width, 1)
+            for (c in row) if (Color.alpha(c) > 0) return false
+            y += step
+        }
+        return true
+    }
+
     fun duplicateLayer(index: Int): Boolean {
         if (index !in layers.indices || layers.size >= 16) return false
         val src = layers[index]
         val copy = src.bitmap.copy(Bitmap.Config.ARGB_8888, true)
-        layers.add(index + 1, Layer(name = "${src.name} Copy", bitmap = copy, opacity = src.opacity, visible = src.visible))
+        layers.add(
+            index + 1,
+            Layer(
+                name = "${src.name} Copy",
+                bitmap = copy,
+                opacity = src.opacity,
+                visible = src.visible,
+                blendMode = src.blendMode,
+                alphaLock = src.alphaLock,
+                locked = false
+            )
+        )
         activeLayerIndex = index + 1
         invalidateTilesAndComposite()
         syncMemoryAccounting()
@@ -1048,6 +1637,22 @@ class SketchEngine(
         invalidateTilesAndComposite()
     }
 
+    fun setLayerBlendMode(index: Int, mode: LayerBlendMode) {
+        if (index !in layers.indices) return
+        layers[index].blendMode = mode
+        invalidateTilesAndComposite()
+    }
+
+    fun toggleLayerAlphaLock(index: Int) {
+        if (index !in layers.indices) return
+        layers[index].alphaLock = !layers[index].alphaLock
+    }
+
+    fun toggleLayerLocked(index: Int) {
+        if (index !in layers.indices) return
+        layers[index].locked = !layers[index].locked
+    }
+
     fun moveLayer(index: Int, delta: Int) {
         val target = (index + delta).coerceIn(0, layers.lastIndex)
         if (target == index || index !in layers.indices) return
@@ -1061,8 +1666,15 @@ class SketchEngine(
         if (index <= 0 || index !in layers.indices) return false
         val top = layers[index]
         val bottom = layers[index - 1]
+        if (bottom.locked) {
+            onLayerLockedWarning?.invoke()
+            return false
+        }
         val c = Canvas(bottom.bitmap)
-        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { alpha = top.opacity.coerceIn(0, 255) }
+        val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            alpha = top.opacity.coerceIn(0, 255)
+            xfermode = xferForBlend(top.blendMode)
+        }
         if (top.visible) c.drawBitmap(top.bitmap, 0f, 0f, p)
         layers.removeAt(index)
         if (!top.bitmap.isRecycled) top.bitmap.recycle()
@@ -1072,36 +1684,86 @@ class SketchEngine(
         return true
     }
 
+    fun flattenVisibleLayers(): Boolean {
+        if (layers.size <= 1) return false
+        val comp = Bitmap.createBitmap(canvasWidth, canvasHeight, Bitmap.Config.ARGB_8888)
+        comp.let { dst ->
+            Canvas(dst).drawBitmap(getCompositeBitmap(), 0f, 0f, null)
+        }
+        layers.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
+        layers.clear()
+        layers.add(Layer(name = "Flattened", bitmap = comp, opacity = 255, visible = true))
+        activeLayerIndex = 0
+        undoStore.clearAll()
+        invalidateTilesAndComposite()
+        syncMemoryAccounting()
+        return true
+    }
+
     fun flipLayer(index: Int, horizontal: Boolean) {
         if (index !in layers.indices) return
         val layer = layers[index]
+        if (layer.locked) {
+            onLayerLockedWarning?.invoke()
+            return
+        }
+        val len = canvasWidth * canvasHeight
+        val before = IntArray(len)
+        val after = IntArray(len)
+        layer.bitmap.getPixels(before, 0, canvasWidth, 0, 0, canvasWidth, canvasHeight)
         val m = Matrix().apply { if (horizontal) postScale(-1f, 1f) else postScale(1f, -1f) }
         val flipped = Bitmap.createBitmap(layer.bitmap, 0, 0, layer.bitmap.width, layer.bitmap.height, m, true)
+        flipped.getPixels(after, 0, canvasWidth, 0, 0, canvasWidth, canvasHeight)
         if (flipped !== layer.bitmap) {
             layer.bitmap.recycle()
             layer.bitmap = flipped
         }
+        undoStore.pushDiff(if (horizontal) "Flip Horizontal" else "Flip Vertical", layer.id, SketchUndoPolicy.DirtyRect(0, 0, canvasWidth, canvasHeight), before, after)
         invalidateTilesAndComposite()
+        syncMemoryAccounting()
     }
 
-    fun applyLayerColorFilter(index: Int, invert: Boolean = false, brightnessDelta: Float = 0f, hueDeg: Float = 0f) {
-        if (index !in layers.indices) return
-        val layer = layers[index]
+    fun buildAdjustedPreviewBitmap(
+        source: Bitmap,
+        invert: Boolean = false,
+        brightnessDelta: Float = 0f,
+        contrastDelta: Float = 0f,
+        saturationMul: Float = 1f,
+        hueDeg: Float = 0f,
+        grayscale: Boolean = false,
+        binarizeThreshold: Int = -1
+    ): Bitmap {
         val cm = ColorMatrix()
+        if (grayscale) {
+            val gs = ColorMatrix().apply { setSaturation(0f) }
+            cm.postConcat(gs)
+        } else if (saturationMul != 1f) {
+            val sat = ColorMatrix().apply { setSaturation(saturationMul.coerceIn(0f, 2f)) }
+            cm.postConcat(sat)
+        }
+        if (contrastDelta != 0f) {
+            val scale = (1f + contrastDelta).coerceIn(0.2f, 2.5f)
+            val translate = (-0.5f * scale + 0.5f) * 255f + brightnessDelta
+            cm.postConcat(ColorMatrix(floatArrayOf(
+                scale, 0f, 0f, 0f, translate,
+                0f, scale, 0f, 0f, translate,
+                0f, 0f, scale, 0f, translate,
+                0f, 0f, 0f, 1f, 0f
+            )))
+        } else if (brightnessDelta != 0f) {
+            cm.postConcat(ColorMatrix(floatArrayOf(
+                1f, 0f, 0f, 0f, brightnessDelta,
+                0f, 1f, 0f, 0f, brightnessDelta,
+                0f, 0f, 1f, 0f, brightnessDelta,
+                0f, 0f, 0f, 1f, 0f
+            )))
+        }
         if (invert) {
             cm.postConcat(ColorMatrix(floatArrayOf(
                 -1f, 0f, 0f, 0f, 255f,
                  0f,-1f, 0f, 0f, 255f,
                  0f, 0f,-1f, 0f, 255f,
                  0f, 0f, 0f, 1f, 0f
-            )))
-        }
-        if (brightnessDelta != 0f) {
-            cm.postConcat(ColorMatrix(floatArrayOf(
-                1f, 0f, 0f, 0f, brightnessDelta,
-                0f, 1f, 0f, 0f, brightnessDelta,
-                0f, 0f, 1f, 0f, brightnessDelta,
-                0f, 0f, 0f, 1f, 0f
             )))
         }
         if (hueDeg != 0f) {
@@ -1116,11 +1778,58 @@ class SketchEngine(
                 0f, 0f, 0f, 1f, 0f
             )))
         }
-        val out = Bitmap.createBitmap(canvasWidth, canvasHeight, Bitmap.Config.ARGB_8888)
-        Canvas(out).drawBitmap(layer.bitmap, 0f, 0f, Paint().apply { colorFilter = ColorMatrixColorFilter(cm) })
+        val out = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
+        Canvas(out).drawBitmap(source, 0f, 0f, Paint().apply { colorFilter = ColorMatrixColorFilter(cm) })
+        if (binarizeThreshold in 0..255) {
+            val px = IntArray(out.width * out.height)
+            out.getPixels(px, 0, out.width, 0, 0, out.width, out.height)
+            for (i in px.indices) {
+                val a = Color.alpha(px[i])
+                if (a < 16) continue
+                val lum = (Color.red(px[i]) * 299 + Color.green(px[i]) * 587 + Color.blue(px[i]) * 114) / 1000
+                px[i] = if (lum >= binarizeThreshold) Color.argb(a, 255, 255, 255) else Color.argb(a, 0, 0, 0)
+            }
+            out.setPixels(px, 0, out.width, 0, 0, out.width, out.height)
+        }
+        return out
+    }
+
+    fun applyLayerColorFilter(
+        index: Int,
+        invert: Boolean = false,
+        brightnessDelta: Float = 0f,
+        hueDeg: Float = 0f,
+        contrastDelta: Float = 0f,
+        saturationMul: Float = 1f,
+        grayscale: Boolean = false,
+        binarizeThreshold: Int = -1
+    ) {
+        if (index !in layers.indices) return
+        val layer = layers[index]
+        if (layer.locked) {
+            onLayerLockedWarning?.invoke()
+            return
+        }
+        val len = canvasWidth * canvasHeight
+        val before = IntArray(len)
+        val after = IntArray(len)
+        layer.bitmap.getPixels(before, 0, canvasWidth, 0, 0, canvasWidth, canvasHeight)
+        val out = buildAdjustedPreviewBitmap(
+            source = layer.bitmap,
+            invert = invert,
+            brightnessDelta = brightnessDelta,
+            contrastDelta = contrastDelta,
+            saturationMul = saturationMul,
+            hueDeg = hueDeg,
+            grayscale = grayscale,
+            binarizeThreshold = binarizeThreshold
+        )
+        out.getPixels(after, 0, canvasWidth, 0, 0, canvasWidth, canvasHeight)
         layer.bitmap.recycle()
         layer.bitmap = out
+        undoStore.pushDiff("Color Adjust", layer.id, SketchUndoPolicy.DirtyRect(0, 0, canvasWidth, canvasHeight), before, after)
         invalidateTilesAndComposite()
+        syncMemoryAccounting()
     }
 
     // ---- Canvas Resize ----
@@ -1135,6 +1844,8 @@ class SketchEngine(
     ): SketchBrushEngine.ResizePlacement {
         val placement = SketchBrushEngine.computeResizePlacement(canvasWidth, canvasHeight, reqW, reqH, anchor, lockAspect, scaleContent)
         discardSelection()
+        discardPendingText()
+        discardPendingImage()
         undoStore.clearAll()
         layers.forEach { layer ->
             val next = if (scaleContent) {
@@ -1158,17 +1869,41 @@ class SketchEngine(
 
     // ---- Project Bundle Interop ----
 
-    fun exportProjectBundle(id: String, name: String): SketchStorage.ProjectBundle {
+    fun exportProjectBundle(
+        id: String,
+        name: String,
+        includeHistory: Boolean = false
+    ): SketchStorage.ProjectBundle {
         val snaps = layers.map { l ->
             val bos = ByteArrayOutputStream()
             l.bitmap.compress(Bitmap.CompressFormat.PNG, 100, bos)
-            SketchStorage.LayerSnapshot(l.id, l.name, l.opacity, l.visible, bos.toByteArray())
+            SketchStorage.LayerSnapshot(
+                id = l.id,
+                name = l.name,
+                opacity = l.opacity,
+                visible = l.visible,
+                pngBytes = bos.toByteArray(),
+                blendMode = l.blendMode.name,
+                alphaLock = l.alphaLock,
+                locked = l.locked,
+                offsetX = 0,
+                offsetY = 0
+            )
         }
-        return SketchStorage.ProjectBundle(id, name, canvasWidth, canvasHeight, backgroundColor, backgroundOpacity, snaps)
+        val histBytes = if (includeHistory) undoStore.saveHistoryToBytes() else null
+        return SketchStorage.ProjectBundle(id, name, canvasWidth, canvasHeight, backgroundColor, backgroundOpacity, snaps, histBytes)
+    }
+
+    fun capturePrebuiltSavePayload(id: String, name: String, includeHistory: Boolean): SketchStorage.PrebuiltSavePayload {
+        val bundle = exportProjectBundle(id, name, includeHistory)
+        val thumb = renderThumbnailJpeg()
+        return SketchStorage.PrebuiltSavePayload(id, bundle, thumb)
     }
 
     fun loadProjectBundle(bundle: SketchStorage.ProjectBundle, historyFile: File? = null) {
         discardSelection()
+        discardPendingText()
+        discardPendingImage()
         releaseCachesForBackground()
         layers.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
         layers.clear()
@@ -1180,65 +1915,94 @@ class SketchEngine(
             val decoded = BitmapFactory.decodeByteArray(snap.pngBytes, 0, snap.pngBytes.size)
             val bmp = if (decoded != null) {
                 val mut = Bitmap.createBitmap(canvasWidth, canvasHeight, Bitmap.Config.ARGB_8888)
-                Canvas(mut).drawBitmap(decoded, 0f, 0f, null)
+                Canvas(mut).drawBitmap(decoded, snap.offsetX.toFloat(), snap.offsetY.toFloat(), null)
                 decoded.recycle()
                 mut
             } else {
                 Bitmap.createBitmap(canvasWidth, canvasHeight, Bitmap.Config.ARGB_8888)
             }
-            layers.add(Layer(snap.id, snap.name, bmp, snap.opacity, snap.visible))
+            val mode = runCatching { LayerBlendMode.valueOf(snap.blendMode) }.getOrDefault(LayerBlendMode.NORMAL)
+            layers.add(Layer(snap.id, snap.name, bmp, snap.opacity, snap.visible, mode, snap.alphaLock, snap.locked))
         }
         if (layers.isEmpty()) layers.add(createBlankLayer("Layer 1"))
         activeLayerIndex = layers.lastIndex
         undoStore.clearAll()
         if (historyFile != null && historyFile.exists()) {
             undoStore.loadHistoryFromFile(historyFile)
+        } else if (bundle.historyBytes != null && bundle.historyBytes.isNotEmpty()) {
+            undoStore.loadHistoryFromBytes(bundle.historyBytes)
         }
         invalidateTilesAndComposite()
         syncMemoryAccounting()
     }
 
-    // ---- Speedpaint snapshot buffer ----
+    // ---- Disk-Spilled Speedpaint Buffer (zero JPEG heap bloat) ----
 
-    fun recordSpeedpaintFrame() {
-        if (speedpaintFrames.size >= maxSpeedpaintFrames) {
-            speedpaintFrames.removeAt(0)
-        }
-        runCatching {
+    private fun captureSpeedpaintThumbBitmap(): Bitmap? {
+        return runCatching {
             val comp = renderFlattenedWithBackground()
             val maxDim = 480
             val s = min(maxDim.toFloat() / comp.width, maxDim.toFloat() / comp.height).coerceAtMost(1f)
             val tw = (comp.width * s).roundToInt().coerceAtLeast(64)
             val th = (comp.height * s).roundToInt().coerceAtLeast(64)
             val thumb = Bitmap.createScaledBitmap(comp, tw, th, true)
-            val bos = ByteArrayOutputStream()
-            thumb.compress(Bitmap.CompressFormat.JPEG, 72, bos)
-            thumb.recycle()
-            comp.recycle()
-            speedpaintFrames.add(SpeedpaintFrame(tw, th, bos.toByteArray()))
-        }
+            if (thumb !== comp) comp.recycle()
+            thumb
+        }.getOrNull()
     }
 
-    fun getSpeedpaintFrameCount(): Int = speedpaintFrames.size
+    private fun spillSpeedpaintBitmap(thumb: Bitmap?) {
+        if (thumb == null || thumb.isRecycled) return
+        runCatching {
+            synchronized(speedpaintFiles) {
+                while (speedpaintFiles.size >= maxSpeedpaintFrames) {
+                    val oldest = speedpaintFiles.removeAt(0)
+                    runCatching { oldest.delete() }
+                }
+                if (!speedpaintDir.exists()) speedpaintDir.mkdirs()
+                val f = File(speedpaintDir, "sp_${speedpaintSeq++}.jpg")
+                f.outputStream().buffered().use { out ->
+                    thumb.compress(Bitmap.CompressFormat.JPEG, 76, out)
+                }
+                speedpaintFiles.add(f)
+            }
+        }
+        if (!thumb.isRecycled) thumb.recycle()
+    }
+
+    fun recordSpeedpaintFrame() {
+        val thumb = captureSpeedpaintThumbBitmap()
+        spillSpeedpaintBitmap(thumb)
+    }
+
+    fun getSpeedpaintFrameCount(): Int = speedpaintFiles.size
 
     fun decodeSpeedpaintFrame(index: Int): Bitmap? {
-        val f = speedpaintFrames.getOrNull(index) ?: return null
-        return BitmapFactory.decodeByteArray(f.jpegBytes, 0, f.jpegBytes.size)
+        val f = synchronized(speedpaintFiles) { speedpaintFiles.getOrNull(index) } ?: return null
+        if (!f.exists()) return null
+        return runCatching { BitmapFactory.decodeFile(f.absolutePath) }.getOrNull()
     }
 
     fun clearSpeedpaintFrames() {
-        speedpaintFrames.clear()
+        synchronized(speedpaintFiles) {
+            speedpaintFiles.forEach { runCatching { it.delete() } }
+            speedpaintFiles.clear()
+        }
+        runCatching { speedpaintDir.deleteRecursively() }
     }
 
     fun dispose() {
+        backgroundExecutor = null
+        clearBackedUpTiles()
         discardSelection()
-        pendingStrokeBefore?.let { if (!it.isRecycled) it.recycle() }
-        pendingStrokeBefore = null
+        discardPendingText()
+        discardPendingImage()
+        clearReferenceImage()
         releaseCachesForBackground()
         layers.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
         layers.clear()
         undoStore.clearAll()
-        speedpaintFrames.clear()
+        clearSpeedpaintFrames()
         memoryManager.clearCallbacks()
         syncMemoryAccounting()
     }

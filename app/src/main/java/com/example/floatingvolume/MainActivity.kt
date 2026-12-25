@@ -15,6 +15,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.content.pm.ShortcutInfo
+import android.content.pm.ShortcutManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.hardware.biometrics.BiometricManager
@@ -26,6 +28,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.ClipDrawable
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.Icon
 import android.graphics.drawable.InsetDrawable
 import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.StateListDrawable
@@ -181,6 +184,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var customizeSubPanel: ScrollView
     private var customizeSubTabIndex: Int = 0
     private lateinit var slideMore: LinearLayout
+    private lateinit var slideStorageHub: LinearLayout
+    private lateinit var tabStorageHubContainer: LinearLayout
     private lateinit var btnMoreSettings: Button
     private lateinit var btnMorePermissions: Button
     private lateinit var slideSettings: ScrollView
@@ -188,6 +193,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private var moreSubTabIndex: Int = 0
     private var asmPanelController: AsmChatPanelController? = null
     private var appStorageManagerController: AppStorageManagerController? = null
+    private var storageHubController: StorageHubController? = null
     private var systemToolsController: SystemToolsController? = null
     private var zArchiverController: ZArchiverController? = null
     private var homeDashboardController: HomeDashboardController? = null
@@ -198,6 +204,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private var dataExportHubController: DataExportHubController? = null
     private val tabInitialized = BooleanArray(5)
     private var deferredExportModelManager: LocalModelManager? = null
+    private var skipNextAutoRelockOnce: Boolean = false
 
     // Thumb-zone bottom sheet host state (Safeguard #2: safe re-parenting)
     private var activeSheetDialog: Dialog? = null
@@ -243,21 +250,25 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var tabModels: LinearLayout
     private lateinit var tabCustomize: LinearLayout
     private lateinit var tabMore: LinearLayout
+    private lateinit var tabStorageHub: LinearLayout
     private lateinit var tabIndicatorHome: View
     private lateinit var tabIndicatorChat: View
     private lateinit var tabIndicatorModels: View
     private lateinit var tabIndicatorCustomize: View
     private lateinit var tabIndicatorMore: View
+    private lateinit var tabIndicatorStorageHub: View
     private lateinit var ivTabHome: ImageView
     private lateinit var ivTabChat: ImageView
     private lateinit var ivTabModels: ImageView
     private lateinit var ivTabCustomize: ImageView
     private lateinit var ivTabMore: ImageView
+    private lateinit var ivTabStorageHub: ImageView
     private lateinit var tvTabHome: TextView
     private lateinit var tvTabChat: TextView
     private lateinit var tvTabModels: TextView
     private lateinit var tvTabCustomize: TextView
     private lateinit var tvTabMore: TextView
+    private lateinit var tvTabStorageHub: TextView
     private lateinit var viewPermDot: View
 
     private lateinit var tvHomeServiceHint: TextView
@@ -788,6 +799,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         Thread(r, "FerriteBackupIo").apply { isDaemon = true }
     }
     private val activeBackupDialogs = java.util.concurrent.CopyOnWriteArrayList<Dialog>()
+    private var pendingExportPassphrase: String? = null
+    private var pendingExportSections: Set<EncryptedBackupCodec.BackupSection> = EncryptedBackupCodec.BackupSection.values().toSet()
 
     private val importBackupLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -914,7 +927,12 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
-            onBiometricUnlockSuccess()
+            if (appLockManager?.unlockViaDeviceCredential() == true) {
+                val action = pendingUnlockAction
+                pendingUnlockAction = null
+                dismissSelfLockGate()
+                action?.invoke()
+            }
         } else {
             activeLockGateHandle?.showError("Device verification cancelled")
         }
@@ -955,10 +973,11 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         loadSavedSettingsIntoViews()
         setupListeners()
         attachV57Controllers()
-        appLockManager = AppLockManager.getInstance(this)
+        val mgr = AppLockManager.getInstance(this)
+        appLockManager = mgr
         lockSettingsSheet = LockSettingsSheet(
             activity = this,
-            manager = appLockManager!!,
+            manager = mgr,
             isDarkThemeProvider = { isDarkModeActive() },
             onPolicyChanged = {
                 applyFlagSecurePolicy()
@@ -1211,11 +1230,13 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                         onFixBatteryOpt = { requestDirectBatteryOptimization() },
                         onFixOemAutostart = { requestBackgroundAutostartPermission() },
                         onOpenClipboardSheet = {
-                            openSectionBottomSheet(
-                                title = "Focus-Safe Clipboard Vault",
-                                subtitle = "Save and pin snippets inside the Tool Hub Clips tab",
-                                contentView = sheetContentClipboard
-                            )
+                            guardModuleAccess(AppLockManager.MOD_CLIPBOARD_VAULT) {
+                                openSectionBottomSheet(
+                                    title = "Focus-Safe Clipboard Vault",
+                                    subtitle = "Save and pin snippets inside the Tool Hub Clips tab",
+                                    contentView = sheetContentClipboard
+                                )
+                            }
                         },
                         onOpenAssistiveSheet = {
                             openSectionBottomSheet(
@@ -1315,7 +1336,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         notifyServiceRefreshAppearance()
         FloatingVolumeWidgetProvider.requestRefresh(this)
         FloatingSleepTimerWidgetProvider.requestRefresh(this)
+        PresetPickerWidgetProvider.requestRefresh(this)
         refreshBackupRollbackUi()
+        refreshV72GestureAndWidgetViews()
+        refreshDynamicLauncherShortcuts()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -1388,7 +1412,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private fun updateLandscapeChromeCompactness() {
         val isLand = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         val navBotPad = dpI(if (isLand) 4 else 8)
-        listOf(tabHome, tabChat, tabModels, tabCustomize, tabMore).forEach { tab ->
+        listOf(tabHome, tabChat, tabModels, tabStorageHub, tabCustomize, tabMore).forEach { tab ->
             tab.setPadding(0, 0, 0, navBotPad)
         }
         ViewCompat.requestApplyInsets(mainRootLayout)
@@ -1449,11 +1473,16 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         refreshGameHubHeaderUi()
         val returningFromGameHub = GameHubActivity.consumeValidReturnToken(SystemClock.elapsedRealtime())
         val returningFromSketch = SketchMiniActivity.consumeValidReturnToken(SystemClock.elapsedRealtime())
-        if (!returningFromGameHub && !returningFromSketch) {
-            appLockManager?.checkAutoRelockOnResume()
+        val consumeSketchAttachBypass = skipNextAutoRelockOnce
+        skipNextAutoRelockOnce = false
+        val mgr = appLockManager
+        val btTrustedBypass = mgr?.getConfig()?.trustedBtRelaxationEnabled == true && isBluetoothAudioConnectedLocal()
+        if (!returningFromGameHub && !returningFromSketch && !consumeSketchAttachBypass && !btTrustedBypass) {
+            mgr?.checkAutoRelockOnResume()
         }
         applyFlagSecurePolicy()
         refreshAppLockBadge()
+        refreshDynamicLauncherShortcuts()
         if (appLockManager?.isAppLocked == true) {
             showSelfLockGate(forSettings = false)
         } else {
@@ -1750,6 +1779,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             2 -> slideModels
             3 -> slideCustomize
             4 -> slideMore
+            5 -> slideStorageHub
             else -> slideHome
         }
     }
@@ -1823,6 +1853,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         customizeSubOrbs = findViewById(R.id.customizeSubOrbs)
         customizeSubPanel = findViewById(R.id.customizeSubPanel)
         slideMore = findViewById(R.id.slideMore)
+        slideStorageHub = findViewById(R.id.slideStorageHub)
+        tabStorageHubContainer = findViewById(R.id.tabStorageHubContainer)
         btnMoreSettings = findViewById(R.id.btnMoreSettings)
         btnMorePermissions = findViewById(R.id.btnMorePermissions)
         slideSettings = findViewById(R.id.slideSettings)
@@ -1832,27 +1864,39 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         tabHome = findViewById(R.id.tabHome)
         tabChat = findViewById(R.id.tabChat)
         tabModels = findViewById(R.id.tabModels)
+        tabStorageHub = findViewById(R.id.tabStorageHub)
         tabCustomize = findViewById(R.id.tabCustomize)
         tabMore = findViewById(R.id.tabMore)
         tabIndicatorHome = findViewById(R.id.tabIndicatorHome)
         tabIndicatorChat = findViewById(R.id.tabIndicatorChat)
         tabIndicatorModels = findViewById(R.id.tabIndicatorModels)
+        tabIndicatorStorageHub = findViewById(R.id.tabIndicatorStorageHub)
         tabIndicatorCustomize = findViewById(R.id.tabIndicatorCustomize)
         tabIndicatorMore = findViewById(R.id.tabIndicatorMore)
         ivTabHome = findViewById(R.id.ivTabHome)
         ivTabChat = findViewById(R.id.ivTabChat)
         ivTabModels = findViewById(R.id.ivTabModels)
+        ivTabStorageHub = findViewById(R.id.ivTabStorageHub)
         ivTabCustomize = findViewById(R.id.ivTabCustomize)
         ivTabMore = findViewById(R.id.ivTabMore)
         tvTabHome = findViewById(R.id.tvTabHome)
         tvTabChat = findViewById(R.id.tvTabChat)
         tvTabModels = findViewById(R.id.tvTabModels)
+        tvTabStorageHub = findViewById(R.id.tvTabStorageHub)
         tvTabCustomize = findViewById(R.id.tvTabCustomize)
         tvTabMore = findViewById(R.id.tvTabMore)
         viewPermDot = findViewById(R.id.viewPermDot)
 
         val sharedModelManager = LocalModelManager(this, prefs)
         val sharedOrchestrator = AsmModelOrchestrator.getInstance(this)
+        storageHubController = StorageHubController(
+            context = this,
+            container = tabStorageHubContainer,
+            isDark = isDarkModeActive(),
+            isFullFlavor = BuildConfig.IS_FULL_EDITION,
+            orchestrator = sharedOrchestrator,
+            modelManager = sharedModelManager
+        )
         appStorageManagerController = AppStorageManagerController(
             context = this,
             prefs = prefs,
@@ -3039,7 +3083,14 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     }
 
     private fun selectStorageSubTab(subIndex: Int) {
-        storageSubTabIndex = subIndex.coerceIn(0, 2)
+        val clamped = subIndex.coerceIn(0, 2)
+        if (clamped == 2 && appLockManager?.duressSessionActive != true && appLockManager?.isModuleLocked(AppLockManager.MOD_ZARCHIVER) == true) {
+            guardModuleAccess(AppLockManager.MOD_ZARCHIVER) {
+                selectStorageSubTab(2)
+            }
+            return
+        }
+        storageSubTabIndex = clamped
         prefs.edit().putInt(KEY_STORAGE_SUB_TAB, storageSubTabIndex).apply()
         scrollStorageModels.visibility = if (storageSubTabIndex == 0) View.VISIBLE else View.GONE
         scrollStorageSystemTools.visibility = if (storageSubTabIndex == 1) View.VISIBLE else View.GONE
@@ -3129,11 +3180,18 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     }
 
     private fun selectSlide(index: Int, animate: Boolean = true, direction: Int = 0) {
+        val targetIndex = index.coerceIn(0, 5)
+        if (targetIndex == 1 && appLockManager?.duressSessionActive != true && appLockManager?.isModuleLocked(AppLockManager.MOD_AI_CHAT) == true) {
+            guardModuleAccess(AppLockManager.MOD_AI_CHAT) {
+                selectSlide(1, animate = animate, direction = direction)
+            }
+            return
+        }
         val prevIndex = currentSlideIndex
-        currentSlideIndex = index.coerceIn(0, 4)
+        currentSlideIndex = targetIndex
         ensureTabInitialized(currentSlideIndex)
 
-        val slides: List<View> = listOf(slideHome, slideChat, slideModels, slideCustomize, slideMore)
+        val slides: List<View> = listOf(slideHome, slideChat, slideModels, slideCustomize, slideMore, slideStorageHub)
         slides.forEachIndexed { idx, view ->
             if (idx == currentSlideIndex) {
                 view.visibility = View.VISIBLE
@@ -3164,6 +3222,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             selectMoreSubTab(moreSubTabIndex)
             moreTabController?.refresh()
             androidToolboxController?.refresh()
+        } else if (currentSlideIndex == 5) {
+            storageHubController?.render()
         }
         homeDashboardController?.setHomeSlimeVisible(currentSlideIndex == 0)
         customizeTabController?.setOrbsPreviewVisible(currentSlideIndex == 3 && customizeSubTabIndex == 1)
@@ -3172,11 +3232,11 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         val activeColor = Color.parseColor("#3B82F6")
         val inactiveColor = Color.parseColor(if (dark) "#71717A" else "#64748B")
 
-        val indicators = listOf(tabIndicatorHome, tabIndicatorChat, tabIndicatorModels, tabIndicatorCustomize, tabIndicatorMore)
-        val icons = listOf(ivTabHome, ivTabChat, ivTabModels, ivTabCustomize, ivTabMore)
-        val labels = listOf(tvTabHome, tvTabChat, tvTabModels, tvTabCustomize, tvTabMore)
+        val indicators = listOf(tabIndicatorHome, tabIndicatorChat, tabIndicatorModels, tabIndicatorCustomize, tabIndicatorMore, tabIndicatorStorageHub)
+        val icons = listOf(ivTabHome, ivTabChat, ivTabModels, ivTabCustomize, ivTabMore, ivTabStorageHub)
+        val labels = listOf(tvTabHome, tvTabChat, tvTabModels, tvTabCustomize, tvTabMore, tvTabStorageHub)
 
-        for (i in 0..4) {
+        for (i in 0..5) {
             val selected = i == currentSlideIndex
             indicators[i].setBackgroundColor(if (selected) activeColor else Color.TRANSPARENT)
             val tint = if (selected) activeColor else inactiveColor
@@ -3214,6 +3274,18 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                     dev.type == AudioDeviceInfo.TYPE_BLE_SPEAKER
                 )
             }
+        }
+    }
+
+    private fun isBluetoothAudioConnectedLocal(): Boolean {
+        val devices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        return devices.any { dev ->
+            dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && (
+                    dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                        dev.type == AudioDeviceInfo.TYPE_BLE_SPEAKER
+                    ))
         }
     }
 
@@ -5136,6 +5208,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         tabHome.setOnClickListener { selectSlide(0) }
         tabChat.setOnClickListener { selectSlide(1) }
         tabModels.setOnClickListener { selectSlide(2) }
+        tabStorageHub.setOnClickListener { selectSlide(5) }
         tabCustomize.setOnClickListener { selectSlide(3) }
         tabMore.setOnClickListener { selectSlide(4) }
         btnStorageModels.setOnClickListener { selectStorageSubTab(0) }
@@ -5176,10 +5249,22 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             refreshGameHubHeaderUi()
         }
         layoutSketchHit.setOnClickListener {
-            startActivity(Intent(this, SketchMiniActivity::class.java))
+            if (AppLockManager.getInstance(this).isDuressSessionActive()) {
+                FerriteBannerHost.show(this, "Unavailable in this session", tone = FerriteBannerHost.Tone.WARNING, isDark = isDarkModeActive())
+                return@setOnClickListener
+            }
+            guardModuleAccess(AppLockManager.MOD_SKETCH) {
+                startActivity(Intent(this, SketchMiniActivity::class.java))
+            }
         }
         layoutGameHubHit.setOnClickListener {
-            startActivity(Intent(this, GameHubActivity::class.java))
+            if (AppLockManager.getInstance(this).isDuressSessionActive()) {
+                FerriteBannerHost.show(this, "Unavailable in this session", tone = FerriteBannerHost.Tone.WARNING, isDark = isDarkModeActive())
+                return@setOnClickListener
+            }
+            guardModuleAccess(AppLockManager.MOD_GAME_HUB) {
+                startActivity(Intent(this, GameHubActivity::class.java))
+            }
         }
         layoutHeaderEnginePill.setOnClickListener {
             selectSlide(2)
@@ -5230,11 +5315,13 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             )
         }
         rowSheetClipboardVault.setOnClickListener {
-            openSectionBottomSheet(
-                title = "Focus-Safe Clipboard Vault",
-                subtitle = "Save and pin snippets inside the Tool Hub Clips tab",
-                contentView = sheetContentClipboard
-            )
+            guardModuleAccess(AppLockManager.MOD_CLIPBOARD_VAULT) {
+                openSectionBottomSheet(
+                    title = "Focus-Safe Clipboard Vault",
+                    subtitle = "Save and pin snippets inside the Tool Hub Clips tab",
+                    contentView = sheetContentClipboard
+                )
+            }
         }
         rowSheetAssistiveMenu.setOnClickListener {
             openSectionBottomSheet(
@@ -5585,7 +5672,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
 
         btnExportBackup.setOnClickListener {
-            exportBackupLauncher.launch("floating-volume-backup.json")
+            showBackupExportOptionsDialog()
         }
 
         btnImportBackup.setOnClickListener {
@@ -5856,6 +5943,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         bindGestureSpinner(spinnerGestureLockedLongPress, FloatingVolumeService.KEY_GESTURE_LOCKED_LONG_PRESS)
         bindGestureSpinner(spinnerGestureSwipeUpDiagonal, FloatingVolumeService.KEY_GESTURE_SWIPE_UP_DIAGONAL)
         bindGestureSpinner(spinnerGestureSwipeDownDiagonal, FloatingVolumeService.KEY_GESTURE_SWIPE_DOWN_DIAGONAL)
+        wireV72GestureAndWidgetViews()
 
         listOf(
             btnSkinAndroid14 to FloatingVolumeService.SKIN_ANDROID14,
@@ -6495,7 +6583,139 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
     }
 
+    private fun showBackupExportOptionsDialog() {
+        val dark = isDarkModeActive()
+        val dialog = Dialog(this).apply {
+            requestWindowFeature(Window.FEATURE_NO_TITLE)
+            if (appLockManager?.shouldUseFlagSecure() == true) {
+                window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+        }
+        val cardBg = Color.parseColor(if (dark) "#0E0E12" else "#FFFFFF")
+        val insetBg = Color.parseColor(if (dark) "#16161D" else "#F1F5F9")
+        val stroke = Color.parseColor(if (dark) "#1E1E26" else "#CBD5E1")
+        val textPri = Color.parseColor(if (dark) "#F2F2F5" else "#0F172A")
+        val textMut = Color.parseColor(if (dark) "#9CA3AF" else "#475569")
+        val accent = Color.parseColor(if (dark) "#06B6D4" else "#0284C7")
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpI(18), dpI(18), dpI(18), dpI(16))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(18f)
+                setColor(cardBg)
+                setStroke(dpI(1), stroke)
+            }
+        }
+        root.addView(TextView(this).apply {
+            text = "Export Backup"
+            setTextColor(textPri)
+            textSize = 17f
+            setTypeface(null, Typeface.BOLD)
+        })
+        root.addView(TextView(this).apply {
+            text = "Choose sections to include & optional AES-256-GCM passphrase encryption (.ferritebak):"
+            setTextColor(textMut)
+            textSize = 12f
+            setPadding(0, dpI(4), 0, dpI(10))
+        })
+
+        val selectedSections = EncryptedBackupCodec.BackupSection.values().toMutableSet()
+        EncryptedBackupCodec.BackupSection.values().forEach { sec ->
+            val cb = CheckBox(this).apply {
+                text = sec.label
+                isChecked = true
+                minHeight = dpI(44)
+                setTextColor(textPri)
+                textSize = 12.5f
+                setOnCheckedChangeListener { _, checked ->
+                    if (checked) selectedSections.add(sec) else selectedSections.remove(sec)
+                }
+            }
+            root.addView(cb)
+        }
+
+        val etPass = EditText(this).apply {
+            hint = "Optional passphrase (min 4 chars for .ferritebak)"
+            setTextColor(textPri)
+            setHintTextColor(textMut)
+            textSize = 13f
+            minHeight = dpI(48)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setPadding(dpI(12), dpI(8), dpI(12), dpI(8))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(10f)
+                setColor(insetBg)
+                setStroke(dpI(1), stroke)
+            }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dpI(8)
+                bottomMargin = dpI(12)
+            }
+        }
+        root.addView(etPass)
+
+        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val btnJson = TextView(this).apply {
+            text = "Export .json"
+            gravity = Gravity.CENTER
+            minHeight = dpI(48)
+            setTextColor(textPri)
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(12f)
+                setColor(insetBg)
+                setStroke(dpI(1), stroke)
+            }
+            setOnClickListener {
+                pendingExportSections = if (selectedSections.isEmpty()) EncryptedBackupCodec.BackupSection.values().toSet() else selectedSections.toSet()
+                pendingExportPassphrase = null
+                dialog.dismiss()
+                exportBackupLauncher.launch("floating-volume-backup.json")
+            }
+        }
+        val btnEnc = TextView(this).apply {
+            text = "Encrypt .ferritebak"
+            gravity = Gravity.CENTER
+            minHeight = dpI(48)
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(12f)
+                setColor(accent)
+            }
+            setOnClickListener {
+                val pass = etPass.text?.toString()?.trim().orEmpty()
+                if (pass.length < 4) {
+                    etPass.error = "Enter at least 4 characters"
+                    return@setOnClickListener
+                }
+                pendingExportSections = if (selectedSections.isEmpty()) EncryptedBackupCodec.BackupSection.values().toSet() else selectedSections.toSet()
+                pendingExportPassphrase = pass
+                dialog.dismiss()
+                exportBackupLauncher.launch("ferrite-backup.ferritebak")
+            }
+        }
+        btnRow.addView(btnJson, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dpI(8) })
+        btnRow.addView(btnEnc, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f))
+        root.addView(btnRow)
+        dialog.setContentView(root)
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setLayout((resources.displayMetrics.widthPixels * 0.92f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        activeBackupDialogs.add(dialog)
+        dialog.setOnDismissListener { activeBackupDialogs.remove(dialog) }
+        runCatching { dialog.show() }.onFailure { activeBackupDialogs.remove(dialog) }
+    }
+
     private fun writeBackupToUri(uri: Uri) {
+        val pass = pendingExportPassphrase
+        val sections = pendingExportSections
+        pendingExportPassphrase = null
+        pendingExportSections = EncryptedBackupCodec.BackupSection.values().toSet()
         try {
             val root = SettingsBackupManager.buildBackupJson(
                 context = this,
@@ -6508,16 +6728,28 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 assistiveActions = getAssistiveActionsList(),
                 activePresetKey = KEY_ACTIVE_PRESET_ID
             )
-            contentResolver.openOutputStream(uri)?.use { stream ->
-                stream.write(root.toString(2).toByteArray(Charsets.UTF_8))
+            val filtered = EncryptedBackupCodec.filterSectionsJson(root.toString(2), sections)
+            val payloadOut = if (!pass.isNullOrBlank()) {
+                EncryptedBackupCodec.encryptJsonPayload(filtered, pass)
+            } else {
+                filtered
             }
-            Toast.makeText(this, "Backup exported successfully", Toast.LENGTH_SHORT).show()
-        } catch (e: Exception) {
-            Toast.makeText(
+            contentResolver.openOutputStream(uri)?.use { stream ->
+                stream.write(payloadOut.toByteArray(Charsets.UTF_8))
+            }
+            FerriteBannerHost.show(
                 this,
-                "Backup export failed (${e.message ?: "storage access error"}). Pick a writable folder in Files and try again.",
-                Toast.LENGTH_LONG
-            ).show()
+                if (!pass.isNullOrBlank()) "Encrypted .ferritebak exported" else "Backup exported successfully",
+                tone = FerriteBannerHost.Tone.SUCCESS,
+                isDark = isDarkModeActive()
+            )
+        } catch (e: Exception) {
+            FerriteBannerHost.show(
+                this,
+                "Backup export failed (${e.message ?: "storage access error"})",
+                tone = FerriteBannerHost.Tone.ERROR,
+                isDark = isDarkModeActive()
+            )
         }
     }
 
@@ -6536,31 +6768,153 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             )
             uiHandler.post {
                 if (isFinishing || isDestroyed) return@post
-                when (validation) {
-                    is SettingsBackupManager.BackupValidationResult.Invalid -> {
-                        Toast.makeText(this, validation.errorMessage, Toast.LENGTH_LONG).show()
+                handleBackupValidationResult(validation)
+            }
+        }
+    }
+
+    private fun handleBackupValidationResult(validation: SettingsBackupManager.BackupValidationResult) {
+        when (validation) {
+            is SettingsBackupManager.BackupValidationResult.Invalid -> {
+                FerriteBannerHost.show(this, validation.errorMessage, tone = FerriteBannerHost.Tone.ERROR, isDark = isDarkModeActive())
+            }
+            is SettingsBackupManager.BackupValidationResult.Encrypted -> {
+                promptDecryptBackupPassphrase(validation.envelopeText, validation.fileSizeBytes)
+            }
+            is SettingsBackupManager.BackupValidationResult.Valid -> {
+                val preview = validation.preview
+                val dialog = SettingsBackupManager.buildRestorePreviewDialog(
+                    activity = this,
+                    preview = preview,
+                    isDark = isDarkModeActive()
+                ) {
+                    applyValidatedBackupRestore(preview.rawJsonText)
+                }
+                val moreCtrl = moreTabController
+                if (moreCtrl != null) {
+                    moreCtrl.showTrackedDialog(dialog)
+                } else {
+                    activeBackupDialogs.add(dialog)
+                    dialog.setOnDismissListener { activeBackupDialogs.remove(dialog) }
+                    runCatching { dialog.show() }.onFailure { activeBackupDialogs.remove(dialog) }
+                }
+            }
+        }
+    }
+
+    private fun promptDecryptBackupPassphrase(envelopeText: String, fileSizeBytes: Long) {
+        val dark = isDarkModeActive()
+        val dialog = Dialog(this).apply {
+            requestWindowFeature(Window.FEATURE_NO_TITLE)
+            window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        val cardBg = Color.parseColor(if (dark) "#0E0E12" else "#FFFFFF")
+        val insetBg = Color.parseColor(if (dark) "#16161D" else "#F1F5F9")
+        val stroke = Color.parseColor(if (dark) "#1E1E26" else "#CBD5E1")
+        val textPri = Color.parseColor(if (dark) "#F2F2F5" else "#0F172A")
+        val accent = Color.parseColor(if (dark) "#06B6D4" else "#0284C7")
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpI(18), dpI(18), dpI(18), dpI(16))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(18f)
+                setColor(cardBg)
+                setStroke(dpI(1), stroke)
+            }
+        }
+        root.addView(TextView(this).apply {
+            text = "Decrypt .ferritebak Backup"
+            setTextColor(textPri)
+            textSize = 16.5f
+            setTypeface(null, Typeface.BOLD)
+        })
+        val etPass = EditText(this).apply {
+            hint = "Enter backup passphrase"
+            setTextColor(textPri)
+            setHintTextColor(Color.parseColor(if (dark) "#9CA3AF" else "#64748B"))
+            minHeight = dpI(48)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setPadding(dpI(12), dpI(8), dpI(12), dpI(8))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(10f)
+                setColor(insetBg)
+                setStroke(dpI(1), stroke)
+            }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dpI(10)
+                bottomMargin = dpI(12)
+            }
+        }
+        root.addView(etPass)
+        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val btnCancel = TextView(this).apply {
+            text = "Cancel"
+            gravity = Gravity.CENTER
+            minHeight = dpI(48)
+            setTextColor(textPri)
+            setTypeface(null, Typeface.BOLD)
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(12f)
+                setColor(insetBg)
+                setStroke(dpI(1), stroke)
+            }
+            setOnClickListener { dialog.dismiss() }
+        }
+        val btnDecrypt = TextView(this).apply {
+            text = "Decrypt & Preview"
+            gravity = Gravity.CENTER
+            minHeight = dpI(48)
+            setTextColor(Color.WHITE)
+            setTypeface(null, Typeface.BOLD)
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(12f)
+                setColor(accent)
+            }
+            setOnClickListener {
+                val pass = etPass.text?.toString().orEmpty()
+                if (pass.isEmpty()) {
+                    etPass.error = "Passphrase required"
+                    return@setOnClickListener
+                }
+                dialog.dismiss()
+                backupIoExecutor.execute {
+                    val result = runCatching {
+                        val plain = EncryptedBackupCodec.decryptJsonPayload(envelopeText, pass)
+                        SettingsBackupManager.validateBackupJsonText(
+                            prefs = prefs,
+                            jsonText = plain,
+                            fileSizeBytes = fileSizeBytes,
+                            gestureActionIds = gestureActionIds,
+                            smartShotModeIds = smartShotModeIds,
+                            aiOrbSkinIds = aiOrbSkinIds,
+                            aiOrbColorModeIds = aiOrbColorModeIds,
+                            aiOrbReactivityIds = aiOrbReactivityIds,
+                            aiOrbTapModeIds = aiOrbTapModeIds
+                        )
+                    }.getOrElse { err ->
+                        SettingsBackupManager.BackupValidationResult.Invalid(
+                            "Decryption failed: ${err.message ?: "incorrect passphrase"}"
+                        )
                     }
-                    is SettingsBackupManager.BackupValidationResult.Valid -> {
-                        val preview = validation.preview
-                        val dialog = SettingsBackupManager.buildRestorePreviewDialog(
-                            activity = this,
-                            preview = preview,
-                            isDark = isDarkModeActive()
-                        ) {
-                            applyValidatedBackupRestore(preview.rawJsonText)
-                        }
-                        val moreCtrl = moreTabController
-                        if (moreCtrl != null) {
-                            moreCtrl.showTrackedDialog(dialog)
-                        } else {
-                            activeBackupDialogs.add(dialog)
-                            dialog.setOnDismissListener { activeBackupDialogs.remove(dialog) }
-                            runCatching { dialog.show() }.onFailure { activeBackupDialogs.remove(dialog) }
+                    uiHandler.post {
+                        if (!isFinishing && !isDestroyed) {
+                            handleBackupValidationResult(result)
                         }
                     }
                 }
             }
         }
+        btnRow.addView(btnCancel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dpI(8) })
+        btnRow.addView(btnDecrypt, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f))
+        root.addView(btnRow)
+        dialog.setContentView(root)
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setLayout((resources.displayMetrics.widthPixels * 0.9f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        activeBackupDialogs.add(dialog)
+        dialog.setOnDismissListener { activeBackupDialogs.remove(dialog) }
+        runCatching { dialog.show() }.onFailure { activeBackupDialogs.remove(dialog) }
     }
 
     private fun applyValidatedBackupRestore(rawJsonText: String) {
@@ -7323,6 +7677,22 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 uiHandler.post { handleShortcutIntent(pendingCopy) }
             }
             showSelfLockGate(forSettings = false)
+            return
+        }
+        val attachSketchUriRaw = safeIntent.getStringExtra(EXTRA_ATTACH_SKETCH_URI)
+        if (!attachSketchUriRaw.isNullOrBlank()) {
+            safeIntent.removeExtra(EXTRA_ATTACH_SKETCH_URI)
+            val validToken = SketchMiniActivity.consumeValidReturnToken(SystemClock.elapsedRealtime())
+            if (validToken) {
+                skipNextAutoRelockOnce = true
+            }
+            if (!BuildConfig.IS_FULL_EDITION || AppLockManager.getInstance(this).isDuressSessionActive() || !validToken) {
+                return
+            }
+            val parsedUri = runCatching { Uri.parse(attachSketchUriRaw) }.getOrNull() ?: return
+            selectSlide(1, animate = false)
+            ensureTabInitialized(1)
+            asmPanelController?.handleOcrImageUri(parsedUri)
             return
         }
         if (safeIntent.getBooleanExtra(FloatingVolumeWidgetProvider.EXTRA_WIDGET_START_OVERLAY, false)) {
@@ -8290,7 +8660,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
         val handle = LockPromptViews.buildLockGateView(
             context = this,
-            title = if (forSettings) "Verify for Lock Settings" else "FERRITE Locked",
+            title = if (forSettings) "Verify Access" else "FERRITE Locked",
             subtitle = if (forSettings) "Enter your Master Lock" else "Overlays keep running while locked",
             mode = mgr.getMasterMode(),
             dark = dark,
@@ -8299,6 +8669,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             showBiometricButton = cfg.biometricEnabled,
             showCancelButton = forSettings,
             initialLockoutMs = mgr.getRemainingLockoutMs(),
+            failedAttemptsCount = cfg.failedCount,
+            onRequestDeviceCredential = { launchKeyguardCredentialFallback() },
             onSubmit = { candidate ->
                 mgr.verifyMasterOrDuressAsync(candidate, unlockAppOnMatch = !forSettings) { result ->
                     uiHandler.post {
@@ -8420,12 +8792,168 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
     }
 
+    private fun guardModuleAccess(moduleId: String, onAllowed: () -> Unit) {
+        val mgr = appLockManager
+        if (mgr == null || !mgr.isModuleLocked(moduleId)) {
+            onAllowed()
+            return
+        }
+        pendingUnlockAction = {
+            mgr.unlockModule(moduleId)
+            onAllowed()
+        }
+        showSelfLockGate(forSettings = true)
+    }
+
+    private fun refreshDynamicLauncherShortcuts() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N_MR1) return
+        val sm = getSystemService(ShortcutManager::class.java) ?: return
+        val mgr = appLockManager
+        if (mgr?.duressSessionActive == true || mgr?.isAppLocked == true) {
+            runCatching { sm.removeAllDynamicShortcuts() }
+            return
+        }
+        val list = mutableListOf<ShortcutInfo>()
+        runCatching {
+            val chatIntent = Intent(this, MainActivity::class.java).apply {
+                action = Intent.ACTION_VIEW
+                putExtra(FloatingVolumeService.EXTRA_OPEN_CHAT_PROMPT, "Quick note")
+            }
+            list.add(
+                ShortcutInfo.Builder(this, "ferrite_dyn_chat")
+                    .setShortLabel("Offline AI Chat")
+                    .setLongLabel("Open Offline AI Chat")
+                    .setIcon(Icon.createWithResource(this, R.mipmap.ic_launcher))
+                    .setIntent(chatIntent)
+                    .build()
+            )
+            if (mgr == null || !mgr.isModuleLocked(AppLockManager.MOD_SKETCH)) {
+                val sketchIntent = Intent(this, SketchMiniActivity::class.java).apply {
+                    action = Intent.ACTION_VIEW
+                }
+                list.add(
+                    ShortcutInfo.Builder(this, "ferrite_dyn_sketch")
+                        .setShortLabel("Ferrite Sketch")
+                        .setLongLabel("Launch Ferrite Sketch Canvas")
+                        .setIcon(Icon.createWithResource(this, R.mipmap.ic_launcher))
+                        .setIntent(sketchIntent)
+                        .build()
+                )
+            }
+            if (mgr == null || !mgr.isModuleLocked(AppLockManager.MOD_GAME_HUB)) {
+                val gameIntent = Intent(this, GameHubActivity::class.java).apply {
+                    action = Intent.ACTION_VIEW
+                }
+                list.add(
+                    ShortcutInfo.Builder(this, "ferrite_dyn_gamehub")
+                        .setShortLabel("Game Hub")
+                        .setLongLabel("Launch Ferrite Game Hub")
+                        .setIcon(Icon.createWithResource(this, R.mipmap.ic_launcher))
+                        .setIntent(gameIntent)
+                        .build()
+                )
+            }
+            sm.dynamicShortcuts = list
+        }
+    }
+
+    private fun wireV72GestureAndWidgetViews() {
+        findViewById<TextView>(R.id.btnGestureScopeAlways)?.setOnClickListener {
+            prefs.edit().putString(FloatingVolumeService.KEY_GESTURE_LOCKSCREEN_SCOPE, "always").apply()
+            refreshV72GestureAndWidgetViews()
+            notifyServiceRefreshAppearance()
+        }
+        findViewById<TextView>(R.id.btnGestureScopeUnlockedOnly)?.setOnClickListener {
+            prefs.edit().putString(FloatingVolumeService.KEY_GESTURE_LOCKSCREEN_SCOPE, "unlocked_only").apply()
+            refreshV72GestureAndWidgetViews()
+            notifyServiceRefreshAppearance()
+        }
+        findViewById<TextView>(R.id.btnGestureOrientBoth)?.setOnClickListener {
+            prefs.edit().putString(FloatingVolumeService.KEY_GESTURE_ORIENTATION_SCOPE, "both").apply()
+            refreshV72GestureAndWidgetViews()
+            notifyServiceRefreshAppearance()
+        }
+        findViewById<TextView>(R.id.btnGestureOrientPortrait)?.setOnClickListener {
+            prefs.edit().putString(FloatingVolumeService.KEY_GESTURE_ORIENTATION_SCOPE, "portrait").apply()
+            refreshV72GestureAndWidgetViews()
+            notifyServiceRefreshAppearance()
+        }
+        findViewById<TextView>(R.id.btnGestureOrientLandscape)?.setOnClickListener {
+            prefs.edit().putString(FloatingVolumeService.KEY_GESTURE_ORIENTATION_SCOPE, "landscape").apply()
+            refreshV72GestureAndWidgetViews()
+            notifyServiceRefreshAppearance()
+        }
+        findViewById<SeekBar>(R.id.seekBarWidgetOpacity)?.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                val pct = (35 + progress).coerceIn(35, 100)
+                findViewById<TextView>(R.id.tvWidgetOpacityValue)?.text = "${pct}%"
+                if (fromUser) {
+                    prefs.edit().putInt(FloatingVolumeService.KEY_WIDGET_OPACITY_PCT, pct).apply()
+                    PresetPickerWidgetProvider.requestRefresh(this@MainActivity)
+                    FloatingVolumeWidgetProvider.requestRefresh(this@MainActivity)
+                    FloatingSleepTimerWidgetProvider.requestRefresh(this@MainActivity)
+                }
+            }
+            override fun onStartTrackingTouch(sb: SeekBar?) = Unit
+            override fun onStopTrackingTouch(sb: SeekBar?) = Unit
+        })
+        val tvPadStatus = findViewById<TextView>(R.id.tvGestureTesterStatus)
+        val testerPad = findViewById<View>(R.id.viewGestureTesterPad)
+        if (testerPad != null) {
+            var downX = 0f
+            var downY = 0f
+            var downTime = 0L
+            testerPad.setOnTouchListener { v, ev ->
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = ev.x
+                        downY = ev.y
+                        downTime = SystemClock.elapsedRealtime()
+                        tvPadStatus?.text = "Tracking gesture…"
+                        true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        val dx = ev.x - downX
+                        val dy = ev.y - downY
+                        val dt = SystemClock.elapsedRealtime() - downTime
+                        val result = when {
+                            abs(dx) > dpF(36f) && abs(dy) > dpF(24f) && dy < 0 -> "Detected: Diagonal Swipe Up"
+                            abs(dx) > dpF(36f) && abs(dy) > dpF(24f) && dy > 0 -> "Detected: Diagonal Swipe Down"
+                            abs(dx) > dpF(40f) -> "Detected: Inward Flick"
+                            dt >= 420L -> "Detected: Long Press (${dt}ms)"
+                            else -> "Detected: Quick Tap (${dt}ms)"
+                        }
+                        tvPadStatus?.text = result
+                        v.performClick()
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+        refreshV72GestureAndWidgetViews()
+    }
+
+    private fun refreshV72GestureAndWidgetViews() {
+        val lockScope = prefs.getString(FloatingVolumeService.KEY_GESTURE_LOCKSCREEN_SCOPE, "always") ?: "always"
+        val orientScope = prefs.getString(FloatingVolumeService.KEY_GESTURE_ORIENTATION_SCOPE, "both") ?: "both"
+        findViewById<TextView>(R.id.btnGestureScopeAlways)?.let { styleSegmentedPill(it, lockScope == "always", "#2563EB", "#3B82F6", 10f) }
+        findViewById<TextView>(R.id.btnGestureScopeUnlockedOnly)?.let { styleSegmentedPill(it, lockScope == "unlocked_only", "#2563EB", "#3B82F6", 10f) }
+        findViewById<TextView>(R.id.btnGestureOrientBoth)?.let { styleSegmentedPill(it, orientScope == "both", "#2563EB", "#3B82F6", 10f) }
+        findViewById<TextView>(R.id.btnGestureOrientPortrait)?.let { styleSegmentedPill(it, orientScope == "portrait", "#2563EB", "#3B82F6", 10f) }
+        findViewById<TextView>(R.id.btnGestureOrientLandscape)?.let { styleSegmentedPill(it, orientScope == "landscape", "#2563EB", "#3B82F6", 10f) }
+        val opacityPct = prefs.getInt(FloatingVolumeService.KEY_WIDGET_OPACITY_PCT, 92).coerceIn(35, 100)
+        findViewById<SeekBar>(R.id.seekBarWidgetOpacity)?.progress = (opacityPct - 35).coerceIn(0, 65)
+        findViewById<TextView>(R.id.tvWidgetOpacityValue)?.text = "${opacityPct}%"
+    }
+
     /**
      * Believable, strictly non-destructive Duress Decoy Mode.
      * Keeps all 5 bottom navigation tabs visible while displaying clean empty/disconnected decoy views.
      */
     private fun applyDuressDecoyUiState() {
         val active = appLockManager?.duressSessionActive == true
+        refreshDynamicLauncherShortcuts()
         if (!active) {
             duressDecoyOverlay?.let { overlay ->
                 slideViewport.removeView(overlay)
@@ -8527,6 +9055,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         asmPanelController = null
         appStorageManagerController?.detach()
         appStorageManagerController = null
+        storageHubController = null
         super.onDestroy()
     }
 
@@ -8556,6 +9085,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             else -> BackPressStep.EXIT_ACTIVITY
         }
 
+        const val EXTRA_ATTACH_SKETCH_URI = "extra_attach_sketch_uri"
         private const val KEY_ACTIVE_PRESET_ID = "active_preset_id"
         private const val KEY_STORAGE_SUB_TAB = "storage_hub_sub_tab_idx"
         private const val STATE_SLIDE_INDEX = "state_slide_index"

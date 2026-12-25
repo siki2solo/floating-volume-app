@@ -28,10 +28,22 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.0.13004108" "cmake;3.22.1"
 
       - name: Clone llama.cpp (Native Multimodal + Qwen3.5 DeltaNet)
+        env:
+          # Advise setting vars.LLAMA_CPP_SHA to a verified commit SHA in repository variables for reproducible builds.
+          LLAMA_CPP_SHA: ${{ vars.LLAMA_CPP_SHA }}
         run: |
           mkdir -p app/src/main/cpp
           rm -rf app/src/main/cpp/llama.cpp
-          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/llama.cpp
+          if [ -n "$LLAMA_CPP_SHA" ]; then
+            echo "Checking out pinned llama.cpp commit: $LLAMA_CPP_SHA"
+            git init app/src/main/cpp/llama.cpp
+            git -C app/src/main/cpp/llama.cpp remote add origin https://github.com/ggml-org/llama.cpp.git
+            git -C app/src/main/cpp/llama.cpp fetch --depth 1 origin "$LLAMA_CPP_SHA"
+            git -C app/src/main/cpp/llama.cpp checkout "$LLAMA_CPP_SHA"
+          else
+            echo "vars.LLAMA_CPP_SHA not configured; cloning default HEAD (--depth 1). Pin vars.LLAMA_CPP_SHA for reproducible builds."
+            git clone --depth 1 https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/llama.cpp
+          fi
 
       - name: Set up Gradle 8.11.1
         uses: gradle/actions/setup-gradle@v6
@@ -80,25 +92,11 @@ jobs:
 
       - name: Run JVM Unit Tests (Full & Core)
         run: |
-          for attempt in 1 2 3; do
-            if gradle testFullDebugUnitTest --no-daemon --max-workers=2 && gradle testCoreDebugUnitTest --no-daemon --max-workers=2; then
-              exit 0
-            fi
-            echo "Gradle unit test attempt ${attempt} failed; retrying after backoff..."
-            sleep $((attempt * 15))
-          done
-          exit 1
+          gradle testFullDebugUnitTest testCoreDebugUnitTest --no-daemon --max-workers=2
 
       - name: Build Full & Core Release APKs
         run: |
-          for attempt in 1 2 3; do
-            if gradle assembleFullRelease --no-daemon --max-workers=2 && gradle assembleCoreRelease --no-daemon --max-workers=2; then
-              exit 0
-            fi
-            echo "Gradle release build attempt ${attempt} failed; retrying after backoff..."
-            sleep $((attempt * 15))
-          done
-          exit 1
+          gradle assembleFullRelease assembleCoreRelease --no-daemon --max-workers=2
 
       - name: Extract Version Metadata from app/build.gradle.kts
         id: meta
@@ -159,7 +157,7 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: v${{ steps.meta.outputs.version_name }}
+          tag_name: v${{ steps.meta.outputs.version_name }}-b${{ steps.meta.outputs.version_code }}
           name: Floating Volume v${{ steps.meta.outputs.version_name }} (Build ${{ steps.meta.outputs.version_code }})
           files: dist-apk/*.apk
           generate_release_notes: true

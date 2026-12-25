@@ -72,6 +72,11 @@ class LiteRtEngineImpl(@Suppress("UNUSED_PARAMETER") private val appContext: Con
     fun getDiagnostics(): String =
         "Core Edition: LiteRT-LM (21.6 MiB) is omitted to keep APK size compact."
 
+    fun applyStudioProfile(@Suppress("UNUSED_PARAMETER") profile: com.example.floatingvolume.ModelStudioProfile) {}
+
+    fun runtimeCapabilitySummary(): String =
+        "Core Edition · LiteRT-LM omitted"
+
     override fun close() {}
 
     companion object {

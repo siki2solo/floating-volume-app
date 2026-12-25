@@ -438,6 +438,25 @@ class ChatToolsSheetsController(
                 dismiss()
                 onPickRagTxt()
             }, wrapEnd(8))
+            topBtns.addView(makeChip("+ Index Sketch Notes", colorReasoning) {
+                val sketchDir = java.io.File(context.filesDir, "sketch_projects")
+                val entries = sketchDir.listFiles()?.filter { it.isDirectory }?.take(25).orEmpty()
+                if (entries.isEmpty()) {
+                    Toast.makeText(context, "No Sketch projects found to index", Toast.LENGTH_SHORT).show()
+                } else {
+                    val summary = buildString {
+                        entries.forEach { proj ->
+                            val metaFile = java.io.File(proj, "meta.json")
+                            val rawMeta = if (metaFile.exists()) runCatching { metaFile.readText() }.getOrDefault("") else ""
+                            appendLine("Sketch Project: ${proj.name}")
+                            if (rawMeta.isNotBlank()) appendLine(rawMeta.take(400))
+                        }
+                    }
+                    val doc = store.ingestTextDocument("Sketch Notes (${entries.size})", summary, null)
+                    Toast.makeText(context, "Indexed ${doc.title} (${doc.chunkCount} ch)", Toast.LENGTH_SHORT).show()
+                    openRagDocsSheet()
+                }
+            }, wrapEnd(8))
             topBtns.addView(makeChip(if (ragEnabled) "RAG Enabled ✓" else "Enable RAG", if (ragEnabled) colorSuccess else colorMutedBright) {
                 onToggleRagEnabled()
                 openRagDocsSheet()
@@ -446,21 +465,24 @@ class ChatToolsSheetsController(
 
             if (docs.isEmpty()) {
                 bodyCol.addView(TextView(context).apply {
-                    text = "No local documents indexed yet. Import .txt files or attach Smart Screenshots."
+                    text = "No local documents indexed yet. Import .txt files, Sketch notes, or Smart Screenshots."
                     setTextColor(colorMuted)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                 })
             } else {
                 docs.forEach { doc ->
-                    val row = LinearLayout(context).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                        minimumHeight = dp(48)
+                    val card = LinearLayout(context).apply {
+                        orientation = LinearLayout.VERTICAL
                         setPadding(dp(10), dp(8), dp(10), dp(8))
                         background = makeRoundDrawable(colorSurface, colorBorder, 12)
                         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                             bottomMargin = dp(8)
                         }
+                    }
+                    val row = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        minimumHeight = dp(48)
                     }
                     val cb = CheckBox(context).apply {
                         isChecked = doc.enabled
@@ -469,6 +491,14 @@ class ChatToolsSheetsController(
                             onRefreshChatHeader()
                         }
                     }
+                    val previewTv = TextView(context).apply {
+                        val firstChunk = store.listChunksForDocumentExport(doc.id).firstOrNull()?.body.orEmpty()
+                        text = if (firstChunk.isNotBlank()) firstChunk.take(220) else "(No snippet text available)"
+                        setTextColor(colorMuted)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                        setPadding(dp(8), dp(6), dp(8), dp(4))
+                        visibility = View.GONE
+                    }
                     val info = TextView(context).apply {
                         val icon = if (doc.docType == "image") "🖼 " else "📄 "
                         text = "$icon${doc.title} (${doc.chunkCount} ch)"
@@ -476,6 +506,9 @@ class ChatToolsSheetsController(
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                         layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                             marginEnd = dp(8)
+                        }
+                        setOnClickListener {
+                            previewTv.visibility = if (previewTv.visibility == View.VISIBLE) View.GONE else View.VISIBLE
                         }
                     }
                     val btnDel = makeDangerChip("Remove") {
@@ -486,7 +519,9 @@ class ChatToolsSheetsController(
                     row.addView(cb)
                     row.addView(info)
                     row.addView(btnDel)
-                    bodyCol.addView(row)
+                    card.addView(row)
+                    card.addView(previewTv)
+                    bodyCol.addView(card)
                 }
             }
         }

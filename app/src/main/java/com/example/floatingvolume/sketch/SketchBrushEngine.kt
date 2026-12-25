@@ -402,4 +402,408 @@ object SketchBrushEngine {
         }
         return pts
     }
+
+    enum class SymmetryMode {
+        OFF,
+        MIRROR_X,
+        MIRROR_Y,
+        QUAD
+    }
+
+    fun mirrorPoints(
+        x: Float,
+        y: Float,
+        canvasW: Int,
+        canvasH: Int,
+        mode: SymmetryMode
+    ): List<Pair<Float, Float>> {
+        val mx = canvasW.toFloat() - x
+        val my = canvasH.toFloat() - y
+        return when (mode) {
+            SymmetryMode.OFF -> listOf(Pair(x, y))
+            SymmetryMode.MIRROR_X -> listOf(Pair(x, y), Pair(mx, y))
+            SymmetryMode.MIRROR_Y -> listOf(Pair(x, y), Pair(x, my))
+            SymmetryMode.QUAD -> listOf(Pair(x, y), Pair(mx, y), Pair(x, my), Pair(mx, my))
+        }
+    }
+
+    data class FloodFillBounds(val minX: Int, val minY: Int, val maxX: Int, val maxY: Int) {
+        val width: Int get() = (maxX - minX + 1).coerceAtLeast(1)
+        val height: Int get() = (maxY - minY + 1).coerceAtLeast(1)
+    }
+
+    /**
+     * Non-recursive primitive IntArray scanline flood fill (zero boxed ArrayDeque allocations).
+     */
+    fun scanlineFloodFill(
+        refPx: IntArray,
+        dstPx: IntArray,
+        w: Int,
+        h: Int,
+        seedX: Int,
+        seedY: Int,
+        fillColor: Int,
+        tolerance0To255: Int,
+        compareAgainstSeedColor: Boolean = true,
+        overrideSeedColor: Int? = null
+    ): FloodFillBounds? {
+        if (w <= 0 || h <= 0 || refPx.size < w * h || dstPx.size < w * h) return null
+        if (seedX !in 0 until w || seedY !in 0 until h) return null
+        val seedColor = overrideSeedColor ?: refPx[seedY * w + seedX]
+        if (compareAgainstSeedColor && colorsWithinTolerance(seedColor, fillColor, 0)) {
+            return null
+        }
+
+        val visited = BooleanArray(w * h)
+        var sp = 0
+        var stack = IntArray(max(256, min(w * h, 4096) * 2))
+        fun pushSpan(x: Int, y: Int) {
+            if (sp + 2 > stack.size) {
+                stack = stack.copyOf(stack.size * 2)
+            }
+            stack[sp++] = x
+            stack[sp++] = y
+        }
+
+        pushSpan(seedX, seedY)
+        var minX = seedX
+        var maxX = seedX
+        var minY = seedY
+        var maxY = seedY
+        var touched = false
+
+        while (sp > 0) {
+            val sy = stack[--sp]
+            val sx = stack[--sp]
+            if (sy !in 0 until h || sx !in 0 until w) continue
+            val rowOff = sy * w
+            if (visited[rowOff + sx] || !colorsWithinTolerance(refPx[rowOff + sx], seedColor, tolerance0To255)) {
+                continue
+            }
+
+            var lx = sx
+            while (lx > 0 && !visited[rowOff + lx - 1] && colorsWithinTolerance(refPx[rowOff + lx - 1], seedColor, tolerance0To255)) {
+                lx--
+            }
+            var rx = sx
+            while (rx + 1 < w && !visited[rowOff + rx + 1] && colorsWithinTolerance(refPx[rowOff + rx + 1], seedColor, tolerance0To255)) {
+                rx++
+            }
+
+            if (lx < minX) minX = lx
+            if (rx > maxX) maxX = rx
+            if (sy < minY) minY = sy
+            if (sy > maxY) maxY = sy
+
+            var spanAbove = false
+            var spanBelow = false
+            for (x in lx..rx) {
+                val idx = rowOff + x
+                visited[idx] = true
+                dstPx[idx] = fillColor
+                touched = true
+
+                if (sy > 0) {
+                    val upMatch = !visited[idx - w] && colorsWithinTolerance(refPx[idx - w], seedColor, tolerance0To255)
+                    if (!spanAbove && upMatch) {
+                        pushSpan(x, sy - 1)
+                        spanAbove = true
+                    } else if (spanAbove && !upMatch) {
+                        spanAbove = false
+                    }
+                }
+                if (sy + 1 < h) {
+                    val downMatch = !visited[idx + w] && colorsWithinTolerance(refPx[idx + w], seedColor, tolerance0To255)
+                    if (!spanBelow && downMatch) {
+                        pushSpan(x, sy + 1)
+                        spanBelow = true
+                    } else if (spanBelow && !downMatch) {
+                        spanBelow = false
+                    }
+                }
+            }
+        }
+        return if (touched) FloodFillBounds(minX, minY, maxX, maxY) else null
+    }
+
+    /**
+     * Edge-seeded background removal: flood-fills strictly from the image border inward so interior
+     * enclosed white highlights (like eyes or reflections) remain untouched.
+     */
+    fun removeEdgeBackground(
+        px: IntArray,
+        w: Int,
+        h: Int,
+        tolerance0To255: Int = 34,
+        replacementColor: Int = 0
+    ): Int {
+        if (w <= 0 || h <= 0 || px.size < w * h) return 0
+        val corners = intArrayOf(
+            px[0],
+            px[w - 1],
+            px[(h - 1) * w],
+            px[(h - 1) * w + (w - 1)]
+        )
+        // Pick most common corner color as edge background key
+        var keyColor = corners[0]
+        var bestScore = -1
+        for (c in corners) {
+            var score = 0
+            for (other in corners) if (colorsWithinTolerance(c, other, tolerance0To255)) score++
+            if (score > bestScore) {
+                bestScore = score
+                keyColor = c
+            }
+        }
+        val ref = px.copyOf()
+        val visited = BooleanArray(w * h)
+        var sp = 0
+        var stack = IntArray(max(256, (w + h) * 4))
+        fun pushSeed(x: Int, y: Int) {
+            val idx = y * w + x
+            if (visited[idx]) return
+            if (!colorsWithinTolerance(ref[idx], keyColor, tolerance0To255)) return
+            if (sp + 2 > stack.size) stack = stack.copyOf(stack.size * 2)
+            stack[sp++] = x
+            stack[sp++] = y
+        }
+        for (x in 0 until w) {
+            pushSeed(x, 0)
+            pushSeed(x, h - 1)
+        }
+        for (y in 0 until h) {
+            pushSeed(0, y)
+            pushSeed(w - 1, y)
+        }
+        var cleared = 0
+        while (sp > 0) {
+            val sy = stack[--sp]
+            val sx = stack[--sp]
+            val rowOff = sy * w
+            if (visited[rowOff + sx] || !colorsWithinTolerance(ref[rowOff + sx], keyColor, tolerance0To255)) continue
+            var lx = sx
+            while (lx > 0 && !visited[rowOff + lx - 1] && colorsWithinTolerance(ref[rowOff + lx - 1], keyColor, tolerance0To255)) lx--
+            var rx = sx
+            while (rx + 1 < w && !visited[rowOff + rx + 1] && colorsWithinTolerance(ref[rowOff + rx + 1], keyColor, tolerance0To255)) rx++
+            var above = false
+            var below = false
+            for (x in lx..rx) {
+                val idx = rowOff + x
+                visited[idx] = true
+                if (px[idx] != replacementColor) {
+                    px[idx] = replacementColor
+                    cleared++
+                }
+                if (sy > 0) {
+                    val m = !visited[idx - w] && colorsWithinTolerance(ref[idx - w], keyColor, tolerance0To255)
+                    if (!above && m) {
+                        if (sp + 2 > stack.size) stack = stack.copyOf(stack.size * 2)
+                        stack[sp++] = x; stack[sp++] = sy - 1; above = true
+                    } else if (above && !m) above = false
+                }
+                if (sy + 1 < h) {
+                    val m = !visited[idx + w] && colorsWithinTolerance(ref[idx + w], keyColor, tolerance0To255)
+                    if (!below && m) {
+                        if (sp + 2 > stack.size) stack = stack.copyOf(stack.size * 2)
+                        stack[sp++] = x; stack[sp++] = sy + 1; below = true
+                    } else if (below && !m) below = false
+                }
+            }
+        }
+        return cleared
+    }
+
+    data class ExifTransformSpec(val rotateDeg: Float, val scaleX: Float, val scaleY: Float) {
+        val isIdentity: Boolean get() = rotateDeg == 0f && scaleX == 1f && scaleY == 1f
+    }
+
+    /**
+     * Pure EXIF orientation transform mapping (constants match androidx/android ExifInterface 1..8).
+     */
+    fun exifTransformForOrientation(orientation: Int): ExifTransformSpec = when (orientation) {
+        2 -> ExifTransformSpec(0f, -1f, 1f)     // FLIP_HORIZONTAL
+        3 -> ExifTransformSpec(180f, 1f, 1f)    // ROTATE_180
+        4 -> ExifTransformSpec(0f, 1f, -1f)     // FLIP_VERTICAL
+        5 -> ExifTransformSpec(90f, -1f, 1f)    // TRANSPOSE
+        6 -> ExifTransformSpec(90f, 1f, 1f)     // ROTATE_90
+        7 -> ExifTransformSpec(270f, -1f, 1f)   // TRANSVERSE
+        8 -> ExifTransformSpec(270f, 1f, 1f)    // ROTATE_270
+        else -> ExifTransformSpec(0f, 1f, 1f)
+    }
+
+    fun computeSampleSize(srcW: Int, srcH: Int, maxEdge: Int = 4096): Int {
+        if (srcW <= 0 || srcH <= 0 || maxEdge <= 0) return 1
+        var sample = 1
+        var w = srcW
+        var h = srcH
+        while (max(w, h) > maxEdge && sample < 64) {
+            sample *= 2
+            w /= 2
+            h /= 2
+        }
+        return sample
+    }
+
+    // ---- v7.2 Pure-Kotlin Perspective Rulers, Cubic Bezier, Comic Grids & Stylus Tilt ----
+
+    enum class PerspectiveMode {
+        OFF,
+        ONE_POINT,
+        TWO_POINT
+    }
+
+    data class Point2D(val x: Float, val y: Float)
+
+    data class PanelRect(val left: Float, val top: Float, val right: Float, val bottom: Float)
+
+    fun computePerspectiveRays(
+        vpX: Float,
+        vpY: Float,
+        canvasW: Int,
+        canvasH: Int,
+        rayCount: Int = 12
+    ): List<Pair<Point2D, Point2D>> {
+        val count = rayCount.coerceIn(4, 36)
+        val diag = sqrt((canvasW * canvasW + canvasH * canvasH).toDouble()).toFloat().coerceAtLeast(100f) * 1.4f
+        val rays = ArrayList<Pair<Point2D, Point2D>>(count)
+        for (i in 0 until count) {
+            val angle = (2.0 * PI * i) / count.toDouble()
+            val ex = vpX + (cos(angle) * diag).toFloat()
+            val ey = vpY + (sin(angle) * diag).toFloat()
+            rays.add(Point2D(vpX, vpY) to Point2D(ex, ey))
+        }
+        return rays
+    }
+
+    /**
+     * Snaps segment endpoint (x1, y1) toward the nearest ray from VP1 (or VP2 in 2-point mode),
+     * or vertical/horizontal guides if closer than the vanishing point rays.
+     */
+    fun snapPointToPerspective(
+        x0: Float,
+        y0: Float,
+        x1: Float,
+        y1: Float,
+        vp1X: Float,
+        vp1Y: Float,
+        vp2X: Float? = null,
+        vp2Y: Float? = null
+    ): Pair<Float, Float> {
+        val segDx = x1 - x0
+        val segDy = y1 - y0
+        val segLen = sqrt(segDx * segDx + segDy * segDy)
+        if (segLen < 2f) return x1 to y1
+
+        var bestDirX = 1f
+        var bestDirY = 0f
+        var bestAbsDot = -1f
+
+        fun considerDir(dx: Float, dy: Float) {
+            val len = sqrt(dx * dx + dy * dy)
+            if (len < 1e-4f) return
+            val nx = dx / len
+            val ny = dy / len
+            val dot = (segDx * nx + segDy * ny) / segLen
+            val ad = abs(dot)
+            if (ad > bestAbsDot) {
+                bestAbsDot = ad
+                val sign = if (dot >= 0f) 1f else -1f
+                bestDirX = nx * sign
+                bestDirY = ny * sign
+            }
+        }
+
+        considerDir(vp1X - x0, vp1Y - y0)
+        if (vp2X != null && vp2Y != null) {
+            considerDir(vp2X - x0, vp2Y - y0)
+            // Vertical architectural edge in 2-point perspective
+            considerDir(0f, 1f)
+        } else {
+            // Horizontal & vertical edges in 1-point perspective
+            considerDir(1f, 0f)
+            considerDir(0f, 1f)
+        }
+
+        val proj = segDx * bestDirX + segDy * bestDirY
+        return (x0 + bestDirX * proj) to (y0 + bestDirY * proj)
+    }
+
+    fun sampleCubicBezier(
+        p0: Point2D,
+        c1: Point2D,
+        c2: Point2D,
+        p1: Point2D,
+        steps: Int = 24
+    ): List<Point2D> {
+        val n = steps.coerceIn(4, 96)
+        val out = ArrayList<Point2D>(n + 1)
+        for (i in 0..n) {
+            val t = i.toFloat() / n.toFloat()
+            val u = 1f - t
+            val tt = t * t
+            val uu = u * u
+            val uuu = uu * u
+            val ttt = tt * t
+            val x = uuu * p0.x + 3f * uu * t * c1.x + 3f * u * tt * c2.x + ttt * p1.x
+            val y = uuu * p0.y + 3f * uu * t * c1.y + 3f * u * tt * c2.y + ttt * p1.y
+            out.add(Point2D(x, y))
+        }
+        return out
+    }
+
+    fun computeComicPanels(
+        canvasW: Int,
+        canvasH: Int,
+        panelCount: Int,
+        gutterPx: Float = 18f,
+        marginPx: Float = 24f
+    ): List<PanelRect> {
+        val w = canvasW.toFloat().coerceAtLeast(64f)
+        val h = canvasH.toFloat().coerceAtLeast(64f)
+        val m = marginPx.coerceIn(0f, min(w, h) * 0.15f)
+        val g = gutterPx.coerceIn(2f, min(w, h) * 0.08f)
+        val innerW = (w - m * 2f).coerceAtLeast(20f)
+        val innerH = (h - m * 2f).coerceAtLeast(20f)
+        val out = ArrayList<PanelRect>()
+        when (panelCount) {
+            2 -> {
+                val ph = (innerH - g) / 2f
+                out.add(PanelRect(m, m, m + innerW, m + ph))
+                out.add(PanelRect(m, m + ph + g, m + innerW, m + innerH))
+            }
+            3 -> {
+                val topH = (innerH - g) * 0.45f
+                val botH = innerH - g - topH
+                val halfW = (innerW - g) / 2f
+                out.add(PanelRect(m, m, m + innerW, m + topH))
+                out.add(PanelRect(m, m + topH + g, m + halfW, m + topH + g + botH))
+                out.add(PanelRect(m + halfW + g, m + topH + g, m + innerW, m + topH + g + botH))
+            }
+            6 -> {
+                val colW = (innerW - g) / 2f
+                val rowH = (innerH - g * 2f) / 3f
+                for (r in 0 until 3) {
+                    val top = m + r * (rowH + g)
+                    out.add(PanelRect(m, top, m + colW, top + rowH))
+                    out.add(PanelRect(m + colW + g, top, m + innerW, top + rowH))
+                }
+            }
+            else -> { // 4-panel classic 2x2 grid
+                val colW = (innerW - g) / 2f
+                val rowH = (innerH - g) / 2f
+                out.add(PanelRect(m, m, m + colW, m + rowH))
+                out.add(PanelRect(m + colW + g, m, m + innerW, m + rowH))
+                out.add(PanelRect(m, m + rowH + g, m + colW, m + innerH))
+                out.add(PanelRect(m + colW + g, m + rowH + g, m + innerW, m + innerH))
+            }
+        }
+        return out
+    }
+
+    fun computeTiltBrushAngle(baseAngleDeg: Float, tiltRad: Float, orientationRad: Float): Float {
+        if (tiltRad <= 0.08f) return baseAngleDeg
+        val orientDeg = (orientationRad * 180.0 / PI).toFloat()
+        val weight = ((tiltRad - 0.08f) / 1.1f).coerceIn(0f, 1f)
+        return baseAngleDeg * (1f - weight) + orientDeg * weight
+    }
 }

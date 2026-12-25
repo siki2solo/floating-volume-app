@@ -25,6 +25,12 @@ object GameHubIcons {
         REACTION,
         SNAKE,
         MARBLE_DROP,
+        BRICK_BREAKER,
+        SFX_ON,
+        SFX_OFF,
+        HAPTICS,
+        PLAY,
+        PAUSE,
         BACK,
         UNDO,
         RESET
@@ -74,6 +80,12 @@ object GameHubIcons {
                 Kind.REACTION -> drawReaction(canvas, cx, cy, s, sw)
                 Kind.SNAKE -> drawSnake(canvas, cx, cy, s, sw)
                 Kind.MARBLE_DROP -> drawMarbleDrop(canvas, cx, cy, s, sw)
+                Kind.BRICK_BREAKER -> drawBrickBreaker(canvas, cx, cy, s, sw)
+                Kind.SFX_ON -> drawSfx(canvas, cx, cy, s, sw, muted = false)
+                Kind.SFX_OFF -> drawSfx(canvas, cx, cy, s, sw, muted = true)
+                Kind.HAPTICS -> drawHaptics(canvas, cx, cy, s, sw)
+                Kind.PLAY -> drawPlay(canvas, cx, cy, s)
+                Kind.PAUSE -> drawPause(canvas, cx, cy, s)
                 Kind.BACK -> drawBack(canvas, cx, cy, s)
                 Kind.UNDO -> drawUndo(canvas, cx, cy, s)
                 Kind.RESET -> drawReset(canvas, cx, cy, s)
@@ -247,6 +259,77 @@ object GameHubIcons {
             path.lineTo(cx + s * 0.34f, cy + s * 0.38f)
             path.lineTo(cx + s * 0.34f, cy + s * 0.26f)
             canvas.drawPath(path, strokePaint)
+        }
+
+        private fun drawBrickBreaker(canvas: Canvas, cx: Float, cy: Float, s: Float, sw: Float) {
+            val bw = s * 0.22f
+            val bh = s * 0.11f
+            val gap = s * 0.05f
+            for (r in 0..1) {
+                for (c in -1..1) {
+                    val left = cx + c * (bw + gap) - bw * 0.5f
+                    val top = cy - s * 0.34f + r * (bh + gap)
+                    rect.set(left, top, left + bw, top + bh)
+                    canvas.drawRoundRect(rect, s * 0.03f, s * 0.03f, if ((r + c) % 2 == 0) fillPaint else strokePaint)
+                }
+            }
+            // Ball
+            canvas.drawCircle(cx + s * 0.12f, cy + s * 0.08f, (sw * 0.85f).coerceAtLeast(s * 0.075f), fillPaint)
+            // Paddle
+            rect.set(cx - s * 0.26f, cy + s * 0.26f, cx + s * 0.26f, cy + s * 0.35f)
+            canvas.drawRoundRect(rect, s * 0.045f, s * 0.045f, fillPaint)
+        }
+
+        private fun drawSfx(canvas: Canvas, cx: Float, cy: Float, s: Float, sw: Float, muted: Boolean) {
+            path.reset()
+            path.moveTo(cx - s * 0.34f, cy - s * 0.12f)
+            path.lineTo(cx - s * 0.16f, cy - s * 0.12f)
+            path.lineTo(cx + s * 0.06f, cy - s * 0.32f)
+            path.lineTo(cx + s * 0.06f, cy + s * 0.32f)
+            path.lineTo(cx - s * 0.16f, cy + s * 0.12f)
+            path.lineTo(cx - s * 0.34f, cy + s * 0.12f)
+            path.close()
+            canvas.drawPath(path, fillPaint)
+            if (muted) {
+                canvas.drawLine(cx + s * 0.16f, cy - s * 0.14f, cx + s * 0.38f, cy + s * 0.14f, strokePaint)
+                canvas.drawLine(cx + s * 0.38f, cy - s * 0.14f, cx + s * 0.16f, cy + s * 0.14f, strokePaint)
+            } else {
+                val r1 = s * 0.18f
+                rect.set(cx + s * 0.02f, cy - r1, cx + s * 0.02f + r1 * 1.4f, cy + r1)
+                canvas.drawArc(rect, -48f, 96f, false, strokePaint)
+                val r2 = s * 0.30f
+                rect.set(cx - s * 0.04f, cy - r2, cx - s * 0.04f + r2 * 1.4f, cy + r2)
+                canvas.drawArc(rect, -48f, 96f, false, strokePaint)
+            }
+            @Suppress("UNUSED_VARIABLE")
+            val unusedSw = sw
+        }
+
+        private fun drawHaptics(canvas: Canvas, cx: Float, cy: Float, s: Float, @Suppress("UNUSED_PARAMETER") sw: Float) {
+            rect.set(cx - s * 0.16f, cy - s * 0.28f, cx + s * 0.16f, cy + s * 0.28f)
+            canvas.drawRoundRect(rect, s * 0.06f, s * 0.06f, strokePaint)
+            canvas.drawLine(cx - s * 0.28f, cy - s * 0.14f, cx - s * 0.34f, cy, strokePaint)
+            canvas.drawLine(cx - s * 0.34f, cy, cx - s * 0.28f, cy + s * 0.14f, strokePaint)
+            canvas.drawLine(cx + s * 0.28f, cy - s * 0.14f, cx + s * 0.34f, cy, strokePaint)
+            canvas.drawLine(cx + s * 0.34f, cy, cx + s * 0.28f, cy + s * 0.14f, strokePaint)
+        }
+
+        private fun drawPlay(canvas: Canvas, cx: Float, cy: Float, s: Float) {
+            path.reset()
+            path.moveTo(cx - s * 0.18f, cy - s * 0.28f)
+            path.lineTo(cx + s * 0.28f, cy)
+            path.lineTo(cx - s * 0.18f, cy + s * 0.28f)
+            path.close()
+            canvas.drawPath(path, fillPaint)
+        }
+
+        private fun drawPause(canvas: Canvas, cx: Float, cy: Float, s: Float) {
+            val w = s * 0.12f
+            val h = s * 0.28f
+            rect.set(cx - s * 0.20f, cy - h, cx - s * 0.20f + w, cy + h)
+            canvas.drawRoundRect(rect, s * 0.03f, s * 0.03f, fillPaint)
+            rect.set(cx + s * 0.08f, cy - h, cx + s * 0.08f + w, cy + h)
+            canvas.drawRoundRect(rect, s * 0.03f, s * 0.03f, fillPaint)
         }
 
         override fun setAlpha(alpha: Int) {

@@ -159,6 +159,8 @@ object SkillPackRepository {
 
     fun exportJson(prefs: SharedPreferences): String = serializePacks(loadAll(prefs))
 
+    fun exportPackSummaryJson(pack: SkillPack): String = serializePacks(listOf(pack))
+
     fun importJson(prefs: SharedPreferences, rawJson: String): Boolean {
         val parsed = parseJsonArray(rawJson)
         if (parsed.isEmpty()) return false
@@ -373,6 +375,11 @@ object SkillPackRepository {
                         renderList()
                         onUpdated?.invoke()
                     }
+                })
+                actionsRow.addView(pillBtn("⤴ JSON", accent) {
+                    val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                    cm?.setPrimaryClip(android.content.ClipData.newPlainText("SkillPack JSON", exportPackSummaryJson(pack)))
+                    Toast.makeText(activity, "Copied ${pack.name} JSON & summary", Toast.LENGTH_SHORT).show()
                 })
                 if (!pack.builtIn) {
                     actionsRow.addView(pillBtn("✕ Delete", Color.parseColor("#EF4444")) {

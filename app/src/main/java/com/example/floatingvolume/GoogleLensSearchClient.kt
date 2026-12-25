@@ -501,14 +501,15 @@ class GoogleLensSearchClient(
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.databaseEnabled = true
-            settings.allowFileAccess = true
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
             settings.loadsImagesAutomatically = true
             settings.useWideViewPort = true
             settings.loadWithOverviewMode = true
             settings.userAgentString = MOBILE_CHROME_UA
-            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                cm.setAcceptThirdPartyCookies(this, true)
+                cm.setAcceptThirdPartyCookies(this, false)
             }
             setOnTouchListener { v, _ ->
                 if (isLiveLensVisible) {
@@ -536,6 +537,16 @@ class GoogleLensSearchClient(
         }
 
         wv.webViewClient = object : WebViewClient() {
+            @Suppress("OVERRIDE_DEPRECATION")
+            override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                return !isAllowedWebViewUrl(url)
+            }
+
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val u = request?.url?.toString()
+                return !isAllowedWebViewUrl(u)
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 val u = url.orEmpty()
@@ -1473,5 +1484,31 @@ class GoogleLensSearchClient(
               }
             })();
         """.trimIndent()
+    }
+
+    companion object {
+        private val ALLOWED_HOSTS = setOf(
+            "lens.google.com",
+            "www.google.com",
+            "google.com",
+            "accounts.google.com",
+            "consent.google.com",
+            "ogs.google.com"
+        )
+
+        /**
+         * Pure-JVM URL sanitizer ensuring WebView navigation stays confined to verified
+         * https:// Google Lens / Search hosts and rejects file://, javascript:, intent://, or HTTP.
+         */
+        fun isAllowedWebViewUrl(rawUrl: String?): Boolean {
+            val trimmed = rawUrl?.trim() ?: return false
+            if (trimmed.isEmpty() || !trimmed.startsWith("https://", ignoreCase = true)) return false
+            val authorityAndRest = trimmed.substring(8)
+            val authority = authorityAndRest.substringBefore('/').substringBefore('?').substringBefore('#')
+            if (authority.contains('@') || authority.isEmpty()) return false
+            val host = authority.substringBefore(':').lowercase()
+            if (ALLOWED_HOSTS.contains(host)) return true
+            return host.endsWith(".google.com") && !host.contains("..")
+        }
     }
 }

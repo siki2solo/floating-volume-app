@@ -2,6 +2,7 @@ package com.example.floatingvolume
 
 import android.app.Application
 import android.content.ComponentCallbacks2
+import android.os.StrictMode
 
 /**
  * Process-level Application lifecycle hook ensuring Android memory trims
@@ -12,6 +13,24 @@ class FerriteApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        CrashLogStore.install(this)
+        if (BuildConfig.DEBUG) {
+            StrictMode.setThreadPolicy(
+                StrictMode.ThreadPolicy.Builder()
+                    .detectDiskReads()
+                    .detectDiskWrites()
+                    .detectNetwork()
+                    .penaltyLog()
+                    .build()
+            )
+            StrictMode.setVmPolicy(
+                StrictMode.VmPolicy.Builder()
+                    .detectLeakedClosableObjects()
+                    .detectActivityLeaks()
+                    .penaltyLog()
+                    .build()
+            )
+        }
         FerriteExecutors.executeIo {
             runCatching { ZArchiverController.pruneStagingDirs(this, forceAll = true) }
         }

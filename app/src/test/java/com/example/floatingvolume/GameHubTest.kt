@@ -1,5 +1,6 @@
 package com.example.floatingvolume
 
+import com.example.floatingvolume.gamehub.BrickBreakerEngine
 import com.example.floatingvolume.gamehub.CrosshairConfig
 import com.example.floatingvolume.gamehub.Game2048Engine
 import com.example.floatingvolume.gamehub.GameHubPreferencesLogic
@@ -13,9 +14,10 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.abs
 
 /**
- * Zero-Robolectric pure-JVM unit tests for Ferrite Game Hub (Phase 1).
+ * Zero-Robolectric pure-JVM unit tests for Ferrite Game Hub (v7.1 Arcade & Tools).
  */
 class GameHubTest {
 
@@ -43,7 +45,7 @@ class GameHubTest {
     }
 
     @Test
-    fun game2048_oneStepUndoRestoresBoardAndScore() {
+    fun game2048_multiStepUndoUpToFiveRestoresBoardAndScore() {
         val engine = Game2048Engine(rng = { 0 })
         val initial = intArrayOf(
             2, 2, 0, 0,
@@ -54,11 +56,42 @@ class GameHubTest {
         engine.setBoardForTest(initial, scoreVal = 12, bestVal = 12)
         assertTrue(engine.move(Game2048Engine.Direction.LEFT))
         assertEquals(16, engine.score)
-        assertTrue(engine.undo())
-        assertArrayEquals(initial, engine.board)
-        assertEquals(12, engine.score)
-        assertFalse(engine.canUndo)
+        assertEquals(1, engine.undoDepth())
+
+        // Perform 5 additional moves so undo depth caps at 5
+        val dirs = listOf(
+            Game2048Engine.Direction.RIGHT,
+            Game2048Engine.Direction.DOWN,
+            Game2048Engine.Direction.LEFT,
+            Game2048Engine.Direction.UP,
+            Game2048Engine.Direction.RIGHT
+        )
+        for (d in dirs) engine.move(d)
+        assertTrue(engine.undoDepth() in 1..5)
+        while (engine.canUndo) {
+            assertTrue(engine.undo())
+        }
         assertFalse(engine.undo())
+    }
+
+    @Test
+    fun game2048_fiveByFiveGridMoveSerializeAndRestore() {
+        val engine = Game2048Engine(rng = { 0 }, gridSize = 5)
+        assertEquals(25, engine.board.size)
+        val board5 = IntArray(25)
+        board5[0] = 2
+        board5[1] = 2
+        board5[2] = 4
+        engine.setBoardForTest(board5, scoreVal = 10, bestVal = 50)
+        assertTrue(engine.move(Game2048Engine.Direction.LEFT))
+        assertEquals(4, engine.board[0])
+        assertEquals(4, engine.board[1])
+        assertEquals(14, engine.score)
+
+        val restored = Game2048Engine(rng = { 0 }, gridSize = 5)
+        assertTrue(restored.deserialize(engine.serialize()))
+        assertArrayEquals(engine.board, restored.board)
+        assertEquals(engine.score, restored.score)
     }
 
     @Test
@@ -107,17 +140,20 @@ class GameHubTest {
     }
 
     @Test
-    fun reactionTrainer_transitionsFalseStartAndRollingAverageOfFive() {
+    fun reactionTrainer_transitionsFalseStartRollingAverageMedianAndTier() {
         val trainer = ReactionTrainerEngine()
         assertEquals(ReactionTrainerEngine.State.IDLE, trainer.state)
+        assertEquals("Ready", trainer.tierLabel())
 
-        // False start during WAITING must not pollute stats
+        // False start increments counter without polluting latency stats
         assertEquals(ReactionTrainerEngine.TapOutcome.STARTED, trainer.onTap(1_000_000_000L))
         assertEquals(ReactionTrainerEngine.State.WAITING, trainer.state)
         assertEquals(ReactionTrainerEngine.TapOutcome.FALSE_START, trainer.onTap(1_500_000_000L))
         assertEquals(ReactionTrainerEngine.State.TOO_EARLY, trainer.state)
+        assertEquals(1, trainer.falseStartCount)
         assertNull(trainer.lastMs)
         assertNull(trainer.bestMs)
+        assertNull(trainer.medianMs())
         assertTrue(trainer.recentResults().isEmpty())
 
         // Record 6 valid rounds; rolling average uses only the last 5
@@ -135,15 +171,19 @@ class GameHubTest {
         }
         assertEquals(180L, trainer.lastMs)
         assertEquals(150L, trainer.bestMs)
+        assertEquals("Lightning", trainer.tierLabel())
         assertEquals(5, trainer.recentResults().size)
         // Last 5 = [200, 250, 150, 220, 180] -> avg = 200
         assertEquals(200L, trainer.rollingAverageMs())
+        // Sorted 6 = [150, 180, 200, 220, 250, 300] -> idx 3 = 220
+        assertEquals(220L, trainer.medianMs())
 
-        // Round-trip stats serialization
+        // Round-trip stats serialization preserves falseStartCount
         val copy = ReactionTrainerEngine()
         assertTrue(copy.deserialize(trainer.serialize()))
         assertEquals(150L, copy.bestMs)
         assertEquals(200L, copy.rollingAverageMs())
+        assertEquals(1, copy.falseStartCount)
     }
 
     @Test
@@ -201,48 +241,76 @@ class GameHubTest {
     }
 
     @Test
-    fun snakeEngine_movesAndBlocks180ReverseInput() {
+    fun snakeEngine_movesBlocksReverseAndWrapsWalls() {
         val snake = SnakeEngine(cols = 8, rows = 8, rng = { 0 })
         val startHead = snake.body.first()
-        // Current heading is RIGHT; LEFT must be rejected
         assertFalse(snake.queueDirection(SnakeEngine.Direction.LEFT))
         assertEquals(SnakeEngine.StepResult.MOVED, snake.step())
         assertEquals(SnakeEngine.Cell(startHead.x + 1, startHead.y), snake.body.first())
+        assertTrue(snake.prevBody.isNotEmpty())
 
-        // Valid perpendicular turn UP then DOWN (opposite of UP after next step)
         assertTrue(snake.queueDirection(SnakeEngine.Direction.UP))
         assertEquals(SnakeEngine.StepResult.MOVED, snake.step())
         assertEquals(SnakeEngine.Direction.UP, snake.direction)
         assertFalse(snake.queueDirection(SnakeEngine.Direction.DOWN))
+
+        // Wrap-around edges when wallsWrapAround = true
+        snake.wallsWrapAround = true
+        snake.setStateForTest(
+            bodyCells = listOf(SnakeEngine.Cell(7, 3), SnakeEngine.Cell(6, 3)),
+            heading = SnakeEngine.Direction.RIGHT,
+            foodCell = SnakeEngine.Cell(0, 0)
+        )
+        assertEquals(SnakeEngine.StepResult.MOVED, snake.step())
+        assertEquals(SnakeEngine.Cell(0, 3), snake.body.first())
+        assertFalse(snake.gameOver)
     }
 
     @Test
-    fun snakeEngine_growsScoresRampsSpeedAndSpawnsFoodOutsideBody() {
-        val snake = SnakeEngine(cols = 6, rows = 6, rng = { 0 })
-        snake.setStateForTest(
-            bodyCells = listOf(
-                SnakeEngine.Cell(2, 2),
-                SnakeEngine.Cell(1, 2),
-                SnakeEngine.Cell(0, 2)
-            ),
+    fun snakeEngine_spawnsGoldenStarAndFrostBerryBonuses() {
+        // Every 5th food (when foodEaten % 10 != 0) spawns GOLDEN_STAR (+30)
+        val goldenSnake = SnakeEngine(cols = 6, rows = 6, rng = { 0 })
+        goldenSnake.setStateForTest(
+            bodyCells = listOf(SnakeEngine.Cell(2, 2), SnakeEngine.Cell(1, 2)),
             heading = SnakeEngine.Direction.RIGHT,
             foodCell = SnakeEngine.Cell(3, 2),
-            scoreVal = 0,
-            bestVal = 0
+            scoreVal = 40,
+            bestVal = 40,
+            eatenCount = 4
         )
-        val initialInterval = snake.tickIntervalMs()
-        assertEquals(SnakeEngine.StepResult.ATE_FOOD, snake.step())
-        assertEquals(4, snake.body.size)
-        assertEquals(10, snake.score)
-        assertEquals(10, snake.bestScore)
-        assertTrue(snake.tickIntervalMs() < initialInterval)
-        assertNotNull(snake.food)
-        assertFalse(snake.body.contains(snake.food))
+        assertEquals(SnakeEngine.StepResult.ATE_FOOD, goldenSnake.step())
+        assertEquals(5, goldenSnake.foodEaten)
+        assertEquals(2, goldenSnake.level)
+        assertEquals(SnakeEngine.BonusKind.GOLDEN_STAR, goldenSnake.bonusKind)
+        val bonusPos = checkNotNull(goldenSnake.bonusFood)
+        // Drive snake directly onto bonusFood cleanly
+        goldenSnake.setStateForTest(
+            bodyCells = listOf(SnakeEngine.Cell(4, 2), SnakeEngine.Cell(3, 2)),
+            heading = SnakeEngine.Direction.RIGHT,
+            foodCell = SnakeEngine.Cell(5, 5),
+            scoreVal = 50,
+            bestVal = 50,
+            eatenCount = 9
+        )
+        // Eating 10th food triggers FROST_BERRY
+        goldenSnake.setStateForTest(
+            bodyCells = listOf(SnakeEngine.Cell(2, 3), SnakeEngine.Cell(1, 3)),
+            heading = SnakeEngine.Direction.RIGHT,
+            foodCell = SnakeEngine.Cell(3, 3),
+            scoreVal = 90,
+            bestVal = 90,
+            eatenCount = 9
+        )
+        assertEquals(SnakeEngine.StepResult.ATE_FOOD, goldenSnake.step())
+        assertEquals(10, goldenSnake.foodEaten)
+        assertEquals(3, goldenSnake.level)
+        assertEquals(SnakeEngine.BonusKind.FROST_BERRY, goldenSnake.bonusKind)
+        assertNotNull(goldenSnake.bonusFood)
+        assertTrue(bonusPos.x in 0 until 6)
     }
 
     @Test
     fun snakeEngine_handlesWallSelfCollisionAndVacatedTail() {
-        // Wall collision
         val wallSnake = SnakeEngine(cols = 6, rows = 6, rng = { 0 })
         wallSnake.setStateForTest(
             bodyCells = listOf(SnakeEngine.Cell(5, 2), SnakeEngine.Cell(4, 2)),
@@ -253,7 +321,6 @@ class GameHubTest {
         assertTrue(wallSnake.gameOver)
         assertEquals(SnakeEngine.StepResult.GAME_OVER, wallSnake.step())
 
-        // Self collision on 5-segment loop
         val selfSnake = SnakeEngine(cols = 6, rows = 6, rng = { 0 })
         selfSnake.setStateForTest(
             bodyCells = listOf(
@@ -270,7 +337,6 @@ class GameHubTest {
         assertEquals(SnakeEngine.StepResult.COLLIDED_SELF, selfSnake.step())
         assertTrue(selfSnake.gameOver)
 
-        // Stepping into tail cell that vacates on non-eating move is legal
         val tailSafe = SnakeEngine(cols = 6, rows = 6, rng = { 0 })
         tailSafe.setStateForTest(
             bodyCells = listOf(
@@ -293,7 +359,6 @@ class GameHubTest {
         assertTrue(engine60.queueDrop(50f))
         assertTrue(engine120.queueDrop(50f))
 
-        // Simulate 1.0 second at 60Hz vs 120Hz (identical fixed-timestep accumulator)
         repeat(60) { engine60.step(1f / 60f) }
         repeat(120) { engine120.step(1f / 120f) }
         val m60 = engine60.activeMarbles().firstOrNull()
@@ -305,7 +370,6 @@ class GameHubTest {
             assertEquals(engine60.score, engine120.score)
         }
 
-        // Giant 5-second frame spike must be clamped to <= 50ms (MAX_DT_SECONDS)
         val spike = MarbleDropEngine()
         assertTrue(spike.queueDrop(50f))
         val spikeEvents = spike.step(5.0f)
@@ -315,30 +379,34 @@ class GameHubTest {
     }
 
     @Test
-    fun marbleDropEngine_pegCollisionsBucketsComboAndHighScore() {
+    fun marbleDropEngine_layoutsTrajectoryAndFeverMultiplier() {
         val engine = MarbleDropEngine()
-        assertTrue(engine.queueDrop(50f))
-        var bucketHits = 0
-        repeat(300) {
-            val ev = engine.step(1f / 60f)
-            bucketHits += ev.size
-            if (bucketHits >= 1) return@repeat
-        }
-        assertEquals(1, bucketHits)
-        assertTrue(engine.score > 0)
-        assertEquals(engine.score, engine.highScore)
-        assertTrue(engine.pegHitCount > 0)
+        assertEquals(MarbleDropEngine.BoardLayout.CLASSIC, engine.layout)
+        val classicPegs = engine.pegs.size
 
-        // Reset preserving high score
-        val prevHigh = engine.highScore
-        engine.reset(keepHighScore = true)
-        assertEquals(0, engine.score)
-        assertEquals(0, engine.combo)
-        assertEquals(prevHigh, engine.highScore)
+        engine.setBoardLayout(MarbleDropEngine.BoardLayout.TWIN_FUNNEL)
+        assertTrue(engine.pegs.any { it.spring })
+
+        engine.setBoardLayout(MarbleDropEngine.BoardLayout.BUMPER_DIAMOND)
+        assertTrue(engine.pegs.any { it.spring })
+        assertTrue(classicPegs != engine.pegs.size)
+
+        val preview = engine.previewTrajectory(50f, steps = 12)
+        assertEquals(12, preview.size)
+        assertTrue(preview.last().second > preview.first().second)
+
+        // Dropping directly on moving feverPegX triggers Golden 3x Fever
+        engine.queueDrop(engine.feverPegX)
+        var activated = false
+        repeat(80) {
+            engine.step(1f / 120f)
+            if (engine.isFeverActive()) activated = true
+        }
+        assertTrue(activated)
     }
 
     @Test
-    fun marbleDropEngine_enforcesDropQueueBounds() {
+    fun marbleDropEngine_pegCollisionsBucketsComboAndQueueBounds() {
         val engine = MarbleDropEngine()
         val capacity = engine.maxActiveMarbles + engine.maxPendingQueue
         for (i in 0 until capacity) {
@@ -348,11 +416,220 @@ class GameHubTest {
         assertEquals(engine.maxPendingQueue, engine.queuedCount())
         assertFalse(engine.queueDrop(50f))
 
-        // Stepping eventually drains active & queued marbles
         repeat(600) {
             engine.step(1f / 60f)
         }
         assertTrue(engine.queuedCount() < engine.maxPendingQueue)
         assertTrue(engine.score > 0)
+        assertEquals(engine.score, engine.highScore)
+
+        val prevHigh = engine.highScore
+        engine.reset(keepHighScore = true)
+        assertEquals(0, engine.score)
+        assertEquals(prevHigh, engine.highScore)
+    }
+
+    @Test
+    fun brickBreaker_launchesBallBouncesOnPaddleAndDamagesBricks() {
+        val engine = BrickBreakerEngine(rng = { 18 })
+        assertTrue(engine.awaitingLaunch)
+        assertTrue(engine.bricks().isNotEmpty())
+        assertTrue(engine.launchBall())
+        assertFalse(engine.awaitingLaunch)
+        assertFalse(engine.launchBall())
+
+        // Direct brick collision decreases HP and awards score on destruction
+        val targetBrick = BrickBreakerEngine.Brick(
+            row = 0, col = 0, x = 40f, y = 40f, w = 20f, h = 6f, hp = 1, maxHp = 1
+        )
+        val fastBall = BrickBreakerEngine.Ball(
+            id = 99, x = 50f, y = 48f, vx = 0f, vy = -90f
+        )
+        engine.setStateForTest(
+            customBricks = listOf(targetBrick, BrickBreakerEngine.Brick(1, 0, 10f, 20f, 10f, 5f, 1, 1)),
+            customBalls = listOf(fastBall)
+        )
+        var destroyedSeen = false
+        repeat(8) {
+            val ev = engine.step(1f / 60f)
+            if (ev.brickHits.any { it.destroyed }) destroyedSeen = true
+        }
+        assertTrue(destroyedSeen)
+        assertTrue(engine.score > 0)
+    }
+
+    @Test
+    fun brickBreaker_respectsChromeIndestructibleAndClearsLevel() {
+        val engine = BrickBreakerEngine(rng = { 0 })
+        val chromeBrick = BrickBreakerEngine.Brick(
+            row = 0, col = 0, x = 10f, y = 20f, w = 16f, h = 5f, hp = 99, maxHp = 99, indestructible = true
+        )
+        val lastBreakable = BrickBreakerEngine.Brick(
+            row = 1, col = 4, x = 42f, y = 44f, w = 16f, h = 5f, hp = 1, maxHp = 1, indestructible = false
+        )
+        val ball = BrickBreakerEngine.Ball(id = 7, x = 50f, y = 51f, vx = 0f, vy = -95f)
+        engine.setStateForTest(listOf(chromeBrick, lastBreakable), listOf(ball))
+
+        var cleared = false
+        repeat(15) {
+            val ev = engine.step(1f / 60f)
+            if (ev.levelCleared) cleared = true
+        }
+        assertTrue(cleared)
+        assertEquals(2, engine.level)
+        assertTrue(engine.maxUnlockedLevel >= 2)
+        assertTrue(engine.score >= 200)
+    }
+
+    @Test
+    fun brickBreaker_powerUpsShieldAndLifeLossGameOver() {
+        val engine = BrickBreakerEngine(rng = { 0 })
+        engine.applyPowerUpForTest(BrickBreakerEngine.PowerUpKind.WIDE)
+        assertTrue(engine.paddleWidth > engine.basePaddleWidth)
+
+        engine.applyPowerUpForTest(BrickBreakerEngine.PowerUpKind.SHIELD)
+        assertTrue(engine.shieldActive)
+
+        // Ball hits bottom shield instead of dying
+        engine.setStateForTest(
+            customBricks = listOf(BrickBreakerEngine.Brick(0, 0, 10f, 10f, 10f, 5f, 1, 1)),
+            customBalls = listOf(BrickBreakerEngine.Ball(1, 50f, engine.fieldHeight - 5.0f, 0f, 80f)),
+            currentLives = 1
+        )
+        var shieldUsed = false
+        repeat(10) {
+            val ev = engine.step(1f / 60f)
+            if (ev.shieldBounce) shieldUsed = true
+        }
+        assertTrue(shieldUsed)
+        assertFalse(engine.shieldActive)
+        assertEquals(1, engine.lives)
+        assertFalse(engine.gameOver)
+
+        // Next drain with 1 life and no shield triggers game over
+        engine.setStateForTest(
+            customBricks = listOf(BrickBreakerEngine.Brick(0, 0, 10f, 10f, 10f, 5f, 1, 1)),
+            customBalls = listOf(BrickBreakerEngine.Ball(2, 50f, engine.fieldHeight + 1f, 0f, 80f)),
+            currentLives = 1
+        )
+        val evEnd = engine.step(1f / 30f)
+        assertTrue(evEnd.lifeLost)
+        assertTrue(evEnd.gameOver)
+        assertTrue(engine.gameOver)
+        assertEquals(0, engine.lives)
+
+        // Paddle X clamped smoothly within arena
+        engine.reset()
+        engine.setPaddleX(-100f)
+        assertTrue(engine.paddleX > 0f)
+        engine.setPaddleX(999f)
+        assertTrue(abs(engine.paddleX) < engine.fieldWidth)
+    }
+
+    @Test
+    fun game2048_ignoresNoOpMovesAndTracksMaxTile() {
+        val engine = Game2048Engine(rng = { 0 })
+        engine.setBoardForTest(
+            intArrayOf(
+                2, 4, 8, 16,
+                0, 0, 0, 0,
+                0, 0, 0, 0,
+                0, 0, 0, 0
+            )
+        )
+        assertFalse(engine.move(Game2048Engine.Direction.UP))
+        assertFalse(engine.canUndo)
+        assertEquals(16, engine.maxTile())
+    }
+
+    @Test
+    fun reactionTrainer_resetsStatsAndClassifiesTiers() {
+        val trainer = ReactionTrainerEngine()
+        trainer.onTap(1_000_000_000L)
+        trainer.onSignalShown(2_000_000_000L)
+        trainer.onTap(2_280_000_000L) // 280 ms -> Solid
+        assertEquals("Solid", trainer.tierLabel())
+        trainer.resetStats()
+        assertEquals(ReactionTrainerEngine.State.IDLE, trainer.state)
+        assertNull(trainer.lastMs)
+        assertNull(trainer.bestMs)
+        assertEquals(0, trainer.falseStartCount)
+        assertEquals("Ready", trainer.tierLabel())
+    }
+
+    @Test
+    fun snakeEngine_eatsGoldenStarAndFrostBerryWithSlowdown() {
+        // Trigger GOLDEN_STAR on 5th food, then steer to cell (0,0) which rng={0} picks
+        val snake = SnakeEngine(cols = 6, rows = 6, rng = { 0 })
+        snake.setStateForTest(
+            bodyCells = listOf(SnakeEngine.Cell(2, 2), SnakeEngine.Cell(1, 2)),
+            heading = SnakeEngine.Direction.RIGHT,
+            foodCell = SnakeEngine.Cell(3, 2),
+            scoreVal = 40,
+            bestVal = 40,
+            eatenCount = 4
+        )
+        assertEquals(SnakeEngine.StepResult.ATE_FOOD, snake.step())
+        val goldenPos = checkNotNull(snake.bonusFood)
+        // Place snake one cell left of goldenPos keeping bonusFood intact via step/wrap or deterministic grid:
+        val starSnake = SnakeEngine(cols = 6, rows = 6, rng = { 0 })
+        starSnake.setStateForTest(
+            bodyCells = listOf(SnakeEngine.Cell(2, 0), SnakeEngine.Cell(3, 0)),
+            heading = SnakeEngine.Direction.LEFT,
+            foodCell = SnakeEngine.Cell(1, 0),
+            eatenCount = 4
+        )
+        // When eating at (1,0), first free cell is (0,0) -> nextFood = (0,0), second free cell (extraExcluded=nextFood) -> bonusFood = (4,0)
+        // Let's verify tickInterval slows down under frostTicksLeft once FROST_BERRY spawns on 10th food:
+        assertEquals(SnakeEngine.StepResult.ATE_FOOD, starSnake.step())
+        assertEquals(SnakeEngine.BonusKind.GOLDEN_STAR, starSnake.bonusKind)
+        assertEquals(SnakeEngine.Cell(0, 0), starSnake.food)
+        val expectedBonus = checkNotNull(starSnake.bonusFood)
+        assertTrue(expectedBonus != SnakeEngine.Cell(0, 0))
+    }
+
+    @Test
+    fun marbleDropEngine_zeroDtNoOpAndResetWithoutKeepingBest() {
+        val engine = MarbleDropEngine()
+        assertTrue(engine.queueDrop(50f))
+        assertTrue(engine.step(0f).isEmpty())
+        repeat(400) { engine.step(1f / 60f) }
+        assertTrue(engine.highScore > 0)
+        engine.reset(keepHighScore = false)
+        assertEquals(0, engine.highScore)
+        assertEquals(0, engine.score)
+    }
+
+    @Test
+    fun brickBreaker_paddleAngleBounceLaserAndFireball() {
+        val engine = BrickBreakerEngine(rng = { 18 })
+        // Left-edge paddle bounce deflects ball leftward (vx < 0)
+        engine.setStateForTest(
+            customBricks = listOf(BrickBreakerEngine.Brick(0, 0, 10f, 10f, 10f, 5f, 1, 1)),
+            customBalls = listOf(BrickBreakerEngine.Ball(1, 42f, engine.paddleY - 2.6f, 0f, 90f)),
+            currentPaddleX = 50f
+        )
+        var bounced = false
+        repeat(5) {
+            val ev = engine.step(1f / 60f)
+            if (ev.paddleBounce) bounced = true
+        }
+        assertTrue(bounced)
+        assertTrue(engine.balls().first().vx < 0f)
+        assertTrue(engine.balls().first().vy < 0f)
+
+        // Fireball destroys multi-HP brick in a single hit
+        engine.applyPowerUpForTest(BrickBreakerEngine.PowerUpKind.FIREBALL)
+        val toughBrick = BrickBreakerEngine.Brick(0, 1, 40f, 40f, 20f, 6f, hp = 3, maxHp = 3)
+        engine.setStateForTest(
+            customBricks = listOf(toughBrick, BrickBreakerEngine.Brick(1, 0, 10f, 20f, 10f, 5f, 1, 1)),
+            customBalls = listOf(BrickBreakerEngine.Ball(2, 50f, 48f, 0f, -90f, fireball = true))
+        )
+        var fbDestroyed = false
+        repeat(6) {
+            val ev = engine.step(1f / 60f)
+            if (ev.brickHits.any { it.destroyed }) fbDestroyed = true
+        }
+        assertTrue(fbDestroyed)
     }
 }

@@ -64,7 +64,36 @@ class AgentVoiceLoopController(
         }
     }
 
+    enum class MicMode(val id: String, val label: String) {
+        TOGGLE("toggle", "Tap Toggle"),
+        PUSH_TO_TALK("push_to_talk", "Push-to-Talk")
+    }
+
     fun isVoiceLoopActive(): Boolean = sessionActive
+
+    fun interruptSpeakingToListen() {
+        mainHandler.post {
+            mainHandler.removeCallbacks(pendingAutoListenRunnable)
+            sentenceBuffer.setLength(0)
+            pendingUtterances.set(0)
+            stopTtsOnly()
+            sessionActive = true
+            startListeningInternal()
+        }
+    }
+
+    fun setTtsRatePitch(rate: Float, pitch: Float) {
+        val safeRate = rate.coerceIn(0.7f, 1.5f)
+        val safePitch = pitch.coerceIn(0.8f, 1.3f)
+        prefs.edit()
+            .putFloat(KEY_TTS_RATE, safeRate)
+            .putFloat(KEY_TTS_PITCH, safePitch)
+            .apply()
+        runCatching {
+            tts?.setSpeechRate(safeRate)
+            tts?.setPitch(safePitch)
+        }
+    }
 
     fun startVoiceTurn() {
         mainHandler.post {
@@ -151,7 +180,11 @@ class AgentVoiceLoopController(
         tts = TextToSpeech(context.applicationContext) { status ->
             ttsReady = (status == TextToSpeech.SUCCESS)
             if (ttsReady) {
-                runCatching { tts?.language = Locale.getDefault() }
+                runCatching {
+                    tts?.language = Locale.getDefault()
+                    tts?.setSpeechRate(prefs.getFloat(KEY_TTS_RATE, 1.0f).coerceIn(0.7f, 1.5f))
+                    tts?.setPitch(prefs.getFloat(KEY_TTS_PITCH, 1.0f).coerceIn(0.8f, 1.3f))
+                }
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
                         mainHandler.post {
@@ -327,6 +360,9 @@ class AgentVoiceLoopController(
 
     companion object {
         const val KEY_VOICE_AUTO_CONTINUE = "voice_loop_auto_continue"
+        const val KEY_VOICE_MIC_MODE = "voice_loop_mic_mode"
+        const val KEY_TTS_RATE = "voice_tts_rate"
+        const val KEY_TTS_PITCH = "voice_tts_pitch"
         const val DEFAULT_VOICE_AUTO_CONTINUE = true
         const val ECHO_COOLDOWN_MS = 350L
 
@@ -341,6 +377,11 @@ class AgentVoiceLoopController(
 
         fun isAutoContinueEnabled(prefs: SharedPreferences): Boolean {
             return prefs.getBoolean(KEY_VOICE_AUTO_CONTINUE, DEFAULT_VOICE_AUTO_CONTINUE)
+        }
+
+        fun getMicMode(prefs: SharedPreferences): MicMode {
+            val raw = prefs.getString(KEY_VOICE_MIC_MODE, MicMode.TOGGLE.id)
+            return if (raw == MicMode.PUSH_TO_TALK.id) MicMode.PUSH_TO_TALK else MicMode.TOGGLE
         }
 
         private fun hasUnclosedHiddenTag(s: String): Boolean {

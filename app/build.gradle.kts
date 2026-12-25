@@ -1,5 +1,6 @@
 import java.util.Properties
 import java.io.FileInputStream
+import org.gradle.api.GradleException
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -11,6 +12,11 @@ val keystorePropsFile = rootProject.file("keystore.properties")
 val keystoreProps = Properties()
 if (keystorePropsFile.exists()) {
     keystoreProps.load(FileInputStream(keystorePropsFile))
+}
+
+val requestedTaskNamesLower = gradle.startParameter.taskNames.map { it.lowercase() }
+val isCoreOnlyBuild = requestedTaskNamesLower.isNotEmpty() && requestedTaskNamesLower.none {
+    it.contains("full") || (!it.contains("core") && (it.contains("assemble") || it.contains("bundle") || it.contains("build") || it.contains("test")))
 }
 
 android {
@@ -26,8 +32,8 @@ android {
         applicationId = "com.example.floatingvolume"
         minSdk = 26
         targetSdk = 35
-        versionCode = 38
-        versionName = "7.0"
+        versionCode = 41
+        versionName = "7.3"
         resourceConfigurations += "en"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -35,19 +41,21 @@ android {
             abiFilters += listOf("arm64-v8a")
         }
 
-        externalNativeBuild {
-            cmake {
-                cFlags += listOf("-O3", "-DNDEBUG", "-ffunction-sections", "-fdata-sections")
-                cppFlags += listOf("-std=c++17", "-O3", "-DNDEBUG", "-ffunction-sections", "-fdata-sections")
-                arguments += listOf(
-                    "-DANDROID_STL=c++_shared",
-                    "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
-                    "-DGGML_OPENMP=OFF",
-                    "-DGGML_LLAMAFILE=OFF",
-                    "-DGGML_NATIVE=OFF",
-                    "-DLLAMA_CURL=OFF",
-                    "-DGGML_BACKEND_DL=OFF"
-                )
+        if (!isCoreOnlyBuild) {
+            externalNativeBuild {
+                cmake {
+                    cFlags += listOf("-O3", "-DNDEBUG", "-ffunction-sections", "-fdata-sections")
+                    cppFlags += listOf("-std=c++17", "-O3", "-DNDEBUG", "-ffunction-sections", "-fdata-sections")
+                    arguments += listOf(
+                        "-DANDROID_STL=c++_shared",
+                        "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
+                        "-DGGML_OPENMP=OFF",
+                        "-DGGML_LLAMAFILE=OFF",
+                        "-DGGML_NATIVE=OFF",
+                        "-DLLAMA_CURL=OFF",
+                        "-DGGML_BACKEND_DL=OFF"
+                    )
+                }
             }
         }
     }
@@ -64,14 +72,16 @@ android {
             dimension = "edition"
             versionNameSuffix = "-core"
             buildConfigField("boolean", "IS_FULL_EDITION", "false")
-            buildConfigField("String", "EDITION_NAME", "\"Core\"")
+            buildConfigField("String", "EDITION_NAME", "\"Core Lite\"")
         }
     }
 
-    externalNativeBuild {
-        cmake {
-            path = file("src/main/cpp/CMakeLists.txt")
-            version = "3.22.1"
+    if (!isCoreOnlyBuild) {
+        externalNativeBuild {
+            cmake {
+                path = file("src/main/cpp/CMakeLists.txt")
+                version = "3.22.1"
+            }
         }
     }
 
@@ -84,20 +94,27 @@ android {
             val candidateFile = if (resolvedPath.startsWith("/")) file(resolvedPath) else project.file(resolvedPath)
 
             if (candidateFile.exists()) {
-                storeFile = candidateFile
-                storeType = "PKCS12"
-                storePassword = System.getenv("RELEASE_KEYSTORE_PASSWORD")
+                val resolvedStorePass = System.getenv("RELEASE_KEYSTORE_PASSWORD")
                     ?: System.getenv("ANDROID_KEYSTORE_PASSWORD")
                     ?: keystoreProps.getProperty("storePassword")
-                    ?: "floatingvolume"
-                keyAlias = System.getenv("RELEASE_KEY_ALIAS")
+                val resolvedAlias = System.getenv("RELEASE_KEY_ALIAS")
                     ?: System.getenv("ANDROID_KEY_ALIAS")
                     ?: keystoreProps.getProperty("keyAlias")
-                    ?: "floatingvolume"
-                keyPassword = System.getenv("RELEASE_KEY_PASSWORD")
+                val resolvedKeyPass = System.getenv("RELEASE_KEY_PASSWORD")
                     ?: System.getenv("ANDROID_KEY_PASSWORD")
                     ?: keystoreProps.getProperty("keyPassword")
-                    ?: "floatingvolume"
+                    ?: resolvedStorePass
+                if (resolvedStorePass.isNullOrBlank() || resolvedAlias.isNullOrBlank() || resolvedKeyPass.isNullOrBlank()) {
+                    throw GradleException(
+                        "Release keystore exists at ${candidateFile.path} but signing credentials " +
+                            "(RELEASE_KEYSTORE_PASSWORD, RELEASE_KEY_ALIAS, RELEASE_KEY_PASSWORD) are missing."
+                    )
+                }
+                storeFile = candidateFile
+                storeType = "PKCS12"
+                storePassword = resolvedStorePass
+                keyAlias = resolvedAlias
+                keyPassword = resolvedKeyPass
             }
         }
     }
@@ -114,15 +131,18 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            externalNativeBuild {
-                cmake {
-                    arguments += listOf("-DCMAKE_BUILD_TYPE=Release")
+            if (!isCoreOnlyBuild) {
+                externalNativeBuild {
+                    cmake {
+                        arguments += listOf("-DCMAKE_BUILD_TYPE=Release")
+                    }
                 }
             }
             val releaseConfig = signingConfigs.getByName("release")
             signingConfig = if (releaseConfig.storeFile?.exists() == true) {
                 releaseConfig
             } else {
+                logger.warn("WARNING: Release build falling back to DEBUG signing!")
                 signingConfigs.getByName("debug")
             }
         }
@@ -180,6 +200,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
     // Full AI Edition only (~53.8 MiB isolated out of Core flavor)
+    // Tracking 0.19.1: known upstream GPU close()+createConversation() memory growth & regex literal-space SIGTRAP; keep pinned until verified upstream fix.
     "fullImplementation"("com.google.ai.edge.litertlm:litertlm-android:0.19.1")
     "fullImplementation"("com.google.mediapipe:tasks-retrieval:1.1.0")
     "fullImplementation"("com.google.mlkit:text-recognition:16.0.1")

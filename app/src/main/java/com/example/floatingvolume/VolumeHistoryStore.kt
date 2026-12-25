@@ -55,6 +55,27 @@ object VolumeHistoryStore {
         prefs.edit().putBoolean(KEY_VOLUME_HISTORY_ENABLED, enabled).apply()
     }
 
+    fun build24hSparklineBuckets(
+        entries: List<VolumeHistoryEntry>,
+        nowMs: Long = System.currentTimeMillis(),
+        bucketCount: Int = 24
+    ): List<VolumeHistoryEntry?> {
+        val count = bucketCount.coerceIn(6, 48)
+        val windowMs = 24L * 3600_000L
+        val startMs = nowMs - windowMs
+        val buckets = Array<VolumeHistoryEntry?>(count) { null }
+        for (e in entries) {
+            if (e.timestampMs < startMs || e.timestampMs > nowMs) continue
+            val frac = ((e.timestampMs - startMs).toDouble() / windowMs.toDouble()).coerceIn(0.0, 0.9999)
+            val idx = (frac * count).toInt().coerceIn(0, count - 1)
+            val existing = buckets[idx]
+            if (existing == null || e.timestampMs >= existing.timestampMs) {
+                buckets[idx] = e
+            }
+        }
+        return buckets.toList()
+    }
+
     fun streamToLabel(stream: Int): String {
         return when (stream) {
             AudioManager.STREAM_RING -> "Ring"
@@ -410,14 +431,135 @@ object VolumeHistoryStore {
         })
         root.addView(actionBar)
 
-        val maxH = (activity.resources.displayMetrics.heightPixels * 0.48f).toInt().coerceAtLeast(dp(220))
+        val sparkCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+            background = GradientDrawable().apply {
+                setColor(subBg)
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), strokeColor)
+            }
+        }
+        val tvSparkHint = TextView(activity).apply {
+            text = "24h Volume Sparkline · Tap a dot to inspect"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(accentColor)
+        }
+        sparkCard.addView(tvSparkHint)
+
+        val fmtShort = SimpleDateFormat("HH:mm", Locale.getDefault())
+        var sparkBuckets: List<VolumeHistoryEntry?> = emptyList()
+        var selectedBucketIdx = -1
+        val sparkView = object : View(activity) {
+            private val linePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.STROKE
+                strokeWidth = dp(2).toFloat()
+                color = accentColor
+                strokeCap = android.graphics.Paint.Cap.ROUND
+            }
+            private val gridPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.STROKE
+                strokeWidth = 1f
+                color = strokeColor
+            }
+            private val dotPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.FILL
+            }
+            private val linePath = android.graphics.Path()
+            private val nodeXs = FloatArray(24)
+            private val nodeYs = FloatArray(24)
+
+            override fun onDraw(canvas: android.graphics.Canvas) {
+                super.onDraw(canvas)
+                val pad = dp(10).toFloat()
+                val w = (width - pad * 2f).coerceAtLeast(10f)
+                val h = (height - pad * 2f).coerceAtLeast(10f)
+                canvas.drawLine(pad, pad + h * 0.5f, pad + w, pad + h * 0.5f, gridPaint)
+                canvas.drawLine(pad, pad + h, pad + w, pad + h, gridPaint)
+                linePath.reset()
+                var started = false
+                for (i in sparkBuckets.indices) {
+                    val x = pad + (i / 23f) * w
+                    nodeXs[i] = x
+                    val e = sparkBuckets[i]
+                    if (e != null) {
+                        val y = pad + h * (1f - (e.newPct.coerceIn(0, 100) / 100f))
+                        nodeYs[i] = y
+                        if (!started) {
+                            linePath.moveTo(x, y)
+                            started = true
+                        } else {
+                            linePath.lineTo(x, y)
+                        }
+                    } else {
+                        nodeYs[i] = -1f
+                    }
+                }
+                if (started) canvas.drawPath(linePath, linePaint)
+                for (i in sparkBuckets.indices) {
+                    val e = sparkBuckets[i] ?: continue
+                    val y = nodeYs[i]
+                    if (y < 0f) continue
+                    val isSel = i == selectedBucketIdx
+                    dotPaint.color = if (isSel) Color.parseColor("#F59E0B") else accentColor
+                    canvas.drawCircle(nodeXs[i], y, dp(if (isSel) 5 else 3).toFloat(), dotPaint)
+                }
+            }
+
+            override fun onTouchEvent(event: android.view.MotionEvent): Boolean {
+                if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN || event.actionMasked == android.view.MotionEvent.ACTION_UP) {
+                    var bestIdx = -1
+                    var bestDist = Float.MAX_VALUE
+                    for (i in sparkBuckets.indices) {
+                        if (sparkBuckets[i] == null || nodeYs[i] < 0f) continue
+                        val dist = kotlin.math.abs(event.x - nodeXs[i])
+                        if (dist < bestDist) {
+                            bestDist = dist
+                            bestIdx = i
+                        }
+                    }
+                    if (bestIdx >= 0 && bestDist <= dp(28)) {
+                        selectedBucketIdx = bestIdx
+                        val hit = sparkBuckets[bestIdx]
+                        if (hit != null) {
+                            val tsStr = if (hit.timestampMs > 0L) fmtShort.format(Date(hit.timestampMs)) else "--:--"
+                            tvSparkHint.text = "$tsStr · ${hit.streamLabel} ${hit.oldPct}%→${hit.newPct}% (${hit.source})"
+                        }
+                        invalidate()
+                        return true
+                    }
+                }
+                return super.onTouchEvent(event)
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(68)
+            ).apply { topMargin = dp(4) }
+        }
+        sparkCard.addView(sparkView)
+        root.addView(sparkCard)
+
+        val maxH = (activity.resources.displayMetrics.heightPixels * 0.42f).toInt().coerceAtLeast(dp(190))
         val scroll = ScrollView(activity).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, maxH)
         }
         scroll.addView(listHost)
         root.addView(scroll)
 
-        rebuildEntries()
+        fun refreshSparklineAndList() {
+            val entries = listEntries(activity)
+            sparkBuckets = build24hSparklineBuckets(entries)
+            selectedBucketIdx = sparkBuckets.indexOfLast { it != null }
+            sparkView.invalidate()
+            rebuildEntries()
+        }
+        refreshSparklineAndList()
 
         dialog.setContentView(root)
         dialog.window?.apply {

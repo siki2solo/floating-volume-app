@@ -160,20 +160,19 @@
                 </FrameLayout>
             </LinearLayout>
 
-            <!-- Row 2: Live status + Crosshair + Touch-Lock + Sketch + Game Hub + App Lock (48dp vertical hit height) -->
+            <!-- Row 2: Full-width live status without cramped crowding -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:minHeight="48dp"
+                android:minHeight="32dp"
                 android:gravity="center_vertical"
                 android:orientation="horizontal">
 
                 <TextView
                     android:id="@+id/tvHeaderStatus"
-                    android:layout_width="0dp"
+                    android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:minHeight="48dp"
+                    android:minHeight="32dp"
                     android:gravity="center_vertical"
                     android:paddingEnd="4dp"
                     android:maxLines="1"
@@ -184,10 +183,19 @@
                     android:text="Overlay Needed · Autostart Tip"
                     android:textColor="@color/text_secondary"
                     android:textSize="11sp" />
+            </LinearLayout>
+
+            <!-- Row 3: Clean 44dp x 48dp Quick Action Strip (Crosshair + Touch-Lock + Sketch + Game Hub + App Lock) -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:gravity="end|center_vertical"
+                android:orientation="horizontal">
 
                 <FrameLayout
                     android:id="@+id/layoutCrosshairHit"
-                    android:layout_width="33dp"
+                    android:layout_width="44dp"
                     android:layout_height="48dp"
                     android:clickable="true"
                     android:focusable="true"
@@ -196,10 +204,10 @@
 
                     <ImageButton
                         android:id="@+id/btnCrosshair"
-                        android:layout_width="30dp"
-                        android:layout_height="30dp"
+                        android:layout_width="34dp"
+                        android:layout_height="34dp"
                         android:layout_gravity="center"
-                        android:padding="6dp"
+                        android:padding="7dp"
                         android:scaleType="fitCenter"
                         android:clickable="false"
                         android:focusable="false"
@@ -209,18 +217,19 @@
 
                 <FrameLayout
                     android:id="@+id/layoutTouchLockHit"
-                    android:layout_width="33dp"
+                    android:layout_width="44dp"
                     android:layout_height="48dp"
+                    android:layout_marginStart="4dp"
                     android:clickable="true"
                     android:focusable="true"
                     android:contentDescription="Toggle touch-lock screen overlay">
 
                     <ImageButton
                         android:id="@+id/btnTouchLock"
-                        android:layout_width="30dp"
-                        android:layout_height="30dp"
+                        android:layout_width="34dp"
+                        android:layout_height="34dp"
                         android:layout_gravity="center"
-                        android:padding="6dp"
+                        android:padding="7dp"
                         android:scaleType="fitCenter"
                         android:clickable="false"
                         android:focusable="false"
@@ -230,18 +239,19 @@
 
                 <FrameLayout
                     android:id="@+id/layoutSketchHit"
-                    android:layout_width="33dp"
+                    android:layout_width="44dp"
                     android:layout_height="48dp"
+                    android:layout_marginStart="4dp"
                     android:clickable="true"
                     android:focusable="true"
                     android:contentDescription="Open Ferrite Sketch">
 
                     <ImageButton
                         android:id="@+id/btnSketch"
-                        android:layout_width="30dp"
-                        android:layout_height="30dp"
+                        android:layout_width="34dp"
+                        android:layout_height="34dp"
                         android:layout_gravity="center"
-                        android:padding="6dp"
+                        android:padding="7dp"
                         android:scaleType="fitCenter"
                         android:clickable="false"
                         android:focusable="false"
@@ -251,18 +261,19 @@
 
                 <FrameLayout
                     android:id="@+id/layoutGameHubHit"
-                    android:layout_width="33dp"
+                    android:layout_width="44dp"
                     android:layout_height="48dp"
+                    android:layout_marginStart="4dp"
                     android:clickable="true"
                     android:focusable="true"
                     android:contentDescription="Open Ferrite Game Hub">
 
                     <ImageButton
                         android:id="@+id/btnGameHub"
-                        android:layout_width="30dp"
-                        android:layout_height="30dp"
+                        android:layout_width="34dp"
+                        android:layout_height="34dp"
                         android:layout_gravity="center"
-                        android:padding="5dp"
+                        android:padding="6dp"
                         android:scaleType="fitCenter"
                         android:clickable="false"
                         android:focusable="false"
@@ -272,8 +283,9 @@
 
                 <FrameLayout
                     android:id="@+id/layoutAppLockHit"
-                    android:layout_width="33dp"
+                    android:layout_width="44dp"
                     android:layout_height="48dp"
+                    android:layout_marginStart="4dp"
                     android:clickable="true"
                     android:focusable="true"
                     android:longClickable="true"
@@ -281,10 +293,10 @@
 
                     <ImageButton
                         android:id="@+id/btnAppLock"
-                        android:layout_width="30dp"
-                        android:layout_height="30dp"
+                        android:layout_width="34dp"
+                        android:layout_height="34dp"
                         android:layout_gravity="center"
-                        android:padding="6dp"
+                        android:padding="7dp"
                         android:scaleType="fitCenter"
                         android:clickable="false"
                         android:focusable="false"
@@ -534,6 +546,16 @@
 
         <!-- SLIDE 4: MORE (Settings & Permissions) -->
         <include layout="@layout/tab_more" />
+
+        <!-- SLIDE 5: STORAGE HUB (Models / Catalog & Queue / Library / Disk & Cleanup) -->
+        <LinearLayout
+            android:id="@+id/slideStorageHub"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:orientation="vertical"
+            android:visibility="gone">
+            <include layout="@layout/tab_storage_hub" />
+        </LinearLayout>
     </FrameLayout>
 
     <View
@@ -541,7 +563,7 @@
         android:layout_height="1dp"
         android:background="@color/divider_line" />
 
-    <!-- Bottom Navigation Bar (5 Ergonomic AMOLED Tabs with 48dp+ Targets) -->
+    <!-- Bottom Navigation Bar (6 Ergonomic AMOLED Tabs with 48dp+ Targets) -->
     <LinearLayout
         android:id="@+id/bottomNavBar"
         android:layout_width="match_parent"
@@ -646,10 +668,46 @@
                 android:layout_height="20dp"
                 android:layout_marginTop="8dp"
                 android:src="@drawable/ic_nav_models"
-                android:contentDescription="Storage" />
+                android:contentDescription="Models" />
 
             <TextView
                 android:id="@+id/tvTabModels"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:singleLine="true"
+                android:text="Models"
+                android:textSize="11sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/tabStorageHub"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:minHeight="56dp"
+            android:orientation="vertical"
+            android:gravity="center_horizontal"
+            android:clickable="true"
+            android:focusable="true"
+            android:paddingBottom="8dp">
+
+            <View
+                android:id="@+id/tabIndicatorStorageHub"
+                android:layout_width="32dp"
+                android:layout_height="2dp"
+                android:background="@android:color/transparent" />
+
+            <ImageView
+                android:id="@+id/ivTabStorageHub"
+                android:layout_width="20dp"
+                android:layout_height="20dp"
+                android:layout_marginTop="8dp"
+                android:src="@drawable/ic_nav_storage"
+                android:contentDescription="Storage" />
+
+            <TextView
+                android:id="@+id/tvTabStorageHub"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
