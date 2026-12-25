@@ -62,7 +62,11 @@ class LocalModelManagerTest {
         for (p in LocalModelManager.CURATED_PRESETS) {
             assertFalse(p.fileName.contains(".."))
             assertFalse(p.fileName.contains("/"))
-            assertTrue(p.downloadUrl.startsWith("https://"))
+            val urls = p.mirrorUrls + listOfNotNull(p.hfPageUrl.takeIf { it.isNotBlank() })
+            assertTrue(urls.isNotEmpty())
+            for (u in urls) {
+                assertTrue(u.startsWith("https://"))
+            }
         }
     }
 }
