@@ -465,7 +465,8 @@ class SketchMiniActivity : AppCompatActivity() {
                     close()
                 }
                 val b = android.graphics.RectF()
-                if (Build.VERSION.SDK_INT >= 35) p.computeBounds(b) else { @Suppress("DEPRECATION") p.computeBounds(b, true) }
+                @Suppress("DEPRECATION")
+                p.computeBounds(b, true)
                 engine.captureSelection(b, p)
                 engine.polyLassoPoints.clear()
                 polyActionsRow.visibility = View.GONE
