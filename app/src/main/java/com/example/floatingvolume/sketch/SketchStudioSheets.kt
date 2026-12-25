@@ -250,7 +250,7 @@ object SketchStudioSheets {
                                 val checkerVal = checkerBrightness
                                 val miniPrev = SketchStrokePreviewView(context).apply {
                                     tip = item; colorArgb = engine.activeColor; diameterPx = 12f
-                                    opacityPct = 100; isDarkTheme = darkFlag; checkerBrightness = checkerVal
+                                    opacityPct = 100; this.isDarkTheme = darkFlag; this.checkerBrightness = checkerVal
                                 }
                                 box.addView(miniPrev, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(context, 38)).apply { bottomMargin = dp(context, 4) })
                                 val tRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }

@@ -1065,7 +1065,7 @@ class GameHubActivity : AppCompatActivity() {
         dailyBtn.setOnClickListener {
             val today = AchievementEngine.computeTodayYyyyMmDd()
             board.startDailyChallenge(today)
-            dailyBtn.text = "Daily $today"
+            setActionButtonLabel(dailyBtn, "Daily $today")
         }
         btnRow.addView(undoBtn, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(4) })
         btnRow.addView(dailyBtn, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginStart = dp(2); marginEnd = dp(2) })
@@ -1113,9 +1113,10 @@ class GameHubActivity : AppCompatActivity() {
                 bestChip.second.text = if (bestMs != null) "${bestMs}ms" else "—"
                 val med = rv.medianMs()?.let { "${it}ms" } ?: "—"
                 subStatsText.text = "Med: $med · ${rv.tierLabel()} · False: ${rv.falseStarts()}"
-                if (!duressDecoy && lastMs != null && lastMs > 0) {
-                    AchievementStore.recordMetric(this, "reaction", lastMs, 0)
-                    LeaderboardStore.submitScore(this, LeaderboardStore.BOARD_REACTION, lastMs, rv.mode.label)
+                if (!duressDecoy && lastMs != null && lastMs > 0L) {
+                    val lastMsInt = lastMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                    AchievementStore.recordMetric(this, "reaction", lastMsInt, 0)
+                    LeaderboardStore.submitScore(this, LeaderboardStore.BOARD_REACTION, lastMsInt, rv.mode.label)
                 }
             }
         )
@@ -1349,11 +1350,11 @@ class GameHubActivity : AppCompatActivity() {
             context = this,
             darkMode = darkMode,
             readOnlyDecoy = duressDecoy,
-            onStateChanged = { score, high, combo, _, gameOver ->
+            onStateChanged = { score, high, combo, active, queued ->
                 scoreChip.second.text = score.toString()
                 bestChip.second.text = high.toString()
                 comboChip.second.text = "x${maxOf(1, combo)}"
-                if (!duressDecoy && gameOver && score > 0) {
+                if (!duressDecoy && active == 0 && queued == 0 && score > 0) {
                     AchievementStore.recordMetric(this, "marble", score, combo)
                     LeaderboardStore.submitScore(this, LeaderboardStore.BOARD_MARBLE, score, "x${maxOf(1, combo)} combo")
                 }
@@ -1538,14 +1539,14 @@ class GameHubActivity : AppCompatActivity() {
         dailyBtn.setOnClickListener {
             val today = AchievementEngine.computeTodayYyyyMmDd()
             bv.startDailyChallenge(today)
-            dailyBtn.text = "Daily $today"
+            setActionButtonLabel(dailyBtn, "Daily $today")
             paintPause()
         }
 
         val restartBtn = actionButton("New Game", GameHubIcons.Kind.RESET)
         restartBtn.setOnClickListener {
             bv.restartGame()
-            dailyBtn.text = "Daily Seed"
+            setActionButtonLabel(dailyBtn, "Daily Seed")
             paintPause()
         }
 
@@ -1835,6 +1836,16 @@ class GameHubActivity : AppCompatActivity() {
                     setPadding(dp(8), 0, 0, 0)
                 }
             )
+        }
+    }
+
+    private fun setActionButtonLabel(btn: LinearLayout, label: String) {
+        for (i in 0 until btn.childCount) {
+            val child = btn.getChildAt(i)
+            if (child is TextView) {
+                child.text = label
+                return
+            }
         }
     }
 
