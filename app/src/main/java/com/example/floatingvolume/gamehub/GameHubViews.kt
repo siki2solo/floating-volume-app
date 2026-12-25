@@ -28,7 +28,6 @@ import kotlin.math.sqrt
 import kotlin.random.Random
 
 /**
-/**
  * Pure-Kotlin 2048 game engine (supports 4x4 Classic & 5x5 Mega + 5-step undo + move metadata for Choreographer animation).
  */
 class Game2048Engine(

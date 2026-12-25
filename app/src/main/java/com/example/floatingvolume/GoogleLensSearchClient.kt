@@ -1192,6 +1192,30 @@ class GoogleLensSearchClient(
 
         const val GOOGLE_AI_MODE_SIGNIN_URL = "https://www.google.com/search?udm=50&q=hello"
 
+        private val ALLOWED_HOSTS = setOf(
+            "lens.google.com",
+            "www.google.com",
+            "google.com",
+            "accounts.google.com",
+            "consent.google.com",
+            "ogs.google.com"
+        )
+
+        /**
+         * Pure-JVM URL sanitizer ensuring WebView navigation stays confined to verified
+         * https:// Google Lens / Search hosts and rejects file://, javascript:, intent://, or HTTP.
+         */
+        fun isAllowedWebViewUrl(rawUrl: String?): Boolean {
+            val trimmed = rawUrl?.trim() ?: return false
+            if (trimmed.isEmpty() || !trimmed.startsWith("https://", ignoreCase = true)) return false
+            val authorityAndRest = trimmed.substring(8)
+            val authority = authorityAndRest.substringBefore('/').substringBefore('?').substringBefore('#')
+            if (authority.contains('@') || authority.isEmpty()) return false
+            val host = authority.substringBefore(':').lowercase()
+            if (ALLOWED_HOSTS.contains(host)) return true
+            return host.endsWith(".google.com") && !host.contains("..")
+        }
+
         fun hasGoogleSessionCookies(): Boolean {
             return try {
                 val raw = CookieManager.getInstance().getCookie("https://www.google.com").orEmpty()
@@ -1484,31 +1508,5 @@ class GoogleLensSearchClient(
               }
             })();
         """.trimIndent()
-    }
-
-    companion object {
-        private val ALLOWED_HOSTS = setOf(
-            "lens.google.com",
-            "www.google.com",
-            "google.com",
-            "accounts.google.com",
-            "consent.google.com",
-            "ogs.google.com"
-        )
-
-        /**
-         * Pure-JVM URL sanitizer ensuring WebView navigation stays confined to verified
-         * https:// Google Lens / Search hosts and rejects file://, javascript:, intent://, or HTTP.
-         */
-        fun isAllowedWebViewUrl(rawUrl: String?): Boolean {
-            val trimmed = rawUrl?.trim() ?: return false
-            if (trimmed.isEmpty() || !trimmed.startsWith("https://", ignoreCase = true)) return false
-            val authorityAndRest = trimmed.substring(8)
-            val authority = authorityAndRest.substringBefore('/').substringBefore('?').substringBefore('#')
-            if (authority.contains('@') || authority.isEmpty()) return false
-            val host = authority.substringBefore(':').lowercase()
-            if (ALLOWED_HOSTS.contains(host)) return true
-            return host.endsWith(".google.com") && !host.contains("..")
-        }
     }
 }

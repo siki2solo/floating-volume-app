@@ -1,6 +1,8 @@
 package com.example.floatingvolume
 
 import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -13,6 +15,7 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import kotlin.math.roundToInt
 
 /**
@@ -28,6 +31,46 @@ object FerriteBannerHost {
     private var dismissRunnable: Runnable? = null
     private var activeContainer: ViewGroup? = null
     private var activeBannerView: View? = null
+
+    fun show(
+        context: Context,
+        message: String,
+        actionLabel: String? = null,
+        tone: Tone = Tone.INFO,
+        isDark: Boolean = true,
+        durationMs: Long = 4200L,
+        onAction: (() -> Unit)? = null
+    ) {
+        val resolved = unwrapActivity(context)
+        if (resolved != null) {
+            show(resolved, message, actionLabel, tone, isDark, durationMs, onAction)
+            return
+        }
+        val appCtx = context.applicationContext ?: context
+        val toastRun = Runnable {
+            Toast.makeText(
+                appCtx,
+                message,
+                if (durationMs > 3000L) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
+            ).show()
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            toastRun.run()
+        } else {
+            mainHandler.post(toastRun)
+        }
+    }
+
+    private fun unwrapActivity(context: Context): Activity? {
+        var cur: Context? = context
+        var depth = 0
+        while (cur is ContextWrapper && depth < 8) {
+            if (cur is Activity) return cur
+            cur = cur.baseContext
+            depth++
+        }
+        return cur as? Activity
+    }
 
     fun show(
         activity: Activity,

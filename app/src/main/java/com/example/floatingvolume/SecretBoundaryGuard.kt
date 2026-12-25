@@ -70,6 +70,21 @@ object SecretBoundaryGuard {
     }
 
     /**
+     * Redacts bearer tokens, Hugging Face tokens, API keys, and sensitive key=value pairs from logs.
+     */
+    fun redactText(raw: String?): String {
+        if (raw.isNullOrEmpty()) return ""
+        return raw
+            .replace(Regex("""(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+"""), "$1[REDACTED]")
+            .replace(Regex("""\bhf_[A-Za-z0-9]{12,}\b"""), "hf_[REDACTED]")
+            .replace(Regex("""\bsk-[A-Za-z0-9_-]{12,}\b"""), "sk-[REDACTED]")
+            .replace(
+                Regex("""(?i)((?:token|secret|password|apikey|api_key|authorization|bearer)[\s"']*[:=][\s"']*)[^\s"',;\}]+"""),
+                "$1[REDACTED]"
+            )
+    }
+
+    /**
      * Ensures a private directory exists and applies owner-only 0700 permissions on Android.
      */
     fun ensurePrivateDir0700(

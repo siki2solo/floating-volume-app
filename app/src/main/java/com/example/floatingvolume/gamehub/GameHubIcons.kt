@@ -33,7 +33,8 @@ object GameHubIcons {
         PAUSE,
         BACK,
         UNDO,
-        RESET
+        RESET,
+        CLOSE
     }
 
     fun create(kind: Kind, color: Int, strokeWidthRatio: Float = 0.09f): Drawable =
@@ -89,6 +90,7 @@ object GameHubIcons {
                 Kind.BACK -> drawBack(canvas, cx, cy, s)
                 Kind.UNDO -> drawUndo(canvas, cx, cy, s)
                 Kind.RESET -> drawReset(canvas, cx, cy, s)
+                Kind.CLOSE -> drawClose(canvas, cx, cy, s)
             }
         }
 
@@ -216,6 +218,12 @@ object GameHubIcons {
             path.lineTo(cx + r * 0.86f, cy - r * 0.12f)
             path.lineTo(cx + r * 0.22f, cy - r * 0.24f)
             canvas.drawPath(path, strokePaint)
+        }
+
+        private fun drawClose(canvas: Canvas, cx: Float, cy: Float, s: Float) {
+            val d = s * 0.26f
+            canvas.drawLine(cx - d, cy - d, cx + d, cy + d, strokePaint)
+            canvas.drawLine(cx + d, cy - d, cx - d, cy + d, strokePaint)
         }
 
         private fun drawSnake(canvas: Canvas, cx: Float, cy: Float, s: Float, sw: Float) {

@@ -5,6 +5,7 @@ import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.AppOpsManager
 import android.app.Notification
+import android.app.KeyguardManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -3624,7 +3625,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                         prefs.edit().putString(KEY_PER_APP_RULES_JSON, newArr.toString()).apply()
                         Toast.makeText(this@FloatingVolumeService, "Un-excluded $pkgNow", Toast.LENGTH_SHORT).show()
                     }
-                    syncSliderUi()
+                    syncMiniSliderCallback?.invoke()
                 }
                 resetMiniSliderTimeout()
             }

@@ -246,9 +246,11 @@ object SketchStudioSheets {
                                     setPadding(dp(context, 6), dp(context, 6), dp(context, 6), dp(context, 6))
                                     setOnClickListener { engine.activeTip = item; refreshPreviews(); renderTab() }
                                 }
+                                val darkFlag = isDarkTheme
+                                val checkerVal = checkerBrightness
                                 val miniPrev = SketchStrokePreviewView(context).apply {
                                     tip = item; colorArgb = engine.activeColor; diameterPx = 12f
-                                    opacityPct = 100; isDarkTheme = isDarkTheme; checkerBrightness = checkerBrightness
+                                    opacityPct = 100; isDarkTheme = darkFlag; checkerBrightness = checkerVal
                                 }
                                 box.addView(miniPrev, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(context, 38)).apply { bottomMargin = dp(context, 4) })
                                 val tRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
@@ -414,6 +416,7 @@ object SketchStudioSheets {
         registerDialog: (Dialog) -> Unit
     ) {
         val (d, root) = makeModal(context, isDarkTheme, registerDialog)
+        val bg = Color.parseColor(if (isDarkTheme) "#0B0D12" else "#FFFFFF")
         val fg = Color.parseColor(if (isDarkTheme) "#F8FAFC" else "#0F172A")
         val muted = Color.parseColor(if (isDarkTheme) "#94A3B8" else "#475569")
         val card = Color.parseColor(if (isDarkTheme) "#14161D" else "#F8FAFC")

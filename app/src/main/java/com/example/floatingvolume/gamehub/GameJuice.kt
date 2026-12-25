@@ -10,6 +10,7 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.random.Random
@@ -237,7 +238,7 @@ class GameJuice {
                 continue
             }
             p.vy += p.gravity * dt
-            val dragPow = if (dt > 0f) kotlin.math.pow(p.drag.toDouble(), (dt * 60f).toDouble()).toFloat() else 1f
+            val dragPow = if (dt > 0f) p.drag.toDouble().pow((dt * 60f).toDouble()).toFloat() else 1f
             p.vx *= dragPow
             p.vy *= dragPow
             p.x += p.vx * dt

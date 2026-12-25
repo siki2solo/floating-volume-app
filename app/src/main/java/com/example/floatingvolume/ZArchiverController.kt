@@ -300,7 +300,7 @@ class ZArchiverController(
                 Pair(LibraryCategory.AUDIO, "audio/*")
             else -> Pair(LibraryCategory.DOCS, "application/octet-stream")
         }
-        return AsmModelOrchestrator.getInstance(context).libraryStore.registerOrUpdate(
+        return AsmModelOrchestrator.getInstance(activity).libraryStore.registerOrUpdate(
             LibraryEntry(
                 id = file.name,
                 canonicalPathOrUri = file.absolutePath,

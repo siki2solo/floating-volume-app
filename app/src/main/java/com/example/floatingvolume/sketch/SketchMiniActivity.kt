@@ -153,7 +153,7 @@ class SketchMiniActivity : AppCompatActivity() {
 
         val mainPrefs = getSharedPreferences("floating_volume_prefs", Context.MODE_PRIVATE)
         isDarkTheme = mainPrefs.getBoolean("dark_mode", true)
-        duressDecoy = runCatching { AppLockManager.getInstance(this).isDuressSessionActive() }.getOrDefault(false)
+        duressDecoy = runCatching { AppLockManager.isDuressSessionActive() }.getOrDefault(false)
         loadSketchPrefs()
         initToolbarConfigs()
 

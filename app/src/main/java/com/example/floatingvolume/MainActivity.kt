@@ -2427,7 +2427,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     }
 
     private fun styleSegmentedPill(
-        btn: Button,
+        btn: TextView,
         selected: Boolean,
         activeFillHex: String = "#1D4ED8",
         activeStrokeHex: String = "#0891B2",
@@ -5249,7 +5249,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             refreshGameHubHeaderUi()
         }
         layoutSketchHit.setOnClickListener {
-            if (AppLockManager.getInstance(this).isDuressSessionActive()) {
+            if (AppLockManager.isDuressSessionActive()) {
                 FerriteBannerHost.show(this, "Unavailable in this session", tone = FerriteBannerHost.Tone.WARNING, isDark = isDarkModeActive())
                 return@setOnClickListener
             }
@@ -5258,7 +5258,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             }
         }
         layoutGameHubHit.setOnClickListener {
-            if (AppLockManager.getInstance(this).isDuressSessionActive()) {
+            if (AppLockManager.isDuressSessionActive()) {
                 FerriteBannerHost.show(this, "Unavailable in this session", tone = FerriteBannerHost.Tone.WARNING, isDark = isDarkModeActive())
                 return@setOnClickListener
             }
@@ -7686,7 +7686,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             if (validToken) {
                 skipNextAutoRelockOnce = true
             }
-            if (!BuildConfig.IS_FULL_EDITION || AppLockManager.getInstance(this).isDuressSessionActive() || !validToken) {
+            if (!BuildConfig.IS_FULL_EDITION || AppLockManager.isDuressSessionActive() || !validToken) {
                 return
             }
             val parsedUri = runCatching { Uri.parse(attachSketchUriRaw) }.getOrNull() ?: return

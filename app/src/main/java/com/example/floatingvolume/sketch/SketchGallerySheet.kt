@@ -219,7 +219,7 @@ object SketchGallerySheet {
             registerDialog(md); md.show()
         }
 
-        renderContent = {
+        renderContent = render@{
             tabsRow.removeAllViews()
             listOf(
                 GalleryTab.SAVES to "Saves",
@@ -275,7 +275,7 @@ object SketchGallerySheet {
                 customRow.addView(chEt, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
                 customRow.addView(goBtn)
                 gridContainer.addView(customRow)
-                return
+                return@render
             }
 
             if (duressDecoy) {
@@ -283,7 +283,7 @@ object SketchGallerySheet {
                     text = "No saved projects"
                     textSize = 13f; setTextColor(muted); gravity = Gravity.CENTER; setPadding(dp(12), dp(36), dp(12), dp(36))
                 })
-                return
+                return@render
             }
 
             val all = SketchStorage.listProjects(context, includeAutosaves = currentTab == GalleryTab.AUTOSAVES)
@@ -303,7 +303,7 @@ object SketchGallerySheet {
                     text = "No sketches match this view"
                     textSize = 13f; setTextColor(muted); gravity = Gravity.CENTER; setPadding(dp(12), dp(32), dp(12), dp(32))
                 })
-                return
+                return@render
             }
 
             // 2-column card grid
