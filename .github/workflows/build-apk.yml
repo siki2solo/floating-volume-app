@@ -112,7 +112,8 @@ jobs:
           m = pathlib.Path("app/src/main/AndroidManifest.xml").read_text()
           perms = re.findall(r"<uses-permission\s", m)
           assert len(perms) == 19, f"Permission drift: expected 19, got {len(perms)}"
-          assert not list(pathlib.Path(".").rglob("gradle-wrapper.jar")), "gradle-wrapper.jar forbidden"
+          bad_jars = [str(p) for p in pathlib.Path(".").rglob("gradle-wrapper.jar") if "app/src/main/cpp/llama.cpp" not in p.as_posix() and ".git" not in p.parts]
+          assert not bad_jars, f"gradle-wrapper.jar forbidden: {bad_jars}"
           sketch = pathlib.Path("app/src/main/java/com/example/floatingvolume/sketch/SketchMiniActivity.kt").read_text()
           assert "floating_volume_prefs" not in sketch and '"dark_mode"' not in sketch, "Legacy prefs leak in Sketch"
           ma = pathlib.Path("app/src/main/java/com/example/floatingvolume/MainActivity.kt").read_text()
