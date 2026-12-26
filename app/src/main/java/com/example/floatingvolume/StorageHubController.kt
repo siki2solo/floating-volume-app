@@ -19,16 +19,19 @@ import com.example.floatingvolume.sketch.SketchMiniActivity
 import java.io.File
 
 enum class StorageHubSubTab(val index: Int, val label: String) {
-    MODELS(0, "Models"),
-    CATALOG(1, "Catalog & Queue"),
-    LIBRARY(2, "Library"),
-    DISK(3, "Disk & Cleanup")
+    OVERVIEW(0, "Overview"),
+    MODELS(1, "Models"),
+    CATALOG(2, "Catalog"),
+    LIBRARY(3, "Library"),
+    DISK(4, "Disk")
 }
 
 /**
- * Unified 4-sub-tab Storage Hub hosted in the 6th bottom tab.
- * In full flavor all 4 sub-tabs are active; in core flavor Models & Catalog show an
- * honest Lite notice while Library & Disk & Cleanup remain 100% functional.
+ * Unified 5-pill App Storage controller embedded inside Storage → App Storage.
+ * Default landing pill is Overview (live RAM + local models + disk summary) with the
+ * existing AppStorageManagerController mounted directly underneath.
+ * In core flavor, Overview, Library & Disk remain 100% functional while Models & Catalog
+ * display an honest Lite notice.
  */
 class StorageHubController(
     private val context: Context,
@@ -36,82 +39,135 @@ class StorageHubController(
     private val isDark: Boolean,
     private val isFullFlavor: Boolean,
     private val orchestrator: AsmModelOrchestrator,
-    private val modelManager: LocalModelManager
+    private val modelManager: LocalModelManager,
+    private val embedInParentScroll: Boolean = false,
+    private val isDarkProvider: (() -> Boolean)? = null,
+    private val onOverviewModeChanged: ((Boolean) -> Unit)? = null
 ) {
-    private var activeTab: StorageHubSubTab = StorageHubSubTab.MODELS
+    private var activeTab: StorageHubSubTab = StorageHubSubTab.OVERVIEW
     private var catalogFilter: String = "All"
     private var bodyBox: LinearLayout? = null
     private val tabButtons = mutableMapOf<StorageHubSubTab, Button>()
+
+    private fun isDarkNow(): Boolean = isDarkProvider?.invoke() ?: isDark
+
+    fun getActiveTab(): StorageHubSubTab = activeTab
 
     fun render(initialTab: StorageHubSubTab = activeTab) {
         activeTab = initialTab
         container.removeAllViews()
         val density = context.resources.displayMetrics.density
         fun dp(v: Int): Int = (v * density).toInt()
-        val bg = if (isDark) Color.parseColor("#000000") else Color.parseColor("#F8FAFC")
-        val card = if (isDark) Color.parseColor("#0E0E12") else Color.parseColor("#FFFFFF")
-        val fg = if (isDark) Color.parseColor("#F1F5F9") else Color.parseColor("#0F172A")
-        val muted = if (isDark) Color.parseColor("#94A3B8") else Color.parseColor("#475569")
-        val accent = if (isDark) Color.parseColor("#06B6D4") else Color.parseColor("#0891B2")
+        val dark = isDarkNow()
+        val bg = if (dark) Color.parseColor("#000000") else Color.parseColor("#F8FAFC")
+        val card = if (dark) Color.parseColor("#0E0E12") else Color.parseColor("#FFFFFF")
+        val border = if (dark) Color.parseColor("#262D40") else Color.parseColor("#E2E8F0")
+        val fg = if (dark) Color.parseColor("#F1F5F9") else Color.parseColor("#0F172A")
+        val muted = if (dark) Color.parseColor("#94A3B8") else Color.parseColor("#475569")
+        val accent = if (dark) Color.parseColor("#06B6D4") else Color.parseColor("#0891B2")
 
         container.setBackgroundColor(bg)
-        container.setPadding(dp(12), dp(12), dp(12), dp(12))
+        container.setPadding(dp(16), dp(10), dp(16), dp(6))
 
         val title = TextView(context).apply {
-            text = "Storage Hub"
+            text = "App Storage"
             setTextColor(fg)
-            textSize = 18f
+            textSize = 17f
             typeface = Typeface.DEFAULT_BOLD
         }
         val subtitle = TextView(context).apply {
-            text = if (isFullFlavor) {
-                "Models · Catalog · Unified Library · Disk & Cleanup"
+            text = if (isFullFlavor && !AppLockManager.isDuressSessionActive()) {
+                "Overview · Models · Catalog · Library · Disk"
+            } else if (!isFullFlavor) {
+                "Core Lite · RAM Summary · Library · Disk & Cleanup"
             } else {
-                "Core Lite · Unified Library & Disk Cleanup"
+                "Protected session · Storage overview"
             }
             setTextColor(muted)
             textSize = 11f
-            setPadding(0, dp(2), 0, dp(10))
+            setPadding(0, dp(2), 0, dp(8))
         }
         container.addView(title)
         container.addView(subtitle)
 
-        // 4-pill sub-tab switcher
+        // 5-pill nested switcher inside App Storage
         val pillScroll = HorizontalScrollView(context).apply { isHorizontalScrollBarEnabled = false }
         val pillRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
         tabButtons.clear()
         StorageHubSubTab.values().forEach { tab ->
+            val selected = tab == activeTab
             val btn = Button(context).apply {
                 text = tab.label
-                textSize = 11f
+                isAllCaps = false
+                textSize = 12f
+                minWidth = 0
                 minHeight = dp(48)
-                setTextColor(if (tab == activeTab) Color.WHITE else fg)
-                setBackgroundColor(if (tab == activeTab) accent else card)
+                setPadding(dp(14), 0, dp(14), 0)
+                setTextColor(if (selected) Color.WHITE else fg)
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(10).toFloat()
+                    setColor(if (selected) accent else card)
+                    setStroke(dp(1), if (selected) accent else border)
+                }
                 setOnClickListener { switchTab(tab) }
             }
             tabButtons[tab] = btn
-            pillRow.addView(btn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)).apply { marginEnd = dp(6) })
+            pillRow.addView(
+                btn,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)).apply {
+                    marginEnd = dp(6)
+                }
+            )
         }
         pillScroll.addView(pillRow)
-        container.addView(pillScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)).apply { bottomMargin = dp(10) })
+        container.addView(
+            pillScroll,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)).apply {
+                bottomMargin = dp(10)
+            }
+        )
 
-        val scroll = ScrollView(context)
         val content = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         bodyBox = content
-        scroll.addView(content)
-        container.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        if (embedInParentScroll) {
+            container.addView(
+                content,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+        } else {
+            val scroll = ScrollView(context)
+            scroll.addView(content)
+            container.addView(
+                scroll,
+                LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            )
+        }
 
         renderActiveTabBody()
     }
 
     fun switchTab(tab: StorageHubSubTab) {
         activeTab = tab
-        val card = if (isDark) Color.parseColor("#0E0E12") else Color.parseColor("#FFFFFF")
-        val fg = if (isDark) Color.parseColor("#F1F5F9") else Color.parseColor("#0F172A")
-        val accent = if (isDark) Color.parseColor("#06B6D4") else Color.parseColor("#0891B2")
+        val density = context.resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * density).toInt()
+        val dark = isDarkNow()
+        val card = if (dark) Color.parseColor("#0E0E12") else Color.parseColor("#FFFFFF")
+        val border = if (dark) Color.parseColor("#262D40") else Color.parseColor("#E2E8F0")
+        val fg = if (dark) Color.parseColor("#F1F5F9") else Color.parseColor("#0F172A")
+        val accent = if (dark) Color.parseColor("#06B6D4") else Color.parseColor("#0891B2")
         tabButtons.forEach { (k, btn) ->
-            btn.setTextColor(if (k == activeTab) Color.WHITE else fg)
-            btn.setBackgroundColor(if (k == activeTab) accent else card)
+            val selected = k == activeTab
+            btn.setTextColor(if (selected) Color.WHITE else fg)
+            btn.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                setColor(if (selected) accent else card)
+                setStroke(dp(1), if (selected) accent else border)
+            }
         }
         renderActiveTabBody()
     }
@@ -119,7 +175,9 @@ class StorageHubController(
     private fun renderActiveTabBody() {
         val box = bodyBox ?: return
         box.removeAllViews()
+        onOverviewModeChanged?.invoke(activeTab == StorageHubSubTab.OVERVIEW)
         when (activeTab) {
+            StorageHubSubTab.OVERVIEW -> renderOverviewTab(box)
             StorageHubSubTab.MODELS -> renderModelsTab(box)
             StorageHubSubTab.CATALOG -> renderCatalogTab(box)
             StorageHubSubTab.LIBRARY -> renderLibraryTab(box)
@@ -127,11 +185,117 @@ class StorageHubController(
         }
     }
 
+    private fun renderOverviewTab(box: LinearLayout) {
+        val density = context.resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * density).toInt()
+        val dark = isDarkNow()
+        val fg = if (dark) Color.parseColor("#F1F5F9") else Color.parseColor("#0F172A")
+        val muted = if (dark) Color.parseColor("#94A3B8") else Color.parseColor("#475569")
+        val accent = if (dark) Color.parseColor("#06B6D4") else Color.parseColor("#0891B2")
+        val duress = AppLockManager.isDuressSessionActive()
+
+        val availRamMb = MemoryCoordinator.availableRamMb(context)
+        val availRamLabel = if (availRamMb >= 1024L) {
+            String.format(java.util.Locale.US, "%.1f GB free RAM", availRamMb / 1024f)
+        } else {
+            "${availRamMb} MB free RAM"
+        }
+        val idleModelGb = if (isFullFlavor && !duress) MemoryCoordinator.idleAiModelRamGb(context) else 0f
+        val installedCount = if (isFullFlavor && !duress) modelManager.listInstalledModels().size else 0
+        val modelsBytes = if (isFullFlavor && !duress) dirSize(modelManager.getModelsDir()) else 0L
+        val libraryBytes = if (!duress) orchestrator.libraryStore.totalBytes() else 0L
+        val cacheBytes = dirSize(context.cacheDir)
+
+        val summary = makeCard()
+        summary.addView(TextView(context).apply {
+            text = if (isFullFlavor) "Local Models & RAM Summary" else "RAM & Storage Summary"
+            setTextColor(accent)
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        summary.addView(TextView(context).apply {
+            text = if (duress) {
+                availRamLabel
+            } else if (!isFullFlavor) {
+                "$availRamLabel · Core Lite (local AI excluded)"
+            } else {
+                val aiNote = if (idleModelGb > 0f) {
+                    String.format(java.util.Locale.US, " · %.1f GB loaded", idleModelGb)
+                } else {
+                    ""
+                }
+                "$availRamLabel · $installedCount local model${if (installedCount == 1) "" else "s"}$aiNote"
+            }
+            setTextColor(fg)
+            textSize = 13f
+            typeface = Typeface.DEFAULT_BOLD
+            fontFeatureSettings = "tnum"
+            setPadding(0, dp(4), 0, dp(2))
+        })
+        summary.addView(TextView(context).apply {
+            text = if (duress) {
+                "Cache: ${LocalModelManager.formatSize(cacheBytes)}"
+            } else if (isFullFlavor) {
+                "Models: ${LocalModelManager.formatSize(modelsBytes)} · Library: ${LocalModelManager.formatSize(libraryBytes)} · Cache: ${LocalModelManager.formatSize(cacheBytes)}"
+            } else {
+                "Library: ${LocalModelManager.formatSize(libraryBytes)} · Cache: ${LocalModelManager.formatSize(cacheBytes)}"
+            }
+            setTextColor(muted)
+            textSize = 11f
+            fontFeatureSettings = "tnum"
+        })
+
+        val quickRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        val jumps = if (isFullFlavor && !duress) {
+            listOf(
+                "Catalog" to StorageHubSubTab.CATALOG,
+                "Library" to StorageHubSubTab.LIBRARY,
+                "Clean Temp" to StorageHubSubTab.DISK
+            )
+        } else {
+            listOf(
+                "Library" to StorageHubSubTab.LIBRARY,
+                "Clean Temp" to StorageHubSubTab.DISK
+            )
+        }
+        jumps.forEachIndexed { idx, (label, dest) ->
+            quickRow.addView(Button(context).apply {
+                text = label
+                isAllCaps = false
+                textSize = 11f
+                minWidth = 0
+                minHeight = dp(48)
+                setTextColor(fg)
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(8).toFloat()
+                    setColor(if (dark) Color.parseColor("#161A26") else Color.parseColor("#F1F5F9"))
+                    setStroke(dp(1), if (dark) Color.parseColor("#262D40") else Color.parseColor("#E2E8F0"))
+                }
+                setOnClickListener { switchTab(dest) }
+            }, LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+                if (idx < jumps.lastIndex) marginEnd = dp(6)
+            })
+        }
+        summary.addView(quickRow)
+        box.addView(
+            summary,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        )
+    }
+
     private fun makeCard(): LinearLayout {
         val density = context.resources.displayMetrics.density
         fun dp(v: Int): Int = (v * density).toInt()
-        val card = if (isDark) Color.parseColor("#0E0E12") else Color.parseColor("#FFFFFF")
-        val border = if (isDark) Color.parseColor("#262D40") else Color.parseColor("#E2E8F0")
+        val dark = isDarkNow()
+        val card = if (dark) Color.parseColor("#0E0E12") else Color.parseColor("#FFFFFF")
+        val border = if (dark) Color.parseColor("#262D40") else Color.parseColor("#E2E8F0")
         return LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(10), dp(12), dp(10))
@@ -146,8 +310,9 @@ class StorageHubController(
     private fun renderCoreLiteCard(box: LinearLayout) {
         val density = context.resources.displayMetrics.density
         fun dp(v: Int): Int = (v * density).toInt()
-        val fg = if (isDark) Color.parseColor("#F1F5F9") else Color.parseColor("#0F172A")
-        val muted = if (isDark) Color.parseColor("#94A3B8") else Color.parseColor("#475569")
+        val dark = isDarkNow()
+        val fg = if (dark) Color.parseColor("#F1F5F9") else Color.parseColor("#0F172A")
+        val muted = if (dark) Color.parseColor("#94A3B8") else Color.parseColor("#475569")
         val c = makeCard()
         c.addView(TextView(context).apply {
             text = "Core Lite — local AI excluded"
@@ -156,7 +321,7 @@ class StorageHubController(
             typeface = Typeface.DEFAULT_BOLD
         })
         c.addView(TextView(context).apply {
-            text = "Core Edition ships zero local AI runtimes or native .so weights. Use the Library and Disk & Cleanup tabs here freely, or switch to the Full AI APK for local models."
+            text = "Core Edition ships zero local AI runtimes or native .so weights. Use Overview, Library, and Disk freely here, or switch to the Full AI APK for local models."
             setTextColor(muted)
             textSize = 12f
             setPadding(0, dp(4), 0, 0)
@@ -171,9 +336,10 @@ class StorageHubController(
         }
         val density = context.resources.displayMetrics.density
         fun dp(v: Int): Int = (v * density).toInt()
-        val fg = if (isDark) Color.parseColor("#F1F5F9") else Color.parseColor("#0F172A")
-        val muted = if (isDark) Color.parseColor("#94A3B8") else Color.parseColor("#475569")
-        val accent = if (isDark) Color.parseColor("#06B6D4") else Color.parseColor("#0891B2")
+        val dark = isDarkNow()
+        val fg = if (dark) Color.parseColor("#F1F5F9") else Color.parseColor("#0F172A")
+        val muted = if (dark) Color.parseColor("#94A3B8") else Color.parseColor("#475569")
+        val accent = if (dark) Color.parseColor("#06B6D4") else Color.parseColor("#0891B2")
 
         if (AppLockManager.isDuressSessionActive()) {
             box.addView(TextView(context).apply {
@@ -290,9 +456,10 @@ class StorageHubController(
         }
         val density = context.resources.displayMetrics.density
         fun dp(v: Int): Int = (v * density).toInt()
-        val fg = if (isDark) Color.parseColor("#F1F5F9") else Color.parseColor("#0F172A")
-        val muted = if (isDark) Color.parseColor("#94A3B8") else Color.parseColor("#475569")
-        val accent = if (isDark) Color.parseColor("#06B6D4") else Color.parseColor("#0891B2")
+        val dark = isDarkNow()
+        val fg = if (dark) Color.parseColor("#F1F5F9") else Color.parseColor("#0F172A")
+        val muted = if (dark) Color.parseColor("#94A3B8") else Color.parseColor("#475569")
+        val accent = if (dark) Color.parseColor("#06B6D4") else Color.parseColor("#0891B2")
 
         // BYOM Tightened URL importer
         val byomCard = makeCard()
@@ -463,9 +630,10 @@ class StorageHubController(
     private fun renderDiskTab(box: LinearLayout) {
         val density = context.resources.displayMetrics.density
         fun dp(v: Int): Int = (v * density).toInt()
-        val fg = if (isDark) Color.parseColor("#F1F5F9") else Color.parseColor("#0F172A")
-        val muted = if (isDark) Color.parseColor("#94A3B8") else Color.parseColor("#475569")
-        val accent = if (isDark) Color.parseColor("#06B6D4") else Color.parseColor("#0891B2")
+        val dark = isDarkNow()
+        val fg = if (dark) Color.parseColor("#F1F5F9") else Color.parseColor("#0F172A")
+        val muted = if (dark) Color.parseColor("#94A3B8") else Color.parseColor("#475569")
+        val accent = if (dark) Color.parseColor("#06B6D4") else Color.parseColor("#0891B2")
 
         val modelsBytes = if (isFullFlavor && !AppLockManager.isDuressSessionActive()) dirSize(modelManager.getModelsDir()) else 0L
         val libraryBytes = orchestrator.libraryStore.totalBytes()

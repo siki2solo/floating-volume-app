@@ -78,4 +78,27 @@ class HeaderSearchIndexTest {
         val roundTrip = HeaderSearchIndex.parseHistoryJson(HeaderSearchIndex.serializeHistoryJson(hist))
         assertEquals(hist, roundTrip)
     }
+
+    @Test
+    fun defaultEntries_targetOnlyConsolidatedFiveTabs() {
+        val entries = HeaderSearchIndex.buildDefaultEntries(samplePresets)
+        val tabEntries = entries.filter { it.targetType == "tab" }
+        assertTrue(tabEntries.isNotEmpty())
+        tabEntries.forEach { e ->
+            val parts = e.targetId.split(":")
+            val tabIdx = parts.firstOrNull()?.toIntOrNull()
+            assertTrue("Expected tab index in 0..4 for ${e.id} got ${e.targetId}", tabIdx != null && tabIdx in 0..4)
+            val pill = parts.getOrNull(2)
+            if (pill != null) {
+                assertTrue(
+                    "Unexpected Storage pill $pill for ${e.id}",
+                    pill in setOf("overview", "models", "catalog", "library", "disk")
+                )
+            }
+        }
+        assertEquals("2:0:library", tabEntries.first { it.id == "lib_vault" }.targetId)
+        assertEquals("2:2", tabEntries.first { it.id == "files_browser" }.targetId)
+        assertEquals("2:0:disk", tabEntries.first { it.id == "files_cleaner" }.targetId)
+        assertEquals("2:0:models", tabEntries.first { it.id == "ai_models" }.targetId)
+    }
 }

@@ -238,11 +238,11 @@ object HeaderSearchIndex {
             SearchEntry("set_theme", "Theme & Appearance", "AMOLED Dark, Light & System Auto", CAT_SETTINGS, "dark light amoled color", "action", "theme", false, true),
             SearchEntry("set_sketch", "Ferrite Sketch", "Drawing & annotation canvas", CAT_LIBRARY, "draw sketch canvas annotate", "activity", "sketch", false, false),
             SearchEntry("set_gamehub", "Game Hub", "Crosshair, Touch-Lock & mini-games", CAT_LIBRARY, "game crosshair touch lock", "activity", "gamehub", false, false),
-            SearchEntry("lib_vault", "Unified Library", "Saved notes, images & snapshots", CAT_LIBRARY, "library vault saved media", "tab", "5:1", false, false),
-            SearchEntry("files_browser", "Files & Archives", "Browse ZIP, 7z & device storage", CAT_FILES, "files zip archive extract storage", "tab", "5:0", false, false),
-            SearchEntry("files_cleaner", "Storage Cleaner", "Prune staging & temp caches", CAT_FILES, "clean cache space disk", "tab", "5:2", false, false),
+            SearchEntry("lib_vault", "Unified Library", "Saved notes, images & snapshots", CAT_LIBRARY, "library vault saved media", "tab", "2:0:library", false, false),
+            SearchEntry("files_browser", "Files & Archives", "Browse ZIP, 7z & device storage", CAT_FILES, "files zip archive extract storage", "tab", "2:2", false, false),
+            SearchEntry("files_cleaner", "Storage Cleaner", "Prune staging & temp caches", CAT_FILES, "clean cache space disk", "tab", "2:0:disk", false, false),
             SearchEntry("ai_chat", "Local AI Chat", "Offline chat & reasoning", CAT_AI, "llm ai chat prompt assistant", "tab", "1", true, false),
-            SearchEntry("ai_models", "Storage → Models", "Download, load & tune local models", CAT_AI, "gguf litert model download ram", "tab", "2:0", true, false)
+            SearchEntry("ai_models", "Storage → Models", "Download, load & tune local models", CAT_AI, "gguf litert model download ram", "tab", "2:0:models", true, false)
         )
         for ((pid, pname) in presetPairs) {
             base.add(

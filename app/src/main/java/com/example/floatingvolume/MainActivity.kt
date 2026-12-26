@@ -187,7 +187,6 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var customizeSubPanel: ScrollView
     private var customizeSubTabIndex: Int = 0
     private lateinit var slideMore: LinearLayout
-    private lateinit var slideStorageHub: LinearLayout
     private lateinit var tabStorageHubContainer: LinearLayout
     private lateinit var btnMoreSettings: Button
     private lateinit var btnMorePermissions: Button
@@ -253,25 +252,21 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var tabModels: LinearLayout
     private lateinit var tabCustomize: LinearLayout
     private lateinit var tabMore: LinearLayout
-    private lateinit var tabStorageHub: LinearLayout
     private lateinit var tabIndicatorHome: View
     private lateinit var tabIndicatorChat: View
     private lateinit var tabIndicatorModels: View
     private lateinit var tabIndicatorCustomize: View
     private lateinit var tabIndicatorMore: View
-    private lateinit var tabIndicatorStorageHub: View
     private lateinit var ivTabHome: ImageView
     private lateinit var ivTabChat: ImageView
     private lateinit var ivTabModels: ImageView
     private lateinit var ivTabCustomize: ImageView
     private lateinit var ivTabMore: ImageView
-    private lateinit var ivTabStorageHub: ImageView
     private lateinit var tvTabHome: TextView
     private lateinit var tvTabChat: TextView
     private lateinit var tvTabModels: TextView
     private lateinit var tvTabCustomize: TextView
     private lateinit var tvTabMore: TextView
-    private lateinit var tvTabStorageHub: TextView
     private lateinit var viewPermDot: View
 
     private lateinit var tvHomeServiceHint: TextView
@@ -955,7 +950,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         touchSlopPx = ViewConfiguration.get(this).scaledTouchSlop
 
-        val restoredSlide = savedInstanceState?.getInt(STATE_SLIDE_INDEX, 0) ?: 0
+        val rawRestoredSlide = savedInstanceState?.getInt(STATE_SLIDE_INDEX, 0) ?: 0
+        val restoredSlide = if (rawRestoredSlide == 5) 2 else rawRestoredSlide.coerceIn(0, 4)
         storageSubTabIndex = (
             savedInstanceState?.getInt(STATE_STORAGE_SUB_TAB, -1)?.takeIf { it in 0..2 }
                 ?: prefs.getInt(KEY_STORAGE_SUB_TAB, 0)
@@ -1420,7 +1416,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private fun updateLandscapeChromeCompactness() {
         val isLand = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         val navBotPad = dpI(if (isLand) 4 else 8)
-        listOf(tabHome, tabChat, tabModels, tabStorageHub, tabCustomize, tabMore).forEach { tab ->
+        listOf(tabHome, tabChat, tabModels, tabCustomize, tabMore).forEach { tab ->
             tab.setPadding(0, 0, 0, navBotPad)
         }
         ViewCompat.requestApplyInsets(mainRootLayout)
@@ -1787,7 +1783,6 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             2 -> slideModels
             3 -> slideCustomize
             4 -> slideMore
-            5 -> slideStorageHub
             else -> slideHome
         }
     }
@@ -1863,7 +1858,6 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         customizeSubOrbs = findViewById(R.id.customizeSubOrbs)
         customizeSubPanel = findViewById(R.id.customizeSubPanel)
         slideMore = findViewById(R.id.slideMore)
-        slideStorageHub = findViewById(R.id.slideStorageHub)
         tabStorageHubContainer = findViewById(R.id.tabStorageHubContainer)
         btnMoreSettings = findViewById(R.id.btnMoreSettings)
         btnMorePermissions = findViewById(R.id.btnMorePermissions)
@@ -1874,25 +1868,21 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         tabHome = findViewById(R.id.tabHome)
         tabChat = findViewById(R.id.tabChat)
         tabModels = findViewById(R.id.tabModels)
-        tabStorageHub = findViewById(R.id.tabStorageHub)
         tabCustomize = findViewById(R.id.tabCustomize)
         tabMore = findViewById(R.id.tabMore)
         tabIndicatorHome = findViewById(R.id.tabIndicatorHome)
         tabIndicatorChat = findViewById(R.id.tabIndicatorChat)
         tabIndicatorModels = findViewById(R.id.tabIndicatorModels)
-        tabIndicatorStorageHub = findViewById(R.id.tabIndicatorStorageHub)
         tabIndicatorCustomize = findViewById(R.id.tabIndicatorCustomize)
         tabIndicatorMore = findViewById(R.id.tabIndicatorMore)
         ivTabHome = findViewById(R.id.ivTabHome)
         ivTabChat = findViewById(R.id.ivTabChat)
         ivTabModels = findViewById(R.id.ivTabModels)
-        ivTabStorageHub = findViewById(R.id.ivTabStorageHub)
         ivTabCustomize = findViewById(R.id.ivTabCustomize)
         ivTabMore = findViewById(R.id.ivTabMore)
         tvTabHome = findViewById(R.id.tvTabHome)
         tvTabChat = findViewById(R.id.tvTabChat)
         tvTabModels = findViewById(R.id.tvTabModels)
-        tvTabStorageHub = findViewById(R.id.tvTabStorageHub)
         tvTabCustomize = findViewById(R.id.tvTabCustomize)
         tvTabMore = findViewById(R.id.tvTabMore)
         viewPermDot = findViewById(R.id.viewPermDot)
@@ -1905,7 +1895,12 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             isDark = isDarkModeActive(),
             isFullFlavor = BuildConfig.IS_FULL_EDITION,
             orchestrator = sharedOrchestrator,
-            modelManager = sharedModelManager
+            modelManager = sharedModelManager,
+            embedInParentScroll = true,
+            isDarkProvider = { isDarkModeActive() },
+            onOverviewModeChanged = { showLegacy ->
+                modelsHostContainer.visibility = if (showLegacy) View.VISIBLE else View.GONE
+            }
         )
         appStorageManagerController = AppStorageManagerController(
             context = this,
@@ -3124,7 +3119,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             )
         }
         if (storageSubTabIndex == 0) {
-            appStorageManagerController?.refresh()
+            storageHubController?.render()
+            if (storageHubController?.getActiveTab() == StorageHubSubTab.OVERVIEW) {
+                appStorageManagerController?.refresh()
+            }
         } else if (storageSubTabIndex == 1) {
             systemToolsController?.refresh()
         } else if (storageSubTabIndex == 2) {
@@ -3190,7 +3188,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     }
 
     private fun selectSlide(index: Int, animate: Boolean = true, direction: Int = 0) {
-        val targetIndex = index.coerceIn(0, 5)
+        val targetIndex = (if (index == 5) 2 else index).coerceIn(0, 4)
         if (targetIndex == 1 && appLockManager?.duressSessionActive != true && appLockManager?.isModuleLocked(AppLockManager.MOD_AI_CHAT) == true) {
             guardModuleAccess(AppLockManager.MOD_AI_CHAT) {
                 selectSlide(1, animate = animate, direction = direction)
@@ -3201,7 +3199,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         currentSlideIndex = targetIndex
         ensureTabInitialized(currentSlideIndex)
 
-        val slides: List<View> = listOf(slideHome, slideChat, slideModels, slideCustomize, slideMore, slideStorageHub)
+        val slides: List<View> = listOf(slideHome, slideChat, slideModels, slideCustomize, slideMore)
         slides.forEachIndexed { idx, view ->
             if (idx == currentSlideIndex) {
                 view.visibility = View.VISIBLE
@@ -3222,7 +3220,6 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             homeDashboardController?.refresh()
         } else if (currentSlideIndex == 2) {
             selectStorageSubTab(storageSubTabIndex)
-            appStorageManagerController?.refresh()
             systemToolsController?.refresh()
             zArchiverController?.refresh()
         } else if (currentSlideIndex == 3) {
@@ -3232,8 +3229,6 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             selectMoreSubTab(moreSubTabIndex)
             moreTabController?.refresh()
             androidToolboxController?.refresh()
-        } else if (currentSlideIndex == 5) {
-            storageHubController?.render()
         }
         homeDashboardController?.setHomeSlimeVisible(currentSlideIndex == 0)
         customizeTabController?.setOrbsPreviewVisible(currentSlideIndex == 3 && customizeSubTabIndex == 1)
@@ -3242,11 +3237,11 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         val activeColor = Color.parseColor("#3B82F6")
         val inactiveColor = Color.parseColor(if (dark) "#71717A" else "#64748B")
 
-        val indicators = listOf(tabIndicatorHome, tabIndicatorChat, tabIndicatorModels, tabIndicatorCustomize, tabIndicatorMore, tabIndicatorStorageHub)
-        val icons = listOf(ivTabHome, ivTabChat, ivTabModels, ivTabCustomize, ivTabMore, ivTabStorageHub)
-        val labels = listOf(tvTabHome, tvTabChat, tvTabModels, tvTabCustomize, tvTabMore, tvTabStorageHub)
+        val indicators = listOf(tabIndicatorHome, tabIndicatorChat, tabIndicatorModels, tabIndicatorCustomize, tabIndicatorMore)
+        val icons = listOf(ivTabHome, ivTabChat, ivTabModels, ivTabCustomize, ivTabMore)
+        val labels = listOf(tvTabHome, tvTabChat, tvTabModels, tvTabCustomize, tvTabMore)
 
-        for (i in 0..5) {
+        for (i in 0..4) {
             val selected = i == currentSlideIndex
             indicators[i].setBackgroundColor(if (selected) activeColor else Color.TRANSPARENT)
             val tint = if (selected) activeColor else inactiveColor
@@ -5218,7 +5213,6 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         tabHome.setOnClickListener { selectSlide(0) }
         tabChat.setOnClickListener { selectSlide(1) }
         tabModels.setOnClickListener { selectSlide(2) }
-        tabStorageHub.setOnClickListener { selectSlide(5) }
         tabCustomize.setOnClickListener { selectSlide(3) }
         tabMore.setOnClickListener { selectSlide(4) }
         btnStorageModels.setOnClickListener { selectStorageSubTab(0) }
@@ -5290,6 +5284,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             } else {
                 selectSlide(2)
                 selectStorageSubTab(0)
+                storageHubController?.switchTab(StorageHubSubTab.MODELS)
             }
         }
         layoutHeaderEnginePill.setOnLongClickListener {
@@ -8748,12 +8743,27 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         when (entry.targetType) {
             "tab" -> {
                 val parts = entry.targetId.split(":")
-                val tabIdx = parts.getOrNull(0)?.toIntOrNull() ?: 0
+                val rawTabIdx = parts.getOrNull(0)?.toIntOrNull() ?: 0
+                val tabIdx = if (rawTabIdx == 5) 2 else rawTabIdx.coerceIn(0, 4)
                 selectSlide(tabIdx)
                 val sub = parts.getOrNull(1)?.toIntOrNull()
                 if (sub != null) {
                     when (tabIdx) {
-                        2 -> selectStorageSubTab(sub)
+                        2 -> {
+                            selectStorageSubTab(sub)
+                            val pill = parts.getOrNull(2)?.lowercase()
+                            if (sub == 0 && pill != null) {
+                                val targetPill = when (pill) {
+                                    "overview" -> StorageHubSubTab.OVERVIEW
+                                    "models" -> StorageHubSubTab.MODELS
+                                    "catalog" -> StorageHubSubTab.CATALOG
+                                    "library" -> StorageHubSubTab.LIBRARY
+                                    "disk" -> StorageHubSubTab.DISK
+                                    else -> StorageHubSubTab.OVERVIEW
+                                }
+                                storageHubController?.switchTab(targetPill)
+                            }
+                        }
                         4 -> selectMoreSubTab(sub)
                     }
                 }
