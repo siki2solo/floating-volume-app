@@ -41,8 +41,8 @@ class SketchProTest {
 
     @Test
     fun proceduralGrainTile_isDeterministicAnd128x128() {
-        val a = SketchProceduralGrain.generateTile(SketchProceduralGrain.Kind.PAPER)
-        val b = SketchProceduralGrain.generateTile(SketchProceduralGrain.Kind.PAPER)
+        val a = SketchProceduralGrain.generateTile(SketchProceduralGrain.Kind.FINE_PAPER)
+        val b = SketchProceduralGrain.generateTile(SketchProceduralGrain.Kind.FINE_PAPER)
         assertEquals(128 * 128, a.size)
         assertTrue(a.contentEquals(b))
     }
@@ -65,7 +65,7 @@ class SketchProTest {
 
     @Test
     fun mandalaSymmetry_generatesNFoldPoints() {
-        val pts = SketchRulersOverlay.mandalaPoints(50f, 50f, 70f, 50f, folds = 6, mirror = false)
+        val pts = SketchRulersOverlay.mandalaPoints(50f, 50f, 70f, 50f, rawSlices = 6, mirror = false)
         assertEquals(6, pts.size)
     }
 
@@ -89,7 +89,7 @@ class SketchProTest {
         assertEquals(10, star.size)
         val bubble = SketchProExtras.speechBubbleOutline(10f, 10f, 90f, 60f, 30f, 80f)
         assertTrue(bubble.size >= 4)
-        val curve = SketchProExtras.PressureCurve4Pt.linear()
+        val curve = SketchProExtras.PressureCurve4Pt.LINEAR
         assertEquals(0f, curve.evaluate(-1f), 0.01f)
         assertEquals(1f, curve.evaluate(2f), 0.01f)
     }

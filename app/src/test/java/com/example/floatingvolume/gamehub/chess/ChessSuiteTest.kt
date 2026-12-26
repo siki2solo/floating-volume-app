@@ -69,7 +69,7 @@ class ChessSuiteTest {
         val pos = ChessRules.parseFen("6k1/5ppp/8/8/8/8/5PPP/4R1K1 w - - 0 1")!!
         val lines = ChessEngineCore.analyzeMultiPv(pos, depth = 2, multiPv = 1)
         assertTrue(lines.isNotEmpty())
-        val best = lines.first().moves.first()
+        val best = lines.first().move
         assertEquals("e1e8", best.toUci())
     }
 
