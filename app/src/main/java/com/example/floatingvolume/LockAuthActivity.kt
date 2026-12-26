@@ -20,6 +20,7 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.example.floatingvolume.gamehub.CrosshairOverlayController
 
 /**
  * Lightweight transparent trampoline Activity for external app BiometricPrompt / Keyguard auth.
@@ -67,6 +68,7 @@ class LockAuthActivity : Activity() {
     override fun onResume() {
         super.onResume()
         DeviceAppLockOverlay.notifyAuthActivityActive(true)
+        runCatching { CrosshairOverlayController.hideTouchLock() }
         if (!authLaunched) {
             authLaunched = true
             uiHandler.post { launchBiometricOrKeyguard() }
@@ -82,6 +84,7 @@ class LockAuthActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
             setBackgroundColor(Color.parseColor(if (dark) "#000000" else "#F8FAFC"))
+            filterTouchesWhenObscured = true
         }
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -115,6 +118,7 @@ class LockAuthActivity : Activity() {
             }
             minHeight = dp(48f)
             setPadding(dp(20f), 0, dp(20f), 0)
+            filterTouchesWhenObscured = true
             setOnClickListener { finishWithFailure(requestMasterFallback = true) }
         }
         col.addView(fallbackBtn)

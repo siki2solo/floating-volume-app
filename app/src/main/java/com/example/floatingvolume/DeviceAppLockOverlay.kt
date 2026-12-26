@@ -49,6 +49,17 @@ class DeviceAppLockOverlay(
         context: Context,
         private val onBackKey: () -> Unit
     ) : FrameLayout(context) {
+        init {
+            filterTouchesWhenObscured = true
+        }
+
+        override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+            val obscured = (ev.flags and android.view.MotionEvent.FLAG_WINDOW_IS_OBSCURED) != 0 ||
+                (ev.flags and android.view.MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED) != 0
+            if (obscured) return false
+            return super.dispatchTouchEvent(ev)
+        }
+
         override fun dispatchKeyEvent(event: KeyEvent): Boolean {
             if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
                 onBackKey()
@@ -88,6 +99,7 @@ class DeviceAppLockOverlay(
             currentIsStealth = isStealth
             isYielded = false
             audioGuard.engage()
+            runCatching { CrosshairOverlayController.hideTouchLock() }
 
             val needsKeyboardOrBack = true
             val root = KeyInterceptFrameLayout(context) { handleBackPressed() }
@@ -207,6 +219,7 @@ class DeviceAppLockOverlay(
             currentIsStealth = false
             isYielded = false
             audioGuard.engage()
+            runCatching { CrosshairOverlayController.hideTouchLock() }
 
             val root = KeyInterceptFrameLayout(context) {
                 dismissAndReleaseAudio()

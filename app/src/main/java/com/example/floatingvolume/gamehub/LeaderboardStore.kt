@@ -72,6 +72,13 @@ object LeaderboardStore {
     const val BOARD_SNAKE = "snake"
     const val BOARD_MARBLE = "marble"
     const val BOARD_BRICK = "brick"
+    const val BOARD_MINESWEEPER = "minesweeper"
+    const val BOARD_SUDOKU = "sudoku"
+    const val BOARD_CHECKERS = "checkers"
+    const val BOARD_CONNECT4 = "connect4"
+    const val BOARD_SIMON = "simon"
+    const val BOARD_NONOGRAM = "nonogram"
+    const val BOARD_CHESS = "chess"
 
     private fun prefKey(boardId: String): String = "gamehub_v72_top5_$boardId"
 

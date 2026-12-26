@@ -464,12 +464,31 @@ object SleepTimerActions {
         notifyAllSurfaces(appCtx)
     }
 
+    /** Clears expired or implausible (>12h remaining) Sleep Timer deadlines after clock/timezone jumps. */
+    fun reconcileAfterClockChange(context: Context, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val appCtx = context.applicationContext
+        val prefs = FloatingVolumeService.openCanonicalPrefs(appCtx)
+        val endMs = prefs.getLong(FloatingVolumeService.KEY_SLEEP_TIMER_END_MS, 0L)
+        if (endMs <= 0L) return false
+        val maxRemainingMs = 12L * 60L * 60L * 1000L
+        val remaining = endMs - nowMs
+        return if (remaining <= 0L || remaining > maxRemainingMs) {
+            clear(appCtx)
+            true
+        } else {
+            false
+        }
+    }
+
     fun notifyAllSurfaces(context: Context) {
         val appCtx = context.applicationContext
         runCatching { FloatingSleepTimerWidgetProvider.requestRefresh(appCtx) }
         runCatching { FloatingVolumeWidgetProvider.requestRefresh(appCtx) }
         TileRefreshCompat.requestTile(appCtx, SleepTimerTileService::class.java)
+        AppStateBus.notify("sleep_timer")
     }
+
+    fun refreshAllSurfaces(context: Context) = notifyAllSurfaces(context)
 
     private fun dispatchServiceAction(context: Context, action: String): Boolean {
         val svcIntent = Intent(context, FloatingVolumeService::class.java).apply {
@@ -529,6 +548,35 @@ object ExtraDimActions {
         val next = !isEnabled(context)
         setEnabled(context, next)
         return next
+    }
+
+    fun refreshAllSurfaces(context: Context) {
+        val appCtx = context.applicationContext
+        TileRefreshCompat.requestTile(appCtx, ExtraDimTileService::class.java)
+        runCatching { FloatingVolumeWidgetProvider.requestRefresh(appCtx) }
+        AppStateBus.notify("extra_dim")
+    }
+}
+
+/**
+ * Lightweight zero-dependency change bus keeping Home, Storage, More, Sketch,
+ * and Header badges synced after model unloads, backup restores, or theme flips.
+ */
+object AppStateBus {
+    private val listeners = CopyOnWriteArrayList<(String) -> Unit>()
+
+    fun subscribe(listener: (String) -> Unit) {
+        if (!listeners.contains(listener)) listeners.add(listener)
+    }
+
+    fun unsubscribe(listener: (String) -> Unit) {
+        listeners.remove(listener)
+    }
+
+    fun notify(topic: String) {
+        for (cb in listeners) {
+            runCatching { cb(topic) }
+        }
     }
 }
 

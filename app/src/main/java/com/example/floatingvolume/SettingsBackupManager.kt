@@ -977,7 +977,8 @@ object SettingsBackupManager {
             if (streamVal in validStreams) editor.putString(FloatingVolumeService.KEY_AUDIO_STREAM, streamVal)
         }
         optBoolAlias("darkTheme", "dark_theme", true)?.let {
-            editor.putBoolean(FloatingVolumeService.KEY_DARK_THEME, it)
+            // Dark-only theme: accept legacy v7.x backups cleanly as a harmless no-op.
+            editor.putBoolean(FloatingVolumeService.KEY_DARK_THEME, true)
         }
         val edgeHandleEnabled = optBoolAlias("edge_handle_enabled", "edgeHandleEnabled", true) ?: true
         val customPanelEnabled = optBoolAlias("custom_panel_enabled", "customPanelEnabled", true) ?: true
@@ -1311,6 +1312,7 @@ object SettingsBackupManager {
         editor.putInt(FloatingVolumeService.KEY_PRESET_APPLY_SEQ, nextSeq)
         // Atomic commit so all restored preferences land together before full settings resync
         editor.apply()
+        runCatching { AppStateBus.notify("backup_restored") }
 
         val newDark = prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true)
         return RestoreResult(

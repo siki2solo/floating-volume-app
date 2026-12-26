@@ -296,6 +296,8 @@ class TermuxHttpBridge(
                 if (colon <= 0) continue
                 val key = line.substring(0, colon).trim().lowercase(Locale.ROOT)
                 val value = line.substring(colon + 1).trim()
+                if (key == "transfer-encoding") return null
+                if (key == "content-length" && headers.containsKey("content-length")) return null
                 headers[key] = value
             }
             return HttpRequestHeader(method, path, headers)

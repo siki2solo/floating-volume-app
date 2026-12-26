@@ -20,6 +20,9 @@ class BootReceiver : BroadcastReceiver() {
             action == "com.example.floatingvolume.ACTION_SCHEDULE_WINDOW_TICK"
         ) {
             ScheduleRuleEngine.scheduleNextInexactWindow(context, prefs)
+            if (action == Intent.ACTION_TIME_CHANGED || action == Intent.ACTION_TIMEZONE_CHANGED) {
+                runCatching { SleepTimerActions.reconcileAfterClockChange(context, System.currentTimeMillis()) }
+            }
             if (FloatingVolumeService.isInstanceRunning && Settings.canDrawOverlays(context)) {
                 runCatching {
                     context.startService(

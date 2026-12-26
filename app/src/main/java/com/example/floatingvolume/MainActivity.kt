@@ -52,6 +52,7 @@ import android.text.Spanned
 import android.text.TextWatcher
 import android.text.style.ForegroundColorSpan
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -93,6 +94,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 import kotlin.math.abs
+import com.example.floatingvolume.ui.theme.FerriteThemeTokens
 import kotlin.math.max
 import kotlin.math.min
 import com.example.floatingvolume.gamehub.*
@@ -112,14 +114,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var tvGameModePill: TextView
     private lateinit var layoutHeaderEnginePill: LinearLayout
     private lateinit var tvHeaderEnginePill: TextView
-    private lateinit var layoutThemeToggleHit: FrameLayout
-    private lateinit var btnThemeToggle: ImageButton
+    private lateinit var layoutHeaderServiceHit: FrameLayout
+    private lateinit var tvHeaderServicePill: TextView
     private lateinit var layoutHeaderSearchHit: FrameLayout
     private lateinit var btnHeaderSearch: ImageButton
-    private var layoutCrosshairHit: FrameLayout? = null
-    private var btnCrosshair: ImageButton? = null
-    private var layoutTouchLockHit: FrameLayout? = null
-    private var btnTouchLock: ImageButton? = null
     private lateinit var layoutSketchHit: FrameLayout
     private lateinit var btnSketch: ImageButton
     private lateinit var layoutGameHubHit: FrameLayout
@@ -938,14 +936,13 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
     override fun onCreate(savedInstanceState: Bundle?) {
         prefs = FloatingVolumeService.openCanonicalPrefs(this)
-        val useDark = prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true)
-        AppCompatDelegate.setDefaultNightMode(
-            if (useDark) AppCompatDelegate.MODE_NIGHT_YES else AppCompatDelegate.MODE_NIGHT_NO
-        )
+        val useDark = true
+        AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_YES)
 
         super.onCreate(savedInstanceState)
+        NoBackupSecretStore.init(this)
         setContentView(R.layout.activity_main)
-        window.decorView.setBackgroundColor(Color.parseColor(if (useDark) "#000000" else "#F8FAFC"))
+        window.decorView.setBackgroundColor(FerriteThemeTokens.BG_CANVAS)
         applySystemBarTheme(useDark)
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         touchSlopPx = ViewConfiguration.get(this).scaledTouchSlop
@@ -953,9 +950,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         val rawRestoredSlide = savedInstanceState?.getInt(STATE_SLIDE_INDEX, 0) ?: 0
         val restoredSlide = if (rawRestoredSlide == 5) 2 else rawRestoredSlide.coerceIn(0, 4)
         storageSubTabIndex = (
-            savedInstanceState?.getInt(STATE_STORAGE_SUB_TAB, -1)?.takeIf { it in 0..2 }
+            savedInstanceState?.getInt(STATE_STORAGE_SUB_TAB, -1)?.takeIf { it in 0..3 }
                 ?: prefs.getInt(KEY_STORAGE_SUB_TAB, 0)
-            ).coerceIn(0, 2)
+            ).coerceIn(0, 3)
         customizeSubTabIndex = savedInstanceState?.getInt(STATE_CUSTOMIZE_SUB_TAB, 0) ?: 0
         moreSubTabIndex = savedInstanceState?.getInt(STATE_MORE_SUB_TAB, 0) ?: 0
         presetEditorExpanded = savedInstanceState?.getBoolean(STATE_EDITOR_EXPANDED, false) ?: false
@@ -1046,9 +1043,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             showSelfLockGate(forSettings = false)
         }
         window.decorView.post {
-            runCatching { ensureTabInitialized(2) }
-            runCatching { ensureTabInitialized(3) }
-            runCatching { ensureTabInitialized(4) }
+            if (ExperienceTierManager.shouldPrewarmTab(prefs, 2)) runCatching { ensureTabInitialized(2) }
+            if (ExperienceTierManager.shouldPrewarmTab(prefs, 3)) runCatching { ensureTabInitialized(3) }
+            if (ExperienceTierManager.shouldPrewarmTab(prefs, 4)) runCatching { ensureTabInitialized(4) }
             if (appLockManager?.isAppLocked != true) {
                 runCatching { guidedSetupController?.maybeShowOnFirstRun() }
             }
@@ -1506,6 +1503,13 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         audioManager.unregisterAudioDeviceCallback(audioRouteCallback)
     }
 
+    override fun onStop() {
+        super.onStop()
+        prefs.edit()
+            .putInt(KEY_STORAGE_SUB_TAB, storageSubTabIndex)
+            .apply()
+    }
+
     override fun onSharedPreferenceChanged(sharedPreferences: SharedPreferences?, key: String?) {
         when (key) {
             FloatingVolumeService.KEY_IS_SERVICE_RUNNING -> {
@@ -1790,9 +1794,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private fun dpF(dp: Float): Float = dp * resources.displayMetrics.density
     private fun dpI(dp: Int): Int = (dp * resources.displayMetrics.density).toInt().coerceAtLeast(1)
 
-    private fun isDarkModeActive(): Boolean {
-        return prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true)
-    }
+    private fun isDarkModeActive(): Boolean = true
 
     private fun makePillDrawable(
         fillHex: String,
@@ -1819,14 +1821,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         tvGameModePill = findViewById(R.id.tvGameModePill)
         layoutHeaderEnginePill = findViewById(R.id.layoutHeaderEnginePill)
         tvHeaderEnginePill = findViewById(R.id.tvHeaderEnginePill)
-        layoutThemeToggleHit = findViewById(R.id.layoutThemeToggleHit)
-        btnThemeToggle = findViewById(R.id.btnThemeToggle)
+        layoutHeaderServiceHit = findViewById(R.id.layoutHeaderServiceHit)
+        tvHeaderServicePill = findViewById(R.id.tvHeaderServicePill)
         layoutHeaderSearchHit = findViewById(R.id.layoutHeaderSearchHit)
         btnHeaderSearch = findViewById(R.id.btnHeaderSearch)
-        layoutCrosshairHit = null
-        btnCrosshair = null
-        layoutTouchLockHit = null
-        btnTouchLock = null
         layoutSketchHit = findViewById(R.id.layoutSketchHit)
         btnSketch = findViewById(R.id.btnSketch)
         layoutGameHubHit = findViewById(R.id.layoutGameHubHit)
@@ -2239,18 +2237,18 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     }
 
     private fun applySystemBarTheme(dark: Boolean) {
-        val barColor = Color.parseColor(if (dark) "#000000" else "#F8FAFC")
+        val barColor = FerriteThemeTokens.BG_CANVAS
         window.decorView.setBackgroundColor(barColor)
         if (::mainRootLayout.isInitialized) {
-            mainRootLayout.setBackgroundColor(barColor)
+            mainRootLayout.setBackgroundColor(Color.TRANSPARENT)
         }
         @Suppress("DEPRECATION")
         window.statusBarColor = barColor
         @Suppress("DEPRECATION")
         window.navigationBarColor = barColor
         WindowCompat.getInsetsController(window, window.decorView)?.apply {
-            isAppearanceLightStatusBars = !dark
-            isAppearanceLightNavigationBars = !dark
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
         }
     }
 
@@ -2264,11 +2262,11 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 val pT = root.paddingTop
                 val pR = root.paddingRight
                 val pB = root.paddingBottom
-                root.background = makePillDrawable(
-                    fillHex = if (dark) "#0E0E12" else "#FFFFFF",
-                    strokeHex = if (dark) "#1E1E26" else "#E2E8F0",
-                    strokeWidthDp = 1,
-                    radiusDp = 16f
+                root.background = FerriteThemeTokens.glassCardDrawable(
+                    density = resources.displayMetrics.density,
+                    radiusDp = FerriteThemeTokens.RADIUS_CARD_DP,
+                    denseForReading = false,
+                    purpleBias = false
                 )
                 root.setPadding(pL, pT, pR, pB)
             }
@@ -2917,35 +2915,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         lockSettingsSheet?.applyTheme(dark)
         FerriteDialogCompat.repaintOpenDialogs(dark)
 
-        layoutActivityHeader.setBackgroundColor(
-            Color.parseColor(if (dark) "#000000" else "#FFFFFF")
-        )
-        headerHairlineDivider.setBackgroundColor(
-            Color.parseColor(if (dark) "#1E1E26" else "#E2E8F0")
-        )
-        // Moon when Dark Mode is active, Sun when Light Mode is active.
-        btnThemeToggle.setImageResource(
-            if (dark) R.drawable.ic_theme_moon else R.drawable.ic_theme_sun
-        )
-        btnThemeToggle.imageTintList = ColorStateList.valueOf(
-            Color.parseColor(if (dark) "#93C5FD" else "#D97706")
-        )
-        if (dark) {
-            btnThemeToggle.setPadding(dpI(5), dpI(3), dpI(24), dpI(3))
-        } else {
-            btnThemeToggle.setPadding(dpI(24), dpI(3), dpI(5), dpI(3))
-        }
-        layoutThemeToggleHit.contentDescription = if (dark) {
-            "Dark mode active. Double tap to switch to Light mode"
-        } else {
-            "Light mode active. Double tap to switch to Dark mode"
-        }
-        btnThemeToggle.background = makePillDrawable(
-            fillHex = if (dark) "#0E0E12" else "#E2E8F0",
-            strokeHex = if (dark) "#1E1E26" else "#CBD5E1",
-            strokeWidthDp = 1,
-            radiusDp = 12f
-        )
+        layoutActivityHeader.setBackgroundColor(Color.TRANSPARENT)
+        headerHairlineDivider.setBackgroundColor(FerriteThemeTokens.STROKE_DIVIDER)
+        updateHeaderServicePill()
         refreshAppLockBadge()
         refreshGameHubHeaderUi()
         refreshHeaderTelemetry()
@@ -3481,6 +3453,120 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             btnStartService.setTextColor(Color.WHITE)
             btnStopService.visibility = View.GONE
         }
+        updateHeaderServicePill()
+    }
+
+    private fun updateHeaderServicePill() {
+        if (!::tvHeaderServicePill.isInitialized || !::layoutHeaderServiceHit.isInitialized) return
+        val hasOverlay = Settings.canDrawOverlays(this)
+        val running = FloatingVolumeService.isInstanceRunning
+        val density = resources.displayMetrics.density
+        when {
+            !hasOverlay -> {
+                tvHeaderServicePill.text = "! FIX"
+                tvHeaderServicePill.setTextColor(FerriteThemeTokens.STATUS_WARNING)
+                tvHeaderServicePill.background = FerriteThemeTokens.glassPillDrawable(
+                    density = density,
+                    active = true,
+                    accent = FerriteThemeTokens.STATUS_WARNING
+                )
+                layoutHeaderServiceHit.contentDescription = "Overlay permission missing. Tap to fix"
+            }
+            running -> {
+                tvHeaderServicePill.text = "● ON"
+                tvHeaderServicePill.setTextColor(FerriteThemeTokens.ACCENT_CYAN)
+                tvHeaderServicePill.background = FerriteThemeTokens.glassPillDrawable(
+                    density = density,
+                    active = true,
+                    accent = FerriteThemeTokens.ACCENT_CYAN
+                )
+                layoutHeaderServiceHit.contentDescription = "Overlay service active. Tap to stop; long press for quick actions"
+            }
+            else -> {
+                tvHeaderServicePill.text = "○ OFF"
+                tvHeaderServicePill.setTextColor(FerriteThemeTokens.TEXT_TERTIARY)
+                tvHeaderServicePill.background = FerriteThemeTokens.glassPillDrawable(
+                    density = density,
+                    active = false,
+                    accent = FerriteThemeTokens.ACCENT_BLUE
+                )
+                layoutHeaderServiceHit.contentDescription = "Overlay service stopped. Tap to start; long press for quick actions"
+            }
+        }
+    }
+
+    private fun showQuickServiceSheet() {
+        val dlg = Dialog(this)
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dlg.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        val density = resources.displayMetrics.density
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpI(18), dpI(18), dpI(18), dpI(18))
+            background = FerriteThemeTokens.glassCardDrawable(
+                density = density,
+                radiusDp = 20f,
+                denseForReading = false,
+                purpleBias = false
+            )
+        }
+        val title = TextView(this).apply {
+            text = "Overlay Service"
+            setTextColor(FerriteThemeTokens.TEXT_PRIMARY)
+            textSize = 16f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(0, 0, 0, dpI(4))
+        }
+        val sub = TextView(this).apply {
+            text = when {
+                !Settings.canDrawOverlays(this@MainActivity) -> "Display over other apps permission is missing."
+                FloatingVolumeService.isInstanceRunning -> "Service is running · tap an action below"
+                else -> "Service is stopped · tap an action below"
+            }
+            setTextColor(FerriteThemeTokens.TEXT_SECONDARY)
+            textSize = 12f
+            setPadding(0, 0, 0, dpI(14))
+        }
+        root.addView(title)
+        root.addView(sub)
+
+        fun addActionRow(label: String, accentColor: Int, onClick: () -> Unit) {
+            val btn = TextView(this).apply {
+                text = label
+                gravity = Gravity.CENTER_VERTICAL
+                setTextColor(accentColor)
+                textSize = 14f
+                setTypeface(typeface, Typeface.BOLD)
+                setPadding(dpI(14), dpI(12), dpI(14), dpI(12))
+                background = FerriteThemeTokens.glassPillDrawable(density, active = false)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dpI(8) }
+                setOnClickListener {
+                    dlg.dismiss()
+                    onClick()
+                }
+            }
+            root.addView(btn)
+        }
+
+        addActionRow("↻  Restart Overlay Service", FerriteThemeTokens.ACCENT_CYAN) {
+            restartFloatingService(openTestPanel = false)
+        }
+        addActionRow("◉  Open Test Panel", FerriteThemeTokens.ACCENT_BLUE) {
+            restartFloatingService(openTestPanel = true)
+        }
+        addActionRow("✦  Guided Setup & Permissions", FerriteThemeTokens.ACCENT_PURPLE) {
+            guidedSetupController?.showSetupSheet(isFirstRun = false)
+        }
+
+        dlg.setContentView(root)
+        dlg.window?.apply {
+            setLayout((resources.displayMetrics.widthPixels * 0.88f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+            FerriteThemeTokens.applyModalBlurIfSupported(this@MainActivity, this)
+        }
+        dlg.show()
     }
 
     private fun ensureDefaultPositionsExist() {
@@ -5237,28 +5323,6 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         layoutHeaderSearchHit.setOnClickListener {
             openHeaderSearchSheet()
         }
-        layoutCrosshairHit?.setOnClickListener {
-            if (appLockManager?.duressSessionActive == true) return@setOnClickListener
-            if (!CrosshairOverlayController.isCrosshairActive() && !CrosshairOverlayController.canDrawOverlays(this)) {
-                startActivity(Intent(this, GameHubActivity::class.java).putExtra(GameHubActivity.EXTRA_INITIAL_TAB, 0))
-                return@setOnClickListener
-            }
-            CrosshairOverlayController.toggleCrosshair(this)
-            refreshGameHubHeaderUi()
-        }
-        layoutCrosshairHit?.setOnLongClickListener {
-            startActivity(Intent(this, GameHubActivity::class.java).putExtra(GameHubActivity.EXTRA_INITIAL_TAB, 0))
-            true
-        }
-        layoutTouchLockHit?.setOnClickListener {
-            if (appLockManager?.duressSessionActive == true) return@setOnClickListener
-            if (!CrosshairOverlayController.isTouchLockActive() && !CrosshairOverlayController.canDrawOverlays(this)) {
-                startActivity(Intent(this, GameHubActivity::class.java).putExtra(GameHubActivity.EXTRA_INITIAL_TAB, 0))
-                return@setOnClickListener
-            }
-            CrosshairOverlayController.toggleTouchLock(this)
-            refreshGameHubHeaderUi()
-        }
         layoutSketchHit.setOnClickListener {
             if (AppLockManager.isDuressSessionActive()) {
                 FerriteBannerHost.show(this, "Unavailable in this session", tone = FerriteBannerHost.Tone.WARNING, isDark = isDarkModeActive())
@@ -5377,32 +5441,41 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
         btnHomeEnableAccessibility.setOnClickListener { requestAccessibilityPermission() }
 
-        layoutThemeToggleHit.setOnClickListener {
-            val nextDark = !isDarkModeActive()
-            prefs.edit().putBoolean("theme_follow_system", false).putBoolean(FloatingVolumeService.KEY_DARK_THEME, nextDark).apply()
-            // Instant in-place theme switch — never call AppCompatDelegate.setDefaultNightMode() here (avoids Activity recreate lag).
-            applyThemeAwareButtonSkins(forceSkin = true)
-            notifyServiceRefreshAppearance()
-        }
-        layoutThemeToggleHit.setOnLongClickListener {
-            val followSystem = prefs.getBoolean("theme_follow_system", false)
-            val isDark = isDarkModeActive()
-            val label: String
-            if (followSystem) {
-                prefs.edit().putBoolean("theme_follow_system", false).putBoolean(FloatingVolumeService.KEY_DARK_THEME, true).apply()
-                label = "AMOLED Dark"
-            } else if (isDark) {
-                prefs.edit().putBoolean("theme_follow_system", false).putBoolean(FloatingVolumeService.KEY_DARK_THEME, false).apply()
-                label = "Light"
-            } else {
-                val nightMask = resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK
-                val sysDark = nightMask == android.content.res.Configuration.UI_MODE_NIGHT_YES
-                prefs.edit().putBoolean("theme_follow_system", true).putBoolean(FloatingVolumeService.KEY_DARK_THEME, sysDark).apply()
-                label = "System Auto"
+        layoutHeaderServiceHit.setOnClickListener {
+            it.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            if (!Settings.canDrawOverlays(this)) {
+                openMorePermissions()
+                requestOverlayPermissionIfNeeded()
+                updateHeaderServicePill()
+                return@setOnClickListener
             }
-            applyThemeAwareButtonSkins(forceSkin = true)
-            notifyServiceRefreshAppearance()
-            FerriteBannerHost.show(this, "Theme: $label", tone = FerriteBannerHost.Tone.INFO, isDark = isDarkModeActive())
+            if (FloatingVolumeService.isInstanceRunning) {
+                prefs.edit().putBoolean(FloatingVolumeService.KEY_USER_WANTED_SERVICE_RUNNING, false).apply()
+                stopService(Intent(this, FloatingVolumeService::class.java))
+                updateServiceButtonsUi()
+                homeDashboardController?.refresh()
+                FloatingVolumeWidgetProvider.requestRefresh(this)
+                FloatingSleepTimerWidgetProvider.requestRefresh(this)
+            } else {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    ContextCompat.checkSelfPermission(
+                        this,
+                        Manifest.permission.POST_NOTIFICATIONS
+                    ) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } else {
+                    launchFloatingService()
+                    updateServiceButtonsUi()
+                    homeDashboardController?.refresh()
+                    FloatingVolumeWidgetProvider.requestRefresh(this)
+                    FloatingSleepTimerWidgetProvider.requestRefresh(this)
+                }
+            }
+        }
+        layoutHeaderServiceHit.setOnLongClickListener {
+            it.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            showQuickServiceSheet()
             true
         }
 
@@ -6330,7 +6403,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
         switchExtraDim.setOnCheckedChangeListener { _, isChecked ->
             if (syncingViews) return@setOnCheckedChangeListener
-            prefs.edit().putBoolean(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED, isChecked).apply()
+            ExtraDimActions.setEnabled(this, isChecked)
         }
 
         bindPrecisionSlider(seekBarExtraDimOpacity, R.id.btnMinusExtraDimOpacity, R.id.btnPlusExtraDimOpacity) { progress, commit ->
@@ -6995,6 +7068,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             }
 
             performFullSettingsResync()
+            ExtraDimActions.refreshAllSurfaces(this)
+            SleepTimerActions.refreshAllSurfaces(this)
             Toast.makeText(
                 this,
                 "Backup restored (${result.appliedKeyCount} settings). Undo snapshot saved.",
@@ -7049,6 +7124,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             applyThemeAwareButtonSkins(forceSkin = true)
             notifyServiceRefreshAppearance()
         }
+        ExtraDimActions.refreshAllSurfaces(this)
+        SleepTimerActions.refreshAllSurfaces(this)
         performFullSettingsResync()
         Toast.makeText(this, "Reverted to pre-restore snapshot", Toast.LENGTH_SHORT).show()
     }
@@ -7407,28 +7484,28 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             }
         }
 
-        val oemIntents = listOf(
-            Intent().setComponent(ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")),
-            Intent().setComponent(ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity")),
-            Intent().setComponent(ComponentName("com.oplus.safecenter", "com.oplus.safecenter.permission.startup.StartupAppListActivity")),
-            Intent().setComponent(ComponentName("com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity")),
-            Intent().setComponent(ComponentName("com.samsung.android.lool", "com.samsung.android.sm.ui.battery.BatteryActivity")),
-            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
-        )
+        val family = OemAutostartHelper.detectFamily()
+        val oemIntents = OemAutostartHelper.candidateIntents(packageName, family)
 
         for (candidate in oemIntents) {
             if (candidate.resolveActivity(packageManager) != null) {
-                markTemporarySettingsPause()
-                autostartPermissionLauncher.launch(candidate)
-                return
+                try {
+                    markTemporarySettingsPause()
+                    autostartPermissionLauncher.launch(candidate)
+                    return
+                } catch (_: Exception) {
+                    // Continue fallback chain
+                }
             }
         }
 
-        Toast.makeText(
-            this,
-            "Unrestricted battery permission is already enabled",
-            Toast.LENGTH_SHORT
-        ).show()
+        FerriteBannerHost.show(
+            activity = this,
+            message = "Open App Info -> Battery: ${family.steps}",
+            tone = FerriteBannerHost.Tone.INFO,
+            isDark = isDarkModeActive(),
+            durationMs = 6000L
+        )
     }
 
     private fun isUsageAccessGranted(): Boolean {
@@ -7674,8 +7751,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     }
 
     private fun toggleHomeExtraDim() {
-        val nextOn = !prefs.getBoolean(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED, false)
-        prefs.edit().putBoolean(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED, nextOn).apply()
+        val nextOn = ExtraDimActions.toggle(this)
         if (!syncingViews) {
             syncingViews = true
             switchExtraDim.isChecked = nextOn
@@ -7687,38 +7763,16 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     }
 
     private fun toggleHomeSleepTimer() {
-        val now = System.currentTimeMillis()
-        val currentEnd = prefs.getLong(FloatingVolumeService.KEY_SLEEP_TIMER_END_MS, 0L)
-        if (currentEnd > now) {
-            prefs.edit().putLong(FloatingVolumeService.KEY_SLEEP_TIMER_END_MS, 0L).apply()
-            if (FloatingVolumeService.isInstanceRunning) {
-                try {
-                    ContextCompat.startForegroundService(
-                        this,
-                        Intent(this, FloatingVolumeService::class.java).apply {
-                            action = FloatingVolumeService.ACTION_CANCEL_SLEEP_TIMER
-                        }
-                    )
-                } catch (_: Exception) {}
-            }
+        val rem = SleepTimerActions.getRemainingMs(prefs)
+        if (rem > 0L) {
+            SleepTimerActions.cancel(this)
             Toast.makeText(this, "Sleep timer cancelled", Toast.LENGTH_SHORT).show()
         } else {
             val mins = prefs.getInt(
                 FloatingVolumeService.KEY_SLEEP_TIMER_MINUTES,
                 FloatingVolumeService.DEFAULT_SLEEP_TIMER_MINUTES
             ).coerceAtLeast(1)
-            val endMs = now + mins * 60_000L
-            prefs.edit().putLong(FloatingVolumeService.KEY_SLEEP_TIMER_END_MS, endMs).apply()
-            if (FloatingVolumeService.isInstanceRunning) {
-                try {
-                    ContextCompat.startForegroundService(
-                        this,
-                        Intent(this, FloatingVolumeService::class.java).apply {
-                            action = FloatingVolumeService.ACTION_START_SLEEP_TIMER
-                        }
-                    )
-                } catch (_: Exception) {}
-            }
+            SleepTimerActions.start(this, mins)
             Toast.makeText(this, "Sleep timer started: ${mins}m", Toast.LENGTH_SHORT).show()
         }
     }
@@ -8089,11 +8143,34 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             settings.useWideViewPort = true
             settings.loadWithOverviewMode = true
             settings.userAgentString = GoogleLensSearchClient.MOBILE_CHROME_UA
-            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                cm.setAcceptThirdPartyCookies(this, true)
+                cm.setAcceptThirdPartyCookies(this, false)
             }
             webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: android.webkit.WebResourceRequest?
+                ): Boolean {
+                    val uri = request?.url ?: return true
+                    val scheme = uri.scheme?.lowercase(java.util.Locale.ROOT).orEmpty()
+                    val host = uri.host?.lowercase(java.util.Locale.ROOT).orEmpty()
+                    if (scheme != "https") return true
+                    val allowed = host == "google.com" || host.endsWith(".google.com") ||
+                        host == "gstatic.com" || host.endsWith(".gstatic.com") ||
+                        host == "googleapis.com" || host.endsWith(".googleapis.com") ||
+                        host == "googleusercontent.com" || host.endsWith(".googleusercontent.com")
+                    if (!allowed) {
+                        runCatching {
+                            startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        }
+                        return true
+                    }
+                    return false
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     try { CookieManager.getInstance().flush() } catch (_: Exception) {}
@@ -8569,8 +8646,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             positiveText = "Reset Defaults",
             positiveDestructive = true,
             onPositive = {
-                val keepDark = isDarkModeActive()
-                prefs.edit().clear().putBoolean(FloatingVolumeService.KEY_DARK_THEME, keepDark).apply()
+                prefs.edit().clear().putBoolean(FloatingVolumeService.KEY_DARK_THEME, true).apply()
                 ensureDefaultPositionsExist()
                 ensurePresetsExist()
                 performFullSettingsResync()
@@ -8664,24 +8740,6 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 radiusDp = 10f
             )
         }
-
-        val chColor = Color.parseColor(if (crosshairActive) cyanHex else mutedIconHex)
-        btnCrosshair?.setImageDrawable(GameHubIcons.create(GameHubIcons.Kind.CROSSHAIR, chColor))
-        btnCrosshair?.background = makePillDrawable(
-            fillHex = if (crosshairActive) activeBg else inactiveBg,
-            strokeHex = if (crosshairActive) cyanHex else inactiveStroke,
-            strokeWidthDp = 1,
-            radiusDp = 10f
-        )
-
-        val tlColor = Color.parseColor(if (touchLockActive) cyanHex else mutedIconHex)
-        btnTouchLock?.setImageDrawable(GameHubIcons.create(GameHubIcons.Kind.TOUCH_LOCK, tlColor))
-        btnTouchLock?.background = makePillDrawable(
-            fillHex = if (touchLockActive) activeBg else inactiveBg,
-            strokeHex = if (touchLockActive) cyanHex else inactiveStroke,
-            strokeWidthDp = 1,
-            radiusDp = 10f
-        )
 
         val sketchColor = Color.parseColor(if (dark) "#CBD5E1" else "#334155")
         btnSketch.setImageDrawable(SketchIcons.create(SketchIcons.Kind.BRUSH, sketchColor))
@@ -8808,7 +8866,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 }
             }
             "action" -> {
-                if (entry.targetId == "theme") layoutThemeToggleHit.performClick()
+                if (entry.targetId == "toggle_overlay") layoutHeaderServiceHit.performClick()
             }
         }
     }

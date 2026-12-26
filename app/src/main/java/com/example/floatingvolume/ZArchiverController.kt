@@ -263,6 +263,11 @@ class ZArchiverController(
             uiBuilt = true
         }
         applyTheme(isDark)
+        if (AppLockManager.isDuressSessionActive()) {
+            currentItems = emptyList()
+            selectedIds.clear()
+            return
+        }
         if (currentFrame == null) {
             val startRoot = FilesSettingsConfig.sanitizeFolderPath(filesSettings.homeFolder) ?: LocalAdbEngine.INTERNAL_STORAGE_ROOT
             openInternalStorageRoot(startRoot, formatRootDisplayLabel(startRoot))
@@ -273,6 +278,11 @@ class ZArchiverController(
 
     fun refresh() {
         if (!uiBuilt || isDetached.get()) return
+        if (AppLockManager.isDuressSessionActive()) {
+            currentItems = emptyList()
+            selectedIds.clear()
+            return
+        }
         val grantedNow = sourceMode == SourceMode.INTERNAL_STORAGE &&
             lastAllFilesGateMessage != null &&
             (hasAllFilesAccess() || isAdbConnected())
@@ -1214,6 +1224,11 @@ class ZArchiverController(
     }
 
     private fun refreshCurrentDirectory() {
+        if (AppLockManager.isDuressSessionActive()) {
+            currentItems = emptyList()
+            selectedIds.clear()
+            return
+        }
         val frame = currentFrame ?: return
         if (frame.mode == SourceMode.APP_STORAGE && frame.localDir == null) {
             openAppStorageRoot()

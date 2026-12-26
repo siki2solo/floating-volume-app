@@ -642,6 +642,16 @@ class GameHubActivity : AppCompatActivity() {
         )
         col.addView(arcadeCard, cardParams())
 
+        // Card 2-v7.5: Chess Studio Hero + Scalable 2-Column Category Lobby + Daily Streak Strip
+        col.addView(
+            com.example.floatingvolume.gamehub.games.GameHubExpansionLobby.buildExpansionSection(
+                context = this,
+                darkMode = darkMode,
+                onLaunch2048 = { selectTab(2) }
+            ),
+            cardParams()
+        )
+
         // Card 2b: 2-Player Split-Screen Reaction Duel
         val duelCard = buildCard()
         duelCard.addView(cardTitle("2-Player Reaction Duel"))
@@ -1649,7 +1659,13 @@ class GameHubActivity : AppCompatActivity() {
             LeaderboardStore.BOARD_REACTION to "Reaction (ms)",
             LeaderboardStore.BOARD_SNAKE to "Snake",
             LeaderboardStore.BOARD_MARBLE to "Marble",
-            LeaderboardStore.BOARD_BRICK to "Bricks"
+            LeaderboardStore.BOARD_BRICK to "Bricks",
+            LeaderboardStore.BOARD_MINESWEEPER to "Mines (s)",
+            LeaderboardStore.BOARD_SUDOKU to "Sudoku (s)",
+            LeaderboardStore.BOARD_CHECKERS to "Checkers",
+            LeaderboardStore.BOARD_CONNECT4 to "Connect 4",
+            LeaderboardStore.BOARD_SIMON to "Simon",
+            LeaderboardStore.BOARD_NONOGRAM to "Nonogram"
         )
         val d = android.app.Dialog(this)
         d.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
@@ -1675,7 +1691,11 @@ class GameHubActivity : AppCompatActivity() {
                 return
             }
             entries.forEachIndexed { idx, e ->
-                val suffix = if (boardId == LeaderboardStore.BOARD_REACTION) " ms" else ""
+                val suffix = when (boardId) {
+                    LeaderboardStore.BOARD_REACTION -> " ms"
+                    LeaderboardStore.BOARD_MINESWEEPER, LeaderboardStore.BOARD_SUDOKU -> " s"
+                    else -> ""
+                }
                 val tag = if (e.isDaily) " · DAILY" else ""
                 val tv = TextView(this).apply {
                     text = "#${idx + 1}   ${e.score}$suffix   (${e.detail}$tag)"

@@ -28,7 +28,26 @@ object AchievementEngine {
         AchievementDef("BRICK_SCORE_2000", "Arcade Ace", "Score 2,000+ in Brick Breaker", "Bricks"),
         AchievementDef("DUEL_WIN", "Split Champion", "Win a 2-Player Reaction Duel", "Duel"),
         AchievementDef("DAILY_2048", "Daily Strategist", "Complete a 2048 Daily Seed run", "Daily"),
-        AchievementDef("DAILY_BRICK", "Daily Striker", "Score 500+ in Brick Daily Seed", "Daily")
+        AchievementDef("DAILY_BRICK", "Daily Striker", "Score 500+ in Brick Daily Seed", "Daily"),
+        // v7.5 Chess Studio + Expansion Games (18 trophies)
+        AchievementDef("CHESS_FIRST_WIN", "First Checkmate", "Win a game in Ferrite Chess Studio", "Chess"),
+        AchievementDef("CHESS_BOT_1500", "Club Slayer", "Defeat a 1500+ Elo Chess Bot", "Chess"),
+        AchievementDef("CHESS_PUZZLE_10", "Tactical Eye", "Solve 10 Chess Studio puzzles", "Chess"),
+        AchievementDef("CHESS_ACCURACY_90", "Grandmaster Precision", "Finish a game with 90%+ accuracy", "Chess"),
+        AchievementDef("CHESS_960", "Fischer Fan", "Complete a Chess960 match", "Chess"),
+        AchievementDef("MINE_CLEAR", "First Sweep", "Clear a Minesweeper Pro board", "Mines"),
+        AchievementDef("MINE_NOGUESS", "Pure Logic", "Win a No-Guess Minesweeper board", "Mines"),
+        AchievementDef("MINE_EXPERT", "Master Sweeper", "Clear Expert 16x30 Minesweeper", "Mines"),
+        AchievementDef("SUDOKU_SOLVE", "Grid Whisperer", "Solve a Sudoku Studio puzzle", "Sudoku"),
+        AchievementDef("SUDOKU_EXPERT", "Expert Sudoku", "Solve an Expert Sudoku puzzle", "Sudoku"),
+        AchievementDef("SUDOKU_DAILY", "Daily Solver", "Clear today's Daily Sudoku", "Daily"),
+        AchievementDef("CHECKERS_WIN", "Crown Hunter", "Win a Checkers match", "Checkers"),
+        AchievementDef("CHECKERS_INTL", "International King", "Win on the 10x10 Draughts board", "Checkers"),
+        AchievementDef("C4_WIN", "Four in a Row", "Win a Connect 4 Neon match", "Connect4"),
+        AchievementDef("C4_MASTER", "Gravity Master", "Beat Connect 4 AI at Depth 4+", "Connect4"),
+        AchievementDef("SIMON_10", "Echo Memory", "Reach Round 10 in Neon Simon", "Simon"),
+        AchievementDef("NONO_SOLVE", "Pixel Artist", "Solve a Nonogram / Picross puzzle", "Nonogram"),
+        AchievementDef("DAILY_STREAK_7", "Week Warrior", "Hit a 7-day Daily Challenge streak", "Daily")
     )
 
     fun computeTodayYyyyMmDd(nowMs: Long = System.currentTimeMillis()): Int {
@@ -90,6 +109,42 @@ object AchievementEngine {
             }
             "duel" -> {
                 if (primaryValue > 0) next.add("DUEL_WIN")
+            }
+            "chess" -> {
+                if (primaryValue > 0) next.add("CHESS_FIRST_WIN")
+                if (secondaryValue >= 1500) next.add("CHESS_BOT_1500")
+                if (primaryValue >= 90) next.add("CHESS_ACCURACY_90")
+                if (secondaryValue == 960) next.add("CHESS_960")
+            }
+            "chess_puzzle" -> {
+                if (primaryValue >= 10) next.add("CHESS_PUZZLE_10")
+            }
+            "minesweeper" -> {
+                if (primaryValue > 0) next.add("MINE_CLEAR")
+                if (secondaryValue >= 1) next.add("MINE_NOGUESS")
+                if (primaryValue >= 1 && secondaryValue >= 30) next.add("MINE_EXPERT")
+            }
+            "sudoku" -> {
+                if (primaryValue > 0) next.add("SUDOKU_SOLVE")
+                if (secondaryValue >= 4) next.add("SUDOKU_EXPERT")
+                if (isDailySeed && primaryValue > 0) next.add("SUDOKU_DAILY")
+            }
+            "checkers" -> {
+                if (primaryValue > 0) next.add("CHECKERS_WIN")
+                if (secondaryValue >= 10) next.add("CHECKERS_INTL")
+            }
+            "connect4" -> {
+                if (primaryValue > 0) next.add("C4_WIN")
+                if (primaryValue >= 400) next.add("C4_MASTER")
+            }
+            "simon" -> {
+                if (primaryValue >= 10) next.add("SIMON_10")
+            }
+            "nonogram" -> {
+                if (primaryValue > 0) next.add("NONO_SOLVE")
+            }
+            "streak" -> {
+                if (primaryValue >= 7) next.add("DAILY_STREAK_7")
             }
         }
         return next

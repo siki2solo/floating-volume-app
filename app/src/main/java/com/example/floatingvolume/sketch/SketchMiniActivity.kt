@@ -47,6 +47,7 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
+import com.example.floatingvolume.FloatingVolumeService
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
@@ -153,8 +154,7 @@ class SketchMiniActivity : AppCompatActivity() {
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
 
-        val mainPrefs = getSharedPreferences("floating_volume_prefs", Context.MODE_PRIVATE)
-        isDarkTheme = mainPrefs.getBoolean("dark_mode", true)
+        isDarkTheme = true // Dark-only cyber-glass chrome; canvas paper stays independent
         duressDecoy = runCatching { AppLockManager.isDuressSessionActive() }.getOrDefault(false)
         loadSketchPrefs()
         initToolbarConfigs()
@@ -764,6 +764,30 @@ class SketchMiniActivity : AppCompatActivity() {
                     rebuildToolOptionsBar()
                 })
             }
+            SketchEngine.Tool.GRADIENT -> {
+                SketchGradientTool.Mode.values().forEach { m ->
+                    toolOptionsRow.addView(makeSmallPillBtn(m.label) {
+                        statusTv.text = "Gradient: ${m.label}"
+                    })
+                }
+            }
+            SketchEngine.Tool.SMUDGE -> {
+                toolOptionsRow.addView(makeSmallPillBtn("Wet Blend · Size:${engine.brushSizePx.toInt()}") {
+                    engine.brushSizePx = if (engine.brushSizePx >= 64f) 10f else engine.brushSizePx + 10f
+                    rebuildToolOptionsBar()
+                })
+            }
+            SketchEngine.Tool.CLONE -> {
+                toolOptionsRow.addView(makeSmallPillBtn("Clone Stamp · Long-press source") {
+                    statusTv.text = "Clone Stamp ready"
+                })
+            }
+            SketchEngine.Tool.MAGIC_WAND -> {
+                toolOptionsRow.addView(makeSmallPillBtn("Flood Tol: ${engine.fillTolerance}") {
+                    engine.fillTolerance = if (engine.fillTolerance >= 90) 15 else engine.fillTolerance + 15
+                    rebuildToolOptionsBar()
+                })
+            }
             SketchEngine.Tool.ARROW -> {
                 SketchEngine.ArrowStyle.values().forEach { ast ->
                     toolOptionsRow.addView(makeSmallPillBtn((if (engine.arrowStyle == ast) "✓ " else "") + ast.name) {
@@ -948,6 +972,10 @@ class SketchMiniActivity : AppCompatActivity() {
             "blur" to (SketchIcons.Kind.BLUR to { selectTool(SketchEngine.Tool.BLUR) }),
             "liquify" to (SketchIcons.Kind.LIQUIFY to { selectTool(SketchEngine.Tool.LIQUIFY) }),
             "mosaic" to (SketchIcons.Kind.MOSAIC to { selectTool(SketchEngine.Tool.MOSAIC) }),
+            "gradient" to (SketchIcons.Kind.FILL to { selectTool(SketchEngine.Tool.GRADIENT) }),
+            "smudge" to (SketchIcons.Kind.BLUR to { selectTool(SketchEngine.Tool.SMUDGE) }),
+            "clone" to (SketchIcons.Kind.EYEDROPPER to { selectTool(SketchEngine.Tool.CLONE) }),
+            "magic_wand" to (SketchIcons.Kind.SELECTION to { selectTool(SketchEngine.Tool.MAGIC_WAND) }),
             "layers" to (SketchIcons.Kind.LAYERS to { showLayersSheet() }),
             "tips" to (SketchIcons.Kind.PALETTE to { showBrushStudioSheet() }),
             "symmetry" to (SketchIcons.Kind.SYMMETRY to {
@@ -1922,6 +1950,15 @@ class SketchMiniActivity : AppCompatActivity() {
         }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    override fun onResume() {
+        super.onResume()
+        if (!isDarkTheme) {
+            isDarkTheme = true
+            canvasView.isDarkTheme = true
+            applyTheme()
+        }
+    }
 
     override fun onPause() {
         super.onPause()

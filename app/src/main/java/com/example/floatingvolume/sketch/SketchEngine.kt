@@ -65,14 +65,18 @@ class SketchEngine(
         BLUR,
         LIQUIFY,
         MOSAIC,
-        BEZIER
+        BEZIER,
+        GRADIENT,
+        SMUDGE,
+        CLONE,
+        MAGIC_WAND
     }
 
     enum class GridMode { OFF, CELLS, CROSSES, DOTS, HEX, LINES }
     enum class LineStyle { SOLID, DASHED, DOTTED, CIRCLES, DIMENSION }
     enum class ArrowStyle { SIMPLE, FILLED, DOUBLE_SIDED }
-    enum class ShapeKind { RECT, ROUNDED_RECT, OVAL, TRIANGLE }
-    enum class SelectionMode { RECT, ELLIPSE, FREEHAND, POLY_LASSO }
+    enum class ShapeKind { RECT, ROUNDED_RECT, OVAL, TRIANGLE, POLYGON, STAR, SPEECH_BUBBLE, ARC }
+    enum class SelectionMode { RECT, ELLIPSE, FREEHAND, POLY_LASSO, MAGIC_WAND }
 
     enum class LayerBlendMode(val label: String) {
         NORMAL("Normal"),
@@ -102,7 +106,10 @@ class SketchEngine(
         var visible: Boolean = true,
         var blendMode: LayerBlendMode = LayerBlendMode.NORMAL,
         var alphaLock: Boolean = false,
-        var locked: Boolean = false
+        var locked: Boolean = false,
+        var clippedToBelow: Boolean = false,
+        var groupId: String? = null,
+        var hasMask: Boolean = false
     )
 
     data class SelectionBuffer(
@@ -1047,6 +1054,36 @@ class SketchEngine(
                     close()
                 }
                 c.drawPath(path, p)
+            }
+            ShapeKind.POLYGON -> {
+                val verts = SketchProExtras.polygonVertices(rect.centerX(), rect.centerY(), min(rect.width(), rect.height()) * 0.5f, 6)
+                val path = Path().apply {
+                    moveTo(verts.first().x, verts.first().y)
+                    verts.drop(1).forEach { lineTo(it.x, it.y) }
+                    close()
+                }
+                c.drawPath(path, p)
+            }
+            ShapeKind.STAR -> {
+                val verts = SketchProExtras.starVertices(rect.centerX(), rect.centerY(), min(rect.width(), rect.height()) * 0.5f, 5, 0.45f)
+                val path = Path().apply {
+                    moveTo(verts.first().x, verts.first().y)
+                    verts.drop(1).forEach { lineTo(it.x, it.y) }
+                    close()
+                }
+                c.drawPath(path, p)
+            }
+            ShapeKind.SPEECH_BUBBLE -> {
+                val verts = SketchProExtras.speechBubbleOutline(rect.left, rect.top, rect.right, rect.bottom - min(28f, rect.height() * 0.2f), rect.centerX() - rect.width() * 0.1f, rect.bottom)
+                val path = Path().apply {
+                    moveTo(verts.first().x, verts.first().y)
+                    verts.drop(1).forEach { lineTo(it.x, it.y) }
+                    close()
+                }
+                c.drawPath(path, p)
+            }
+            ShapeKind.ARC -> {
+                c.drawArc(rect, 200f, 140f, false, p)
             }
         }
         pendingStrokeRect = dirty

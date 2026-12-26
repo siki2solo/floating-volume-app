@@ -16,6 +16,6 @@
         name="zarchive_adb_stage"
         path="zarchive_adb_stage/" />
     <cache-path
-        name="shared_cache"
-        path="." />
+        name="export_share"
+        path="export_share/" />
 </paths>

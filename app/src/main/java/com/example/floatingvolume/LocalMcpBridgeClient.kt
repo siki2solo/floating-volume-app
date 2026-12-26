@@ -78,12 +78,15 @@ class LocalMcpBridgeClient {
     }
 
     fun initializeAndListSync(prefs: SharedPreferences): McpResponse {
+        if (AppLockManager.isDuressSessionActive()) {
+            return McpResponse(false, "MCP Bridge is unavailable in this session.")
+        }
         val initParams = JSONObject().apply {
             put("protocolVersion", "2025-03-26")
             put("capabilities", JSONObject())
             put("clientInfo", JSONObject().apply {
                 put("name", "FloatingVolume")
-                put("version", "7.2")
+                put("version", "7.6")
             })
         }
         val initRes = postJsonRpcSync(prefs, "initialize", initParams)
@@ -119,6 +122,9 @@ class LocalMcpBridgeClient {
     }
 
     fun callToolSync(prefs: SharedPreferences, toolName: String, argsJson: String): McpResponse {
+        if (AppLockManager.isDuressSessionActive()) {
+            return McpResponse(false, "MCP Bridge is unavailable in this session.")
+        }
         if (toolName.isBlank()) return McpResponse(false, "MCP tool name is empty.")
         val gate = onApproveToolCall
         if (gate != null && !gate(toolName, argsJson)) {
@@ -153,16 +159,39 @@ class LocalMcpBridgeClient {
         return McpResponse(true, finalMsg, res.rawJson)
     }
 
+    @Volatile
+    private var lastEndpoint: String = ""
+
+    private fun isBlockedMetadataHost(host: String): Boolean {
+        val h = host.trim().lowercase(java.util.Locale.ROOT).removePrefix("[").removeSuffix("]")
+        return h == "169.254.169.254" || h.startsWith("fe80:") || h == "metadata.google.internal"
+    }
+
     private fun postJsonRpcSync(
         prefs: SharedPreferences,
         method: String,
         params: JSONObject
     ): McpResponse {
-        val endpoint = prefs.getString(KEY_MCP_ENDPOINT, DEFAULT_MCP_ENDPOINT)?.trim().orEmpty()
-        if (endpoint.isBlank() || (!endpoint.startsWith("http://") && !endpoint.startsWith("https://"))) {
-            return McpResponse(false, "Invalid MCP endpoint URL. Expected http://127.0.0.1:8787/mcp or https://...")
+        if (AppLockManager.isDuressSessionActive()) {
+            sessionId = null
+            lastEndpoint = ""
+            return McpResponse(false, "MCP Bridge is unavailable in this session.")
         }
-        val token = prefs.getString(KEY_MCP_BEARER_TOKEN, "").orEmpty().trim()
+        val endpoint = prefs.getString(KEY_MCP_ENDPOINT, DEFAULT_MCP_ENDPOINT)?.trim().orEmpty()
+        if (endpoint != lastEndpoint) {
+            sessionId = null
+            lastEndpoint = endpoint
+        }
+        val urlCheck = ModelUrlPolicy.evaluateModelUrl(endpoint)
+        if (urlCheck !is ModelUrlPolicy.UrlCheckResult.Allowed) {
+            return McpResponse(false, "Invalid MCP endpoint URL. Use http://127.0.0.1:8787/mcp or https://...")
+        }
+        val parsedUrl = runCatching { URL(endpoint) }.getOrNull()
+            ?: return McpResponse(false, "Malformed MCP endpoint URL.")
+        if (isBlockedMetadataHost(parsedUrl.host)) {
+            return McpResponse(false, "Blocked link-local or metadata host.")
+        }
+        val token = NoBackupSecretStore.readMcpBearerToken(prefs)
         val payload = JSONObject().apply {
             put("jsonrpc", "2.0")
             put("id", rpcId.getAndIncrement())
@@ -172,10 +201,11 @@ class LocalMcpBridgeClient {
 
         var conn: HttpURLConnection? = null
         return try {
-            conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+            conn = (parsedUrl.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
+                instanceFollowRedirects = false
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 // Guard #3: Modern Streamable HTTP MCP Accept + Mcp-Session-Id headers
@@ -196,9 +226,26 @@ class LocalMcpBridgeClient {
             }
 
             val code = conn.responseCode
+            if (code in listOf(301, 302, 303, 307, 308)) {
+                return McpResponse(false, "MCP redirect blocked (HTTP $code) to prevent token leakage.")
+            }
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val body = if (stream != null) {
-                BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { it.readText() }
+                stream.use { input ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(8 * 1024)
+                    var total = 0
+                    while (true) {
+                        val r = input.read(buf)
+                        if (r <= 0) break
+                        total += r
+                        if (total > MAX_RESPONSE_BYTES) {
+                            throw java.io.IOException("MCP response exceeded 512 KB cap")
+                        }
+                        out.write(buf, 0, r)
+                    }
+                    String(out.toByteArray(), Charsets.UTF_8)
+                }
             } else ""
 
             if (code !in 200..299) {
@@ -261,6 +308,7 @@ class LocalMcpBridgeClient {
         const val KEY_MCP_BEARER_TOKEN = "mcp_bearer_token"
         const val DEFAULT_MCP_ENDPOINT = "http://127.0.0.1:8787/mcp"
         const val MAX_AUDIT = 25
+        private const val MAX_RESPONSE_BYTES = 512 * 1024
         private const val CONNECT_TIMEOUT_MS = 5000
         private const val READ_TIMEOUT_MS = 12000
 
@@ -274,7 +322,7 @@ class LocalMcpBridgeClient {
         fun redactedDiagnosticsSummary(prefs: SharedPreferences): String {
             val enabled = isEnabled(prefs)
             val endpoint = prefs.getString(KEY_MCP_ENDPOINT, DEFAULT_MCP_ENDPOINT).orEmpty().ifBlank { DEFAULT_MCP_ENDPOINT }
-            val hasToken = !prefs.getString(KEY_MCP_BEARER_TOKEN, "").isNullOrBlank()
+            val hasToken = NoBackupSecretStore.hasMcpBearerToken(prefs)
             val tokenState = if (hasToken) "configured (redacted)" else "not set"
             return "MCP Bridge: ${if (enabled) "ON" else "OFF"} · Endpoint: $endpoint · Token: $tokenState"
         }

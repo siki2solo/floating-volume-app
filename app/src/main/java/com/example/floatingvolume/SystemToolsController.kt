@@ -431,6 +431,10 @@ class SystemToolsController(
     private lateinit var tvShellOutput: TextView
 
     fun attach() {
+        if (AppLockManager.isDuressSessionActive()) {
+            hostContainer.removeAllViews()
+            return
+        }
         isDetached.set(false)
         PackageInstallStatusReceiver.setListener(this)
         if (localAdbEngine == null) {
@@ -453,6 +457,10 @@ class SystemToolsController(
     }
 
     fun refresh() {
+        if (AppLockManager.isDuressSessionActive()) {
+            hostContainer.removeAllViews()
+            return
+        }
         if (!uiBuilt || isDetached.get()) return
         updateAdbHeaderUi()
         updateAccordionVisibility()
@@ -4724,6 +4732,7 @@ class SystemToolsController(
     // ---- Dual-Mode Shell (UID 2000 or Sandbox sh fallback) ----
 
     private fun runShellCommand(rawCommand: String, skipDangerCheck: Boolean = false) {
+        if (AppLockManager.isDuressSessionActive()) return
         val command = rawCommand.trim()
         if (command.isEmpty()) {
             Toast.makeText(activity, "Enter a command first", Toast.LENGTH_SHORT).show()

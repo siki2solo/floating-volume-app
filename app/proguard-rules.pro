@@ -33,9 +33,10 @@
 
 # Keep Ferrite Game Hub & Sketch Activity class names targeted (manifest-registered, no wildcard member keep)
 -keep class com.example.floatingvolume.gamehub.GameHubActivity
+-keep class com.example.floatingvolume.gamehub.chess.ChessStudioActivity
+-keep class com.example.floatingvolume.gamehub.games.ArcadeGameHostActivity
 -keep class com.example.floatingvolume.gamehub.ReactionDuelView
 -keep class com.example.floatingvolume.sketch.SketchMiniActivity
--keep class com.example.floatingvolume.MainActivityDiscreet
 -keep class com.example.floatingvolume.PresetPickerWidgetProvider
 -keep class com.example.floatingvolume.GamingPresetTileService
 -keep class com.example.floatingvolume.QuickSketchTileService

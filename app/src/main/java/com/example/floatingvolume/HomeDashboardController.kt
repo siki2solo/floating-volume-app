@@ -672,23 +672,19 @@ class HomeDashboardController(
             refresh()
         }
 
-        // Guard #2: Extra Dim tile verifies overlay permission + auto-starts service if stopped
+        // Guard #2: Extra Dim tile routes through ExtraDimActions for surface sync
         tileHomeExtraDim?.setOnClickListener {
             val currentlyEnabled = prefs.getBoolean(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED, false)
             val serviceRunning = FloatingVolumeService.isInstanceRunning
             val targetEnable = if (!serviceRunning) true else !currentlyEnabled
-            if (targetEnable) {
-                if (!Settings.canDrawOverlays(activity)) {
-                    Toast.makeText(activity, "Grant Overlay permission first to enable Extra Dim.", Toast.LENGTH_SHORT).show()
-                    onRequestOverlayPermission()
-                    return@setOnClickListener
-                }
-                prefs.edit().putBoolean(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED, true).apply()
-                if (!serviceRunning) {
-                    onEnsureServiceStarted()
-                }
-            } else {
-                prefs.edit().putBoolean(FloatingVolumeService.KEY_EXTRA_DIM_ENABLED, false).apply()
+            if (targetEnable && !Settings.canDrawOverlays(activity)) {
+                Toast.makeText(activity, "Grant Overlay permission first to enable Extra Dim.", Toast.LENGTH_SHORT).show()
+                onRequestOverlayPermission()
+                return@setOnClickListener
+            }
+            ExtraDimActions.setEnabled(activity, targetEnable)
+            if (targetEnable && !serviceRunning) {
+                onEnsureServiceStarted()
             }
             refresh()
         }
@@ -1192,7 +1188,14 @@ class HomeDashboardController(
         }
 
         // Auto-collapse verbose warning banners once permissions are healthy
-        tvHomeServiceHint?.visibility = if (hasOverlay && running) View.GONE else View.VISIBLE
+        val bootWarn = BootRecoveryState.warningBannerText(prefs)
+            ?: ProcessHealthReporter.latestUnexpectedExitBanner(activity)
+        if (bootWarn != null) {
+            tvHomeServiceHint?.text = bootWarn
+            tvHomeServiceHint?.visibility = View.VISIBLE
+        } else {
+            tvHomeServiceHint?.visibility = if (hasOverlay && running) View.GONE else View.VISIBLE
+        }
         cardHomeAccessibilityTip?.visibility = if (hasA11y) View.GONE else View.VISIBLE
     }
 

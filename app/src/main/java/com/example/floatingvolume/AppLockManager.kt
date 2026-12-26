@@ -1169,7 +1169,7 @@ class AppLockManager(
         const val FILE_AUDIO_GUARD_SNAPSHOT = "audio_guard_snapshot.json"
         const val ANTI_TAMPER_GRACE_MS = 60_000L
         const val TEMP_STEALTH_UNLOCK_5M_MS = 5 * 60_000L
-        const val PBKDF2_ITERATIONS = 120_000
+        const val PBKDF2_ITERATIONS = 310_000
         const val SALT_BYTES = 16
         const val KEY_BITS = 256
         const val MAX_LOCKOUT_MS = 10 * 60_000L
@@ -1288,6 +1288,7 @@ class AppLockManager(
                 SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
             } finally {
                 spec.clearPassword()
+                chars.fill('\u0000')
             }
         }
 

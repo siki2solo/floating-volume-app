@@ -318,17 +318,38 @@ class GoogleLensSearchClient(
                     val b64 = cleanUrl.substringAfter("base64,")
                     val bytes = Base64.decode(b64, Base64.DEFAULT)
                     decodeSampledBitmap(bytes, 240)
-                } else if (cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://")) {
-                    val conn = (URL(cleanUrl).openConnection() as HttpURLConnection).apply {
+                } else if (cleanUrl.startsWith("https://")) {
+                    val parsedThumb = URL(cleanUrl)
+                    val thumbHost = parsedThumb.host.lowercase(java.util.Locale.ROOT)
+                    val isGoogleHost = thumbHost == "google.com" || thumbHost.endsWith(".google.com") ||
+                        thumbHost == "googleusercontent.com" || thumbHost.endsWith(".googleusercontent.com")
+                    val conn = (parsedThumb.openConnection() as HttpURLConnection).apply {
                         connectTimeout = 9000
                         readTimeout = 9000
-                        instanceFollowRedirects = true
+                        instanceFollowRedirects = false
                         setRequestProperty("User-Agent", MOBILE_CHROME_UA)
-                        val ck = try { CookieManager.getInstance().getCookie(cleanUrl) } catch (_: Exception) { null }
-                        if (!ck.isNullOrBlank()) setRequestProperty("Cookie", ck)
+                        if (isGoogleHost) {
+                            val ck = try { CookieManager.getInstance().getCookie(cleanUrl) } catch (_: Exception) { null }
+                            if (!ck.isNullOrBlank()) setRequestProperty("Cookie", ck)
+                        }
                     }
                     if (conn.responseCode in 200..299) {
-                        val bytes = conn.inputStream.use { it.readBytes() }
+                        val maxBytes = 5 * 1024 * 1024
+                        val bytes = conn.inputStream.use { input ->
+                            val out = java.io.ByteArrayOutputStream()
+                            val buf = ByteArray(16 * 1024)
+                            var total = 0
+                            while (true) {
+                                val r = input.read(buf)
+                                if (r <= 0) break
+                                total += r
+                                if (total > maxBytes) {
+                                    throw java.io.IOException("Thumbnail exceeded 5 MB cap")
+                                }
+                                out.write(buf, 0, r)
+                            }
+                            out.toByteArray()
+                        }
                         conn.disconnect()
                         decodeSampledBitmap(bytes, 240)
                     } else {
@@ -378,7 +399,11 @@ class GoogleLensSearchClient(
                 context.startActivity(chooser)
             }
         } catch (_: Exception) {
-            Toast.makeText(context, "Unable to open Google Lens app", Toast.LENGTH_SHORT).show()
+            FerriteBannerHost.show(
+                context = context,
+                message = "Unable to open Google Lens app",
+                tone = FerriteBannerHost.Tone.WARNING
+            )
         }
     }
 

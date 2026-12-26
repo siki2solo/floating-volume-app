@@ -129,7 +129,7 @@
                 <TextView
                     android:id="@+id/btnHomeGuidedSetup"
                     android:layout_width="0dp"
-                    android:layout_height="40dp"
+                    android:layout_height="48dp"
                     android:layout_weight="1"
                     android:layout_marginEnd="6dp"
                     android:background="@drawable/bg_subcard_amoled"
@@ -145,7 +145,7 @@
                 <TextView
                     android:id="@+id/btnHomeRestartService"
                     android:layout_width="0dp"
-                    android:layout_height="40dp"
+                    android:layout_height="48dp"
                     android:layout_weight="0.9"
                     android:layout_marginEnd="6dp"
                     android:background="@drawable/bg_subcard_amoled"
@@ -161,7 +161,7 @@
                 <TextView
                     android:id="@+id/btnHomeTestPanel"
                     android:layout_width="0dp"
-                    android:layout_height="40dp"
+                    android:layout_height="48dp"
                     android:layout_weight="1.1"
                     android:background="@drawable/bg_subcard_amoled"
                     android:tag="amoled_subcard"
@@ -620,7 +620,8 @@
                 <TextView
                     android:id="@+id/btnHomeAiStatePill"
                     android:layout_width="wrap_content"
-                    android:layout_height="34dp"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
                     android:layout_marginStart="8dp"
                     android:clickable="true"
                     android:focusable="true"
@@ -749,7 +750,8 @@
                 <TextView
                     android:id="@+id/btnHomeNightStudyUndo"
                     android:layout_width="wrap_content"
-                    android:layout_height="36dp"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
                     android:clickable="true"
                     android:focusable="true"
                     android:gravity="center"
@@ -886,7 +888,8 @@
                 <TextView
                     android:id="@+id/btnHomeVolumeUndo"
                     android:layout_width="wrap_content"
-                    android:layout_height="34dp"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
                     android:clickable="true"
                     android:focusable="true"
                     android:gravity="center"

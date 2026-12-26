@@ -6574,6 +6574,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val KEY_TRANSPARENCY_PCT = "transparency_pct"
         const val KEY_OVERLAY_COLOR = "overlay_color"
         const val KEY_POSITION_LOCKED = "position_locked"
+        // Dark-only theme: retained for legacy prefs & v7.x backup compatibility (always treated as true).
         const val KEY_DARK_THEME = "dark_theme"
         const val KEY_ROTATE_TOAST = "rotate_toast"
 

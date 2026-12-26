@@ -424,6 +424,11 @@ class AsmChatPanelController(
     private val downloadDetailMap = mutableMapOf<String, String>()
 
     fun attach() {
+        if (AppLockManager.isDuressSessionActive()) {
+            chatHost.removeAllViews()
+            modelsHost.removeAllViews()
+            return
+        }
         renderedDarkTheme = isDarkTheme
         initTts()
         buildChatUi()
@@ -1733,6 +1738,7 @@ class AsmChatPanelController(
     // -------------------------------------------------------------------------
 
     private fun renderChatMessages() {
+        if (AppLockManager.isDuressSessionActive()) return
         chatList.removeAllViews()
         tvSessionTitle.text = "${activeSession.title} ▾"
         updateToggleLabels()
@@ -3636,6 +3642,7 @@ class AsmChatPanelController(
     }
 
     fun renderModelsList() {
+        if (AppLockManager.isDuressSessionActive()) return
         if (!::modelsListContainer.isInitialized) return
         if (::tvModelsStorageBar.isInitialized) {
             tvModelsStorageBar.text = buildStorageSummaryText()

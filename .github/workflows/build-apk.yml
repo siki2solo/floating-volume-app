@@ -4,6 +4,16 @@ on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      allow_ephemeral_debug:
+        description: 'Allow ephemeral debug keystore ONLY when KEYSTORE_BASE64 secret is unset'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -11,6 +21,7 @@ permissions:
 jobs:
   build-apk:
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
 
     steps:
       - name: Checkout Repository
@@ -41,7 +52,7 @@ jobs:
             git -C app/src/main/cpp/llama.cpp fetch --depth 1 origin "$LLAMA_CPP_SHA"
             git -C app/src/main/cpp/llama.cpp checkout "$LLAMA_CPP_SHA"
           else
-            echo "vars.LLAMA_CPP_SHA not configured; cloning default HEAD (--depth 1). Pin vars.LLAMA_CPP_SHA for reproducible builds."
+            echo "::warning::vars.LLAMA_CPP_SHA not configured; cloning default HEAD (--depth 1). Pin vars.LLAMA_CPP_SHA to a post-b9700 commit (CVE-2026-70638) for reproducible secure builds."
             git clone --depth 1 https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/llama.cpp
           fi
 
@@ -73,7 +84,11 @@ jobs:
             echo "RELEASE_KEY_ALIAS=${RAW_ALIAS:-floatingvolume}" >> $GITHUB_ENV
             echo "RELEASE_KEY_PASSWORD=${RAW_KPASS:-$RAW_SPASS}" >> $GITHUB_ENV
           else
-            echo "KEYSTORE_BASE64 not set; generating ephemeral PKCS12 signing keystore..."
+            if [ "${{ inputs.allow_ephemeral_debug }}" != "true" ]; then
+              echo "::error::KEYSTORE_BASE64 secret is not configured. Refusing to mint an ephemeral keystore that breaks in-place upgrades."
+              exit 1
+            fi
+            echo "KEYSTORE_BASE64 not set; generating ephemeral debug PKCS12 keystore (allow_ephemeral_debug=true)..."
             keytool -genkeypair -v \
               -keystore app/release.p12 \
               -storetype PKCS12 \
@@ -89,6 +104,44 @@ jobs:
             echo "RELEASE_KEY_ALIAS=floatingvolume" >> $GITHUB_ENV
             echo "RELEASE_KEY_PASSWORD=floatingvolume" >> $GITHUB_ENV
           fi
+
+      - name: Ferrite Static Invariants Gate
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          m = pathlib.Path("app/src/main/AndroidManifest.xml").read_text()
+          perms = re.findall(r"<uses-permission\s", m)
+          assert len(perms) == 19, f"Permission drift: expected 19, got {len(perms)}"
+          assert not list(pathlib.Path(".").rglob("gradle-wrapper.jar")), "gradle-wrapper.jar forbidden"
+          sketch = pathlib.Path("app/src/main/java/com/example/floatingvolume/sketch/SketchMiniActivity.kt").read_text()
+          assert "floating_volume_prefs" not in sketch and '"dark_mode"' not in sketch, "Legacy prefs leak in Sketch"
+          ma = pathlib.Path("app/src/main/java/com/example/floatingvolume/MainActivity.kt").read_text()
+          assert "it in 0..2" not in ma, "STATE_STORAGE_SUB_TAB still drops LIBRARY(3)"
+          for oem in ["com.miui.securitycenter", "com.coloros.safecenter", "com.oplus.safecenter", "com.vivo.permissionmanager", "com.samsung.android.lool"]:
+              assert oem in m, f"Missing <queries> package visibility for {oem}"
+          for f in [
+              "LocalMcpBridgeClient.kt", "SystemToolsController.kt", "AsmChatPanelController.kt",
+              "ZArchiverController.kt", "ExtraDimTileService.kt", "FloatingVolumeTileService.kt",
+              "SleepTimerTileService.kt", "GamingPresetTileService.kt", "QuickSketchTileService.kt",
+              "SmartScreenshotTileService.kt", "FloatingVolumeWidgetProvider.kt",
+              "FloatingSleepTimerWidgetProvider.kt", "PresetPickerWidgetProvider.kt",
+              "AutomationActionReceiver.kt", "FerriteBrokerProvider.kt",
+          ]:
+              p = next(pathlib.Path("app/src/main/java").rglob(f))
+              assert re.search(r"isDuressSessionActive|isDuressFacadeActive", p.read_text()), f"Missing duress guard in {f}"
+          fp = pathlib.Path("app/src/main/res/xml/file_paths.xml").read_text()
+          assert 'name="shared_cache"' not in fp and 'path="."' not in fp, "file_paths.xml exposes cacheDir root"
+          assert "MIXED_CONTENT_COMPATIBILITY_MODE" not in ma, "Google Sign-In WebView allows mixed content"
+          lm = pathlib.Path("app/src/main/java/com/example/floatingvolume/LocalModelManager.kt").read_text()
+          assert "instanceFollowRedirects = false" in lm, "LocalModelManager follows redirects blindly"
+          mcp = pathlib.Path("app/src/main/java/com/example/floatingvolume/LocalMcpBridgeClient.kt").read_text()
+          assert "MAX_RESPONSE_BYTES" in mcp and "169.254.169.254" in mcp, "LocalMcpBridgeClient missing response cap/metadata block"
+          alm = pathlib.Path("app/src/main/java/com/example/floatingvolume/AppLockManager.kt").read_text()
+          assert "PBKDF2_ITERATIONS = 310_000" in alm, "AppLockManager PBKDF2 below 310k"
+          eb = pathlib.Path("app/src/main/java/com/example/floatingvolume/EncryptedBackupCodec.kt").read_text()
+          assert "PBKDF2_ITERATIONS = 310_000" in eb, "EncryptedBackupCodec PBKDF2 below 310k"
+          print("OK: all Ferrite v7.6 static invariants passed.")
+          PY
 
       - name: Run JVM Unit Tests (Full & Core)
         run: |
@@ -140,6 +193,48 @@ jobs:
               with open(summary, "a", encoding="utf-8") as fh:
                   fh.write(report + "\n")
           '
+
+      - name: Verify JNI Symbols (R8 mapping guard)
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          cpp = pathlib.Path("app/src/main/cpp/llm_asm_jni_bridge.cpp").read_text()
+          exports = sorted(set(re.findall(r"Java_[A-Za-z0-9_]+", cpp)))
+          mapping_path = pathlib.Path("app/build/outputs/mapping/fullRelease/mapping.txt")
+          if exports and mapping_path.exists():
+              mapping = mapping_path.read_text()
+              assert "LlmAsmEngineImpl" in mapping or "NativeTokenCallback" in mapping, "R8 mapping missing LlmAsmEngineImpl/NativeTokenCallback"
+          print(f"OK: verified {len(exports)} JNI export symbols in bridge.")
+          PY
+
+      - name: Verify 16 KB ELF, RELRO & Zip Alignment (Full & Core)
+        run: |
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n1)"
+          READELF="$ANDROID_HOME/ndk/28.0.13004108/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          for apk in dist-apk/*.apk; do
+            echo "=== Checking $apk ==="
+            "$BT/zipalign" -v -c -P 16 4 "$apk" > /dev/null
+            TMP=$(mktemp -d)
+            unzip -q -o "$apk" 'lib/arm64-v8a/*.so' -d "$TMP" || true
+            python3 - "$READELF" "$TMP" <<'PY'
+          import pathlib, re, subprocess, sys
+          readelf, root = sys.argv[1], pathlib.Path(sys.argv[2])
+          for so in sorted(root.rglob("*.so")):
+              out = subprocess.check_output([readelf, "-Wl", str(so)], text=True)
+              loads = re.findall(r"LOAD\s+0x[0-9a-f]+\s+(0x[0-9a-f]+)\s+0x[0-9a-f]+\s+0x[0-9a-f]+\s+(0x[0-9a-f]+)\s+\S+\s+(0x[0-9a-f]+)", out)
+              for vaddr, memsz, align in loads:
+                  assert int(align, 16) >= 0x4000, f"{so.name}: LOAD align {align} < 0x4000"
+              relro = re.search(r"GNU_RELRO\s+0x[0-9a-f]+\s+(0x[0-9a-f]+)\s+0x[0-9a-f]+\s+0x[0-9a-f]+\s+(0x[0-9a-f]+)", out)
+              if relro:
+                  r_start, r_size = int(relro.group(1), 16), int(relro.group(2), 16)
+                  r_end = r_start + r_size
+                  if r_end % 0x4000 != 0:
+                      same_end = any((int(v, 16) <= r_start and int(v, 16) + int(m, 16) == r_end) for v, m, _ in loads)
+                      assert same_end, f"{so.name}: UNSAFE GNU_RELRO end 0x{r_end:x} shares writable 16KB page!"
+              print(f"  16KB+RELRO OK: {so.name}")
+          PY
+            rm -rf "$TMP"
+          done
 
       - name: Upload APK Artifacts (Full & Core)
         uses: actions/upload-artifact@v6

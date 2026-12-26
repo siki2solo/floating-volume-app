@@ -235,7 +235,7 @@ object HeaderSearchIndex {
             SearchEntry("set_safety", "Headphone Safety Cap", "Hard ceiling to protect hearing", CAT_SETTINGS, "hearing cap max volume protect", "sheet", "safety", false, true),
             SearchEntry("set_backup", "Backup & Restore JSON", "Export, validate & rollback", CAT_SETTINGS, "export import json reset", "sheet", "backup", false, false),
             SearchEntry("set_perms", "Permissions & Autostart", "Overlay, accessibility & boot recovery", CAT_SETTINGS, "boot fgs autostart battery fix", "tab", "4:1", false, true),
-            SearchEntry("set_theme", "Theme & Appearance", "AMOLED Dark, Light & System Auto", CAT_SETTINGS, "dark light amoled color", "action", "theme", false, true),
+            SearchEntry("toggle_overlay", "Overlay Service On/Off", "Start or stop the floating volume handle", CAT_SETTINGS, "overlay service power toggle on off", "action", "toggle_overlay", false, true),
             SearchEntry("set_sketch", "Ferrite Sketch", "Drawing & annotation canvas", CAT_LIBRARY, "draw sketch canvas annotate", "activity", "sketch", false, false),
             SearchEntry("set_gamehub", "Game Hub", "Crosshair, Touch-Lock & mini-games", CAT_LIBRARY, "game crosshair touch lock", "activity", "gamehub", false, false),
             SearchEntry("lib_vault", "Unified Library", "Saved notes, images & snapshots", CAT_LIBRARY, "library vault saved media", "tab", "2:0:library", false, false),

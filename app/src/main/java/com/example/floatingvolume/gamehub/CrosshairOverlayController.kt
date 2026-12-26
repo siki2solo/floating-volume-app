@@ -399,6 +399,26 @@ object CrosshairOverlayController {
         ensureMain { hideTouchLockInternal() }
     }
 
+    /**
+     * Dismisses an already-running Touch-Lock immediately when an auth gate,
+     * lock overlay, screen-off, or active voice call mode is detected.
+     */
+    fun autoPauseIfBlocked(context: Context): Boolean {
+        val appCtx = context.applicationContext
+        val audioMgr = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val pauseReason = OverlayCoordinator.shouldAutoPauseTouchLock(
+            isAuthOrShieldActive = DeviceAppLockOverlay.isShieldOrAudioGuardActive(),
+            isScreenOff = false,
+            audioMode = audioMgr?.mode ?: AudioManager.MODE_NORMAL,
+            canDrawOverlays = canDrawOverlays(appCtx)
+        )
+        if (pauseReason != null || AppLockManager.isDuressSessionActive()) {
+            hideTouchLock()
+            return true
+        }
+        return false
+    }
+
     fun hideAllForDuressOrShutdown() {
         ensureMain {
             hideTouchLockInternal()

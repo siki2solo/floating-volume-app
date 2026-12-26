@@ -35,4 +35,9 @@
     <string name="backup_encrypted_label">Encrypt Backup (.ferritebak)</string>
     <string name="search_settings_hint">Search settings across tabs…</string>
     <string name="crash_logs_title">Crash &amp; Diagnostics Log</string>
+    <string name="cd_overlay_power">Toggle floating volume overlay on or off</string>
+    <string name="cd_search">Search settings, presets, library, files, and AI</string>
+    <string name="cd_sketch">Open Ferrite Sketch</string>
+    <string name="cd_game_hub">Open Ferrite Game Hub</string>
+    <string name="cd_app_lock">App Lock settings and quick lock</string>
 </resources>

@@ -3,21 +3,21 @@
     android:id="@+id/appRootFrame"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@color/bg_screen">
+    android:background="@drawable/bg_ambient_cyber_glow">
 
 <LinearLayout
     android:id="@+id/mainRootLayout"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
-    android:background="@color/bg_screen">
+    android:background="@android:color/transparent">
 
     <!-- Sticky Compact App Header (360dp + 1.3x font-scale safe 2-row right cluster) -->
     <LinearLayout
         android:id="@+id/layoutActivityHeader"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:background="@color/bg_screen"
+        android:background="@android:color/transparent"
         android:orientation="horizontal"
         android:gravity="center_vertical"
         android:paddingStart="10dp"
@@ -41,7 +41,7 @@
             android:layout_weight="1"
             android:orientation="vertical">
 
-            <!-- Row 1: Brand + GAME pill + Standby/RAM telemetry pill + Theme toggle -->
+            <!-- Row 1: Brand + Preset pill + Standby/RAM telemetry pill + Overlay Power Pill -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -77,8 +77,8 @@
                 <FrameLayout
                     android:id="@+id/layoutGameModePillHit"
                     android:layout_width="wrap_content"
-                    android:layout_height="34dp"
-                    android:minWidth="44dp"
+                    android:layout_height="48dp"
+                    android:minWidth="48dp"
                     android:paddingEnd="3dp"
                     android:clickable="true"
                     android:focusable="true"
@@ -96,7 +96,7 @@
                         android:singleLine="true"
                         android:fontFamily="monospace"
                         android:fontFeatureSettings="tnum"
-                        android:background="@drawable/bg_pill_inactive"
+                        android:background="@drawable/bg_pill_glass"
                         android:text="AUTO"
                         android:textColor="@color/text_secondary"
                         android:textSize="10sp"
@@ -106,7 +106,7 @@
                 <LinearLayout
                     android:id="@+id/layoutHeaderEnginePill"
                     android:layout_width="wrap_content"
-                    android:layout_height="34dp"
+                    android:layout_height="48dp"
                     android:minWidth="48dp"
                     android:gravity="center"
                     android:paddingEnd="3dp"
@@ -119,7 +119,7 @@
                         android:id="@+id/tvHeaderEnginePill"
                         android:layout_width="wrap_content"
                         android:layout_height="24dp"
-                        android:maxWidth="104dp"
+                        android:maxWidth="112dp"
                         android:gravity="center"
                         android:paddingStart="7dp"
                         android:paddingEnd="7dp"
@@ -128,7 +128,7 @@
                         android:ellipsize="end"
                         android:fontFamily="monospace"
                         android:fontFeatureSettings="tnum"
-                        android:background="@drawable/bg_pill_inactive"
+                        android:background="@drawable/bg_pill_glass"
                         android:text="READY"
                         android:textColor="@color/text_secondary"
                         android:textSize="10sp"
@@ -136,29 +136,32 @@
                 </LinearLayout>
 
                 <FrameLayout
-                    android:id="@+id/layoutThemeToggleHit"
-                    android:layout_width="44dp"
-                    android:layout_height="34dp"
+                    android:id="@+id/layoutHeaderServiceHit"
+                    android:layout_width="wrap_content"
+                    android:layout_height="48dp"
+                    android:minWidth="48dp"
                     android:clickable="true"
                     android:focusable="true"
                     android:longClickable="true"
-                    android:contentDescription="Theme toggle. Tap for Dark or Light, long press to cycle System Auto">
+                    android:contentDescription="@string/cd_overlay_power">
 
-                    <ImageButton
-                        android:id="@+id/btnThemeToggle"
-                        android:layout_width="42dp"
-                        android:layout_height="22dp"
+                    <TextView
+                        android:id="@+id/tvHeaderServicePill"
+                        android:layout_width="wrap_content"
+                        android:layout_height="26dp"
                         android:layout_gravity="center"
-                        android:paddingStart="5dp"
-                        android:paddingEnd="22dp"
-                        android:paddingTop="3dp"
-                        android:paddingBottom="3dp"
-                        android:scaleType="fitCenter"
-                        android:clickable="false"
-                        android:focusable="false"
-                        android:importantForAccessibility="no"
-                        android:background="@drawable/bg_pill_inactive"
-                        android:src="@drawable/ic_theme_moon" />
+                        android:gravity="center"
+                        android:paddingStart="8dp"
+                        android:paddingEnd="8dp"
+                        android:maxLines="1"
+                        android:singleLine="true"
+                        android:fontFamily="monospace"
+                        android:fontFeatureSettings="tnum"
+                        android:background="@drawable/bg_pill_glass"
+                        android:text="○ OFF"
+                        android:textColor="#6E7D9B"
+                        android:textSize="10sp"
+                        android:textStyle="bold" />
                 </FrameLayout>
             </LinearLayout>
 
@@ -191,7 +194,7 @@
                 <FrameLayout
                     android:id="@+id/layoutHeaderSearchHit"
                     android:layout_width="38dp"
-                    android:layout_height="44dp"
+                    android:layout_height="48dp"
                     android:clickable="true"
                     android:focusable="true"
                     android:contentDescription="Search settings, presets, library, files, and AI">
@@ -205,6 +208,7 @@
                         android:scaleType="fitCenter"
                         android:clickable="false"
                         android:focusable="false"
+                        android:contentDescription="@string/cd_search"
                         android:importantForAccessibility="no"
                         android:background="@drawable/bg_pill_inactive"
                         android:src="@android:drawable/ic_menu_search" />
@@ -214,7 +218,7 @@
                 <FrameLayout
                     android:id="@+id/layoutHeaderSlot2Reserved"
                     android:layout_width="18dp"
-                    android:layout_height="44dp"
+                    android:layout_height="48dp"
                     android:visibility="invisible"
                     android:clickable="false"
                     android:focusable="false"
@@ -224,7 +228,7 @@
                 <FrameLayout
                     android:id="@+id/layoutSketchHit"
                     android:layout_width="38dp"
-                    android:layout_height="44dp"
+                    android:layout_height="48dp"
                     android:layout_marginStart="2dp"
                     android:clickable="true"
                     android:focusable="true"
@@ -239,6 +243,7 @@
                         android:scaleType="fitCenter"
                         android:clickable="false"
                         android:focusable="false"
+                        android:contentDescription="@string/cd_sketch"
                         android:importantForAccessibility="no"
                         android:background="@drawable/bg_pill_inactive" />
                 </FrameLayout>
@@ -247,7 +252,7 @@
                 <FrameLayout
                     android:id="@+id/layoutGameHubHit"
                     android:layout_width="38dp"
-                    android:layout_height="44dp"
+                    android:layout_height="48dp"
                     android:layout_marginStart="2dp"
                     android:clickable="true"
                     android:focusable="true"
@@ -262,6 +267,7 @@
                         android:scaleType="fitCenter"
                         android:clickable="false"
                         android:focusable="false"
+                        android:contentDescription="@string/cd_game_hub"
                         android:importantForAccessibility="no"
                         android:background="@drawable/bg_pill_inactive" />
                 </FrameLayout>
@@ -270,7 +276,7 @@
                 <FrameLayout
                     android:id="@+id/layoutAppLockHit"
                     android:layout_width="38dp"
-                    android:layout_height="44dp"
+                    android:layout_height="48dp"
                     android:layout_marginStart="2dp"
                     android:clickable="true"
                     android:focusable="true"
@@ -286,6 +292,7 @@
                         android:scaleType="fitCenter"
                         android:clickable="false"
                         android:focusable="false"
+                        android:contentDescription="@string/cd_app_lock"
                         android:importantForAccessibility="no"
                         android:background="@drawable/bg_pill_inactive"
                         android:src="@drawable/ic_app_lock" />

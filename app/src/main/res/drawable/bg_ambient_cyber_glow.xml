@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="#05060B" />
+        </shape>
+    </item>
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:type="radial"
+                android:centerX="0.14"
+                android:centerY="0.04"
+                android:gradientRadius="62%p"
+                android:startColor="#1A38BDF8"
+                android:endColor="#0005060B" />
+        </shape>
+    </item>
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:type="radial"
+                android:centerX="0.88"
+                android:centerY="0.03"
+                android:gradientRadius="56%p"
+                android:startColor="#16A855F7"
+                android:endColor="#0005060B" />
+        </shape>
+    </item>
+</layer-list>

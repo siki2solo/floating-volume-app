@@ -17,7 +17,7 @@ import javax.crypto.spec.SecretKeySpec
 object EncryptedBackupCodec {
 
     private const val MAGIC_HEADER = "FERRITEBAK_V1"
-    private const val PBKDF2_ITERATIONS = 100_000
+    private const val PBKDF2_ITERATIONS = 310_000
     private const val KEY_BITS = 256
     private const val SALT_BYTES = 16
     private const val IV_BYTES = 12
@@ -39,7 +39,7 @@ object EncryptedBackupCodec {
     )
 
     fun encryptJsonPayload(plainJson: String, passphrase: String): String {
-        require(passphrase.length >= 4) { "Passphrase must be at least 4 characters" }
+        require(passphrase.length >= 8) { "Passphrase must be at least 8 characters" }
         val rng = SecureRandom()
         val salt = ByteArray(SALT_BYTES).also { rng.nextBytes(it) }
         val iv = ByteArray(IV_BYTES).also { rng.nextBytes(it) }
@@ -73,6 +73,10 @@ object EncryptedBackupCodec {
         val root = JSONObject(envelopeText.trim())
         if (root.optString("magic") != MAGIC_HEADER) {
             throw IllegalArgumentException("Not a valid .ferritebak encrypted envelope")
+        }
+        val kdf = root.optString("kdf", "PBKDF2WithHmacSHA256")
+        if (kdf != "PBKDF2WithHmacSHA256") {
+            throw IllegalArgumentException("Unsupported backup KDF: $kdf")
         }
         val iterations = root.optInt("iterations", PBKDF2_ITERATIONS).coerceIn(10_000, 600_000)
         val decoder = Base64.getDecoder()
@@ -145,8 +149,18 @@ object EncryptedBackupCodec {
 
     private fun deriveAesKey(passphrase: String, salt: ByteArray, iterations: Int = PBKDF2_ITERATIONS): SecretKeySpec {
         val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-        val spec = PBEKeySpec(passphrase.toCharArray(), salt, iterations, KEY_BITS)
-        val encoded = factory.generateSecret(spec).encoded
-        return SecretKeySpec(encoded, "AES")
+        val chars = passphrase.toCharArray()
+        val spec = PBEKeySpec(chars, salt, iterations, KEY_BITS)
+        val encoded = try {
+            factory.generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+            chars.fill('\u0000')
+        }
+        return try {
+            SecretKeySpec(encoded, "AES")
+        } finally {
+            encoded.fill(0)
+        }
     }
 }

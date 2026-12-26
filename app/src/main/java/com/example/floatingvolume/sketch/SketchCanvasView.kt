@@ -1123,7 +1123,8 @@ class SketchCanvasView(
                                 engine.captureSelection(b, p)
                                 lassoPoints.clear()
                             }
-                            SketchEngine.SelectionMode.POLY_LASSO -> Unit
+                            SketchEngine.SelectionMode.POLY_LASSO,
+                            SketchEngine.SelectionMode.MAGIC_WAND -> Unit
                         }
                         onTransformStateChanged?.invoke()
                     }

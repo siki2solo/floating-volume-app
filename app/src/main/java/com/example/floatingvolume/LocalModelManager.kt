@@ -649,24 +649,70 @@ class LocalModelManager(
             var connection: HttpURLConnection? = null
             try {
                 val existingBytes = if (partFile.exists()) partFile.length() else 0L
-                val mirrorTag = if (mirrorUrl.contains("hf-mirror")) "Mirror" else "HF"
+                val isHfHost = ModelUrlPolicy.isAllowedHfPageUrl(mirrorUrl)
+                val mirrorTag = if (URL(mirrorUrl).host.equals("hf-mirror.com", ignoreCase = true)) "Mirror" else "HF"
                 mainHandler.post {
                     onProgress(progressBase, "$stageLabel: Connecting $mirrorTag (${mirrorIdx + 1}/${mirrors.size})...")
                 }
-                connection = (URL(mirrorUrl).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 20_000
-                    readTimeout = 45_000
-                    instanceFollowRedirects = true
-                    setRequestProperty("User-Agent", "Ferrite-v6.0.1-Android")
-                    if (hfToken.isNotBlank() && (mirrorUrl.contains("huggingface.co") || mirrorUrl.contains("hf-mirror.com"))) {
-                        setRequestProperty("Authorization", "Bearer $hfToken")
-                    }
-                    if (existingBytes > 0L) {
-                        setRequestProperty("Range", "bytes=$existingBytes-")
-                    }
+                val initialParsed = URL(mirrorUrl)
+                val initialHost = initialParsed.host.lowercase(java.util.Locale.ROOT)
+                val initialProto = initialParsed.protocol.lowercase(java.util.Locale.ROOT)
+                if (initialProto != "https" && initialProto != "http") {
+                    lastError = "Unsupported URL scheme"
+                    continue
                 }
-
-                val code = connection.responseCode
+                var activeUrl = mirrorUrl
+                var redirectsLeft = 5
+                var activeConn: HttpURLConnection? = null
+                var code = -1
+                while (true) {
+                    val curParsed = URL(activeUrl)
+                    val curHost = curParsed.host.lowercase(java.util.Locale.ROOT)
+                    val curProto = curParsed.protocol.lowercase(java.util.Locale.ROOT)
+                    if (initialProto == "https" && curProto != "https") {
+                        lastError = "Blocked insecure HTTPS->HTTP redirect"
+                        activeConn?.disconnect()
+                        activeConn = null
+                        break
+                    }
+                    if (ModelUrlPolicy.evaluateModelUrl(activeUrl) !is ModelUrlPolicy.UrlCheckResult.Allowed) {
+                        lastError = "Blocked disallowed redirect target"
+                        activeConn?.disconnect()
+                        activeConn = null
+                        break
+                    }
+                    val sameOriginHost = curHost == initialHost
+                    activeConn = (curParsed.openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 20_000
+                        readTimeout = 45_000
+                        instanceFollowRedirects = false
+                        setRequestProperty("User-Agent", "Ferrite-v7.6-Android")
+                        if (hfToken.isNotBlank() && isHfHost && sameOriginHost && ModelUrlPolicy.isAllowedHfPageUrl(activeUrl)) {
+                            setRequestProperty("Authorization", "Bearer $hfToken")
+                        }
+                        if (existingBytes > 0L) {
+                            setRequestProperty("Range", "bytes=$existingBytes-")
+                        }
+                    }
+                    code = activeConn.responseCode
+                    if (code in listOf(301, 302, 303, 307, 308)) {
+                        val location = activeConn.getHeaderField("Location")?.trim().orEmpty()
+                        activeConn.disconnect()
+                        activeConn = null
+                        if (location.isBlank() || redirectsLeft <= 0) {
+                            lastError = "Too many or empty redirects"
+                            break
+                        }
+                        activeUrl = URL(curParsed, location).toString()
+                        redirectsLeft--
+                        continue
+                    }
+                    break
+                }
+                connection = activeConn
+                if (connection == null) {
+                    continue
+                }
                 if (code == 401 || code == 403) {
                     lastError = "HF_TOKEN_REQUIRED"
                     continue

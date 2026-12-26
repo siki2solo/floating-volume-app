@@ -63,6 +63,7 @@ class ScreenCaptureConsentActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.decorView.filterTouchesWhenObscured = true
         SmartScreenshotController.consentActivityOpened = true
         try {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager

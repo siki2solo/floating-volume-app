@@ -2080,6 +2080,12 @@ object PureArchiveEngine {
                     onProgress(count, totalBytes, entry.name)
                     continue
                 }
+                val unixMode = ((entry.externalAttr ushr 16) and 0xF000L).toInt()
+                if (unixMode == 0xA000) {
+                    // Security guard: skip Unix symlink entries in ZIP archives
+                    onProgress(count, totalBytes, entry.name)
+                    continue
+                }
                 val payloadOffset = locateZipPayloadOffset(source, entry)
                 val compBytes = ByteArray(entry.compressedSize.toInt())
                 if (compBytes.isNotEmpty()) {
@@ -2100,6 +2106,13 @@ object PureArchiveEngine {
                         val pw = password ?: throw ArchiveEncryptedException("Password required for encrypted ZIP")
                         decryptZipCryptoPayload(compBytes, pw, entry.compressionMethod, entry.flags, entry.dosTime, entry.crc32)
                     }
+                }
+                val maxSingleBombBytes = 50L * 1024L * 1024L
+                if (plainBytes.size.toLong() > maxSingleBombBytes &&
+                    entry.compressedSize > 0L &&
+                    (plainBytes.size.toLong() / entry.compressedSize) > 100L
+                ) {
+                    throw ArchiveLimitExceededException("Blocked suspected Zip-Bomb entry: ${entry.name}")
                 }
                 if (entry.encryptionKind == ZipEncryptionKind.NONE) {
                     val crc = computeCrc32Value(plainBytes)
