@@ -23,3 +23,8 @@
 - **Wave 2**: Full `406` -> `FerriteBannerHost` toast sweep, full `550` hardcoded `android:text` extraction, `<include>` split of `tab_home.xml` / `include_orbs_screenshot.xml`, `kotlinter-gradle:5.4.0` + `lint-baseline.xml`.
 - **Wave 3**: Add `recyclerview:1.4.0`, `lifecycle-*-ktx:2.11.0`, `robolectric:4.18.1`; migrate top 8 lists to `ListAdapter`; strangler-fig decomposition of the 7 god-classes.
 - **Wave 4B**: Isolated branch for `AGP 8.7.3 -> 8.13.0`, `compileSdk/targetSdk = 36`, `litertlm-android:0.19.1 -> 0.21.0` (checking `#5211` transitive collision & removing reflection), and optional `sideload` / `play` flavors.
+
+## v7.6 CI & Unit-Test Fixes
+- Excluded upstream `llama.cpp` Android example wrapper from the `gradle-wrapper.jar` static invariant check.
+- Fixed Kotlin compile errors in `DeviceAppLockOverlay.kt`, `OverlayAndStateActions.kt`, `ChessPgn.kt`, and `ArcadeGameHostActivity.kt`.
+- Updated `SketchProTest.kt` (`FINE_PAPER`, `rawSlices`, `LINEAR`) and `ChessSuiteTest.kt` (`lines.first().move`) to match current production APIs.
