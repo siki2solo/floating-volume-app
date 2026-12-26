@@ -63,7 +63,7 @@ class SketchAndGameHubExtrasTest {
 
     @Test
     fun achievementsDailySeedAndLeaderboards_areDeterministicAndRanked() {
-        assertEquals(12, AchievementEngine.ALL_ACHIEVEMENTS.size)
+        assertEquals(30, AchievementEngine.ALL_ACHIEVEMENTS.size)
         val s1 = AchievementEngine.computeDailySeed(20261224)
         val s2 = AchievementEngine.computeDailySeed(20261224)
         val s3 = AchievementEngine.computeDailySeed(20261225)

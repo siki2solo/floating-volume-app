@@ -65,7 +65,7 @@ class ServiceRecoveryAndUpgradeTest {
             activePresetKey = "active_preset_id",
             saveRollbackSnapshot = true
         )
-        assertFalse(result.newDarkTheme)
+        assertTrue(result.newDarkTheme)
         assertEquals(132, prefs.getInt(FloatingVolumeService.KEY_HEIGHT_DP, 0))
         assertEquals(45, prefs.getInt(FloatingVolumeService.KEY_SLEEP_TIMER_MINUTES, 0))
         assertTrue(SettingsBackupManager.hasUndoRestoreSnapshot(prefs))

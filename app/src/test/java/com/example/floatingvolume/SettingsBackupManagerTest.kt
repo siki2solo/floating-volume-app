@@ -93,8 +93,8 @@ class SettingsBackupManagerTest {
         )
         assertTrue(validation is SettingsBackupManager.BackupValidationResult.Valid)
         val preview = (validation as SettingsBackupManager.BackupValidationResult.Valid).preview
-        assertTrue(preview.willChangeTheme)
-        assertFalse(preview.targetDarkTheme)
+        assertFalse(preview.willChangeTheme)
+        assertTrue(preview.targetDarkTheme)
         assertTrue(preview.skippedReasons.any { it.contains("mcp_bearer_token") })
 
         val result = SettingsBackupManager.restoreBackupJson(
@@ -111,7 +111,7 @@ class SettingsBackupManagerTest {
             saveRollbackSnapshot = true
         )
         assertTrue(result.prevDarkTheme)
-        assertFalse(result.newDarkTheme)
+        assertTrue(result.newDarkTheme)
         assertEquals(34, prefs.getInt(FloatingVolumeService.KEY_WIDTH_DP, 0))
         assertTrue(prefs.getBoolean(FloatingVolumeService.KEY_DND_SYNC_ENABLED, false))
         assertEquals("stealth", prefs.getString(FloatingVolumeService.KEY_DND_PRESET_ID, ""))

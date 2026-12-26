@@ -629,12 +629,8 @@ object SettingsBackupManager {
             }
         }
 
-        val currentDark = prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true)
-        val targetDark = when {
-            s.has("darkTheme") -> s.optBoolean("darkTheme", currentDark)
-            s.has("dark_theme") -> s.optBoolean("dark_theme", currentDark)
-            else -> currentDark
-        }
+        // Dark-only theme: backups carrying darkTheme=false stay on Cyber-Glass Dark.
+        val targetDark = true
         val eqOn = s.optBoolean("eqEnabled", prefs.getBoolean(FloatingVolumeService.KEY_EQ_ENABLED, false))
         val eqPreset = s.optString("eqPresetId", "flat").replaceFirstChar { it.uppercase() }
         val bassPct = s.optInt("bassBoostPct", 0).coerceIn(0, 100)
@@ -666,7 +662,7 @@ object SettingsBackupManager {
                 perAppRuleCount = perAppCount,
                 btRuleCount = btCount,
                 toolboxFavoritesCount = validatedFavCount,
-                willChangeTheme = targetDark != currentDark,
+                willChangeTheme = false,
                 targetDarkTheme = targetDark,
                 eqSummary = eqSummary,
                 validKeyCount = effectiveValidCount,

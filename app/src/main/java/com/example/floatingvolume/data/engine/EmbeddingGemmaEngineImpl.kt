@@ -69,6 +69,7 @@ class EmbeddingGemmaEngineImpl(private val appContext: Context) : Closeable {
                     val setPath = baseBuilder.javaClass.getMethod("setModelAssetPath", String::class.java)
                     setPath.invoke(baseBuilder, modelFile.absolutePath)
                     val baseOptions = baseBuilder.javaClass.getMethod("build").invoke(baseBuilder)
+                        ?: error("BaseOptions.build() returned null")
                     createUniversalEmbedder(baseOptions)
                 }.getOrElse {
                     val bufBuilder = baseOptionsClass.getMethod("builder").invoke(null)
@@ -76,6 +77,7 @@ class EmbeddingGemmaEngineImpl(private val appContext: Context) : Closeable {
                     val setBuf = bufBuilder.javaClass.getMethod("setModelAssetBuffer", ByteBuffer::class.java)
                     setBuf.invoke(bufBuilder, mappedBuf)
                     val baseOptions = bufBuilder.javaClass.getMethod("build").invoke(bufBuilder)
+                        ?: error("BaseOptions.build() returned null")
                     createUniversalEmbedder(baseOptions)
                 }
 
