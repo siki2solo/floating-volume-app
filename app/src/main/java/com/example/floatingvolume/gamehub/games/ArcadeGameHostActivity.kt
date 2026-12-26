@@ -237,7 +237,10 @@ class ArcadeGameHostActivity : AppCompatActivity() {
                 3 -> "Draw!"
                 else -> if (e.turn == 1) "Cyan's Turn" else "Magenta's Turn"
             }
-            if (e.winner == 1) recordDailyIfNeeded("connect4", e.aiDepth * 100, "${e.cols}x${e.rows} AI ${e.aiDepth}")
+            if (e.winner == 1) {
+                val depth = connectView?.aiDepth ?: 3
+                recordDailyIfNeeded("connect4", depth * 100, "${e.cols}x${e.rows} AI $depth")
+            }
         }
         connectView = c4
         addChip("7x6", true) { c4.startNew(ConnectFourEngine(7, 6)) }

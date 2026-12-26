@@ -51,8 +51,7 @@ object ChessPgn {
             } else if (l.isNotEmpty() && !l.startsWith("[")) {
                 sawMoves = true
             }
-            cur.append(line).append('
-')
+            cur.append(line).append('\n')
         }
         if (cur.isNotBlank()) blocks.add(cur.toString().trim())
         return blocks
@@ -180,8 +179,7 @@ object ChessPgn {
         ordered["Result"] = game.result
         game.headers.forEach { (k, v) -> if (!ordered.containsKey(k)) ordered[k] = v }
         ordered.forEach { (k, v) -> sb.append("[").append(k).append(" \"").append(v.replace("\"", "'")).append("\"]\n") }
-        sb.append('
-')
+        sb.append('\n')
         writeMoves(game.moves, 1, sb)
         sb.append(game.result)
         return sb.toString().trim()

@@ -473,7 +473,7 @@ object SleepTimerActions {
         val maxRemainingMs = 12L * 60L * 60L * 1000L
         val remaining = endMs - nowMs
         return if (remaining <= 0L || remaining > maxRemainingMs) {
-            clear(appCtx)
+            cancel(appCtx)
             true
         } else {
             false
