@@ -1,6 +1,5 @@
 package com.example.floatingvolume
 
-import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -55,10 +54,17 @@ object FilesThumbnailLoader {
     }
 
     fun onTrimMemory(level: Int) {
+        val decision = MemoryPressureGuard.decideActions(
+            level = level,
+            availableRamMb = 0,
+            totalRamMb = 0
+        )
         when {
-            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
-                level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> memoryCache.evictAll()
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> memoryCache.trimToSize(MAX_CACHE_BYTES / 3)
+            decision.tier == MemoryPressureGuard.PressureTier.CRITICAL ||
+                decision.tier == MemoryPressureGuard.PressureTier.BACKGROUND ||
+                level == MemoryPressureGuard.CRITICAL_RUNNING_EQUIV -> memoryCache.evictAll()
+            decision.trimThumbnails || level >= MemoryPressureGuard.LOW_RAM_RUNNING_LOW_EQUIV ->
+                memoryCache.trimToSize(MAX_CACHE_BYTES / 3)
         }
     }
 

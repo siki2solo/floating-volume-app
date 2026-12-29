@@ -38,11 +38,19 @@ class FerriteApplication : Application() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        runCatching { FerriteAppIconCache.onTrimMemory(level) }
-        if (TrimMemoryCompat.shouldTrimBackgroundCaches(level)) {
+        val decision = MemoryPressureAndroidHelper.evaluate(this, level)
+        if (decision.trimIconCache) {
+            runCatching { FerriteAppIconCache.onTrimMemory(level) }
+        }
+        if (decision.trimThumbnails) {
+            runCatching { FilesThumbnailLoader.onTrimMemory(level) }
+        }
+        if (decision.pruneStaging || TrimMemoryCompat.shouldTrimBackgroundCaches(level)) {
             runCatching {
                 ZArchiverController.pruneStagingDirs(this, forceAll = false)
             }
+        }
+        if (decision.unloadHeavyModels || TrimMemoryCompat.shouldTrimBackgroundCaches(level)) {
             runCatching {
                 AsmModelOrchestrator.getInstance(this).onTrimMemory(level)
             }
@@ -53,10 +61,11 @@ class FerriteApplication : Application() {
     override fun onLowMemory() {
         super.onLowMemory()
         runCatching { FerriteAppIconCache.clear() }
+        runCatching { FilesThumbnailLoader.clearCache() }
         runCatching { ZArchiverController.pruneStagingDirs(this, forceAll = false) }
         runCatching {
             AsmModelOrchestrator.getInstance(this)
-                .onTrimMemory(TrimMemoryCompat.LEVEL_COMPLETE)
+                .onTrimMemory(MemoryPressureGuard.LEVEL_COMPLETE)
         }
     }
 }

@@ -93,12 +93,8 @@ object BrokerAuthRegistry {
 
     /** Redacts raw Bearer tokens / secret key-value pairs and truncates command text. */
     fun redactCommandForAudit(rawCommand: String, extraSecret: String? = null): String {
-        var out = rawCommand.replace('\r', ' ').replace('\n', ' ').trim()
-        if (!extraSecret.isNullOrBlank()) {
-            out = out.replace(extraSecret, "[REDACTED]")
-        }
-        out = BEARER_REGEX.replace(out, "Bearer [REDACTED]")
-        out = AUTH_KV_REGEX.replace(out) { m -> "${m.groupValues[1]}=[REDACTED]" }
+        val singleLine = rawCommand.replace('\r', ' ').replace('\n', ' ').trim()
+        val out = LogScrubber.scrub(singleLine, transientSecret = extraSecret)
         return if (out.length > MAX_AUDIT_CMD_CHARS) out.substring(0, MAX_AUDIT_CMD_CHARS) + "…" else out
     }
 

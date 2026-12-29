@@ -93,13 +93,30 @@ class BrokerAndTurboTest {
         assertEquals("/exec", parsed.path)
         assertEquals("127.0.0.1:18422", parsed.headers["host"])
 
-        // DNS-rebinding Host validation
-        assertTrue(TermuxHttpBridge.isValidLoopbackHostHeader("127.0.0.1", 18422))
+        // DNS-rebinding Host validation (requires explicit host:port when expectedPort > 0)
+        assertFalse(TermuxHttpBridge.isValidLoopbackHostHeader("127.0.0.1", 18422))
+        assertFalse(TermuxHttpBridge.isValidLoopbackHostHeader("127.0.0.1:9999", 18422))
         assertTrue(TermuxHttpBridge.isValidLoopbackHostHeader("127.0.0.1:18422", 18422))
         assertTrue(TermuxHttpBridge.isValidLoopbackHostHeader("localhost:18422", 18422))
         assertFalse(TermuxHttpBridge.isValidLoopbackHostHeader("evil.example.com:18422", 18422))
         assertFalse(TermuxHttpBridge.isValidLoopbackHostHeader("127.0.0.1.attacker.io", 18422))
         assertFalse(TermuxHttpBridge.isValidLoopbackHostHeader(null, 18422))
+
+        // Origin CSRF rejection + Transfer-Encoding / duplicate Content-Length rejection + 1 MB / 16 KB split
+        assertTrue(TermuxHttpBridge.hasDisallowedOriginHeader(mapOf("origin" to "https://evil.example")))
+        assertFalse(TermuxHttpBridge.hasDisallowedOriginHeader(mapOf("host" to "127.0.0.1:18422")))
+        val (teHdr, teErr) = TermuxHttpBridge.parseHttpRequestHeaderWithReason(
+            "POST /exec HTTP/1.1\r\nHost: 127.0.0.1:18422\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        assertNull(teHdr)
+        assertEquals("Transfer-Encoding not permitted", teErr)
+        val (dupClHdr, dupClErr) = TermuxHttpBridge.parseHttpRequestHeaderWithReason(
+            "POST /exec HTTP/1.1\r\nHost: 127.0.0.1:18422\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n"
+        )
+        assertNull(dupClHdr)
+        assertEquals("Duplicate Content-Length", dupClErr)
+        assertEquals(1_048_576, TermuxHttpBridge.MAX_BODY_BYTES)
+        assertEquals(16 * 1024, TermuxHttpBridge.MAX_COMMAND_BYTES)
 
         // Constant-time Bearer token check
         assertTrue(TermuxHttpBridge.verifyBearerHeader(token, "Bearer $token"))
@@ -108,9 +125,10 @@ class BrokerAndTurboTest {
         assertFalse(TermuxHttpBridge.verifyBearerHeader(null, "Bearer $token"))
         assertFalse(TermuxHttpBridge.verifyBearerHeader(token, "Basic $token"))
 
-        // ferrite-adb script uses loopback curl, never content call
+        // ferrite-adb script uses loopback curl with explicit Host header, never content call
         val script = TermuxHttpBridge.buildTermuxHelperScript(18422, token)
         assertTrue(script.contains("http://127.0.0.1:\$PORT/exec"))
+        assertTrue(script.contains("Host: 127.0.0.1:\$PORT"))
         assertTrue(script.contains("curl "))
         assertTrue(script.contains("Authorization: Bearer \$TOKEN"))
         assertFalse(script.contains("content call"))

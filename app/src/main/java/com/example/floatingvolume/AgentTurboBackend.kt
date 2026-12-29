@@ -124,7 +124,7 @@ object AgentTurboBackend {
     fun isSelfCaptureBlockedByFlagSecure(
         flagSecureActive: Boolean,
         targetIsOwnApp: Boolean
-    ): Boolean = flagSecureActive && targetIsOwnApp
+    ): Boolean = PrivacyFrameGuard.isSelfCaptureBlockedByFlagSecure(flagSecureActive, targetIsOwnApp)
 
     /**
      * Silent screencap -p via DaemonTransportClient.execRawStream capped at 16 MB

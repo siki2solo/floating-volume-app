@@ -291,6 +291,14 @@ class AgentToolEngine(
     @Volatile
     private var lastIndexedSnapshot: List<FloatingAccessibilityService.Companion.IndexedUiNode> = emptyList()
 
+    @Volatile
+    private var lastUiMarks: List<AgentGroundingCore.UiMarkNode> = emptyList()
+
+    @Volatile
+    private var lastUiFingerprint: AgentGroundingCore.TreeFingerprint? = null
+
+    private val dispatchGuard = AgentGroundingCore.DispatchStateGuard()
+
     fun resetCancellation() {
         cancelled.set(false)
         activeConfirmLatch.getAndSet(null)?.countDown()
@@ -413,31 +421,53 @@ class AgentToolEngine(
                 if (!FloatingAccessibilityService.isConnected()) {
                     AgentToolResult(false, call.name, "Accessibility Service is not enabled. Enable FloatingVolume Accessibility first.")
                 } else {
-                    val nodes = FloatingAccessibilityService.inspectInteractiveNodes(context.packageName, 48)
+                    val nodes = FloatingAccessibilityService.inspectInteractiveNodes(context.packageName, AgentGroundingCore.MAX_MARKS)
                     val resolved = if (nodes.isNotEmpty()) {
                         nodes
                     } else {
                         FloatingAccessibilityService.getLastNonFerriteSnapshot().first
                     }
                     lastIndexedSnapshot = resolved
-                    if (resolved.isEmpty()) {
+                    val rawMarks = resolved.map { n ->
+                        AgentGroundingCore.UiMarkNode(
+                            index = n.index,
+                            role = n.role,
+                            label = n.label,
+                            left = n.left,
+                            top = n.top,
+                            right = n.right,
+                            bottom = n.bottom,
+                            isClickable = n.isClickable,
+                            isEditable = n.isEditable,
+                            isScrollable = n.isScrollable,
+                            isPassword = n.role == "PasswordField",
+                            viewIdResName = n.viewIdResName,
+                            packageName = n.packageName
+                        )
+                    }
+                    val curMarks = AgentGroundingCore.SetOfMarkFormatter.buildMarks(rawMarks, AgentGroundingCore.MAX_MARKS)
+                    val prevMarks = lastUiMarks
+                    lastUiMarks = curMarks
+                    lastUiFingerprint = FloatingAccessibilityService.buildTreeFingerprint(
+                        pkgName = curMarks.firstOrNull()?.packageName.orEmpty(),
+                        marks = curMarks,
+                        target = null
+                    )
+                    if (curMarks.isEmpty()) {
                         AgentToolResult(true, call.name, "No external app UI controls cached or visible (Ferrite itself is foregrounded).")
                     } else {
-                        val mapText = resolved.joinToString("\n") { n ->
-                            val tags = buildList {
-                                if (n.isClickable) add("tap")
-                                if (n.isEditable) add("edit")
-                                if (n.isScrollable) add("scroll")
-                            }.joinToString("/")
-                            "[${n.index}] ${n.role} '${n.label}' ($tags)"
-                        }
+                        val rendered = AgentGroundingCore.UiTreeDeltaBuilder.buildDeltaOrFull(
+                            previous = prevMarks,
+                            current = curMarks,
+                            maxChars = AgentGroundingCore.MAX_OUTPUT_CHARS
+                        )
                         val headerNote = if (nodes.isEmpty()) {
                             val cachedPkg = FloatingAccessibilityService.getLastNonFerriteSnapshot().second.ifBlank { "previous app" }
-                            "Cached snapshot from $cachedPkg (${resolved.size} controls, passwords redacted):"
+                            "Cached snapshot from $cachedPkg (${curMarks.size} marks, passwords redacted):"
                         } else {
-                            "Indexed ${resolved.size} controls (passwords redacted):"
+                            "Grounded ${curMarks.size} marks (passwords redacted):"
                         }
-                        AgentToolResult(true, call.name, "$headerNote\n$mapText")
+                        AgentToolResult(true, call.name, "$headerNote\n$rendered")
                     }
                 }
             }
@@ -445,27 +475,93 @@ class AgentToolEngine(
             "ui_tap" -> {
                 val idx = call.args["index"]?.toIntOrNull()
                 val target = lastIndexedSnapshot.firstOrNull { it.index == idx }
+                val markTarget = lastUiMarks.firstOrNull { it.index == idx }
                 if (!FloatingAccessibilityService.isConnected()) {
                     AgentToolResult(false, call.name, "Accessibility Service is not enabled.")
                 } else if (target == null) {
                     AgentToolResult(false, call.name, "UI index #$idx not found. Run ui_inspect first.")
                 } else {
-                    val ok = hideOverlayBeforeGesture {
-                        val a11yOk = FloatingAccessibilityService.tapIndexedNodeFresh(target)
-                        if (a11yOk) true else {
-                            val turbo = tryActiveTurboClient()
-                            if (turbo != null) {
-                                try {
-                                    val cx = (target.left + target.right) / 2
-                                    val cy = (target.top + target.bottom) / 2
-                                    AgentTurboBackend.tap(turbo, cx, cy)
-                                } finally {
-                                    turbo.detach()
+                    val actionKey = "tap_${target.index}_${call.id}"
+                    if (!dispatchGuard.canDispatchOrRetry(actionKey)) {
+                        AgentToolResult(false, call.name, "Action already dispatched; automatic retry blocked.")
+                    } else {
+                        val expectedFp = lastUiFingerprint
+                        if (expectedFp != null) {
+                            runCatching { Thread.sleep(AgentGroundingCore.SETTLE_DELAY_MS) }
+                            val currentNodes = FloatingAccessibilityService.inspectInteractiveNodes(context.packageName, AgentGroundingCore.MAX_MARKS)
+                            val curMarks = AgentGroundingCore.SetOfMarkFormatter.buildMarks(
+                                currentNodes.map { n ->
+                                    AgentGroundingCore.UiMarkNode(
+                                        n.index, n.role, n.label, n.left, n.top, n.right, n.bottom,
+                                        n.isClickable, n.isEditable, n.isScrollable, n.role == "PasswordField",
+                                        n.viewIdResName, n.packageName
+                                    )
                                 }
-                            } else false
+                            )
+                            val curMarkMatch = curMarks.firstOrNull { it.viewIdResName.isNotBlank() && it.viewIdResName == target.viewIdResName }
+                                ?: curMarks.firstOrNull { it.index == target.index }
+                            val curFp = FloatingAccessibilityService.buildTreeFingerprint(
+                                pkgName = curMarks.firstOrNull()?.packageName.orEmpty(),
+                                marks = curMarks,
+                                target = curMarkMatch
+                            ).copy(sequenceToken = expectedFp.sequenceToken)
+                            val verify = AgentGroundingCore.StaleTreeVerifier.verifyPreDispatch(
+                                expected = expectedFp,
+                                current = curFp,
+                                expectedBounds = markTarget?.toRect(),
+                                currentBounds = curMarkMatch?.toRect(),
+                                density = FloatingAccessibilityService.getActiveDisplayDensity()
+                            )
+                            if (verify != AgentGroundingCore.VerifyResult.OK) {
+                                dispatchGuard.markFailed(actionKey)
+                                AgentToolResult(false, call.name, "Aborted stale ui_tap ($verify). Run ui_inspect again.")
+                            } else {
+                                if (!dispatchGuard.markDispatched(actionKey)) {
+                                    AgentToolResult(false, call.name, "Action already dispatched; automatic retry blocked.")
+                                } else {
+                                    val ok = hideOverlayBeforeGesture {
+                                        val a11yOk = FloatingAccessibilityService.tapIndexedNodeFresh(target)
+                                        if (a11yOk) true else {
+                                            val turbo = tryActiveTurboClient()
+                                            if (turbo != null) {
+                                                try {
+                                                    val cx = (target.left + target.right) / 2
+                                                    val cy = (target.top + target.bottom) / 2
+                                                    AgentTurboBackend.tap(turbo, cx, cy)
+                                                } finally {
+                                                    turbo.detach()
+                                                }
+                                            } else false
+                                        }
+                                    }
+                                    if (ok) dispatchGuard.markConfirmed(actionKey) else dispatchGuard.markFailed(actionKey)
+                                    AgentToolResult(ok, call.name, if (ok) "Tapped [${target.index}] '${target.label}'." else "Failed to tap [${target.index}].", isMutating = true)
+                                }
+                            }
+                        } else {
+                            if (!dispatchGuard.markDispatched(actionKey)) {
+                                AgentToolResult(false, call.name, "Action already dispatched; automatic retry blocked.")
+                            } else {
+                                val ok = hideOverlayBeforeGesture {
+                                    val a11yOk = FloatingAccessibilityService.tapIndexedNodeFresh(target)
+                                    if (a11yOk) true else {
+                                        val turbo = tryActiveTurboClient()
+                                        if (turbo != null) {
+                                            try {
+                                                val cx = (target.left + target.right) / 2
+                                                val cy = (target.top + target.bottom) / 2
+                                                AgentTurboBackend.tap(turbo, cx, cy)
+                                            } finally {
+                                                turbo.detach()
+                                            }
+                                        } else false
+                                    }
+                                }
+                                if (ok) dispatchGuard.markConfirmed(actionKey) else dispatchGuard.markFailed(actionKey)
+                                AgentToolResult(ok, call.name, if (ok) "Tapped [${target.index}] '${target.label}'." else "Failed to tap [${target.index}].", isMutating = true)
+                            }
                         }
                     }
-                    AgentToolResult(ok, call.name, if (ok) "Tapped [${target.index}] '${target.label}'." else "Failed to tap [${target.index}].", isMutating = true)
                 }
             }
 
@@ -473,28 +569,47 @@ class AgentToolEngine(
                 val idx = call.args["index"]?.toIntOrNull()
                 val text = call.args["text"].orEmpty()
                 val target = lastIndexedSnapshot.firstOrNull { it.index == idx }
+                val isPasswordTarget = target?.role == "PasswordField"
                 if (!FloatingAccessibilityService.isConnected()) {
                     AgentToolResult(false, call.name, "Accessibility Service is not enabled.")
                 } else if (target == null) {
                     AgentToolResult(false, call.name, "UI index #$idx not found. Run ui_inspect first.")
                 } else {
-                    val ok = hideOverlayBeforeGesture {
-                        val plan = AgentTurboBackend.classifyInputText(text)
-                        val turbo = if (plan.useShellInput) tryActiveTurboClient() else null
-                        if (turbo != null) {
-                            val tapped = try {
-                                val cx = (target.left + target.right) / 2
-                                val cy = (target.top + target.bottom) / 2
-                                AgentTurboBackend.tap(turbo, cx, cy) && AgentTurboBackend.typeSimpleAscii(turbo, text)
-                            } finally {
-                                turbo.detach()
+                    val actionKey = "type_${target.index}_${call.id}"
+                    if (!dispatchGuard.markDispatched(actionKey)) {
+                        AgentToolResult(false, call.name, "Action already dispatched; automatic retry blocked.")
+                    } else {
+                        val summary = TypingCascadePolicy.summarizeAttempt(text, isPassword = isPasswordTarget)
+                        val ok = hideOverlayBeforeGesture {
+                            // Levels 1..3 inside FloatingAccessibilityService (SET_TEXT -> IME_COMMIT -> CLIPBOARD_PASTE banned on secrets/passwords)
+                            val a11yTyped = FloatingAccessibilityService.typeIntoIndexedNodeFresh(target, text)
+                            if (a11yTyped) {
+                                true
+                            } else if (TypingCascadePolicy.isSingleLinePrintableAscii(text)) {
+                                // Level 4: Shell input text fallback (printable single-line ASCII only)
+                                val plan = AgentTurboBackend.classifyInputText(text)
+                                val turbo = if (plan.useShellInput) tryActiveTurboClient() else null
+                                if (turbo != null) {
+                                    try {
+                                        val cx = (target.left + target.right) / 2
+                                        val cy = (target.top + target.bottom) / 2
+                                        AgentTurboBackend.tap(turbo, cx, cy) && AgentTurboBackend.typeSimpleAscii(turbo, text)
+                                    } finally {
+                                        turbo.detach()
+                                    }
+                                } else false
+                            } else {
+                                false
                             }
-                            if (tapped) true else FloatingAccessibilityService.typeIntoIndexedNodeFresh(target, text)
-                        } else {
-                            FloatingAccessibilityService.typeIntoIndexedNodeFresh(target, text)
                         }
+                        if (ok) dispatchGuard.markConfirmed(actionKey) else dispatchGuard.markFailed(actionKey)
+                        AgentToolResult(
+                            ok,
+                            call.name,
+                            if (ok) "Entered $summary into [${target.index}] '${target.label}'." else "Could not type $summary into [${target.index}].",
+                            isMutating = true
+                        )
                     }
-                    AgentToolResult(ok, call.name, if (ok) "Entered text into [${target.index}] '${target.label}'." else "Could not type into [${target.index}].", isMutating = true)
                 }
             }
 

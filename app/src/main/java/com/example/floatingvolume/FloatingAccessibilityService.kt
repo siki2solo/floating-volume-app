@@ -1,8 +1,11 @@
 package com.example.floatingvolume
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -23,6 +26,7 @@ import android.view.inputmethod.InputMethodManager
 import java.util.ArrayDeque
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class FloatingAccessibilityService : AccessibilityService() {
 
@@ -49,6 +53,15 @@ class FloatingAccessibilityService : AccessibilityService() {
         instance = this
         lastConnectedAtMs = System.currentTimeMillis()
         lastErrorCode = 0
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching {
+                val info = serviceInfo
+                if (info != null) {
+                    info.flags = info.flags or AccessibilityServiceInfo.FLAG_INPUT_METHOD_EDITOR
+                    serviceInfo = info
+                }
+            }
+        }
         initAppLockShield()
     }
 
@@ -251,6 +264,7 @@ class FloatingAccessibilityService : AccessibilityService() {
                             lastNonFerriteSnapshot = snap
                             lastNonFerriteSnapshotPkg = pkgName
                             lastNonFerriteSnapshotMs = now
+                            snapshotSequenceToken.incrementAndGet()
                         }
                     }
                 }
@@ -313,6 +327,43 @@ class FloatingAccessibilityService : AccessibilityService() {
 
         @Volatile
         private var lastNonFerriteSnapshotMs: Long = 0L
+
+        private val snapshotSequenceToken = AtomicLong(0L)
+
+        fun getSnapshotSequenceToken(): Long = snapshotSequenceToken.get()
+
+        fun getActiveDisplayDensity(): Float {
+            return runCatching { instance?.resources?.displayMetrics?.density ?: 1f }.getOrDefault(1f).coerceAtLeast(1f)
+        }
+
+        fun buildTreeFingerprint(
+            pkgName: String,
+            marks: List<AgentGroundingCore.UiMarkNode>,
+            target: AgentGroundingCore.UiMarkNode? = null
+        ): AgentGroundingCore.TreeFingerprint {
+            val svc = instance
+            val winId = runCatching { svc?.rootInActiveWindow?.windowId ?: -1 }.getOrDefault(-1)
+            val dispId = Display.DEFAULT_DISPLAY
+            val rotation = runCatching {
+                val wm = svc?.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    svc?.display?.rotation ?: 0
+                } else {
+                    @Suppress("DEPRECATION")
+                    wm?.defaultDisplay?.rotation ?: 0
+                }
+            }.getOrDefault(0)
+            return AgentGroundingCore.TreeFingerprint(
+                packageName = pkgName,
+                windowId = winId,
+                displayId = dispId,
+                rotation = rotation,
+                sequenceToken = snapshotSequenceToken.get(),
+                nodeCount = marks.size,
+                targetNodeHash = AgentGroundingCore.StaleTreeVerifier.computeTargetHash(target),
+                treeStructuralHash = AgentGroundingCore.StaleTreeVerifier.computeStructuralHash(marks)
+            )
+        }
 
         fun getLastNonFerriteSnapshot(): Triple<List<IndexedUiNode>, String, Long> {
             return Triple(lastNonFerriteSnapshot, lastNonFerriteSnapshotPkg, lastNonFerriteSnapshotMs)
@@ -683,17 +734,17 @@ class FloatingAccessibilityService : AccessibilityService() {
          * Wave 2 Guard #1: Collects up to 48 visible interactive UI controls with strict
          * node.isPassword redaction so password contents are NEVER exposed to the LLM.
          */
-        fun inspectInteractiveNodes(ignorePackage: String, maxItems: Int = 48): List<IndexedUiNode> {
+        fun inspectInteractiveNodes(ignorePackage: String, maxItems: Int = AgentGroundingCore.MAX_MARKS): List<IndexedUiNode> {
             val svc = instance ?: return emptyList()
             val root = try { svc.rootInActiveWindow } catch (_: Exception) { null } ?: return emptyList()
-            val cap = maxItems.coerceIn(1, 48)
+            val cap = maxItems.coerceIn(1, AgentGroundingCore.MAX_MARKS)
             val results = mutableListOf<IndexedUiNode>()
             val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
             queue.add(root to 0)
             val bounds = Rect()
             var visited = 0
 
-            while (queue.isNotEmpty() && results.size < cap && visited < 420) {
+            while (queue.isNotEmpty() && results.size < cap && visited < AgentGroundingCore.MAX_DFS_NODES) {
                 val (node, depth) = queue.removeFirst()
                 visited++
                 try {
@@ -704,9 +755,9 @@ class FloatingAccessibilityService : AccessibilityService() {
                     if (node.isVisibleToUser && (node.isClickable || node.isEditable || node.isScrollable)) {
                         node.getBoundsInScreen(bounds)
                         if (!bounds.isEmpty && bounds.width() >= 12 && bounds.height() >= 12) {
-                            // Guard #1: Redact password fields strictly
-                            val safeLabel = if (node.isPassword) {
-                                "[REDACTED_PASSWORD]"
+                            // Guard #1 + v7.7 cleanLabel: strip OTP/email/URL/secrets, redact passwords, cap 96 chars
+                            val rawLabel = if (node.isPassword) {
+                                ""
                             } else {
                                 val t = node.text?.toString()?.trim().orEmpty()
                                 val d = node.contentDescription?.toString()?.trim().orEmpty()
@@ -714,8 +765,8 @@ class FloatingAccessibilityService : AccessibilityService() {
                                     node.hintText?.toString()?.trim().orEmpty()
                                 } else ""
                                 t.ifBlank { d.ifBlank { hint.ifBlank { node.className?.toString()?.substringAfterLast('.') ?: "Control" } } }
-                                    .take(64)
                             }
+                            val safeLabel = AgentGroundingCore.cleanLabel(rawLabel, isPassword = node.isPassword)
                             val role = when {
                                 node.isPassword -> "PasswordField"
                                 node.isEditable -> "Input"
@@ -755,6 +806,7 @@ class FloatingAccessibilityService : AccessibilityService() {
                     lastNonFerriteSnapshot = results.toList()
                     lastNonFerriteSnapshotPkg = firstPkg
                     lastNonFerriteSnapshotMs = System.currentTimeMillis()
+                    snapshotSequenceToken.incrementAndGet()
                 }
             }
             return results
@@ -790,26 +842,99 @@ class FloatingAccessibilityService : AccessibilityService() {
         }
 
         /**
-         * Wave 2 Guard #1: Re-resolves a fresh editable AccessibilityNodeInfo at execution time.
+         * v7.7 4-level typing cascade on a freshly resolved editable node:
+         * 1) ACTION_SET_TEXT + cursor restore + node.refresh() read-back via TypedTextMatcher
+         * 2) API 33+ AccessibilityService.inputMethod commitText(text, 1, null)
+         * 3) Clipboard ACTION_PASTE — HARD BANNED on passwords, password inputTypes, or secrets/PAN
+         * (Level 4 shell input text ASCII-only fallback is handled at the AgentToolEngine layer.)
          */
+        private fun applyTypingCascadeToNode(
+            svc: FloatingAccessibilityService,
+            node: AccessibilityNodeInfo,
+            text: String,
+            forcePassword: Boolean = false
+        ): Boolean {
+            val isPw = forcePassword || node.isPassword
+            val inputTypeVal = runCatching { node.inputType }.getOrDefault(0)
+            val steps = TypingCascadePolicy.planCascade(
+                text = text,
+                isPassword = isPw,
+                inputType = inputTypeVal,
+                apiLevel = Build.VERSION.SDK_INT,
+                shellAvailable = false
+            )
+            runCatching { node.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+            for (step in steps) {
+                when (step) {
+                    TypingCascadePolicy.TypingLevel.SET_TEXT -> {
+                        val setArgs = Bundle().apply {
+                            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                        }
+                        val dispatched = runCatching {
+                            node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs)
+                        }.getOrDefault(false)
+                        if (dispatched) {
+                            val selArgs = Bundle().apply {
+                                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, text.length)
+                                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, text.length)
+                            }
+                            runCatching { node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs) }
+                            val refreshed = runCatching { node.refresh() }.getOrDefault(false)
+                            val readBack = if (refreshed) node.text?.toString() else null
+                            if (readBack == null || TypedTextMatcher.isAcceptable(TypedTextMatcher.compare(text, readBack, isPw))) {
+                                return true
+                            }
+                        }
+                    }
+                    TypingCascadePolicy.TypingLevel.IME_COMMIT -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            val committed = runCatching {
+                                val ic = svc.inputMethod?.currentInputConnection
+                                if (ic != null) {
+                                    ic.commitText(text, 1, null)
+                                    true
+                                } else {
+                                    false
+                                }
+                            }.getOrDefault(false)
+                            if (committed) return true
+                        }
+                    }
+                    TypingCascadePolicy.TypingLevel.CLIPBOARD_PASTE -> {
+                        if (!TypingCascadePolicy.isClipboardBanned(text, isPw, inputTypeVal)) {
+                            val pasted = runCatching {
+                                val cm = svc.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                if (cm != null) {
+                                    cm.setPrimaryClip(ClipData.newPlainText("Ferrite Input", text))
+                                    node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                                } else {
+                                    false
+                                }
+                            }.getOrDefault(false)
+                            if (pasted) return true
+                        }
+                    }
+                    TypingCascadePolicy.TypingLevel.SHELL_INPUT_TEXT -> Unit
+                }
+            }
+            return false
+        }
+
         fun typeIntoIndexedNodeFresh(target: IndexedUiNode, text: String): Boolean {
             if (cacheCleanerModeActive.get()) return false
+            val svc = instance ?: return false
+            val isPwTarget = target.role == "PasswordField"
             val fresh = resolveFreshNodeForMetadata(target)
             if (fresh != null && fresh.isEditable) {
-                runCatching { fresh.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
-                val args = Bundle().apply {
-                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-                }
-                val ok = runCatching { fresh.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args) }.getOrDefault(false)
-                if (ok) return true
+                if (applyTypingCascadeToNode(svc, fresh, text, forcePassword = isPwTarget)) return true
             }
-            // Fallback: tap bounds to focus then type into focused input
+            // Fallback: tap bounds to focus then run cascade on focused input
             val cx = (target.left + target.right) / 2f
             val cy = (target.top + target.bottom) / 2f
             if (cx > 0f && cy > 0f) {
                 tapAtCoordinates(cx, cy)
             }
-            return typeTextIntoFocused(text)
+            return typeTextIntoFocused(text, forcePassword = isPwTarget)
         }
 
         private fun resolveFreshNodeForMetadata(target: IndexedUiNode): AccessibilityNodeInfo? {
@@ -968,20 +1093,13 @@ class FloatingAccessibilityService : AccessibilityService() {
             }
         }
 
-        fun typeTextIntoFocused(text: String): Boolean {
+        fun typeTextIntoFocused(text: String, forcePassword: Boolean = false): Boolean {
             val svc = instance ?: return false
             val root = try { svc.rootInActiveWindow } catch (_: Exception) { null } ?: return false
             val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
                 ?: findFirstEditableNode(root)
                 ?: return false
-            return try {
-                val args = Bundle().apply {
-                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-                }
-                focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-            } catch (_: Exception) {
-                false
-            }
+            return applyTypingCascadeToNode(svc, focused, text, forcePassword = forcePassword)
         }
 
         private fun findFirstEditableNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {

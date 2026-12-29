@@ -1,6 +1,7 @@
 package com.example.floatingvolume
 
 import android.app.Activity
+import com.example.floatingvolume.ui.theme.FerriteThemeTokens
 import android.app.Dialog
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
@@ -1429,6 +1430,97 @@ class SystemToolsController(
         }
         themedSecondaryButtons.add(btnQuickReconnect)
         diagBox.addView(btnQuickReconnect, matchWrap())
+
+        val tvReadinessStatus = TextView(activity).apply {
+            text = "Readiness export: ready"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            setTextColor(FerriteThemeTokens.TEXT_SECONDARY)
+            setPadding(0, dp(6), 0, dp(4))
+        }
+        val btnExportReadiness = Button(activity).apply {
+            isAllCaps = false
+            text = "Export Readiness JSON"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(FerriteThemeTokens.TEXT_PRIMARY)
+            background = FerriteThemeTokens.glassPillDrawable(
+                density = activity.resources.displayMetrics.density,
+                active = true,
+                accent = FerriteThemeTokens.ACCENT_BLUE
+            )
+            setOnClickListener {
+                FerriteExecutors.executeIo {
+                    val appCtx = activity.applicationContext
+                    val mem = MemoryPressureAndroidHelper.sample(appCtx)
+                    val memDecision = MemoryPressureGuard.decideActions(
+                        level = MemoryPressureGuard.LEVEL_NONE,
+                        availableRamMb = mem.availableRamMb,
+                        totalRamMb = mem.totalRamMb,
+                        isLowMemory = mem.isLowMemory,
+                        thermalSevere = mem.thermalSevere
+                    )
+                    val wifiOk = runCatching {
+                        val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+                        val net = cm?.activeNetwork
+                        val caps = if (net != null) cm.getNetworkCapabilities(net) else null
+                        caps?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) == true
+                    }.getOrDefault(false)
+                    val devOk = runCatching {
+                        Settings.Global.getInt(appCtx.contentResolver, Settings.Global.DEVELOPMENT_SETTINGS_ENABLED, 0) == 1
+                    }.getOrDefault(false)
+                    val batOk = runCatching {
+                        (appCtx.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager)
+                            ?.isIgnoringBatteryOptimizations(appCtx.packageName) == true
+                    }.getOrDefault(false)
+                    val json = ReadinessDiagnostics.buildReadinessJson(
+                        ReadinessDiagnostics.ReadinessSnapshot(
+                            timestampMs = System.currentTimeMillis(),
+                            versionName = BuildConfig.VERSION_NAME,
+                            versionCode = BuildConfig.VERSION_CODE,
+                            apiLevel = Build.VERSION.SDK_INT,
+                            memoryTier = memDecision.tier.name,
+                            memoryReason = memDecision.reason,
+                            availableRamMb = mem.availableRamMb,
+                            totalRamMb = mem.totalRamMb,
+                            isLowMemory = mem.isLowMemory,
+                            thermalSevere = mem.thermalSevere,
+                            wifiConnected = wifiOk,
+                            devOptionsEnabled = devOk,
+                            batteryUnrestricted = batOk,
+                            accessibilityEnabled = FloatingAccessibilityService.isRunning(),
+                            daemonRunning = isDaemonConnected(),
+                            termuxBridgeActive = termuxBridge?.isRunning() == true,
+                            logScrubberSelfTestOk = LogScrubber.selfTest(),
+                            privacyStampCacheSize = PrivacyFrameGuard.OutboundFrameStampCache.size()
+                        )
+                    )
+                    val target = java.io.File(
+                        java.io.File(appCtx.filesDir, ReadinessDiagnostics.DIAGNOSTICS_SUBDIR),
+                        ReadinessDiagnostics.READINESS_FILE_NAME
+                    )
+                    val ok = SecretBoundaryGuard.writePrivate0600Atomic(
+                        target = target,
+                        bytes = json.toByteArray(Charsets.UTF_8)
+                    )
+                    mainHandler.post {
+                        if (isDetached.get()) return@post
+                        tvReadinessStatus.text = if (ok) {
+                            "Saved files/${ReadinessDiagnostics.DIAGNOSTICS_SUBDIR}/${ReadinessDiagnostics.READINESS_FILE_NAME} (${json.length} B)"
+                        } else {
+                            "Export failed (check app storage)"
+                        }
+                        tvReadinessStatus.setTextColor(
+                            if (ok) FerriteThemeTokens.STATUS_SUCCESS else FerriteThemeTokens.STATUS_ERROR
+                        )
+                    }
+                }
+            }
+        }
+        diagBox.addView(btnExportReadiness, matchWrap(top = dp(6)))
+        diagBox.addView(tvReadinessStatus, matchWrap())
         card.addView(diagBox, matchWrap())
     }
 

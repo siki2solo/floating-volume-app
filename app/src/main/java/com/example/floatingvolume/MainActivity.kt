@@ -8346,10 +8346,19 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        runCatching { FerriteAppIconCache.onTrimMemory(level) }
-        runCatching { FilesThumbnailLoader.onTrimMemory(level) }
-        runCatching { ZArchiverController.pruneStagingDirs(this, forceAll = false) }
-        AsmModelOrchestrator.getInstance(this).onTrimMemory(level)
+        val decision = MemoryPressureAndroidHelper.evaluate(this, level)
+        if (decision.trimIconCache) {
+            runCatching { FerriteAppIconCache.onTrimMemory(level) }
+        }
+        if (decision.trimThumbnails) {
+            runCatching { FilesThumbnailLoader.onTrimMemory(level) }
+        }
+        if (decision.pruneStaging) {
+            runCatching { ZArchiverController.pruneStagingDirs(this, forceAll = false) }
+        }
+        if (decision.unloadHeavyModels || TrimMemoryCompat.shouldUnloadHeavyModels(level)) {
+            AsmModelOrchestrator.getInstance(this).onTrimMemory(level)
+        }
     }
 
     private fun bindPrecisionSlider(

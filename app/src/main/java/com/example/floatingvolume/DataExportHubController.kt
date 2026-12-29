@@ -1993,7 +1993,7 @@ class DataExportHubController(
                 val ragCount = runCatching { ragStore.getDocumentCount() }.getOrDefault(0)
                 val factCount = runCatching { ragStore.getCoreFactCount() }.getOrDefault(0)
 
-                return buildString {
+                return LogScrubber.scrub(buildString {
                     appendLine("Ferrite Export Diagnostics v$appVersion (build $verCode)")
                     appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (API ${Build.VERSION.SDK_INT})")
                     appendLine("Service Running: ${FloatingVolumeService.isInstanceRunning}")
@@ -2003,7 +2003,8 @@ class DataExportHubController(
                     appendLine("RAG Docs: $ragCount | Core Facts: $factCount | Search Engine: $ftsLabel")
                     appendLine(mcpRedacted)
                     appendLine("Hugging Face Token: ${if (hfConfigured) "configured (redacted)" else "not set"}")
-                }
+                    appendLine("LogScrubber Self-Test: ${if (LogScrubber.selfTest()) "OK" else "FAIL"}")
+                })
             }
 
             override fun buildStorageSummaryJson(): JSONObject {

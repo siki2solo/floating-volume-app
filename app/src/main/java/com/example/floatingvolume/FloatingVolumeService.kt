@@ -933,10 +933,15 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        runCatching { FerriteAppIconCache.onTrimMemory(level) }
-        if (TrimMemoryCompat.shouldTrimBackgroundCaches(level)) {
+        val decision = MemoryPressureAndroidHelper.evaluate(this, level)
+        if (decision.trimIconCache) {
+            runCatching { FerriteAppIconCache.onTrimMemory(level) }
+        }
+        if (decision.pruneStaging || TrimMemoryCompat.shouldTrimBackgroundCaches(level)) {
             runCatching { ZArchiverController.pruneStagingDirs(this, forceAll = false) }
             aiAgentController?.onLowMemoryTrim()
+        }
+        if (decision.unloadHeavyModels || TrimMemoryCompat.shouldTrimBackgroundCaches(level)) {
             AsmModelOrchestrator.getInstance(this).onTrimMemory(level)
         }
     }

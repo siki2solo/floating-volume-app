@@ -686,7 +686,7 @@ class LocalModelManager(
                         connectTimeout = 20_000
                         readTimeout = 45_000
                         instanceFollowRedirects = false
-                        setRequestProperty("User-Agent", "Ferrite-v7.6-Android")
+                        setRequestProperty("User-Agent", "Ferrite-v7.7-Android")
                         if (hfToken.isNotBlank() && isHfHost && sameOriginHost && ModelUrlPolicy.isAllowedHfPageUrl(activeUrl)) {
                             setRequestProperty("Authorization", "Bearer $hfToken")
                         }

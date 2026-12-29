@@ -496,9 +496,20 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
             lastLoadedSpec = spec
             lastLoadedFile = modelFile
             lastLoadedMmproj = mmprojFile
-            val availMb = readAvailableRamMb()
-            if (availMb in 1..420) {
-                val msg = "Low OS free RAM (${availMb} MB available). Close background apps and retry."
+            val memSample = MemoryPressureAndroidHelper.sample(appContext)
+            val availMb = memSample.availableRamMb.takeIf { it > 0 } ?: readAvailableRamMb()
+            if (!MemoryPressureGuard.shouldAllowHeavyLoad(
+                    availableRamMb = availMb,
+                    totalRamMb = memSample.totalRamMb,
+                    isLowMemory = memSample.isLowMemory,
+                    thermalSevere = memSample.thermalSevere
+                ) || availMb in 1..420
+            ) {
+                val msg = if (memSample.thermalSevere) {
+                    "Device thermal state is severe. Cooling down before loading model."
+                } else {
+                    "Low OS free RAM (${availMb} MB available). Close background apps and retry."
+                }
                 evictedOrOomFlag.set(true)
                 publish(snapshot.copy(status = AsmRuntimeStatus.ERROR, freeOsRamMb = availMb, lastError = msg))
                 return@withLock Result.failure(IllegalStateException(msg))
@@ -1143,9 +1154,10 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
     }
 
     fun onTrimMemory(level: Int) {
-        if (TrimMemoryCompat.shouldUnloadHeavyModels(level) && isModelLoaded()) {
+        val decision = MemoryPressureAndroidHelper.evaluate(appContext, level)
+        if ((decision.unloadHeavyModels || TrimMemoryCompat.shouldUnloadHeavyModels(level)) && isModelLoaded()) {
             evictedOrOomFlag.set(true)
-            unloadModelAsync("Evicted weights under Android memory pressure (level=$level)")
+            unloadModelAsync("Evicted weights under memory pressure (level=$level, reason=${decision.reason})")
         }
     }
 

@@ -4141,6 +4141,9 @@ class LocalAiAgentController(
             cardRoot?.visibility = View.GONE
         }
 
+        val batchGuard = AgentGroundingCore.DispatchStateGuard()
+        val initialSeq = FloatingAccessibilityService.getSnapshotSequenceToken()
+
         fun runStep(index: Int, logs: MutableList<String>) {
             if (index >= actions.size) {
                 handler.postDelayed({
@@ -4157,8 +4160,33 @@ class LocalAiAgentController(
                 return
             }
             val act = actions[index]
+            val actionId = "plan_${index}_${act.type}"
+            val safeSummary = if (act.type == "TYPE") {
+                "Type " + LogScrubber.formatTypedSummary(act.arg.length, "input")
+            } else {
+                act.summary
+            }
+            val isUiMutating = act.type in setOf("TAP_TEXT", "TYPE")
+            if (isUiMutating && index > 0 &&
+                FloatingAccessibilityService.getSnapshotSequenceToken() != initialSeq
+            ) {
+                logs.add("Stopped remaining steps (stale screen state)")
+                runStep(actions.size, logs)
+                return
+            }
+            if (!batchGuard.markDispatched(actionId)) {
+                logs.add("Skipped duplicate dispatch: $safeSummary")
+                runStep(actions.size, logs)
+                return
+            }
             val ok = performSingleAction(act)
-            logs.add((if (ok) "✓ " else "✕ ") + act.summary)
+            if (ok) batchGuard.markConfirmed(actionId) else batchGuard.markFailed(actionId)
+            logs.add((if (ok) "OK " else "ERR ") + safeSummary)
+            if (!ok && isUiMutating) {
+                // Drop remaining batch tail cleanly on stale or failed UI action (no automatic retry)
+                runStep(actions.size, logs)
+                return
+            }
             handler.postDelayed({ runStep(index + 1, logs) }, 420L)
         }
 
@@ -4659,9 +4687,25 @@ class LocalAiAgentController(
                 client.detach()
             }
             if (turboBmp != null && !turboBmp.isRecycled) {
-                onResult(turboBmp)
+                if (PrivacyFrameAndroidHelper.isBitmapLikelyFlagSecure(turboBmp)) {
+                    runCatching { turboBmp.recycle() }
+                    onResult(null)
+                } else {
+                    onResult(turboBmp)
+                }
             } else {
-                handler.post { screenshotController.captureScreenForAgent(onResult) }
+                handler.post {
+                    screenshotController.captureScreenForAgent { fallbackBmp ->
+                        if (fallbackBmp != null && !fallbackBmp.isRecycled &&
+                            PrivacyFrameAndroidHelper.isBitmapLikelyFlagSecure(fallbackBmp)
+                        ) {
+                            runCatching { fallbackBmp.recycle() }
+                            onResult(null)
+                        } else {
+                            onResult(fallbackBmp)
+                        }
+                    }
+                }
             }
         }, "FerriteAgentTurboCap").apply { isDaemon = true }.start()
     }

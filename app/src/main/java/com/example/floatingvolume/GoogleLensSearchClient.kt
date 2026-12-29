@@ -245,6 +245,30 @@ class GoogleLensSearchClient(
                 return@execute
             }
 
+            if (PrivacyFrameAndroidHelper.isBitmapLikelyFlagSecure(cropBitmap)) {
+                mainHandler.post {
+                    deliverOfflineFallback(reqId, "Blocked capture of protected frame", activeOcrFallback, activePrompt)
+                }
+                return@execute
+            }
+            val frameDecision = PrivacyFrameGuard.evaluateFrame(
+                PrivacyFrameGuard.FramePolicyInput(
+                    flagSecureActive = false,
+                    targetIsOwnApp = false,
+                    passwordFieldVisible = false,
+                    allowOutboundUpload = true,
+                    isOutboundRequest = true,
+                    jpegByteSize = jpegBytes.size
+                )
+            )
+            if (frameDecision != PrivacyFrameGuard.FrameDecision.ALLOW) {
+                mainHandler.post {
+                    deliverOfflineFallback(reqId, "Upload blocked by privacy policy", activeOcrFallback, activePrompt)
+                }
+                return@execute
+            }
+            PrivacyFrameGuard.OutboundFrameStampCache.stampOutboundFrame(jpegBytes)
+
             // Persist file URI for WebView file chooser fallback
             cachedUploadFileUri = saveJpegToCacheFileProvider(jpegBytes)
             cachedPromptForUpload = activePrompt
@@ -897,6 +921,9 @@ class GoogleLensSearchClient(
     }
 
     private fun uploadCropToGoogleLensHttp(jpegBytes: ByteArray, origW: Int, origH: Int): String? {
+        if (!PrivacyFrameGuard.OutboundFrameStampCache.verifyOutboundFrame(jpegBytes)) {
+            return null
+        }
         val boundary = "----FerriteLensBoundary${System.currentTimeMillis()}"
         var conn: HttpURLConnection? = null
         return try {

@@ -115,8 +115,13 @@ class TermuxHttpBridge(
             val out = sock.getOutputStream()
             try {
                 val inp = BufferedInputStream(sock.getInputStream(), 8192)
-                val hdr = readHttpHeader(inp) ?: run {
-                    writeJsonResponse(out, 400, "Bad Request", JSONObject().put("error", "Malformed HTTP request"))
+                val (hdr, parseErr) = readHttpHeaderWithReason(inp)
+                if (hdr == null) {
+                    writeJsonResponse(out, 400, "Bad Request", JSONObject().put("error", parseErr ?: "Malformed HTTP request"))
+                    return
+                }
+                if (hasDisallowedOriginHeader(hdr.headers)) {
+                    writeJsonResponse(out, 403, "Forbidden", JSONObject().put("error", "Cross-origin requests forbidden"))
                     return
                 }
                 val hostHeader = hdr.headers["host"]
@@ -161,15 +166,15 @@ class TermuxHttpBridge(
                     return
                 }
                 if (contentLen > MAX_BODY_BYTES) {
-                    writeJsonResponse(out, 413, "Payload Too Large", JSONObject().put("error", "Request body exceeds 16 KB cap"))
+                    writeJsonResponse(out, 413, "Payload Too Large", JSONObject().put("error", "Request body exceeds 1 MB cap"))
                     return
                 }
 
                 val bodyBytes = readExactBytes(inp, contentLen)
                 val bodyText = String(bodyBytes, Charsets.UTF_8)
                 val command = extractCommandFromBody(bodyText)
-                if (command.isBlank() || command.contains('\u0000') || command.toByteArray(Charsets.UTF_8).size > MAX_BODY_BYTES) {
-                    writeJsonResponse(out, 400, "Bad Request", JSONObject().put("error", "Invalid or empty command"))
+                if (command.isBlank() || command.contains('\u0000') || command.toByteArray(Charsets.UTF_8).size > MAX_COMMAND_BYTES) {
+                    writeJsonResponse(out, 400, "Bad Request", JSONObject().put("error", "Invalid, empty, or oversized command (16 KB cap)"))
                     return
                 }
 
@@ -200,12 +205,12 @@ class TermuxHttpBridge(
         }
     }
 
-    private fun readHttpHeader(inp: InputStream): HttpRequestHeader? {
+    private fun readHttpHeaderWithReason(inp: InputStream): Pair<HttpRequestHeader?, String?> {
         val raw = ByteArrayOutputStream()
         var matched = 0
         while (raw.size() < MAX_HEADER_BYTES) {
             val b = inp.read()
-            if (b < 0) return null
+            if (b < 0) return null to "Malformed HTTP request"
             raw.write(b)
             matched = when {
                 (matched == 0 || matched == 2) && b == '\r'.code -> matched + 1
@@ -215,8 +220,8 @@ class TermuxHttpBridge(
             }
             if (matched == 4) break
         }
-        if (matched != 4) return null
-        return parseHttpRequestHeader(String(raw.toByteArray(), Charsets.ISO_8859_1))
+        if (matched != 4) return null to "Header exceeds maximum size"
+        return parseHttpRequestHeaderWithReason(String(raw.toByteArray(), Charsets.ISO_8859_1))
     }
 
     private fun readExactBytes(inp: InputStream, length: Int): ByteArray {
@@ -254,7 +259,8 @@ class TermuxHttpBridge(
         const val MAX_BRIDGE_WORKERS = 4
         const val SOCKET_READ_TIMEOUT_MS = 5000
         const val MAX_HEADER_BYTES = 8192
-        const val MAX_BODY_BYTES = 16 * 1024
+        const val MAX_BODY_BYTES = 1_048_576
+        const val MAX_COMMAND_BYTES = 16 * 1024
         const val MAX_OUTPUT_BYTES = 256 * 1024
         const val EXEC_TIMEOUT_MS = 20_000L
 
@@ -282,10 +288,14 @@ class TermuxHttpBridge(
         }
 
         fun parseHttpRequestHeader(raw: String): HttpRequestHeader? {
+            return parseHttpRequestHeaderWithReason(raw).first
+        }
+
+        fun parseHttpRequestHeaderWithReason(raw: String): Pair<HttpRequestHeader?, String?> {
             val lines = raw.split("\r\n")
             val reqLine = lines.firstOrNull()?.trim().orEmpty()
             val parts = reqLine.split(' ')
-            if (parts.size < 2) return null
+            if (parts.size < 2) return null to "Malformed HTTP request line"
             val method = parts[0].uppercase(Locale.ROOT)
             val path = parts[1].substringBefore('?')
             val headers = LinkedHashMap<String, String>()
@@ -296,19 +306,26 @@ class TermuxHttpBridge(
                 if (colon <= 0) continue
                 val key = line.substring(0, colon).trim().lowercase(Locale.ROOT)
                 val value = line.substring(colon + 1).trim()
-                if (key == "transfer-encoding") return null
-                if (key == "content-length" && headers.containsKey("content-length")) return null
+                if (key == "transfer-encoding") return null to "Transfer-Encoding not permitted"
+                if (key == "content-length" && headers.containsKey("content-length")) {
+                    return null to "Duplicate Content-Length"
+                }
                 headers[key] = value
             }
-            return HttpRequestHeader(method, path, headers)
+            return HttpRequestHeader(method, path, headers) to null
         }
 
-        /** Strict Host header guard preventing browser DNS rebinding attacks. */
+        /** Blocks browser-originated CSRF requests carrying any Origin header. */
+        fun hasDisallowedOriginHeader(headers: Map<String, String>): Boolean {
+            return headers.keys.any { it.equals("origin", ignoreCase = true) }
+        }
+
+        /** Strict Host header guard requiring explicit loopback host:port when expectedPort > 0. */
         fun isValidLoopbackHostHeader(hostHeader: String?, expectedPort: Int): Boolean {
             if (hostHeader.isNullOrBlank()) return false
             val h = hostHeader.trim().lowercase(Locale.ROOT)
             val allowed = if (expectedPort > 0) {
-                setOf("127.0.0.1", "localhost", "127.0.0.1:$expectedPort", "localhost:$expectedPort")
+                setOf("127.0.0.1:$expectedPort", "localhost:$expectedPort")
             } else {
                 setOf("127.0.0.1", "localhost")
             }
@@ -350,6 +367,7 @@ if [ "${dollar}#" -eq 0 ]; then
 fi
 CMD="${dollar}*"
 exec curl -sS --max-time 25 \
+  -H "Host: 127.0.0.1:${dollar}PORT" \
   -H "Authorization: Bearer ${dollar}TOKEN" \
   -H "Content-Type: text/plain; charset=utf-8" \
   --data-binary "${dollar}CMD" \

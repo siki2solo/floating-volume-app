@@ -106,11 +106,8 @@ object FerriteAppIconCache {
     }
 
     /** Pure-JVM helper computing target byte budget for a given ComponentCallbacks2 trim level. */
-    fun resolveTrimTargetBytes(level: Int, maxBytes: Int = MAX_CACHE_BYTES): Int = when {
-        level == TRIM_LEVEL_RUNNING_CRITICAL || level >= TRIM_LEVEL_UI_HIDDEN -> 0
-        level >= TRIM_LEVEL_RUNNING_LOW -> maxBytes / 4
-        else -> maxBytes
-    }
+    fun resolveTrimTargetBytes(level: Int, maxBytes: Int = MAX_CACHE_BYTES): Int =
+        MemoryPressureGuard.resolveIconCacheTargetBytes(level, maxBytes)
 
     fun getBitmap(packageName: String): Bitmap? {
         val bmp = cache.get(packageName)
