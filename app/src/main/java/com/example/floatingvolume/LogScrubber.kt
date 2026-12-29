@@ -95,10 +95,11 @@ object LogScrubber {
 
     fun scrub(raw: String?, transientSecret: String? = null): String {
         if (raw.isNullOrEmpty()) return ""
-        var out = raw
+        var out: String = raw
 
-        if (!transientSecret.isNullOrEmpty() && transientSecret.length >= MIN_SECRET_LENGTH) {
-            out = replaceSecret(out, transientSecret)
+        val ts = transientSecret
+        if (!ts.isNullOrEmpty() && ts.length >= MIN_SECRET_LENGTH) {
+            out = replaceSecret(out, ts)
         }
 
         val snapshot: List<String> = synchronized(lock) {

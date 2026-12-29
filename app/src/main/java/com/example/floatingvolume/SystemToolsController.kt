@@ -1491,7 +1491,7 @@ class SystemToolsController(
                             devOptionsEnabled = devOk,
                             batteryUnrestricted = batOk,
                             accessibilityEnabled = FloatingAccessibilityService.isRunning(),
-                            daemonRunning = isDaemonConnected(),
+                            daemonRunning = isAdbConnected(),
                             termuxBridgeActive = termuxBridge?.isRunning() == true,
                             logScrubberSelfTestOk = LogScrubber.selfTest(),
                             privacyStampCacheSize = PrivacyFrameGuard.OutboundFrameStampCache.size()
