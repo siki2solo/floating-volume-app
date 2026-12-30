@@ -887,8 +887,26 @@ class SmartScreenshotController(
     }
 
     private fun attemptAccessibilityCapture(mode: String, allowCooldownRetry: Boolean) {
+        var settled = false
+        val watchdog = Runnable {
+            if (!settled && isCapturing && selectionRoot == null && previewRoot == null) {
+                settled = true
+                if (isProjectionSessionActive() && isKeepProjectionAliveEnabled()) {
+                    captureFromLiveProjectionSession(mode)
+                } else {
+                    launchMediaProjectionFallback(mode)
+                }
+            }
+        }
+        handler.postDelayed(watchdog, 2200L)
         val usedAccessibility = FloatingAccessibilityService.captureScreenBitmapWithStatus { bmp, errorCode ->
             handler.post {
+                if (settled) {
+                    safeRecycleDeferred(bmp)
+                    return@post
+                }
+                settled = true
+                handler.removeCallbacks(watchdog)
                 when {
                     bmp != null -> {
                         if (isProjectionSessionActive()) {
@@ -925,7 +943,9 @@ class SmartScreenshotController(
                 }
             }
         }
-        if (!usedAccessibility) {
+        if (!usedAccessibility && !settled) {
+            settled = true
+            handler.removeCallbacks(watchdog)
             if (isProjectionSessionActive() && isKeepProjectionAliveEnabled()) {
                 captureFromLiveProjectionSession(mode)
             } else {
@@ -1137,19 +1157,55 @@ class SmartScreenshotController(
             cancelFrameTimeout()
             cancelFrameNudge()
             try {
+                val imgW = if (img.width > 0) img.width else width
+                val imgH = if (img.height > 0) img.height else height
                 val plane = img.planes[0]
                 val buffer = plane.buffer
-                val pixelStride = plane.pixelStride
-                val rowStride = plane.rowStride
-                val rowPadding = rowStride - pixelStride * width
-                val fullBmp = Bitmap.createBitmap(
-                    width + rowPadding / pixelStride,
-                    height,
-                    Bitmap.Config.ARGB_8888
-                )
-                fullBmp.copyPixelsFromBuffer(buffer)
-                val cropped = Bitmap.createBitmap(fullBmp, 0, 0, width, height)
-                if (cropped !== fullBmp) fullBmp.recycle()
+                buffer.rewind()
+                val pixelStride = plane.pixelStride.coerceAtLeast(4)
+                val rowStride = plane.rowStride.coerceAtLeast(pixelStride * imgW)
+                val rowPadding = (rowStride - pixelStride * imgW).coerceAtLeast(0)
+                val paddedW = imgW + rowPadding / pixelStride
+                val cropped = if (buffer.remaining() >= paddedW * imgH * 4) {
+                    val fullBmp = Bitmap.createBitmap(paddedW, imgH, Bitmap.Config.ARGB_8888)
+                    fullBmp.copyPixelsFromBuffer(buffer)
+                    val slice = if (paddedW == imgW) fullBmp else Bitmap.createBitmap(fullBmp, 0, 0, imgW, imgH)
+                    if (slice !== fullBmp) fullBmp.recycle()
+                    slice
+                } else {
+                    val rowBytes = imgW * 4
+                    val dstBytes = ByteArray(rowBytes * imgH)
+                    val srcRow = ByteArray(min(rowStride, buffer.remaining().coerceAtLeast(0)))
+                    var dstOffset = 0
+                    for (row in 0 until imgH) {
+                        val rowPos = row * rowStride
+                        if (rowPos >= buffer.limit()) break
+                        buffer.position(rowPos)
+                        val toRead = min(rowBytes, buffer.remaining())
+                        if (pixelStride == 4) {
+                            buffer.get(dstBytes, dstOffset, toRead)
+                        } else {
+                            val strideRead = min(srcRow.size, buffer.remaining())
+                            buffer.get(srcRow, 0, strideRead)
+                            var sx = 0
+                            var dx = dstOffset
+                            var col = 0
+                            while (col < imgW && sx + 3 < strideRead) {
+                                dstBytes[dx] = srcRow[sx]
+                                dstBytes[dx + 1] = srcRow[sx + 1]
+                                dstBytes[dx + 2] = srcRow[sx + 2]
+                                dstBytes[dx + 3] = srcRow[sx + 3]
+                                sx += pixelStride
+                                dx += 4
+                                col++
+                            }
+                        }
+                        dstOffset += rowBytes
+                    }
+                    Bitmap.createBitmap(imgW, imgH, Bitmap.Config.ARGB_8888).apply {
+                        copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(dstBytes))
+                    }
+                }
                 img.close()
 
                 if (isKeepProjectionAliveEnabled()) {
