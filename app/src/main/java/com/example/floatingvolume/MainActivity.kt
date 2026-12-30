@@ -118,6 +118,9 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var tvHeaderServicePill: TextView
     private lateinit var layoutHeaderSearchHit: FrameLayout
     private lateinit var btnHeaderSearch: ImageButton
+    private lateinit var layoutHeaderVoiceLabHit: FrameLayout
+    private lateinit var btnHeaderVoiceLab: ImageButton
+    private var voiceLabController: VoiceLabController? = null
     private lateinit var layoutSketchHit: FrameLayout
     private lateinit var btnSketch: ImageButton
     private lateinit var layoutGameHubHit: FrameLayout
@@ -897,6 +900,12 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
     }
 
+    private val voiceLabAudioPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        voiceLabController?.onRecordAudioPermissionResult(granted)
+    }
+
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -1496,6 +1505,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         biometricCancelSignal?.cancel()
         biometricCancelSignal = null
         appLockManager?.markBackgrounded()
+        voiceLabController?.releaseAll()
         homeDashboardController?.setHomeSlimeVisible(false)
         customizeTabController?.setOrbsPreviewVisible(false)
         notifyServiceHostAppForeground(false)
@@ -1825,6 +1835,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         tvHeaderServicePill = findViewById(R.id.tvHeaderServicePill)
         layoutHeaderSearchHit = findViewById(R.id.layoutHeaderSearchHit)
         btnHeaderSearch = findViewById(R.id.btnHeaderSearch)
+        layoutHeaderVoiceLabHit = findViewById(R.id.layoutHeaderVoiceLabHit)
+        btnHeaderVoiceLab = findViewById(R.id.btnHeaderVoiceLab)
         layoutSketchHit = findViewById(R.id.layoutSketchHit)
         btnSketch = findViewById(R.id.btnSketch)
         layoutGameHubHit = findViewById(R.id.layoutGameHubHit)
@@ -5323,6 +5335,16 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         layoutHeaderSearchHit.setOnClickListener {
             openHeaderSearchSheet()
         }
+        layoutHeaderVoiceLabHit.setOnClickListener {
+            val ctrl = voiceLabController ?: VoiceLabController(
+                activity = this,
+                appLockManagerProvider = { appLockManager },
+                onRequestAudioPermission = {
+                    voiceLabAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
+            ).also { voiceLabController = it }
+            ctrl.show()
+        }
         layoutSketchHit.setOnClickListener {
             if (AppLockManager.isDuressSessionActive()) {
                 FerriteBannerHost.show(this, "Unavailable in this session", tone = FerriteBannerHost.Tone.WARNING, isDark = isDarkModeActive())
@@ -8355,6 +8377,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
         if (decision.pruneStaging) {
             runCatching { ZArchiverController.pruneStagingDirs(this, forceAll = false) }
+            runCatching { VoiceLabController.pruneVoiceLabClips(this, voiceLabController?.getActiveClipFile()) }
         }
         if (decision.unloadHeavyModels || TrimMemoryCompat.shouldUnloadHeavyModels(level)) {
             AsmModelOrchestrator.getInstance(this).onTrimMemory(level)
@@ -9608,6 +9631,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         activeBackupDialogs.forEach { d -> runCatching { if (d.isShowing) d.dismiss() } }
         activeBackupDialogs.clear()
         runCatching { backupIoExecutor.shutdownNow() }
+        voiceLabController?.releaseAll()
+        voiceLabController = null
         guidedSetupController?.detach()
         guidedSetupController = null
         homeDashboardController?.detach()

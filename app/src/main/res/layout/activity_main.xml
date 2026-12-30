@@ -214,15 +214,29 @@
                         android:src="@android:drawable/ic_menu_search" />
                 </FrameLayout>
 
-                <!-- Slot 2: Intentionally empty & reserved for future tool drop-in -->
+                <!-- Slot 2: Voice-Only ASR Lab -->
                 <FrameLayout
-                    android:id="@+id/layoutHeaderSlot2Reserved"
-                    android:layout_width="18dp"
+                    android:id="@+id/layoutHeaderVoiceLabHit"
+                    android:layout_width="48dp"
                     android:layout_height="48dp"
-                    android:visibility="invisible"
-                    android:clickable="false"
-                    android:focusable="false"
-                    android:importantForAccessibility="no" />
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:contentDescription="Open Voice-Only ASR Lab">
+
+                    <ImageButton
+                        android:id="@+id/btnHeaderVoiceLab"
+                        android:layout_width="32dp"
+                        android:layout_height="32dp"
+                        android:layout_gravity="center"
+                        android:padding="7dp"
+                        android:scaleType="fitCenter"
+                        android:clickable="false"
+                        android:focusable="false"
+                        android:contentDescription="Voice Lab"
+                        android:importantForAccessibility="no"
+                        android:background="@drawable/bg_pill_inactive"
+                        android:src="@drawable/ic_voice_lab_mic" />
+                </FrameLayout>
 
                 <!-- Slot 3: Draw (Ferrite Sketch) -->
                 <FrameLayout

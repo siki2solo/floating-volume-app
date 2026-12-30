@@ -1,13 +1,21 @@
 package com.example.floatingvolume
 
+import android.app.Dialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.ViewGroup
+import android.view.Window
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
@@ -16,7 +24,12 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import com.example.floatingvolume.sketch.SketchMiniActivity
+import com.example.floatingvolume.ui.theme.FerriteThemeTokens
+import java.io.BufferedInputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.util.zip.ZipInputStream
 
 enum class StorageHubSubTab(val index: Int, val label: String) {
     OVERVIEW(0, "Overview"),
@@ -48,6 +61,8 @@ class StorageHubController(
     private var catalogFilter: String = "All"
     private var bodyBox: LinearLayout? = null
     private val tabButtons = mutableMapOf<StorageHubSubTab, Button>()
+    private val voiceFacade by lazy { NeuralVoiceFacade(context.applicationContext) }
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private fun isDarkNow(): Boolean = isDarkProvider?.invoke() ?: isDark
 
@@ -330,10 +345,6 @@ class StorageHubController(
     }
 
     private fun renderModelsTab(box: LinearLayout) {
-        if (!isFullFlavor) {
-            renderCoreLiteCard(box)
-            return
-        }
         val density = context.resources.displayMetrics.density
         fun dp(v: Int): Int = (v * density).toInt()
         val dark = isDarkNow()
@@ -351,6 +362,14 @@ class StorageHubController(
             })
             return
         }
+
+        if (!isFullFlavor) {
+            renderCoreLiteCard(box)
+            renderVoiceAsrSection(box)
+            return
+        }
+
+        renderVoiceAsrSection(box)
 
         val installed = modelManager.listInstalledModels()
         // Active Slots Card
@@ -381,7 +400,7 @@ class StorageHubController(
         if (installed.isEmpty()) {
             val emptyCard = makeCard()
             emptyCard.addView(TextView(context).apply {
-                text = "No local models downloaded yet. Open Catalog & Queue to browse verified models or paste a direct https:// URL."
+                text = "No local LLM models downloaded yet. Open Catalog & Queue to browse verified models or paste a direct https:// URL."
                 setTextColor(muted)
                 textSize = 12f
             })
@@ -708,6 +727,531 @@ class StorageHubController(
             }
         })
         box.addView(cleanCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+    }
+
+    private fun sharedAsrModelsDir(): File =
+        File(Environment.getExternalStorageDirectory(), VoiceLabCore.SHARED_ASR_DIR_REL_PATH)
+
+    private fun makeGlassButton(
+        label: String,
+        textColor: Int,
+        fillColor: Int,
+        strokeColor: Int,
+        onClick: () -> Unit
+    ): Button {
+        val density = context.resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * density).toInt()
+        return Button(context).apply {
+            text = label
+            isAllCaps = false
+            textSize = 11f
+            minWidth = 0
+            minHeight = dp(48)
+            setPadding(dp(10), 0, dp(10), 0)
+            setTextColor(textColor)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                setColor(fillColor)
+                setStroke(dp(1), strokeColor)
+            }
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun renderVoiceAsrSection(box: LinearLayout) {
+        val density = context.resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * density).toInt()
+        if (AppLockManager.isDuressSessionActive()) {
+            box.addView(TextView(context).apply {
+                text = "No voice models installed."
+                setTextColor(FerriteThemeTokens.TEXT_SECONDARY)
+                textSize = 12f
+                gravity = Gravity.CENTER
+                setPadding(dp(16), dp(18), dp(16), dp(18))
+            })
+            return
+        }
+
+        val baseDir = sharedAsrModelsDir()
+        val validations = VoiceLabCore.CURATED_PRESETS.associate { preset ->
+            preset.id to VoiceLabCore.validatePresetDirectory(preset, baseDir)
+        }
+        val readyCount = validations.values.count { it.state == AsrInstallState.READY }
+        val activeId = voiceFacade.activeAsrPresetId()
+        val slotA = voiceFacade.activeAsrSlotA()
+        val slotB = voiceFacade.activeAsrSlotB()
+
+        val headerCard = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = FerriteThemeTokens.glassCardDrawable(
+                density = density,
+                radiusDp = 16f,
+                denseForReading = true,
+                purpleBias = true
+            )
+        }
+        headerCard.addView(TextView(context).apply {
+            text = "Voice (ASR)"
+            setTextColor(FerriteThemeTokens.ACCENT_PURPLE)
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        headerCard.addView(TextView(context).apply {
+            text = "$readyCount/${VoiceLabCore.CURATED_PRESETS.size} ready · ${VoiceLabCore.SHARED_ASR_DIR_REL_PATH}"
+            setTextColor(FerriteThemeTokens.TEXT_PRIMARY)
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            setPadding(0, dp(4), 0, dp(2))
+        })
+        headerCard.addView(TextView(context).apply {
+            text = "Active: ${activeId ?: "Android STT"} · ${voiceFacade.asrSlotSummary()}"
+            setTextColor(FerriteThemeTokens.TEXT_SECONDARY)
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            setPadding(0, 0, 0, dp(8))
+        })
+
+        val headerActions = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        headerActions.addView(
+            makeGlassButton(
+                label = "Copy Termux Script",
+                textColor = FerriteThemeTokens.TEXT_ON_ACCENT,
+                fillColor = FerriteThemeTokens.ACCENT_BLUE,
+                strokeColor = FerriteThemeTokens.ACCENT_CYAN
+            ) {
+                if (AppLockManager.isDuressSessionActive()) return@makeGlassButton
+                val script = VoiceLabCore.buildTermuxSetupScript(activeId ?: "whisper-tiny-q5_1")
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("Ferrite ASR Termux Worker", script))
+                FerriteBannerHost.show(
+                    context,
+                    "Copied Termux 127.0.0.1:18423 worker script",
+                    tone = FerriteBannerHost.Tone.SUCCESS,
+                    isDark = true
+                )
+            },
+            LinearLayout.LayoutParams(0, dp(48), 1.3f).apply { marginEnd = dp(6) }
+        )
+        headerActions.addView(
+            makeGlassButton(
+                label = "Refresh",
+                textColor = FerriteThemeTokens.TEXT_PRIMARY,
+                fillColor = FerriteThemeTokens.SURFACE_INSET,
+                strokeColor = FerriteThemeTokens.STROKE_BLUE_RIM
+            ) { renderActiveTabBody() },
+            LinearLayout.LayoutParams(0, dp(48), 0.7f)
+        )
+        headerCard.addView(headerActions)
+        box.addView(
+            headerCard,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8)
+                bottomMargin = dp(10)
+            }
+        )
+
+        VoiceLabCore.CURATED_PRESETS.forEach { preset ->
+            val v = validations[preset.id] ?: VoiceLabCore.validatePresetInstall(preset, emptyMap())
+            val stateColor = when (v.state) {
+                AsrInstallState.READY -> FerriteThemeTokens.STATUS_SUCCESS
+                AsrInstallState.INCOMPLETE -> FerriteThemeTokens.STATUS_WARNING
+                AsrInstallState.IMPORT_FIRST -> FerriteThemeTokens.ACCENT_PURPLE
+                AsrInstallState.NOT_INSTALLED -> FerriteThemeTokens.TEXT_TERTIARY
+            }
+            val pkgTag = if (preset.packageType == AsrPackageType.SINGLE_FILE) "SINGLE" else "BUNDLE"
+            val isSlotA = slotA == preset.id
+            val isSlotB = slotB == preset.id
+            val isActive = activeId == preset.id
+
+            val card = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = FerriteThemeTokens.glassCardDrawable(
+                    density = density,
+                    radiusDp = 14f,
+                    denseForReading = true,
+                    purpleBias = isActive || isSlotB
+                )
+            }
+            card.addView(TextView(context).apply {
+                text = preset.title
+                setTextColor(FerriteThemeTokens.TEXT_PRIMARY)
+                textSize = 13f
+                typeface = Typeface.DEFAULT_BOLD
+            })
+            card.addView(TextView(context).apply {
+                text = "${preset.family.label} · $pkgTag · ${preset.sizeLabel} · ~${preset.estimatedRamMb} MB · ${v.state.label}"
+                setTextColor(stateColor)
+                textSize = 11f
+                typeface = Typeface.MONOSPACE
+                fontFeatureSettings = "tnum"
+                setPadding(0, dp(2), 0, dp(2))
+            })
+            card.addView(TextView(context).apply {
+                text = "${preset.languages.joinToString(", ")} · ${preset.notes}"
+                setTextColor(FerriteThemeTokens.TEXT_SECONDARY)
+                textSize = 11f
+                setPadding(0, 0, 0, dp(6))
+            })
+            if (v.state == AsrInstallState.INCOMPLETE && v.missingFiles.isNotEmpty()) {
+                card.addView(TextView(context).apply {
+                    text = "Missing: ${v.missingFiles.joinToString(", ")}"
+                    setTextColor(FerriteThemeTokens.STATUS_WARNING)
+                    textSize = 10f
+                    typeface = Typeface.MONOSPACE
+                    setPadding(0, 0, 0, dp(6))
+                })
+            }
+
+            val row1 = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+            row1.addView(
+                makeGlassButton(
+                    label = if (isSlotA) "Slot A [On]" else "Slot A",
+                    textColor = if (isSlotA) FerriteThemeTokens.TEXT_ON_ACCENT else FerriteThemeTokens.TEXT_PRIMARY,
+                    fillColor = if (isSlotA) FerriteThemeTokens.ACCENT_CYAN else FerriteThemeTokens.SURFACE_INSET,
+                    strokeColor = if (isSlotA) FerriteThemeTokens.ACCENT_CYAN else FerriteThemeTokens.STROKE_SUBTLE
+                ) {
+                    if (AppLockManager.isDuressSessionActive()) return@makeGlassButton
+                    voiceFacade.setActiveAsrSlotA(preset.id)
+                    renderActiveTabBody()
+                },
+                LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(4) }
+            )
+            row1.addView(
+                makeGlassButton(
+                    label = if (isSlotB) "Slot B [On]" else "Slot B",
+                    textColor = if (isSlotB) FerriteThemeTokens.TEXT_ON_ACCENT else FerriteThemeTokens.TEXT_PRIMARY,
+                    fillColor = if (isSlotB) FerriteThemeTokens.ACCENT_PURPLE else FerriteThemeTokens.SURFACE_INSET,
+                    strokeColor = if (isSlotB) FerriteThemeTokens.ACCENT_PURPLE else FerriteThemeTokens.STROKE_SUBTLE
+                ) {
+                    if (AppLockManager.isDuressSessionActive()) return@makeGlassButton
+                    voiceFacade.setActiveAsrSlotB(preset.id)
+                    renderActiveTabBody()
+                },
+                LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(4) }
+            )
+            row1.addView(
+                makeGlassButton(
+                    label = if (isActive) "Active" else "Use",
+                    textColor = if (isActive) FerriteThemeTokens.TEXT_ON_ACCENT else FerriteThemeTokens.ACCENT_BLUE,
+                    fillColor = if (isActive) FerriteThemeTokens.ACCENT_BLUE else FerriteThemeTokens.SURFACE_INSET,
+                    strokeColor = FerriteThemeTokens.STROKE_BLUE_RIM
+                ) {
+                    if (AppLockManager.isDuressSessionActive()) return@makeGlassButton
+                    voiceFacade.setActiveAsrPresetId(preset.id)
+                    renderActiveTabBody()
+                },
+                LinearLayout.LayoutParams(0, dp(48), 0.9f)
+            )
+            card.addView(row1)
+
+            val row2 = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(6), 0, 0)
+            }
+            val importLabel = if (preset.packageType == AsrPackageType.SINGLE_FILE) "Import File" else "Import ZIP/Dir"
+            row2.addView(
+                makeGlassButton(
+                    label = importLabel,
+                    textColor = FerriteThemeTokens.TEXT_PRIMARY,
+                    fillColor = FerriteThemeTokens.SURFACE_ELEVATED,
+                    strokeColor = FerriteThemeTokens.STROKE_BLUE_RIM
+                ) {
+                    if (AppLockManager.isDuressSessionActive()) return@makeGlassButton
+                    showAsrImportDialog(preset)
+                },
+                LinearLayout.LayoutParams(0, dp(48), 1f).apply {
+                    if (v.state == AsrInstallState.READY || v.state == AsrInstallState.INCOMPLETE) marginEnd = dp(6)
+                }
+            )
+            if (v.state == AsrInstallState.READY || v.state == AsrInstallState.INCOMPLETE) {
+                row2.addView(
+                    makeGlassButton(
+                        label = "Delete",
+                        textColor = FerriteThemeTokens.STATUS_ERROR,
+                        fillColor = FerriteThemeTokens.SURFACE_INSET,
+                        strokeColor = FerriteThemeTokens.STATUS_ERROR
+                    ) {
+                        deleteAsrPreset(preset)
+                    },
+                    LinearLayout.LayoutParams(0, dp(48), 0.7f)
+                )
+            }
+            card.addView(row2)
+            box.addView(
+                card,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(8) }
+            )
+        }
+    }
+
+    private fun showAsrImportDialog(preset: AsrModelPreset) {
+        if (AppLockManager.isDuressSessionActive()) return
+        val density = context.resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * density).toInt()
+        val dialog = Dialog(context)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+
+        val panel = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+            background = FerriteThemeTokens.glassCardDrawable(
+                density = density,
+                radiusDp = 18f,
+                denseForReading = true,
+                purpleBias = true
+            )
+        }
+        panel.addView(TextView(context).apply {
+            text = "Import ${preset.title}"
+            setTextColor(FerriteThemeTokens.TEXT_PRIMARY)
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        val hintText = if (preset.packageType == AsrPackageType.SINGLE_FILE) {
+            "Local path to ${preset.localEntryName} (copied atomically via .tmp)"
+        } else {
+            "Local path to .zip archive or extracted folder containing ${preset.requiredFiles.joinToString(", ")}"
+        }
+        panel.addView(TextView(context).apply {
+            text = hintText
+            setTextColor(FerriteThemeTokens.TEXT_SECONDARY)
+            textSize = 11f
+            setPadding(0, dp(4), 0, dp(8))
+        })
+        val etPath = EditText(context).apply {
+            hint = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), preset.localEntryName).absolutePath
+            setTextColor(FerriteThemeTokens.TEXT_PRIMARY)
+            setHintTextColor(FerriteThemeTokens.TEXT_TERTIARY)
+            textSize = 12f
+            minHeight = dp(48)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                setColor(FerriteThemeTokens.SURFACE_INSET)
+                setStroke(dp(1), FerriteThemeTokens.STROKE_BLUE_RIM)
+                cornerRadius = dp(10).toFloat()
+            }
+        }
+        panel.addView(etPath, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) })
+
+        val btnRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        btnRow.addView(
+            makeGlassButton(
+                label = "Cancel",
+                textColor = FerriteThemeTokens.TEXT_SECONDARY,
+                fillColor = FerriteThemeTokens.SURFACE_INSET,
+                strokeColor = FerriteThemeTokens.STROKE_SUBTLE
+            ) { dialog.dismiss() },
+            LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(6) }
+        )
+        btnRow.addView(
+            makeGlassButton(
+                label = "Import & Verify",
+                textColor = FerriteThemeTokens.TEXT_ON_ACCENT,
+                fillColor = FerriteThemeTokens.ACCENT_CYAN,
+                strokeColor = FerriteThemeTokens.ACCENT_BLUE
+            ) {
+                val rawPath = etPath.text.toString().trim()
+                if (rawPath.isEmpty()) {
+                    FerriteBannerHost.show(context, "Enter a source file or folder path", tone = FerriteBannerHost.Tone.ERROR, isDark = true)
+                    return@makeGlassButton
+                }
+                dialog.dismiss()
+                importAsrPresetAsync(preset, File(rawPath))
+            },
+            LinearLayout.LayoutParams(0, dp(48), 1.3f)
+        )
+        panel.addView(btnRow)
+        dialog.setContentView(panel)
+        dialog.show()
+        dialog.window?.setLayout((context.resources.displayMetrics.widthPixels * 0.92f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+    }
+
+    private fun importAsrPresetAsync(preset: AsrModelPreset, source: File) {
+        if (AppLockManager.isDuressSessionActive()) return
+        FerriteExecutors.executeSafe(FerriteExecutors.ioPool) {
+            val result = runCatching {
+                if (AppLockManager.isDuressSessionActive()) {
+                    throw IllegalStateException("Blocked in protected session")
+                }
+                require(source.exists()) { "Source path not found" }
+                val baseDir = sharedAsrModelsDir()
+                if (!baseDir.exists() && !baseDir.mkdirs()) {
+                    throw IllegalStateException("Could not create ${VoiceLabCore.SHARED_ASR_DIR_REL_PATH}")
+                }
+                val baseCanonical = baseDir.canonicalPath
+                require(VoiceLabCore.isSafeZipEntryPath(baseCanonical, preset.localEntryName)) {
+                    "Invalid target entry name"
+                }
+                when (preset.packageType) {
+                    AsrPackageType.SINGLE_FILE -> {
+                        require(source.isFile) { "Expected a single model file" }
+                        val dest = File(baseDir, preset.localEntryName)
+                        val tmp = File(baseDir, "${preset.localEntryName}.tmp")
+                        FileInputStream(source).use { inp ->
+                            FileOutputStream(tmp).use { out ->
+                                inp.copyTo(out)
+                                out.fd.sync()
+                            }
+                        }
+                        if (dest.exists()) dest.delete()
+                        if (!tmp.renameTo(dest)) {
+                            tmp.delete()
+                            throw IllegalStateException("Atomic rename failed")
+                        }
+                    }
+                    AsrPackageType.BUNDLE_ARCHIVE -> {
+                        val destDir = File(baseDir, preset.localEntryName)
+                        if (destDir.exists()) destDir.deleteRecursively()
+                        if (!destDir.mkdirs()) throw IllegalStateException("Could not create bundle directory")
+                        val destCanonical = destDir.canonicalPath
+                        if (source.isFile && source.name.endsWith(".zip", ignoreCase = true)) {
+                            extractZipStrict(source, destDir, destCanonical)
+                        } else if (source.isDirectory) {
+                            copyDirStrict(source, destDir, destCanonical)
+                        } else {
+                            throw IllegalArgumentException("Expected a .zip archive or extracted directory")
+                        }
+                        // Flatten a single top-level wrapper folder commonly present in model archives
+                        val children = destDir.listFiles().orEmpty()
+                        if (children.size == 1 && children[0].isDirectory) {
+                            val checkBefore = VoiceLabCore.validatePresetDirectory(preset, baseDir)
+                            if (checkBefore.state != AsrInstallState.READY) {
+                                val wrapper = children[0]
+                                val wrapperCanonical = wrapper.canonicalPath
+                                wrapper.walkTopDown().filter { it.isFile }.forEach { f ->
+                                    val rel = f.canonicalPath.removePrefix(wrapperCanonical).trimStart(File.separatorChar)
+                                    require(VoiceLabCore.isSafeZipEntryPath(destCanonical, rel)) { "Unsafe nested path" }
+                                    val dst = File(destDir, rel)
+                                    dst.parentFile?.mkdirs()
+                                    f.copyTo(dst, overwrite = true)
+                                }
+                                wrapper.deleteRecursively()
+                            }
+                        }
+                    }
+                }
+                VoiceLabCore.validatePresetDirectory(preset, baseDir)
+            }
+            mainHandler.post {
+                result.onSuccess { validation ->
+                    val ok = validation.state == AsrInstallState.READY
+                    val msg = if (ok) {
+                        "${preset.title} verified Ready (${LocalModelManager.formatSize(validation.totalBytes)})"
+                    } else {
+                        "${preset.title} incomplete; missing: ${validation.missingFiles.joinToString(", ")}"
+                    }
+                    FerriteBannerHost.show(
+                        context,
+                        msg,
+                        tone = if (ok) FerriteBannerHost.Tone.SUCCESS else FerriteBannerHost.Tone.INFO,
+                        isDark = true
+                    )
+                    renderActiveTabBody()
+                }.onFailure { err ->
+                    FerriteBannerHost.show(
+                        context,
+                        "Import failed: ${err.message ?: "error"}",
+                        tone = FerriteBannerHost.Tone.ERROR,
+                        isDark = true
+                    )
+                }
+            }
+        }
+    }
+
+    private fun extractZipStrict(zipFile: File, destDir: File, destCanonical: String) {
+        var fileCount = 0
+        ZipInputStream(BufferedInputStream(FileInputStream(zipFile))).use { zis ->
+            val buf = ByteArray(16 * 1024)
+            var entry = zis.nextEntry
+            while (entry != null) {
+                val name = entry.name
+                require(VoiceLabCore.isSafeZipEntryPath(destCanonical, name)) {
+                    "Rejected unsafe archive entry"
+                }
+                val outFile = File(destDir, name)
+                if (entry.isDirectory) {
+                    outFile.mkdirs()
+                } else {
+                    fileCount++
+                    require(fileCount <= VoiceLabCore.MAX_ARCHIVE_FILES) {
+                        "Archive exceeds maximum file count"
+                    }
+                    outFile.parentFile?.mkdirs()
+                    var written = 0L
+                    FileOutputStream(outFile).use { fos ->
+                        var read = zis.read(buf)
+                        while (read > 0) {
+                            written += read
+                            require(written <= VoiceLabCore.MAX_ARCHIVE_ENTRY_BYTES) {
+                                "Archive entry exceeds size cap"
+                            }
+                            fos.write(buf, 0, read)
+                            read = zis.read(buf)
+                        }
+                    }
+                }
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+        }
+    }
+
+    private fun copyDirStrict(srcDir: File, destDir: File, destCanonical: String) {
+        val srcCanonical = srcDir.canonicalPath
+        var count = 0
+        srcDir.walkTopDown().filter { it.isFile }.forEach { f ->
+            count++
+            require(count <= VoiceLabCore.MAX_ARCHIVE_FILES) { "Directory exceeds maximum file count" }
+            val rel = f.canonicalPath.removePrefix(srcCanonical).trimStart(File.separatorChar)
+            require(VoiceLabCore.isSafeZipEntryPath(destCanonical, rel)) { "Unsafe relative path" }
+            val target = File(destDir, rel)
+            target.parentFile?.mkdirs()
+            val tmp = File(target.parentFile, "${target.name}.tmp")
+            FileInputStream(f).use { inp ->
+                FileOutputStream(tmp).use { out -> inp.copyTo(out) }
+            }
+            if (target.exists()) target.delete()
+            if (!tmp.renameTo(target)) {
+                tmp.delete()
+                throw IllegalStateException("Atomic rename failed")
+            }
+        }
+    }
+
+    private fun deleteAsrPreset(preset: AsrModelPreset) {
+        if (AppLockManager.isDuressSessionActive()) return
+        FerriteExecutors.executeSafe(FerriteExecutors.ioPool) {
+            val baseDir = sharedAsrModelsDir()
+            val baseCanonical = runCatching { baseDir.canonicalPath }.getOrNull()
+            val deleted = if (baseCanonical != null && VoiceLabCore.isSafeZipEntryPath(baseCanonical, preset.localEntryName)) {
+                val target = File(baseDir, preset.localEntryName)
+                if (target.isDirectory) target.deleteRecursively() else target.delete()
+            } else {
+                false
+            }
+            mainHandler.post {
+                FerriteBannerHost.show(
+                    context,
+                    if (deleted) "Deleted ${preset.title}" else "Could not delete ${preset.title}",
+                    tone = if (deleted) FerriteBannerHost.Tone.INFO else FerriteBannerHost.Tone.ERROR,
+                    isDark = true
+                )
+                renderActiveTabBody()
+            }
+        }
     }
 
     private fun dirSize(dir: File): Long {
