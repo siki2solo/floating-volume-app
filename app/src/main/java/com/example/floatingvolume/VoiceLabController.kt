@@ -315,7 +315,7 @@ class VoiceLabController(
                 langBtns.forEach { (k, btn) ->
                     val on = k == selectedLang
                     btn.setTextColor(if (on) FerriteThemeTokens.TEXT_ON_ACCENT else FerriteThemeTokens.TEXT_PRIMARY)
-                    btn.background = pillDrawable(dp, on, FerriteThemeTokens.ACCENT_CYAN)
+                    btn.background = pillDrawable(::dp, on, FerriteThemeTokens.ACCENT_CYAN)
                 }
             }
             langBtns[code] = b
@@ -461,7 +461,7 @@ class VoiceLabController(
                 cmdButtons.forEach { (id, btn) ->
                     val on = id == selectedCommandId
                     btn.setTextColor(if (on) FerriteThemeTokens.TEXT_ON_ACCENT else FerriteThemeTokens.TEXT_PRIMARY)
-                    btn.background = pillDrawable(dp, on, FerriteThemeTokens.ACCENT_PURPLE)
+                    btn.background = pillDrawable(::dp, on, FerriteThemeTokens.ACCENT_PURPLE)
                 }
                 updateCommandScoreReadout()
             }

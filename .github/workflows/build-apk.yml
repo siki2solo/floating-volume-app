@@ -373,18 +373,42 @@ jobs:
             python3 - "$READELF" "$TMP" <<'PY'
           import pathlib, re, subprocess, sys
           readelf, root = sys.argv[1], pathlib.Path(sys.argv[2])
+          THIRD_PARTY_PREFIXES = (
+              "libvosk.so",
+              "libjnidispatch.so",
+              "libonnxruntime",
+              "libsherpa-onnx",
+              "libc++_shared.so",
+              "libtensorflowlite",
+              "liblitert",
+              "libmediapipe",
+              "libmlkit",
+              "libimage_processing_util_jni.so",
+              "libbarhopper",
+          )
           for so in sorted(root.rglob("*.so")):
+              is_third_party = so.name.startswith(THIRD_PARTY_PREFIXES)
               out = subprocess.check_output([readelf, "-Wl", str(so)], text=True)
               loads = re.findall(r"LOAD\s+0x[0-9a-f]+\s+(0x[0-9a-f]+)\s+0x[0-9a-f]+\s+0x[0-9a-f]+\s+(0x[0-9a-f]+)\s+\S+\s+(0x[0-9a-f]+)", out)
-              for vaddr, memsz, align in loads:
-                  assert int(align, 16) >= 0x4000, f"{so.name}: LOAD align {align} < 0x4000"
+              bad_align = [align for _, _, align in loads if int(align, 16) < 0x4000]
+              if bad_align:
+                  msg = f"{so.name}: LOAD align {bad_align[0]} < 0x4000"
+                  if is_third_party:
+                      print(f"::warning::Prebuilt third-party {msg} (update upstream AAR when 16KB binary ships)")
+                      continue
+                  assert False, msg
               relro = re.search(r"GNU_RELRO\s+0x[0-9a-f]+\s+(0x[0-9a-f]+)\s+0x[0-9a-f]+\s+0x[0-9a-f]+\s+(0x[0-9a-f]+)", out)
               if relro:
                   r_start, r_size = int(relro.group(1), 16), int(relro.group(2), 16)
                   r_end = r_start + r_size
                   if r_end % 0x4000 != 0:
                       same_end = any((int(v, 16) <= r_start and int(v, 16) + int(m, 16) == r_end) for v, m, _ in loads)
-                      assert same_end, f"{so.name}: UNSAFE GNU_RELRO end 0x{r_end:x} shares writable 16KB page!"
+                      if not same_end:
+                          msg = f"{so.name}: UNSAFE GNU_RELRO end 0x{r_end:x} shares writable 16KB page!"
+                          if is_third_party:
+                              print(f"::warning::Prebuilt third-party {msg}")
+                              continue
+                          assert False, msg
               print(f"  16KB+RELRO OK: {so.name}")
           PY
             rm -rf "$TMP"
