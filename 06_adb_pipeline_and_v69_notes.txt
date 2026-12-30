@@ -1,0 +1,36 @@
+================================================================================
+FERRITE v7.7 (versionCode = 45) — CURRENT CHANGES & ADB HARDENING
+================================================================================
+
+Build Toolchain:
+- AGP 8.7.3 | Kotlin 2.3.0 | Gradle 8.11.1 | compileSdk/targetSdk 35 | minSdk 26
+- NDK 28.0.13004108 | CMake 3.22.1 | Flavors: full + core | 19 manifest permissions
+
+Android 14-15 (API 34-35) Wireless ADB & Detached Daemon Fixes:
+1. Daemon Starter SO_PEERCRED Deadlock (P0):
+   - Removed UID 2000 heartbeat probe from FerriteShellDaemon starter.
+   - Starter spawns detached child, waits 250ms for immediate crash only, prints "OK LAUNCHED".
+   - DaemonTransportClient polls authenticated heartbeat as ownerUid up to 8000ms.
+   - Daemon socket verifyPeerAuth stays strictly locked to peerUid == ownerUid + constant-time 256-bit token.
+
+2. AOSP shell,v2,raw Flow Control Violation (P0):
+   - Replaced tight stdin write loop with ShellV2StdinPacer enforcing 1 in-flight A_WRTE per A_OKAY.
+   - Added streamIoLock to serialize socket reads and auto-disconnect on fatal EOF/IOException.
+
+3. ForegroundServiceDidNotStartInTimeException Prevention (P0):
+   - Added AdbPairingService.shouldUseForegroundService(sdkInt, hasPostNotifications) and permission checks
+     prior to startForegroundService() in startPairingSearch, startConnectDiscovery, and startKeepalive.
+   - Guarded keepalive notification updates on POST_NOTIFICATIONS permission.
+
+4. Notification Reply Pairing, mDNS Cleanup & Diagnostics (P1):
+   - Notification pairing success stops pairing discovery and transitions directly into _adb-tls-connect._tcp discovery.
+   - Scoped API 34+ NsdManager.ServiceInfoCallback tracking unregisters callbacks cleanly in discoverFirstServiceBlocking finally.
+   - Surfacing onStartDiscoveryFailed and onServiceInfoCallbackRegistrationFailed codes into lastMdnsError and status broadcasts.
+   - Added startLock + 800ms shutdown socket-release drain before respawn to avoid EADDRINUSE.
+   - Preserved real STLS/TLS/mDNS/launch errors via formatConnectErrorMessage and formatStarterLaunchFailure.
+   - Removed duplicate AEADBadTagException catch block and fixed inaccurate "(Wireless ADB active)" failure suffix.
+   - Guarded SystemToolsController keepalive invocation with AdbPairingService.hasPostNotifications(activity).
+
+5. Pure-JVM Regression Tests Added:
+   - LocalAdbProtocolTest: shellV2StdinPacer order, connect error formatter, API 33+ foreground gate.
+   - DaemonAndTweaksTest: UID 2000 rejection on ownerUid auth, starter output & failure formatter, 8s readiness constant.

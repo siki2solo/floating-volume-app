@@ -69,9 +69,7 @@ B. EXPORTED ANDROID PROJECT TREE (Inside floating-volume-android-project.zip)
                 ├── drawable/
                 │   ├── ic_launcher_foreground.xml
                 │   ├── ic_nav_home.xml
-                │   ├── ic_nav_customize.xml
-                │   ├── ic_nav_settings.xml
-                │   └── ic_nav_permissions.xml
+                │   └── ic_nav_customize.xml
                 └── mipmap-anydpi-v26/
                     ├── ic_launcher.xml
                     └── ic_launcher_round.xml
