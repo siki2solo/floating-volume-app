@@ -40,6 +40,40 @@ class OfflineOcrFacade(private val appContext: Context) {
         }
     }
 
+    /** Returns detected text lines with exact ML Kit pixel bounding boxes for accurate redaction. */
+    fun recognizeLineBoxes(
+        bitmap: Bitmap,
+        onSuccess: (List<OcrLineBox>) -> Unit,
+        onFailure: (String) -> Unit
+    ) {
+        if (bitmap.isRecycled) {
+            onFailure("Image bitmap is no longer available. Capture or pick the image again.")
+            return
+        }
+        try {
+            val image = InputImage.fromBitmap(bitmap, 0)
+            recognizer.process(image)
+                .addOnSuccessListener { result ->
+                    val boxes = mutableListOf<OcrLineBox>()
+                    for (block in result.textBlocks) {
+                        for (line in block.lines) {
+                            val box = line.boundingBox ?: continue
+                            val txt = line.text.trim()
+                            if (txt.isNotEmpty() && box.width() > 0 && box.height() > 0) {
+                                boxes.add(OcrLineBox(txt, box.left, box.top, box.right, box.bottom))
+                            }
+                        }
+                    }
+                    onSuccess(boxes)
+                }
+                .addOnFailureListener { err ->
+                    onFailure("Offline OCR failed: ${err.message ?: "unreadable image"}. Try a sharper crop.")
+                }
+        } catch (t: Throwable) {
+            onFailure("Offline OCR error: ${t.message ?: "unexpected error"}.")
+        }
+    }
+
     fun recognizeUri(
         uri: Uri,
         onSuccess: (String) -> Unit,

@@ -11,6 +11,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -25,6 +26,7 @@ import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -39,9 +41,11 @@ import android.os.Looper
 import android.provider.MediaStore
 import android.text.TextUtils
 import android.util.DisplayMetrics
+import android.view.GestureDetector
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -57,6 +61,7 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import java.io.ByteArrayOutputStream
 import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileOutputStream
@@ -1994,63 +1999,322 @@ class SmartScreenshotController(
         removeSelectionOverlay()
         removePreviewOverlay()
 
-        var opacity255 = 255
-        var borderHue = 0
-        var borderWidthDp = prefs.getInt(KEY_DEFAULT_BORDER_DP, DEFAULT_BORDER_WIDTH_DP).coerceIn(0, 16)
-        var cornerRadiusDp = prefs.getInt(KEY_DEFAULT_CORNER_RADIUS_DP, DEFAULT_CORNER_RADIUS_DP).coerceIn(0, 48)
-        var stylePreset = "clean"
-        var autoRedactEnabled = false
-        val manualRedactRects = mutableListOf<RectF>()
-        var redactedOverlayText = ""
+        val initialBorderDp = prefs.getInt(KEY_DEFAULT_BORDER_DP, DEFAULT_BORDER_WIDTH_DP).coerceIn(0, 16)
+        val initialCornerDp = prefs.getInt(KEY_DEFAULT_CORNER_RADIUS_DP, DEFAULT_CORNER_RADIUS_DP).coerceIn(0, 48)
+        val initialSolidBg = prefs.getString(KEY_SAVE_FORMAT, DEFAULT_SAVE_FORMAT) == FORMAT_PNG_SOLID
         val defaultBorderColor = parseColorSafe(
             prefs.getString(KEY_DEFAULT_BORDER_COLOR, DEFAULT_BORDER_COLOR),
             Color.WHITE
         )
-        var solidBg = prefs.getString(KEY_SAVE_FORMAT, DEFAULT_SAVE_FORMAT) == FORMAT_PNG_SOLID
+
+        var opacityPct = 100
+        var borderColor = defaultBorderColor
+        var borderWidthDp = initialBorderDp
+        var cornerRadiusDp = initialCornerDp
+        var stylePreset = CutoutEditorCore.PRESET_CLEAN
+        var solidBg = initialSolidBg
+        var savedNonPolaroidState = CutoutPresetState(CutoutEditorCore.PRESET_CLEAN, initialSolidBg, initialCornerDp)
+
+        var activeDrawer = "none" // "none", "frame", "brush"
+        var activeBrushTool = CutoutBrushTool.NONE
+        var brushColor = Color.parseColor("#38BDF8")
+        var brushSizeLevel = 1 // 0=S, 1=M, 2=L
+        var autoRedactApplied = false
+        val undoRedo = CutoutEditorCore.UndoRedoStack()
+
+        var zoomScale = 1f
+        var panX = 0f
+        var panY = 0f
         var selectedIndex = 0
         var renderedBitmaps: List<Bitmap> = emptyList()
+        var contentRectInBmp: RectF = RectF(0f, 0f, 1f, 1f)
+        var confirmDiscardVisible = false
 
-        isDarkTheme = prefs.getBoolean(FloatingVolumeService.KEY_DARK_THEME, true)
+        val swatchPalette = listOf(
+            Color.WHITE,
+            Color.parseColor("#38BDF8"),
+            Color.parseColor("#A855F7"),
+            Color.parseColor("#F59E0B"),
+            Color.parseColor("#22C55E"),
+            Color.parseColor("#0F172A")
+        )
+
+        isDarkTheme = true
         previewSliderValueViews.clear()
         var stepBackAction: () -> Unit = { exitAllCaptureOverlays() }
         val root = BackInterceptFrameLayout(context) {
             stepBackAction()
         }.apply {
-            setBackgroundColor(Color.parseColor(if (isDarkTheme) "#EB020617" else "#F2F8F9FB"))
+            setBackgroundColor(Color.parseColor("#F005060B"))
         }
 
         val contentCol = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14f), dp(42f), dp(14f), dp(20f))
+            setPadding(dp(10f), dp(36f), dp(10f), dp(14f))
+        }
+
+        // ---- Floating Slim Top Bar ----
+        val topBar = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4f), dp(2f), dp(6f), dp(2f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(16f)
+                setColor(Color.parseColor("#CC111625"))
+                setStroke(dp(1f), Color.parseColor("#2638BDF8"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(50f)
+            )
+        }
+
+        val btnClose = makeVectorDockButton(
+            kind = "close",
+            label = "",
+            tint = Color.parseColor("#E2E8F0"),
+            compact = true
+        ) {
+            stepBackAction()
         }
 
         val tvHeader = TextView(context).apply {
-            setTextColor(Color.parseColor(if (isDarkTheme) "#FFFFFF" else "#121318"))
-            textSize = 13f
-            text = if (shapes.size > 1) "Batch Cutouts (1/${shapes.size})" else "Cutout Preview · PNG"
+            setTextColor(Color.parseColor("#F1F5F9"))
+            textSize = 11.5f
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            text = if (shapes.size > 1) "1/${shapes.size} · 1.0×" else "PNG · 1.0×"
+            layoutParams = LinearLayout.LayoutParams(0, dp(48f), 1f)
         }
         previewHeaderView = tvHeader
-        contentCol.addView(tvHeader)
 
-        val previewImage = ImageView(context).apply {
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            setPadding(dp(12f), dp(12f), dp(12f), dp(12f))
+        val btnUndo = makeVectorDockButton(
+            kind = "undo",
+            label = "",
+            tint = Color.parseColor("#CBD5E1"),
+            compact = true
+        ) { }
+        val btnRedo = makeVectorDockButton(
+            kind = "redo",
+            label = "",
+            tint = Color.parseColor("#CBD5E1"),
+            compact = true
+        ) { }
+
+        val btnSaveTop = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            minimumHeight = dp(40f)
+            setPadding(dp(10f), dp(0f), dp(12f), dp(0f))
             background = GradientDrawable().apply {
-                cornerRadius = dpF(16f)
-                setColor(Color.parseColor(if (isDarkTheme) "#1E293B" else "#FFFFFF"))
-                setStroke(dp(1f), Color.parseColor(if (isDarkTheme) "#26FFFFFF" else "#CBD5E1"))
+                cornerRadius = dpF(12f)
+                setColor(Color.parseColor("#2E22C55E"))
+                setStroke(dp(1f), Color.parseColor("#AA22C55E"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(40f)
+            ).apply { marginStart = dp(4f) }
+            addView(CutoutVectorIconView(context, "save", Color.parseColor("#4ADE80")).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(18f), dp(18f)).apply { marginEnd = dp(5f) }
+            })
+            addView(TextView(context).apply {
+                text = "Save"
+                textSize = 11.5f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(Color.parseColor("#86EFAC"))
+            })
+            contentDescription = "Save PNG to Pictures/Ferrite"
+        }
+
+        topBar.addView(btnClose, LinearLayout.LayoutParams(dp(44f), dp(48f)))
+        topBar.addView(tvHeader)
+        topBar.addView(btnUndo, LinearLayout.LayoutParams(dp(38f), dp(48f)))
+        topBar.addView(btnRedo, LinearLayout.LayoutParams(dp(38f), dp(48f)))
+        topBar.addView(btnSaveTop)
+        contentCol.addView(topBar)
+
+        // Inline discard confirmation strip (zero AlertDialog.Builder)
+        val discardBar = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(dp(12f), dp(6f), dp(8f), dp(6f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(12f)
+                setColor(Color.parseColor("#E61E1420"))
+                setStroke(dp(1f), Color.parseColor("#88EF4444"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6f) }
+        }
+        val tvDiscardMsg = TextView(context).apply {
+            text = "Discard marks & exit?"
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#FECACA"))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnDiscardKeep = TextView(context).apply {
+            text = "Keep"
+            textSize = 11.5f
+            gravity = Gravity.CENTER
+            minHeight = dp(40f)
+            setPadding(dp(12f), 0, dp(12f), 0)
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setOnClickListener {
+                confirmDiscardVisible = false
+                discardBar.visibility = View.GONE
+            }
+        }
+        val btnDiscardExit = TextView(context).apply {
+            text = "Discard"
+            textSize = 11.5f
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            minHeight = dp(40f)
+            setPadding(dp(12f), 0, dp(12f), 0)
+            setTextColor(Color.parseColor("#FCA5A5"))
+            setOnClickListener {
+                confirmDiscardVisible = false
+                discardBar.visibility = View.GONE
+                val keepBmp = frozenBitmap
+                renderedBitmaps.forEach { safeRecycleDeferred(it) }
+                renderedBitmaps = emptyList()
+                if (keepBmp != null && !keepBmp.isRecycled) {
+                    openSelectionWithBitmap(keepBmp, currentMode)
+                } else {
+                    exitAllCaptureOverlays()
+                }
+            }
+        }
+        discardBar.addView(tvDiscardMsg)
+        discardBar.addView(btnDiscardKeep)
+        discardBar.addView(btnDiscardExit)
+        contentCol.addView(discardBar)
+
+        // ---- Canvas-First Checkerboard Zoom/Pan Stage (~78% viewport) ----
+        val stageFrame = FrameLayout(context).apply {
+            clipChildren = true
+            clipToPadding = true
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(18f)
+                setColor(Color.parseColor("#0B101D"))
+                setStroke(dp(1f), Color.parseColor("#2438BDF8"))
             }
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
                 1f
             ).apply {
-                topMargin = dp(10f)
-                bottomMargin = dp(10f)
+                topMargin = dp(8f)
+                bottomMargin = dp(8f)
             }
         }
+
+        val checkerView = object : View(context) {
+            private val cellPaint = Paint().apply { color = Color.parseColor("#131C2E") }
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                if (solidBg || stylePreset == CutoutEditorCore.PRESET_POLAROID) return
+                val tile = dpF(11f)
+                var y = 0f
+                var row = 0
+                while (y < height) {
+                    var x = if (row % 2 == 0) 0f else tile
+                    while (x < width) {
+                        canvas.drawRect(x, y, x + tile, y + tile, cellPaint)
+                        x += tile * 2f
+                    }
+                    y += tile
+                    row++
+                }
+            }
+        }
+
+        val previewImage = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(dp(10f), dp(10f), dp(10f), dp(10f))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
         previewImageView = previewImage
-        contentCol.addView(previewImage)
+
+        // Live vector overlay for in-progress stroke / arrow / redact drag
+        var liveStrokePoints: MutableList<CutoutNormPoint> = mutableListOf()
+        var liveDragStart: CutoutNormPoint? = null
+        var liveDragEnd: CutoutNormPoint? = null
+        val liveOverlay = object : View(context) {
+            private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+            }
+            override fun onDraw(canvas: Canvas) {
+                super.onDraw(canvas)
+                val bmp = renderedBitmaps.getOrNull(selectedIndex) ?: return
+                val dr = computeDisplayedBitmapRect(previewImage, bmp.width, bmp.height) ?: return
+                val cLeft = dr.left + contentRectInBmp.left * dr.width()
+                val cTop = dr.top + contentRectInBmp.top * dr.height()
+                val cW = (contentRectInBmp.right - contentRectInBmp.left) * dr.width()
+                val cH = (contentRectInBmp.bottom - contentRectInBmp.top) * dr.height()
+
+                if (activeBrushTool == CutoutBrushTool.REDACT && liveDragStart != null && liveDragEnd != null) {
+                    val nr = CutoutEditorCore.mapDragToRedactRect(liveDragStart!!, liveDragEnd!!)
+                    val rx = RectF(
+                        cLeft + nr.left * cW,
+                        cTop + nr.top * cH,
+                        cLeft + nr.right * cW,
+                        cTop + nr.bottom * cH
+                    )
+                    p.style = Paint.Style.FILL
+                    p.color = Color.parseColor("#E6090D16")
+                    canvas.drawRoundRect(rx, dpF(4f), dpF(4f), p)
+                    p.style = Paint.Style.STROKE
+                    p.strokeWidth = dpF(1.5f)
+                    p.color = Color.parseColor("#AA38BDF8")
+                    canvas.drawRoundRect(rx, dpF(4f), dpF(4f), p)
+                } else if (activeBrushTool == CutoutBrushTool.ARROW && liveDragStart != null && liveDragEnd != null) {
+                    val sx = cLeft + liveDragStart!!.x * cW
+                    val sy = cTop + liveDragStart!!.y * cH
+                    val ex = cLeft + liveDragEnd!!.x * cW
+                    val ey = cTop + liveDragEnd!!.y * cH
+                    val sw = max(2f, brushWidthNormForLevel(brushSizeLevel) * max(cW, cH))
+                    drawArrowOnCanvas(canvas, sx, sy, ex, ey, brushColor, sw, p)
+                } else if ((activeBrushTool == CutoutBrushTool.PEN || activeBrushTool == CutoutBrushTool.HIGHLIGHTER) && liveStrokePoints.size >= 2) {
+                    val isHi = activeBrushTool == CutoutBrushTool.HIGHLIGHTER
+                    val sw = max(2f, brushWidthNormForLevel(brushSizeLevel) * (if (isHi) 3.4f else 1f) * max(cW, cH))
+                    p.style = Paint.Style.STROKE
+                    p.strokeWidth = sw
+                    p.color = brushColor
+                    p.alpha = if (isHi) 96 else 255
+                    val path = Path()
+                    path.moveTo(cLeft + liveStrokePoints[0].x * cW, cTop + liveStrokePoints[0].y * cH)
+                    for (i in 1 until liveStrokePoints.size) {
+                        path.lineTo(cLeft + liveStrokePoints[i].x * cW, cTop + liveStrokePoints[i].y * cH)
+                    }
+                    canvas.drawPath(path, p)
+                    p.alpha = 255
+                }
+            }
+        }
+
+        val zoomContainer = FrameLayout(context).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            addView(previewImage)
+            addView(liveOverlay)
+        }
+        stageFrame.addView(checkerView)
+        stageFrame.addView(zoomContainer)
+        contentCol.addView(stageFrame)
 
         // Optional thumbnail row for Multi-Cutout batch
         val thumbRow = LinearLayout(context).apply {
@@ -2059,62 +2323,92 @@ class SmartScreenshotController(
         }
         if (shapes.size > 1) {
             val hScroll = HorizontalScrollView(context).apply {
+                isHorizontalScrollBarEnabled = false
                 addView(thumbRow)
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(8f) }
+                ).apply { bottomMargin = dp(6f) }
             }
             contentCol.addView(hScroll)
         }
 
-        fun resolveBorderColor(): Int {
-            return when {
-                borderHue != 0 -> Color.HSVToColor(floatArrayOf(borderHue.toFloat(), 0.9f, 0.96f))
-                stylePreset == "glow" -> Color.parseColor("#38BDF8")
-                stylePreset == "polaroid" -> Color.parseColor("#F8FAFC")
-                else -> defaultBorderColor
+        // ---- Expandable Drawer Host (ONLY ONE open at a time; closed by default) ----
+        val drawerHost = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(16f)
+                setColor(Color.parseColor("#E6111625"))
+                setStroke(dp(1f), Color.parseColor("#2E38BDF8"))
             }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8f) }
+        }
+        contentCol.addView(drawerHost)
+
+        // ---- Single 5-Icon Minimal Bottom Dock ----
+        val bottomDock = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(4f), dp(2f), dp(4f), dp(2f))
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(18f)
+                setColor(Color.parseColor("#CC111625"))
+                setStroke(dp(1f), Color.parseColor("#2A38BDF8"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(58f)
+            )
+        }
+        previewControlCard = bottomDock
+        contentCol.addView(bottomDock)
+
+        fun updateHeaderText() {
+            val active = renderedBitmaps.getOrNull(selectedIndex)
+            val zoomLabel = String.format(java.util.Locale.US, "%.1f×", zoomScale)
+            tvHeader.text = if (active == null) {
+                "PNG · $zoomLabel"
+            } else if (renderedBitmaps.size > 1) {
+                "${selectedIndex + 1}/${renderedBitmaps.size} · ${active.width}×${active.height} · $zoomLabel"
+            } else {
+                "${active.width}×${active.height} · $zoomLabel"
+            }
+            btnUndo.alpha = if (undoRedo.canUndo()) 1f else 0.35f
+            btnUndo.isEnabled = undoRedo.canUndo()
+            btnRedo.alpha = if (undoRedo.canRedo()) 1f else 0.35f
+            btnRedo.isEnabled = undoRedo.canRedo()
         }
 
-        fun applyRedactionMask(base: Bitmap): Bitmap {
-            if (!autoRedactEnabled && manualRedactRects.isEmpty()) return base
-            val mutable = base.copy(Bitmap.Config.ARGB_8888, true) ?: return base
-            val c = Canvas(mutable)
-            val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.parseColor("#F2090D16")
-                style = Paint.Style.FILL
+        fun applyZoomTransform() {
+            val clamped = CutoutEditorCore.clampZoomPan(
+                zoomScale,
+                panX,
+                panY,
+                stageFrame.width.toFloat(),
+                stageFrame.height.toFloat()
+            )
+            zoomScale = clamped.scale
+            panX = clamped.panX
+            panY = clamped.panY
+            zoomContainer.scaleX = zoomScale
+            zoomContainer.scaleY = zoomScale
+            zoomContainer.translationX = panX
+            zoomContainer.translationY = panY
+            updateHeaderText()
+        }
+
+        tvHeader.setOnClickListener {
+            if (zoomScale > 1.01f) {
+                zoomScale = 1f
+                panX = 0f
+                panY = 0f
+                applyZoomTransform()
             }
-            val borderMaskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.parseColor("#8838BDF8")
-                style = Paint.Style.STROKE
-                strokeWidth = dpF(1.5f)
-            }
-            for (normRect in manualRedactRects) {
-                val r = RectF(
-                    normRect.left * mutable.width,
-                    normRect.top * mutable.height,
-                    normRect.right * mutable.width,
-                    normRect.bottom * mutable.height
-                )
-                c.drawRoundRect(r, dpF(4f), dpF(4f), maskPaint)
-                c.drawRoundRect(r, dpF(4f), dpF(4f), borderMaskPaint)
-            }
-            if (autoRedactEnabled) {
-                val sensitiveLines = detectSensitiveTextLines(redactedOverlayText)
-                val bandCount = sensitiveLines.size.coerceIn(if (redactedOverlayText.isBlank()) 1 else 0, 4)
-                for (idx in 0 until bandCount) {
-                    val topFrac = 0.22f + idx * 0.16f
-                    val r = RectF(
-                        mutable.width * 0.08f,
-                        mutable.height * topFrac,
-                        mutable.width * 0.92f,
-                        mutable.height * (topFrac + 0.10f).coerceAtMost(0.95f)
-                    )
-                    c.drawRoundRect(r, dpF(6f), dpF(6f), maskPaint)
-                }
-            }
-            return mutable
         }
 
         fun releasePreviewBitmaps() {
@@ -2126,56 +2420,71 @@ class SmartScreenshotController(
         }
 
         stepBackAction = {
-            releasePreviewBitmaps()
-            val keepBmp = frozenBitmap
-            if (keepBmp != null && !keepBmp.isRecycled) {
-                openSelectionWithBitmap(keepBmp, currentMode)
+            if (activeDrawer != "none") {
+                activeDrawer = "none"
+                drawerHost.visibility = View.GONE
+            } else if (undoRedo.hasEdits() && !confirmDiscardVisible) {
+                confirmDiscardVisible = true
+                discardBar.visibility = View.VISIBLE
             } else {
-                exitAllCaptureOverlays()
+                releasePreviewBitmaps()
+                val keepBmp = frozenBitmap
+                if (keepBmp != null && !keepBmp.isRecycled) {
+                    openSelectionWithBitmap(keepBmp, currentMode)
+                } else {
+                    exitAllCaptureOverlays()
+                }
             }
         }
 
         fun rebuildPreviews() {
             releasePreviewBitmaps()
-            val strokeColor = resolveBorderColor()
+            val opacity255 = ((opacityPct / 100f) * 255f).roundToInt().coerceIn(25, 255)
             val cornerPx = dpF(cornerRadiusDp.toFloat())
-            val effectiveBorderPx = when (stylePreset) {
-                "glow" -> dpF(max(borderWidthDp, 4).toFloat())
-                "polaroid" -> dpF(max(borderWidthDp, 8).toFloat())
-                else -> dpF(borderWidthDp.toFloat())
+            val strokeColor = if (stylePreset == CutoutEditorCore.PRESET_GLOW && borderColor == Color.WHITE) {
+                Color.parseColor("#38BDF8")
+            } else {
+                borderColor
             }
-            renderedBitmaps = shapes.mapNotNull { shape ->
-                val rawCutout = renderCutoutBitmap(src, shape, opacity255, effectiveBorderPx, strokeColor, solidBg, cornerPx)
-                    ?: return@mapNotNull null
-                val finalBmp = applyRedactionMask(rawCutout)
-                if (finalBmp !== rawCutout) safeRecycleDeferred(rawCutout)
-                finalBmp
+            val effectiveBorderPx = dpF(borderWidthDp.toFloat())
+            val strokesSnapshot = undoRedo.strokes()
+            val redactsSnapshot = undoRedo.redactRects()
+            val renderedPairs = shapes.mapNotNull { shape ->
+                renderCutoutBitmapEnhanced(
+                    source = src,
+                    shape = shape,
+                    preset = stylePreset,
+                    opacity255 = opacity255,
+                    borderPx = effectiveBorderPx,
+                    borderColor = strokeColor,
+                    solidBg = solidBg,
+                    cornerRadiusPx = cornerPx,
+                    redacts = redactsSnapshot,
+                    strokes = strokesSnapshot
+                )
             }
+            renderedBitmaps = renderedPairs.map { it.first }
             if (renderedBitmaps.isNotEmpty()) {
                 val safeIdx = selectedIndex.coerceIn(0, renderedBitmaps.lastIndex)
                 selectedIndex = safeIdx
-                val active = renderedBitmaps[safeIdx]
-                previewImage.setImageBitmap(active)
-                tvHeader.text = if (renderedBitmaps.size > 1) {
-                    "Batch Cutouts (${safeIdx + 1}/${renderedBitmaps.size}) · ${active.width}×${active.height}px"
-                } else {
-                    "Cutout Preview · ${active.width}×${active.height}px PNG"
-                }
+                contentRectInBmp = renderedPairs[safeIdx].second
+                previewImage.setImageBitmap(renderedBitmaps[safeIdx])
+                checkerView.invalidate()
                 if (shapes.size > 1) {
                     renderedBitmaps.forEachIndexed { idx, bmp ->
                         val iv = ImageView(context).apply {
                             setImageBitmap(bmp)
                             scaleType = ImageView.ScaleType.FIT_CENTER
-                            setPadding(dp(4f), dp(4f), dp(4f), dp(4f))
+                            setPadding(dp(3f), dp(3f), dp(3f), dp(3f))
                             background = GradientDrawable().apply {
                                 cornerRadius = dpF(8f)
                                 setColor(Color.parseColor("#0F172A"))
                                 setStroke(
                                     dp(if (idx == safeIdx) 2f else 1f),
-                                    if (idx == safeIdx) Color.parseColor("#3B82F6") else Color.parseColor("#33FFFFFF")
+                                    if (idx == safeIdx) Color.parseColor("#38BDF8") else Color.parseColor("#33FFFFFF")
                                 )
                             }
-                            layoutParams = LinearLayout.LayoutParams(dp(46f), dp(46f)).apply {
+                            layoutParams = LinearLayout.LayoutParams(dp(44f), dp(44f)).apply {
                                 marginEnd = dp(6f)
                             }
                             setOnClickListener {
@@ -2187,133 +2496,23 @@ class SmartScreenshotController(
                     }
                 }
             }
+            liveOverlay.invalidate()
+            updateHeaderText()
         }
 
-        // Manual Redact touch overlay when Auto-Redact toggled on Core flavor (or manual box refinement)
-        var redactDownX = 0f
-        var redactDownY = 0f
-        previewImage.setOnTouchListener { v, ev ->
-            if (!autoRedactEnabled && manualRedactRects.isEmpty()) return@setOnTouchListener false
-            val w = max(1f, v.width.toFloat())
-            val h = max(1f, v.height.toFloat())
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    redactDownX = (ev.x / w).coerceIn(0f, 1f)
-                    redactDownY = (ev.y / h).coerceIn(0f, 1f)
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    val upX = (ev.x / w).coerceIn(0f, 1f)
-                    val upY = (ev.y / h).coerceIn(0f, 1f)
-                    val l = min(redactDownX, upX)
-                    val r = max(redactDownX, upX)
-                    val t = min(redactDownY, upY)
-                    val b = max(redactDownY, upY)
-                    val box = if (abs(r - l) < 0.04f || abs(b - t) < 0.04f) {
-                        RectF((upX - 0.16f).coerceIn(0f, 0.7f), (upY - 0.04f).coerceIn(0f, 0.9f), (upX + 0.16f).coerceIn(0.3f, 1f), (upY + 0.04f).coerceIn(0.1f, 1f))
-                    } else {
-                        RectF(l, t, r, b)
-                    }
-                    manualRedactRects.add(box)
-                    rebuildPreviews()
-                    true
-                }
-                else -> false
-            }
+        btnUndo.setOnClickListener {
+            if (undoRedo.undo() != null) rebuildPreviews()
+        }
+        btnRedo.setOnClickListener {
+            if (undoRedo.redo() != null) rebuildPreviews()
         }
 
-        // Post-selection control card (Top 6 icons + Style/Redact/OCR pills + 3-4 adjustment sliders)
-        val controlCard = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12f), dp(10f), dp(12f), dp(12f))
-            background = GradientDrawable().apply {
-                cornerRadius = dpF(16f)
-                setColor(Color.parseColor(if (isDarkTheme) "#F20F172A" else "#FAF8F9FB"))
-                setStroke(dp(1f), Color.parseColor(if (isDarkTheme) "#33FFFFFF" else "#CBD5E1"))
-            }
-        }
-        previewControlCard = controlCard
-
-        val iconRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(8f) }
-        }
-
-        val btnDiscard = makeActionIconButton("🗑", Color.parseColor("#EF4444"), "Discard") {
-            releasePreviewBitmaps()
-            exitAllCaptureOverlays()
-        }
-        val btnCopy = makeActionIconButton("📋", Color.parseColor(if (isDarkTheme) "#38BDF8" else "#0284C7"), "Copy") {
-            val active = renderedBitmaps.getOrNull(selectedIndex) ?: renderedBitmaps.firstOrNull()
-            if (active != null) {
-                copyCutoutBitmapToClipboard(active)
-            }
-        }
-        val btnShare = makeActionIconButton("•••", Color.parseColor(if (isDarkTheme) "#FFFFFF" else "#121318"), "Share") {
-            shareCutoutBitmaps(renderedBitmaps)
-        }
-        val btnRedraw = makeActionIconButton("✕", Color.parseColor(if (isDarkTheme) "#E2E8F0" else "#475569"), "Back") {
-            stepBackAction()
-        }
-        val btnPin = makeActionIconButton("❐", Color.parseColor(if (isDarkTheme) "#60A5FA" else "#7C3AED"), "Pin") {
-            val toPin = if (renderedBitmaps.size > 1) {
-                renderedBitmaps.map { it.copy(Bitmap.Config.ARGB_8888, false) }
-            } else {
-                renderedBitmaps.getOrNull(selectedIndex)?.let { listOf(it.copy(Bitmap.Config.ARGB_8888, false)) }
-                    ?: emptyList()
-            }
-            releasePreviewBitmaps()
-            exitAllCaptureOverlays()
-            toPin.forEachIndexed { idx, copyBmp ->
-                spawnPinnedStickyCutout(copyBmp, idx)
-            }
-        }
-        val btnAnnotate = makeActionIconButton("✎", Color.parseColor("#06B6D4"), "Annotate") {
-            if (AppLockManager.isDuressSessionActive()) {
-                Toast.makeText(context, "Unavailable in this session", Toast.LENGTH_SHORT).show()
-                return@makeActionIconButton
-            }
-            val active = renderedBitmaps.getOrNull(selectedIndex) ?: renderedBitmaps.firstOrNull()
-            if (active != null && !active.isRecycled) {
-                val uri = runCatching {
-                    val outFile = File(context.cacheDir, "sketch_import.png")
-                    FileOutputStream(outFile).use { fos ->
-                        active.compress(Bitmap.CompressFormat.PNG, 100, fos)
-                        fos.flush()
-                    }
-                    FileProvider.getUriForFile(
-                        context,
-                        "${context.packageName}.fileprovider",
-                        outFile
-                    )
-                }.getOrNull()
-                if (uri != null) {
-                    releasePreviewBitmaps()
-                    exitAllCaptureOverlays()
-                    runCatching {
-                        context.startActivity(
-                            Intent(context, com.example.floatingvolume.sketch.SketchMiniActivity::class.java).apply {
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                putExtra(com.example.floatingvolume.sketch.SketchMiniActivity.EXTRA_SOURCE_URI, uri.toString())
-                                data = uri
-                            }
-                        )
-                    }
-                    return@makeActionIconButton
-                }
-            }
-            Toast.makeText(context, "Unable to open in Sketch", Toast.LENGTH_SHORT).show()
-        }
-        val btnSave = makeActionIconButton("✓", Color.parseColor(if (isDarkTheme) "#22C55E" else "#059669"), "Save") {
+        btnSaveTop.setOnClickListener {
             val savedCount = saveCutoutBitmapsToGallery(renderedBitmaps)
             Toast.makeText(
                 context,
-                if (savedCount > 1) "Saved $savedCount PNG cutouts to Pictures/FloatingVolume"
-                else if (savedCount == 1) "Saved PNG cutout to Pictures/FloatingVolume"
+                if (savedCount > 1) "Saved $savedCount PNGs to Pictures/Ferrite"
+                else if (savedCount == 1) "Saved PNG to Pictures/Ferrite"
                 else "Unable to save cutout",
                 Toast.LENGTH_SHORT
             ).show()
@@ -2321,169 +2520,530 @@ class SmartScreenshotController(
             exitAllCaptureOverlays()
         }
 
-        listOf(btnDiscard, btnCopy, btnShare, btnAnnotate, btnRedraw, btnPin, btnSave).forEach { b ->
-            b.minHeight = dp(48f)
-            iconRow.addView(
-                b,
-                LinearLayout.LayoutParams(0, dp(48f), 1f)
-            )
-        }
-        controlCard.addView(iconRow)
+        // ---- Gesture Handling: Pinch Zoom + Double-Tap + Pan + Matrix-Mapped Brush/Redact ----
+        val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                zoomScale = CutoutEditorCore.clampZoom(zoomScale * detector.scaleFactor)
+                applyZoomTransform()
+                return true
+            }
+        })
+        val tapDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                if (zoomScale > 1.05f) {
+                    zoomScale = 1f
+                    panX = 0f
+                    panY = 0f
+                } else {
+                    zoomScale = 2f
+                }
+                applyZoomTransform()
+                return true
+            }
+        })
 
-        // v7.2 Cutout Style & Smart Tools Row (Clean / Glow / Polaroid + Auto-Redact + Copy Text)
-        val smartRowScroll = HorizontalScrollView(context).apply {
-            isHorizontalScrollBarEnabled = false
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(8f)
+        var lastPanX = 0f
+        var lastPanY = 0f
+        var isDrawing = false
+        var multiTouchActive = false
+
+        fun mapEventToContentNorm(ev: MotionEvent): CutoutNormPoint? {
+            val bmp = renderedBitmaps.getOrNull(selectedIndex) ?: return null
+            val dr = computeDisplayedBitmapRect(previewImage, bmp.width, bmp.height) ?: return null
+            val cLeft = dr.left + contentRectInBmp.left * dr.width()
+            val cTop = dr.top + contentRectInBmp.top * dr.height()
+            val cW = (contentRectInBmp.right - contentRectInBmp.left) * dr.width()
+            val cH = (contentRectInBmp.bottom - contentRectInBmp.top) * dr.height()
+            // Convert stage coordinates back into unscaled zoomContainer coordinates
+            val cx = stageFrame.width * 0.5f
+            val cy = stageFrame.height * 0.5f
+            val localX = (ev.x - cx - panX) / zoomScale + cx
+            val localY = (ev.y - cy - panY) / zoomScale + cy
+            return CutoutEditorCore.mapViewToNorm(localX, localY, cLeft, cTop, cW, cH)
+        }
+
+        stageFrame.setOnTouchListener { _, ev ->
+            scaleDetector.onTouchEvent(ev)
+            tapDetector.onTouchEvent(ev)
+            if (ev.pointerCount >= 2) {
+                multiTouchActive = true
+                if (isDrawing) {
+                    isDrawing = false
+                    liveStrokePoints.clear()
+                    liveDragStart = null
+                    liveDragEnd = null
+                    liveOverlay.invalidate()
+                }
+                val fx = (ev.getX(0) + ev.getX(1)) * 0.5f
+                val fy = (ev.getY(0) + ev.getY(1)) * 0.5f
+                if (ev.actionMasked == MotionEvent.ACTION_MOVE && lastPanX != 0f) {
+                    panX += fx - lastPanX
+                    panY += fy - lastPanY
+                    applyZoomTransform()
+                }
+                lastPanX = fx
+                lastPanY = fy
+                return@setOnTouchListener true
+            }
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    multiTouchActive = false
+                    lastPanX = ev.x
+                    lastPanY = ev.y
+                    if (activeBrushTool != CutoutBrushTool.NONE) {
+                        val pt = mapEventToContentNorm(ev)
+                        if (pt != null) {
+                            isDrawing = true
+                            if (activeBrushTool == CutoutBrushTool.PEN || activeBrushTool == CutoutBrushTool.HIGHLIGHTER) {
+                                liveStrokePoints = mutableListOf(pt)
+                            } else {
+                                liveDragStart = pt
+                                liveDragEnd = pt
+                            }
+                            liveOverlay.invalidate()
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (multiTouchActive) return@setOnTouchListener true
+                    if (isDrawing && activeBrushTool != CutoutBrushTool.NONE) {
+                        val pt = mapEventToContentNorm(ev)
+                        if (pt != null) {
+                            if (activeBrushTool == CutoutBrushTool.PEN || activeBrushTool == CutoutBrushTool.HIGHLIGHTER) {
+                                liveStrokePoints.add(pt)
+                            } else {
+                                liveDragEnd = pt
+                            }
+                            liveOverlay.invalidate()
+                        }
+                    } else if (zoomScale > 1.02f) {
+                        panX += ev.x - lastPanX
+                        panY += ev.y - lastPanY
+                        lastPanX = ev.x
+                        lastPanY = ev.y
+                        applyZoomTransform()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    lastPanX = 0f
+                    lastPanY = 0f
+                    if (isDrawing) {
+                        isDrawing = false
+                        when (activeBrushTool) {
+                            CutoutBrushTool.REDACT -> {
+                                val s = liveDragStart
+                                val e = liveDragEnd
+                                if (s != null && e != null) {
+                                    undoRedo.push(CutoutEditorAction.AddRedact(CutoutEditorCore.mapDragToRedactRect(s, e)))
+                                    rebuildPreviews()
+                                }
+                            }
+                            CutoutBrushTool.ARROW -> {
+                                val s = liveDragStart
+                                val e = liveDragEnd
+                                if (s != null && e != null && hypot((e.x - s.x).toDouble(), (e.y - s.y).toDouble()) > 0.02) {
+                                    undoRedo.push(
+                                        CutoutEditorAction.AddStroke(
+                                            CutoutStrokeMark(
+                                                kind = CutoutStrokeKind.ARROW,
+                                                colorArgb = brushColor,
+                                                widthNorm = brushWidthNormForLevel(brushSizeLevel),
+                                                points = listOf(s, e)
+                                            )
+                                        )
+                                    )
+                                    rebuildPreviews()
+                                }
+                            }
+                            CutoutBrushTool.PEN, CutoutBrushTool.HIGHLIGHTER -> {
+                                if (liveStrokePoints.size >= 2) {
+                                    val isHi = activeBrushTool == CutoutBrushTool.HIGHLIGHTER
+                                    undoRedo.push(
+                                        CutoutEditorAction.AddStroke(
+                                            CutoutStrokeMark(
+                                                kind = if (isHi) CutoutStrokeKind.HIGHLIGHTER else CutoutStrokeKind.PEN,
+                                                colorArgb = brushColor,
+                                                widthNorm = brushWidthNormForLevel(brushSizeLevel) * (if (isHi) 3.4f else 1f),
+                                                points = liveStrokePoints.toList()
+                                            )
+                                        )
+                                    )
+                                    rebuildPreviews()
+                                }
+                            }
+                            else -> Unit
+                        }
+                        liveStrokePoints.clear()
+                        liveDragStart = null
+                        liveDragEnd = null
+                        liveOverlay.invalidate()
+                    }
+                    multiTouchActive = false
+                    true
+                }
+                else -> false
             }
         }
-        val smartRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        fun makePreviewPill(label: String, active: Boolean, accentHex: String = "#38BDF8", onTap: () -> Unit): TextView {
+
+        // ---- Drawer Builders ----
+        var rebuildDrawerAndDock: () -> Unit = {}
+
+        fun makeDrawerPill(label: String, active: Boolean, accentHex: String = "#38BDF8", onTap: () -> Unit): TextView {
             val ink = Color.parseColor(accentHex)
             return TextView(context).apply {
                 text = label
-                textSize = 11.5f
+                textSize = 11f
+                typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
                 gravity = Gravity.CENTER
-                minHeight = dp(48f)
-                setPadding(dp(12f), dp(6f), dp(12f), dp(6f))
-                setTextColor(if (active) Color.WHITE else Color.parseColor(if (isDarkTheme) "#CBD5E1" else "#334155"))
+                minHeight = dp(38f)
+                setPadding(dp(11f), dp(0f), dp(11f), dp(0f))
+                setTextColor(if (active) Color.WHITE else Color.parseColor("#CBD5E1"))
                 background = GradientDrawable().apply {
-                    cornerRadius = dpF(12f)
-                    setColor(if (active) Color.argb(65, Color.red(ink), Color.green(ink), Color.blue(ink)) else Color.TRANSPARENT)
-                    setStroke(dp(1f), if (active) ink else Color.parseColor(if (isDarkTheme) "#33FFFFFF" else "#CBD5E1"))
+                    cornerRadius = dpF(10f)
+                    setColor(if (active) Color.argb(70, Color.red(ink), Color.green(ink), Color.blue(ink)) else Color.parseColor("#18FFFFFF"))
+                    setStroke(dp(1f), if (active) ink else Color.parseColor("#2AFFFFFF"))
                 }
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48f)).apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38f)).apply {
                     marginEnd = dp(6f)
                 }
                 setOnClickListener { onTap() }
             }
         }
-        var styleButtonsHost: LinearLayout? = null
-        fun rebuildSmartRow() {
-            val host = styleButtonsHost ?: return
-            host.removeAllViews()
-            listOf("clean" to "Clean", "glow" to "Glow", "polaroid" to "Polaroid").forEach { (id, title) ->
-                host.addView(makePreviewPill(title, stylePreset == id) {
-                    stylePreset = id
-                    if (id == "polaroid") {
-                        solidBg = true
-                        cornerRadiusDp = 4
-                    } else if (id == "glow") {
-                        cornerRadiusDp = 16
+
+        fun makeSwatchRow(label: String, activeColor: Int, onPick: (Int) -> Unit): LinearLayout {
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42f)).apply {
+                    topMargin = dp(6f)
+                }
+            }
+            row.addView(TextView(context).apply {
+                text = label
+                textSize = 11f
+                setTextColor(Color.parseColor("#94A3B8"))
+                layoutParams = LinearLayout.LayoutParams(dp(50f), ViewGroup.LayoutParams.WRAP_CONTENT)
+            })
+            swatchPalette.forEach { colorVal ->
+                val selected = colorVal == activeColor
+                val wrap = FrameLayout(context).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(38f), dp(38f)).apply { marginEnd = dp(6f) }
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setStroke(dp(if (selected) 2f else 1f), if (selected) Color.parseColor("#38BDF8") else Color.parseColor("#33FFFFFF"))
                     }
-                    rebuildSmartRow()
-                    rebuildPreviews()
+                    addView(View(context).apply {
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.OVAL
+                            setColor(colorVal)
+                            setStroke(dp(1f), Color.parseColor("#44FFFFFF"))
+                        }
+                        layoutParams = FrameLayout.LayoutParams(dp(24f), dp(24f), Gravity.CENTER)
+                    })
+                    setOnClickListener { onPick(colorVal) }
+                }
+                row.addView(wrap)
+            }
+            return row
+        }
+
+        fun makeCyberSlider(label: String, maxVal: Int, initial: Int, valueText: String, onChanged: (Int, TextView) -> Unit): LinearLayout {
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(38f)).apply {
+                    topMargin = dp(2f)
+                }
+            }
+            val tvLabel = TextView(context).apply {
+                text = label
+                textSize = 11f
+                setTextColor(Color.parseColor("#94A3B8"))
+                layoutParams = LinearLayout.LayoutParams(dp(52f), ViewGroup.LayoutParams.WRAP_CONTENT)
+            }
+            val tvVal = TextView(context).apply {
+                text = valueText
+                textSize = 11f
+                typeface = Typeface.MONOSPACE
+                fontFeatureSettings = "tnum"
+                gravity = Gravity.END
+                setTextColor(Color.parseColor("#E2E8F0"))
+                layoutParams = LinearLayout.LayoutParams(dp(44f), ViewGroup.LayoutParams.WRAP_CONTENT)
+            }
+            val seek = SeekBar(context).apply {
+                max = maxVal
+                progress = initial.coerceIn(0, maxVal)
+                val cyan = ColorStateList.valueOf(Color.parseColor("#38BDF8"))
+                progressTintList = cyan
+                thumbTintList = cyan
+                progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#3364748B"))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                        if (fromUser) onChanged(progress, tvVal)
+                    }
+                    override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+                    override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
                 })
             }
-            val redactLabel = if (autoRedactEnabled) {
-                if (OfflineOcrFacade.isSupported) "🛡 Auto-Redact ✓" else "🛡 Manual Redact ✓"
-            } else {
-                if (OfflineOcrFacade.isSupported) "🛡 Auto-Redact" else "🛡 Manual Redact"
-            }
-            host.addView(makePreviewPill(redactLabel, autoRedactEnabled || manualRedactRects.isNotEmpty(), "#F59E0B") {
-                val active = renderedBitmaps.getOrNull(selectedIndex) ?: renderedBitmaps.firstOrNull()
-                if (autoRedactEnabled) {
-                    autoRedactEnabled = false
-                    manualRedactRects.clear()
-                    rebuildSmartRow()
+            row.addView(tvLabel)
+            row.addView(seek)
+            row.addView(tvVal)
+            return row
+        }
+
+        rebuildDrawerAndDock = {
+            drawerHost.removeAllViews()
+            if (activeDrawer == "frame") {
+                drawerHost.visibility = View.VISIBLE
+                val presetRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                listOf(
+                    CutoutEditorCore.PRESET_CLEAN to "Clean",
+                    CutoutEditorCore.PRESET_GLOW to "Glow",
+                    CutoutEditorCore.PRESET_POLAROID to "Polaroid"
+                ).forEach { (id, title) ->
+                    presetRow.addView(makeDrawerPill(title, stylePreset == id) {
+                        val currentState = CutoutPresetState(stylePreset, solidBg, cornerRadiusDp)
+                        val (nextState, saved) = CutoutEditorCore.applyPresetTransition(currentState, savedNonPolaroidState, id)
+                        savedNonPolaroidState = saved
+                        stylePreset = nextState.preset
+                        solidBg = nextState.solidBg
+                        cornerRadiusDp = nextState.cornerRadiusDp
+                        rebuildDrawerAndDock()
+                        rebuildPreviews()
+                    })
+                }
+                presetRow.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
+                presetRow.addView(makeDrawerPill("Reset", false, "#F59E0B") {
+                    stylePreset = CutoutEditorCore.PRESET_CLEAN
+                    opacityPct = 100
+                    borderColor = defaultBorderColor
+                    borderWidthDp = initialBorderDp
+                    cornerRadiusDp = initialCornerDp
+                    solidBg = initialSolidBg
+                    savedNonPolaroidState = CutoutPresetState(CutoutEditorCore.PRESET_CLEAN, initialSolidBg, initialCornerDp)
+                    autoRedactApplied = false
+                    undoRedo.clear()
+                    zoomScale = 1f
+                    panX = 0f
+                    panY = 0f
+                    applyZoomTransform()
+                    rebuildDrawerAndDock()
                     rebuildPreviews()
-                } else if (OfflineOcrFacade.isSupported && active != null) {
-                    autoRedactEnabled = true
-                    Toast.makeText(context, "Scanning text to blur emails, phones & OTPs…", Toast.LENGTH_SHORT).show()
-                    OfflineOcrFacade(context).recognizeBitmap(
+                })
+                drawerHost.addView(presetRow)
+                drawerHost.addView(makeSwatchRow("Color", borderColor) { picked ->
+                    borderColor = picked
+                    rebuildDrawerAndDock()
+                    rebuildPreviews()
+                })
+                drawerHost.addView(makeCyberSlider("Alpha", 90, opacityPct - 10, "${opacityPct}%") { p, tv ->
+                    opacityPct = (p + 10).coerceIn(10, 100)
+                    tv.text = "${opacityPct}%"
+                    rebuildPreviews()
+                })
+                drawerHost.addView(makeCyberSlider("Border", 16, borderWidthDp, "${borderWidthDp}dp") { p, tv ->
+                    borderWidthDp = p.coerceIn(0, 16)
+                    tv.text = "${borderWidthDp}dp"
+                    rebuildPreviews()
+                })
+                if (shapes.any { it.kind == MODE_RECT }) {
+                    drawerHost.addView(makeCyberSlider("Corner", 48, cornerRadiusDp, "${cornerRadiusDp}dp") { p, tv ->
+                        cornerRadiusDp = p.coerceIn(0, 48)
+                        tv.text = "${cornerRadiusDp}dp"
+                        rebuildPreviews()
+                    })
+                }
+            } else if (activeDrawer == "brush") {
+                drawerHost.visibility = View.VISIBLE
+                val toolScroll = HorizontalScrollView(context).apply {
+                    isHorizontalScrollBarEnabled = false
+                }
+                val toolRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                listOf(
+                    CutoutBrushTool.PEN to "Pen",
+                    CutoutBrushTool.HIGHLIGHTER to "Mark",
+                    CutoutBrushTool.ARROW to "Arrow",
+                    CutoutBrushTool.REDACT to "Redact"
+                ).forEach { (tool, title) ->
+                    toolRow.addView(makeDrawerPill(title, activeBrushTool == tool, if (tool == CutoutBrushTool.REDACT) "#F59E0B" else "#38BDF8") {
+                        activeBrushTool = if (activeBrushTool == tool) CutoutBrushTool.NONE else tool
+                        rebuildDrawerAndDock()
+                    })
+                }
+                toolRow.addView(makeDrawerPill(if (autoRedactApplied) "Auto On" else "Auto", autoRedactApplied, "#F59E0B") {
+                    val active = renderedBitmaps.getOrNull(selectedIndex)
+                    if (!OfflineOcrFacade.isSupported) {
+                        activeBrushTool = CutoutBrushTool.REDACT
+                        Toast.makeText(context, "Core edition: drag over text to redact", Toast.LENGTH_SHORT).show()
+                        rebuildDrawerAndDock()
+                        return@makeDrawerPill
+                    }
+                    if (active == null) return@makeDrawerPill
+                    Toast.makeText(context, "Scanning lines for emails, phones & codes…", Toast.LENGTH_SHORT).show()
+                    OfflineOcrFacade(context).recognizeLineBoxes(
                         active,
-                        onSuccess = { text ->
-                            redactedOverlayText = text
-                            rebuildSmartRow()
-                            rebuildPreviews()
+                        onSuccess = { lines ->
+                            val hits = CutoutEditorCore.filterSensitiveLineBoxes(lines, active.width, active.height)
+                            if (hits.isEmpty()) {
+                                activeBrushTool = CutoutBrushTool.REDACT
+                                Toast.makeText(context, "No sensitive text found — drag to redact", Toast.LENGTH_SHORT).show()
+                            } else {
+                                autoRedactApplied = true
+                                hits.forEach { box -> undoRedo.push(CutoutEditorAction.AddRedact(box)) }
+                                Toast.makeText(context, "Redacted ${hits.size} sensitive line(s)", Toast.LENGTH_SHORT).show()
+                                rebuildPreviews()
+                            }
+                            rebuildDrawerAndDock()
                         },
                         onFailure = {
-                            Toast.makeText(context, "Tap/drag preview to add redaction box", Toast.LENGTH_SHORT).show()
-                            rebuildSmartRow()
-                            rebuildPreviews()
-                        }
-                    )
-                } else {
-                    autoRedactEnabled = true
-                    Toast.makeText(context, "Tap or drag over preview image to add black blur boxes", Toast.LENGTH_SHORT).show()
-                    rebuildSmartRow()
-                    rebuildPreviews()
-                }
-            })
-            if (OfflineOcrFacade.isSupported) {
-                host.addView(makePreviewPill("📄 Copy Text", false, "#22C55E") {
-                    val active = renderedBitmaps.getOrNull(selectedIndex) ?: renderedBitmaps.firstOrNull() ?: return@makePreviewPill
-                    OfflineOcrFacade(context).recognizeBitmap(
-                        active,
-                        onSuccess = { text ->
-                            val clean = text.trim()
-                            if (clean.isEmpty()) {
-                                Toast.makeText(context, "No readable text detected", Toast.LENGTH_SHORT).show()
-                            } else {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                cm?.setPrimaryClip(ClipData.newPlainText("Ferrite OCR Text", clean))
-                                Toast.makeText(context, "Copied OCR text (${clean.length} chars)", Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        onFailure = { err ->
-                            Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+                            activeBrushTool = CutoutBrushTool.REDACT
+                            Toast.makeText(context, "Drag over preview to redact manually", Toast.LENGTH_SHORT).show()
+                            rebuildDrawerAndDock()
                         }
                     )
                 })
+                if (OfflineOcrFacade.isSupported) {
+                    toolRow.addView(makeDrawerPill("OCR", false, "#22C55E") {
+                        val active = renderedBitmaps.getOrNull(selectedIndex) ?: return@makeDrawerPill
+                        OfflineOcrFacade(context).recognizeBitmap(
+                            active,
+                            onSuccess = { text ->
+                                val clean = text.trim()
+                                if (clean.isEmpty()) {
+                                    Toast.makeText(context, "No readable text detected", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("Ferrite OCR Text", clean))
+                                    Toast.makeText(context, "Copied OCR text (${clean.length} chars)", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onFailure = { err -> Toast.makeText(context, err, Toast.LENGTH_SHORT).show() }
+                        )
+                    })
+                }
+                toolRow.addView(makeDrawerPill("Sketch", false, "#A855F7") {
+                    if (AppLockManager.isDuressSessionActive()) {
+                        Toast.makeText(context, "Unavailable in this session", Toast.LENGTH_SHORT).show()
+                        return@makeDrawerPill
+                    }
+                    val active = renderedBitmaps.getOrNull(selectedIndex) ?: return@makeDrawerPill
+                    val uri = runCatching {
+                        val outFile = File(context.cacheDir, "sketch_import.png")
+                        FileOutputStream(outFile).use { fos ->
+                            active.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                            fos.flush()
+                        }
+                        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+                    }.getOrNull()
+                    if (uri != null) {
+                        releasePreviewBitmaps()
+                        exitAllCaptureOverlays()
+                        runCatching {
+                            context.startActivity(
+                                Intent(context, com.example.floatingvolume.sketch.SketchMiniActivity::class.java).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    putExtra(com.example.floatingvolume.sketch.SketchMiniActivity.EXTRA_SOURCE_URI, uri.toString())
+                                    data = uri
+                                }
+                            )
+                        }
+                    } else {
+                        Toast.makeText(context, "Unable to open in Sketch", Toast.LENGTH_SHORT).show()
+                    }
+                })
+                toolScroll.addView(toolRow)
+                drawerHost.addView(toolScroll)
+                drawerHost.addView(makeSwatchRow("Ink", brushColor) { picked ->
+                    brushColor = picked
+                    rebuildDrawerAndDock()
+                })
+                val sizeRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40f)).apply {
+                        topMargin = dp(4f)
+                    }
+                }
+                sizeRow.addView(TextView(context).apply {
+                    text = "Size"
+                    textSize = 11f
+                    setTextColor(Color.parseColor("#94A3B8"))
+                    layoutParams = LinearLayout.LayoutParams(dp(50f), ViewGroup.LayoutParams.WRAP_CONTENT)
+                })
+                listOf(0 to "S", 1 to "M", 2 to "L").forEach { (lvl, lbl) ->
+                    sizeRow.addView(makeDrawerPill(lbl, brushSizeLevel == lvl) {
+                        brushSizeLevel = lvl
+                        rebuildDrawerAndDock()
+                    })
+                }
+                sizeRow.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
+                if (undoRedo.hasEdits()) {
+                    sizeRow.addView(makeDrawerPill("Clear", false, "#EF4444") {
+                        autoRedactApplied = false
+                        undoRedo.clear()
+                        rebuildDrawerAndDock()
+                        rebuildPreviews()
+                    })
+                }
+                drawerHost.addView(sizeRow)
+            } else {
+                drawerHost.visibility = View.GONE
             }
-        }
-        styleButtonsHost = smartRow
-        rebuildSmartRow()
-        smartRowScroll.addView(smartRow)
-        controlCard.addView(smartRowScroll)
 
-        // Slider 1: Opacity (25..255)
-        controlCard.addView(
-            makeSliderRow("💧", 230, opacity255 - 25, "$opacity255") { progress, tvVal ->
-                opacity255 = (progress + 25).coerceIn(25, 255)
-                tvVal.text = "$opacity255"
-                rebuildPreviews()
-            }
-        )
-        // Slider 2: Border Hue (0..360)
-        controlCard.addView(
-            makeSliderRow("🎨", 360, borderHue, "${borderHue}°") { progress, tvVal ->
-                borderHue = progress
-                tvVal.text = "${borderHue}°"
-                rebuildPreviews()
-            }
-        )
-        // Slider 3: Border Thickness (0..16 dp)
-        controlCard.addView(
-            makeSliderRow("✎", 16, borderWidthDp, "${borderWidthDp}dp") { progress, tvVal ->
-                borderWidthDp = progress
-                tvVal.text = "${borderWidthDp}dp"
-                rebuildPreviews()
-            }
-        )
-        // Slider 4 (Rectangle only): Corner Radius (0..48 dp)
-        if (shapes.any { it.kind == MODE_RECT }) {
-            controlCard.addView(
-                makeSliderRow("▢", 48, cornerRadiusDp, "${cornerRadiusDp}dp") { progress, tvVal ->
-                    cornerRadiusDp = progress.coerceIn(0, 48)
-                    tvVal.text = "${cornerRadiusDp}dp"
-                    rebuildPreviews()
+            // Rebuild 5-icon bottom dock (zero look-alike icons!)
+            bottomDock.removeAllViews()
+            val cyan = Color.parseColor("#38BDF8")
+            val idle = Color.parseColor("#CBD5E1")
+            val dockItems = listOf(
+                Triple("frame", "Frame", activeDrawer == "frame") to {
+                    activeDrawer = if (activeDrawer == "frame") "none" else "frame"
+                    if (activeDrawer != "brush") activeBrushTool = CutoutBrushTool.NONE
+                    rebuildDrawerAndDock()
+                },
+                Triple("brush", "Brush", activeDrawer == "brush") to {
+                    activeDrawer = if (activeDrawer == "brush") "none" else "brush"
+                    if (activeDrawer == "brush" && activeBrushTool == CutoutBrushTool.NONE) {
+                        activeBrushTool = CutoutBrushTool.PEN
+                    } else if (activeDrawer == "none") {
+                        activeBrushTool = CutoutBrushTool.NONE
+                    }
+                    rebuildDrawerAndDock()
+                },
+                Triple("copy", "Copy", false) to {
+                    val active = renderedBitmaps.getOrNull(selectedIndex) ?: renderedBitmaps.firstOrNull()
+                    if (active != null) copyCutoutBitmapToClipboard(active)
+                },
+                Triple("pin", "Pin", false) to {
+                    val toPin = if (renderedBitmaps.size > 1) {
+                        renderedBitmaps.map { it.copy(Bitmap.Config.ARGB_8888, false) }
+                    } else {
+                        renderedBitmaps.getOrNull(selectedIndex)?.let { listOf(it.copy(Bitmap.Config.ARGB_8888, false)) } ?: emptyList()
+                    }
+                    releasePreviewBitmaps()
+                    exitAllCaptureOverlays()
+                    toPin.forEachIndexed { idx, copyBmp -> spawnPinnedStickyCutout(copyBmp, idx) }
+                },
+                Triple("share", "Share", false) to {
+                    shareCutoutBitmaps(renderedBitmaps)
                 }
             )
+            dockItems.forEach { (meta, action) ->
+                val (kind, lbl, active) = meta
+                val btn = makeVectorDockButton(kind, lbl, if (active) cyan else idle, compact = false, active = active, onClick = action)
+                bottomDock.addView(btn, LinearLayout.LayoutParams(0, dp(52f), 1f))
+            }
         }
 
-        contentCol.addView(controlCard)
-        root.addView(
-            contentCol,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        )
-
+        rebuildDrawerAndDock()
         rebuildPreviews()
 
         val params = WindowManager.LayoutParams(
@@ -2497,12 +3057,206 @@ class SmartScreenshotController(
             windowManager.addView(root, params)
             previewRoot = root
             registerOverlayBackApi33(root, isPreview = true) {
-                exitAllCaptureOverlays()
+                stepBackAction()
             }
             root.requestFocus()
         } catch (_: Exception) {
             releasePreviewBitmaps()
             exitAllCaptureOverlays()
+        }
+    }
+
+    private fun brushWidthNormForLevel(level: Int): Float = when (level) {
+        0 -> 0.0045f
+        2 -> 0.012f
+        else -> 0.0075f
+    }
+
+    private fun computeDisplayedBitmapRect(iv: ImageView, bmpW: Int, bmpH: Int): RectF? {
+        if (bmpW <= 0 || bmpH <= 0) return null
+        val availW = (iv.width - iv.paddingLeft - iv.paddingRight).toFloat()
+        val availH = (iv.height - iv.paddingTop - iv.paddingBottom).toFloat()
+        if (availW <= 1f || availH <= 1f) return null
+        val scale = min(availW / bmpW, availH / bmpH)
+        val drawW = bmpW * scale
+        val drawH = bmpH * scale
+        val left = iv.paddingLeft + (availW - drawW) * 0.5f
+        val top = iv.paddingTop + (availH - drawH) * 0.5f
+        return RectF(left, top, left + drawW, top + drawH)
+    }
+
+    private fun drawArrowOnCanvas(
+        canvas: Canvas,
+        sx: Float,
+        sy: Float,
+        ex: Float,
+        ey: Float,
+        color: Int,
+        strokeWidthPx: Float,
+        paint: Paint
+    ) {
+        paint.style = Paint.Style.STROKE
+        paint.color = color
+        paint.strokeWidth = strokeWidthPx
+        paint.strokeCap = Paint.Cap.ROUND
+        canvas.drawLine(sx, sy, ex, ey, paint)
+        val angle = kotlin.math.atan2((ey - sy).toDouble(), (ex - sx).toDouble())
+        val headLen = max(strokeWidthPx * 3.4f, dpF(10f))
+        val a1 = angle + Math.PI * 0.82
+        val a2 = angle - Math.PI * 0.82
+        val path = Path().apply {
+            moveTo(ex, ey)
+            lineTo((ex + headLen * kotlin.math.cos(a1)).toFloat(), (ey + headLen * kotlin.math.sin(a1)).toFloat())
+            lineTo((ex + headLen * kotlin.math.cos(a2)).toFloat(), (ey + headLen * kotlin.math.sin(a2)).toFloat())
+            close()
+        }
+        paint.style = Paint.Style.FILL
+        canvas.drawPath(path, paint)
+    }
+
+    private fun makeVectorDockButton(
+        kind: String,
+        label: String,
+        tint: Int,
+        compact: Boolean,
+        active: Boolean = false,
+        onClick: () -> Unit
+    ): LinearLayout = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER
+        contentDescription = if (label.isNotEmpty()) label else kind
+        if (active) {
+            background = GradientDrawable().apply {
+                cornerRadius = dpF(12f)
+                setColor(Color.parseColor("#2A38BDF8"))
+            }
+        }
+        addView(CutoutVectorIconView(context, kind, tint).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(if (compact) 20f else 21f), dp(if (compact) 20f else 21f))
+        })
+        if (label.isNotEmpty()) {
+            addView(TextView(context).apply {
+                text = label
+                textSize = 10f
+                setTextColor(tint)
+                maxLines = 1
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(2f)
+                }
+            })
+        }
+        setOnClickListener { onClick() }
+    }
+
+    private inner class CutoutVectorIconView(
+        ctx: Context,
+        private val kind: String,
+        private val tint: Int
+    ) : View(ctx) {
+        private val sp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            color = tint
+            strokeWidth = dpF(1.8f)
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val fp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = tint
+        }
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            val cx = w * 0.5f
+            val cy = h * 0.5f
+            val s = min(w, h) * 0.34f
+            when (kind) {
+                "close" -> {
+                    canvas.drawLine(cx - s, cy - s, cx + s, cy + s, sp)
+                    canvas.drawLine(cx + s, cy - s, cx - s, cy + s, sp)
+                }
+                "save" -> {
+                    canvas.drawLine(cx, cy - s, cx, cy + s * 0.45f, sp)
+                    canvas.drawLine(cx - s * 0.55f, cy - s * 0.05f, cx, cy + s * 0.5f, sp)
+                    canvas.drawLine(cx + s * 0.55f, cy - s * 0.05f, cx, cy + s * 0.5f, sp)
+                    val tray = Path().apply {
+                        moveTo(cx - s, cy + s * 0.4f)
+                        lineTo(cx - s, cy + s * 0.9f)
+                        lineTo(cx + s, cy + s * 0.9f)
+                        lineTo(cx + s, cy + s * 0.4f)
+                    }
+                    canvas.drawPath(tray, sp)
+                }
+                "undo" -> {
+                    val p = Path().apply {
+                        moveTo(cx - s * 0.7f, cy - s * 0.1f)
+                        lineTo(cx - s * 0.15f, cy - s * 0.65f)
+                        moveTo(cx - s * 0.7f, cy - s * 0.1f)
+                        lineTo(cx - s * 0.15f, cy + s * 0.45f)
+                    }
+                    canvas.drawPath(p, sp)
+                    val arc = RectF(cx - s * 0.65f, cy - s * 0.1f, cx + s * 0.85f, cy + s * 1.15f)
+                    canvas.drawArc(arc, -180f, 120f, false, sp)
+                }
+                "redo" -> {
+                    val p = Path().apply {
+                        moveTo(cx + s * 0.7f, cy - s * 0.1f)
+                        lineTo(cx + s * 0.15f, cy - s * 0.65f)
+                        moveTo(cx + s * 0.7f, cy - s * 0.1f)
+                        lineTo(cx + s * 0.15f, cy + s * 0.45f)
+                    }
+                    canvas.drawPath(p, sp)
+                    val arc = RectF(cx - s * 0.85f, cy - s * 0.1f, cx + s * 0.65f, cy + s * 1.15f)
+                    canvas.drawArc(arc, -120f, 120f, false, sp)
+                }
+                "frame" -> {
+                    canvas.drawRoundRect(cx - s, cy - s * 0.85f, cx + s, cy + s * 0.85f, dpF(2.5f), dpF(2.5f), sp)
+                    canvas.drawRoundRect(cx - s * 0.55f, cy - s * 0.4f, cx + s * 0.55f, cy + s * 0.4f, dpF(1.5f), dpF(1.5f), sp)
+                }
+                "brush" -> {
+                    val shaft = Path().apply {
+                        moveTo(cx + s * 0.85f, cy - s * 0.85f)
+                        lineTo(cx - s * 0.1f, cy + s * 0.15f)
+                    }
+                    canvas.drawPath(shaft, sp)
+                    val tip = Path().apply {
+                        moveTo(cx - s * 0.1f, cy + s * 0.15f)
+                        quadTo(cx - s * 0.65f, cy + s * 0.05f, cx - s * 0.85f, cy + s * 0.85f)
+                        quadTo(cx - s * 0.05f, cy + s * 0.65f, cx + s * 0.15f, cy + s * 0.05f)
+                        close()
+                    }
+                    canvas.drawPath(tip, fp)
+                }
+                "copy" -> {
+                    canvas.drawRoundRect(cx - s * 0.65f, cy - s * 0.55f, cx + s * 0.65f, cy + s * 0.9f, dpF(2f), dpF(2f), sp)
+                    canvas.drawRoundRect(cx - s * 0.35f, cy - s * 0.9f, cx + s * 0.35f, cy - s * 0.45f, dpF(1.5f), dpF(1.5f), fp)
+                }
+                "pin" -> {
+                    // Angled thumbtack / pushpin (zero resemblance to clipboard!)
+                    canvas.save()
+                    canvas.rotate(42f, cx, cy)
+                    canvas.drawLine(cx - s * 0.55f, cy - s * 0.55f, cx + s * 0.55f, cy - s * 0.55f, sp)
+                    canvas.drawLine(cx - s * 0.35f, cy - s * 0.55f, cx - s * 0.2f, cy + s * 0.1f, sp)
+                    canvas.drawLine(cx + s * 0.35f, cy - s * 0.55f, cx + s * 0.2f, cy + s * 0.1f, sp)
+                    canvas.drawLine(cx - s * 0.6f, cy + s * 0.1f, cx + s * 0.6f, cy + s * 0.1f, sp)
+                    canvas.drawLine(cx, cy + s * 0.1f, cx, cy + s * 0.95f, sp)
+                    canvas.restore()
+                }
+                "share" -> {
+                    val r = dpF(2.3f)
+                    val lx = cx - s * 0.65f
+                    val rx = cx + s * 0.65f
+                    val ty = cy - s * 0.65f
+                    val by = cy + s * 0.65f
+                    canvas.drawLine(lx, cy, rx, ty, sp)
+                    canvas.drawLine(lx, cy, rx, by, sp)
+                    canvas.drawCircle(lx, cy, r, fp)
+                    canvas.drawCircle(rx, ty, r, fp)
+                    canvas.drawCircle(rx, by, r, fp)
+                }
+            }
         }
     }
 
@@ -2536,24 +3290,25 @@ class SmartScreenshotController(
             )
         }
 
-        val resizeGrip = TextView(context).apply {
-            text = "⤡"
-            textSize = 11f
-            gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
+        val resizeGripHit = FrameLayout(context).apply {
+            contentDescription = "Resize pinned cutout"
+            layoutParams = FrameLayout.LayoutParams(dp(48f), dp(48f), Gravity.BOTTOM or Gravity.END)
+        }
+        val resizeGrip = View(context).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#E62563EB"))
-                setStroke(dp(1.2f), Color.WHITE)
+                setColor(Color.parseColor("#E638BDF8"))
+                setStroke(dp(1.5f), Color.WHITE)
             }
-            layoutParams = FrameLayout.LayoutParams(dp(22f), dp(22f), Gravity.BOTTOM or Gravity.END).apply {
-                marginEnd = dp(3f)
-                bottomMargin = dp(3f)
+            layoutParams = FrameLayout.LayoutParams(dp(18f), dp(18f), Gravity.BOTTOM or Gravity.END).apply {
+                marginEnd = dp(4f)
+                bottomMargin = dp(4f)
             }
         }
+        resizeGripHit.addView(resizeGrip)
 
         imageBox.addView(img)
-        imageBox.addView(resizeGrip)
+        imageBox.addView(resizeGripHit)
 
         val miniBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2715,7 +3470,7 @@ class SmartScreenshotController(
 
         var resizeStartX = 0f
         var resizeStartW = curW
-        resizeGrip.setOnTouchListener { _, ev ->
+        resizeGripHit.setOnTouchListener { _, ev ->
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     resizeStartX = ev.rawX
@@ -2745,6 +3500,171 @@ class SmartScreenshotController(
         }
     }
 
+    /** Renders an unclipped cutout with full outer padding (Clean, Glow halo, or Polaroid card) plus vector marks and redaction rects. */
+    private fun renderCutoutBitmapEnhanced(
+        source: Bitmap,
+        shape: CutoutShape,
+        preset: String,
+        opacity255: Int,
+        borderPx: Float,
+        borderColor: Int,
+        solidBg: Boolean,
+        cornerRadiusPx: Float,
+        redacts: List<CutoutNormRect>,
+        strokes: List<CutoutStrokeMark>
+    ): Pair<Bitmap, RectF>? {
+        if (source.isRecycled) return null
+        val bounds = computeShapeBounds(shape)
+        if (bounds.width() < 8f || bounds.height() < 8f) return null
+
+        val pad = CutoutEditorCore.computeOuterPaddingPx(preset, borderPx, context.resources.displayMetrics.density)
+        val srcW = bounds.width()
+        val srcH = bounds.height()
+        val outW = max(1, (srcW + pad.totalX).roundToInt())
+        val outH = max(1, (srcH + pad.totalY).roundToInt())
+        val offsetX = -(bounds.left - pad.left)
+        val offsetY = -(bounds.top - pad.top)
+
+        val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+
+        if (solidBg && preset != CutoutEditorCore.PRESET_POLAROID) {
+            canvas.drawColor(Color.parseColor("#0F172A"))
+        }
+
+        // Polaroid outer card with soft elevation shadow and classic white chin
+        if (preset == CutoutEditorCore.PRESET_POLAROID) {
+            val cardPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = Color.parseColor("#F8FAFC")
+                alpha = opacity255.coerceIn(40, 255)
+            }
+            val cardRect = RectF(0f, 0f, outW.toFloat(), outH.toFloat())
+            canvas.drawRoundRect(cardRect, dpF(8f), dpF(8f), cardPaint)
+            val cardEdge = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = dpF(1f)
+                color = Color.parseColor("#CBD5E1")
+            }
+            canvas.drawRoundRect(cardRect, dpF(8f), dpF(8f), cardEdge)
+        }
+
+        val innerPath = buildShapePath(shape, offsetX, offsetY, if (preset == CutoutEditorCore.PRESET_POLAROID) 0f else cornerRadiusPx)
+
+        // Outer layered Glow halo (software-canvas safe concentric rings)
+        if (preset == CutoutEditorCore.PRESET_GLOW) {
+            val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeJoin = Paint.Join.ROUND
+                strokeCap = Paint.Cap.ROUND
+                color = borderColor
+            }
+            val layers = listOf(22f to 28, 15f to 52, 9f to 85, 4f to 140)
+            for ((extraDp, a) in layers) {
+                glowPaint.strokeWidth = max(borderPx, dpF(3f)) + dpF(extraDp)
+                glowPaint.alpha = (a * (opacity255 / 255f)).roundToInt().coerceIn(8, 220)
+                canvas.drawPath(innerPath, glowPaint)
+            }
+        }
+
+        // Outer solid border drawn BEFORE image layer and expanded outward so zero pixels clip inside
+        if (borderPx > 0.5f && preset != CutoutEditorCore.PRESET_POLAROID) {
+            val outerStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = borderPx * 2f
+                strokeJoin = Paint.Join.ROUND
+                strokeCap = Paint.Cap.ROUND
+                color = borderColor
+                alpha = opacity255.coerceIn(40, 255)
+            }
+            canvas.drawPath(innerPath, outerStroke)
+        }
+
+        // Composite unclipped image inside the exact inner mask
+        val layerId = canvas.saveLayer(0f, 0f, outW.toFloat(), outH.toFloat(), null)
+        val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+            alpha = opacity255.coerceIn(25, 255)
+        }
+        canvas.drawPath(innerPath, maskPaint)
+
+        val imgPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_IN)
+            alpha = opacity255.coerceIn(25, 255)
+        }
+        canvas.drawBitmap(source, offsetX, offsetY, imgPaint)
+        canvas.restoreToCount(layerId)
+
+        // Composite redaction boxes & normalized vector strokes strictly aligned to content area
+        val contentLeft = pad.left
+        val contentTop = pad.top
+        if (redacts.isNotEmpty() || strokes.isNotEmpty()) {
+            val clipSave = canvas.save()
+            canvas.clipPath(innerPath)
+            val markPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+            }
+            for (rect in redacts) {
+                val r = RectF(
+                    contentLeft + rect.left * srcW,
+                    contentTop + rect.top * srcH,
+                    contentLeft + rect.right * srcW,
+                    contentTop + rect.bottom * srcH
+                )
+                markPaint.style = Paint.Style.FILL
+                markPaint.color = Color.parseColor("#F5090D16")
+                canvas.drawRoundRect(r, dpF(3f), dpF(3f), markPaint)
+            }
+            for (st in strokes) {
+                val sw = max(2f, st.widthNorm * max(srcW, srcH))
+                when (st.kind) {
+                    CutoutStrokeKind.ARROW -> {
+                        if (st.points.size >= 2) {
+                            val p0 = st.points.first()
+                            val p1 = st.points.last()
+                            drawArrowOnCanvas(
+                                canvas,
+                                contentLeft + p0.x * srcW,
+                                contentTop + p0.y * srcH,
+                                contentLeft + p1.x * srcW,
+                                contentTop + p1.y * srcH,
+                                st.colorArgb,
+                                sw,
+                                markPaint
+                            )
+                        }
+                    }
+                    CutoutStrokeKind.PEN, CutoutStrokeKind.HIGHLIGHTER -> {
+                        if (st.points.size >= 2) {
+                            markPaint.style = Paint.Style.STROKE
+                            markPaint.color = st.colorArgb
+                            markPaint.strokeWidth = sw
+                            markPaint.alpha = if (st.kind == CutoutStrokeKind.HIGHLIGHTER) 96 else 255
+                            val sp = Path()
+                            sp.moveTo(contentLeft + st.points[0].x * srcW, contentTop + st.points[0].y * srcH)
+                            for (i in 1 until st.points.size) {
+                                sp.lineTo(contentLeft + st.points[i].x * srcW, contentTop + st.points[i].y * srcH)
+                            }
+                            canvas.drawPath(sp, markPaint)
+                            markPaint.alpha = 255
+                        }
+                    }
+                }
+            }
+            canvas.restoreToCount(clipSave)
+        }
+
+        val normContentRect = RectF(
+            contentLeft / outW.toFloat(),
+            contentTop / outH.toFloat(),
+            (contentLeft + srcW) / outW.toFloat(),
+            (contentTop + srcH) / outH.toFloat()
+        )
+        return out to normContentRect
+    }
+
     private fun renderCutoutBitmap(
         source: Bitmap,
         shape: CutoutShape,
@@ -2753,50 +3673,18 @@ class SmartScreenshotController(
         borderColor: Int,
         solidBg: Boolean,
         cornerRadiusPx: Float = 0f
-    ): Bitmap? {
-        if (source.isRecycled) return null
-        val bounds = computeShapeBounds(shape)
-        if (bounds.width() < 8f || bounds.height() < 8f) return null
-        val pad = (borderPx + 4f).roundToInt()
-        val outW = max(1, (bounds.width() + pad * 2).roundToInt())
-        val outH = max(1, (bounds.height() + pad * 2).roundToInt())
-
-        val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(out)
-        val path = buildShapePath(shape, -(bounds.left - pad), -(bounds.top - pad), cornerRadiusPx)
-
-        if (solidBg) {
-            canvas.drawColor(Color.parseColor("#0F172A"))
-        }
-
-        val layerId = canvas.saveLayer(0f, 0f, outW.toFloat(), outH.toFloat(), null)
-        val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            style = Paint.Style.FILL
-            alpha = opacity255.coerceIn(25, 255)
-        }
-        canvas.drawPath(path, maskPaint)
-
-        val imgPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
-            xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_IN)
-            alpha = opacity255.coerceIn(25, 255)
-        }
-        canvas.drawBitmap(source, -(bounds.left - pad), -(bounds.top - pad), imgPaint)
-        canvas.restoreToCount(layerId)
-
-        if (borderPx > 0.5f) {
-            val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                strokeWidth = borderPx
-                strokeJoin = Paint.Join.ROUND
-                strokeCap = Paint.Cap.ROUND
-                color = borderColor
-                alpha = opacity255.coerceIn(40, 255)
-            }
-            canvas.drawPath(path, strokePaint)
-        }
-        return out
-    }
+    ): Bitmap? = renderCutoutBitmapEnhanced(
+        source = source,
+        shape = shape,
+        preset = CutoutEditorCore.PRESET_CLEAN,
+        opacity255 = opacity255,
+        borderPx = borderPx,
+        borderColor = borderColor,
+        solidBg = solidBg,
+        cornerRadiusPx = cornerRadiusPx,
+        redacts = emptyList(),
+        strokes = emptyList()
+    )?.first
 
     private fun computeShapeBounds(shape: CutoutShape): RectF {
         if (shape.rect != null) return RectF(shape.rect)
@@ -2892,19 +3780,24 @@ class SmartScreenshotController(
         val stamp = System.currentTimeMillis()
         bitmaps.lastOrNull()?.let { cacheLastSmartShotForChat(it) }
         bitmaps.forEachIndexed { idx, bmp ->
-            val fileName = "FloatingCutout_${stamp}_${idx + 1}.png"
+            val fileName = "FerriteCutout_${stamp}_${idx + 1}.png"
             try {
+                val pngBytes = ByteArrayOutputStream().use { baos ->
+                    bmp.compress(Bitmap.CompressFormat.PNG, 100, baos)
+                    baos.toByteArray()
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     val values = ContentValues().apply {
                         put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
                         put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-                        put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/FloatingVolume")
+                        put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Ferrite")
                         put(MediaStore.Images.Media.IS_PENDING, 1)
                     }
                     val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                     if (uri != null) {
                         context.contentResolver.openOutputStream(uri)?.use { out ->
-                            bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                            out.write(pngBytes)
+                            out.flush()
                         }
                         values.clear()
                         values.put(MediaStore.Images.Media.IS_PENDING, 0)
@@ -2919,7 +3812,7 @@ class SmartScreenshotController(
                                         category = LibraryCategory.IMAGES,
                                         sourceModule = "smart_screenshot",
                                         mimeType = "image/png",
-                                        sizeBytes = 0L,
+                                        sizeBytes = pngBytes.size.toLong(),
                                         createdAtMs = System.currentTimeMillis(),
                                         tags = listOf("screenshot")
                                     )
@@ -2931,12 +3824,13 @@ class SmartScreenshotController(
                 } else {
                     val dir = File(
                         context.getExternalFilesDir(Environment.DIRECTORY_PICTURES),
-                        "FloatingVolume"
+                        "Ferrite"
                     )
                     if (!dir.exists()) dir.mkdirs()
                     val file = File(dir, fileName)
                     FileOutputStream(file).use { out ->
-                        bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                        out.write(pngBytes)
+                        out.flush()
                     }
                     if (!AppLockManager.isDuressSessionActive()) {
                         runCatching {
@@ -2948,7 +3842,7 @@ class SmartScreenshotController(
                                     category = LibraryCategory.IMAGES,
                                     sourceModule = "smart_screenshot",
                                     mimeType = "image/png",
-                                    sizeBytes = file.length(),
+                                    sizeBytes = pngBytes.size.toLong(),
                                     createdAtMs = System.currentTimeMillis(),
                                     tags = listOf("screenshot")
                                 )

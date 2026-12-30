@@ -5091,7 +5091,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         switchQuietHours.isChecked =
             prefs.getBoolean(FloatingVolumeService.KEY_QUIET_HOURS_ENABLED, false)
         switchDndSync.isChecked =
-            prefs.getBoolean(FloatingVolumeService.KEY_DND_SYNC_ENABLED, false)
+            prefs.getBoolean(FloatingVolumeService.KEY_DND_SYNC_ENABLED, true)
         switchPerAppRules.isChecked =
             prefs.getBoolean(FloatingVolumeService.KEY_PER_APP_RULES_ENABLED, false)
 

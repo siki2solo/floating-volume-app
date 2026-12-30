@@ -300,7 +300,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
 
     private val oledShiftRunnable = object : Runnable {
         override fun run() {
-            if (!prefs.getBoolean(KEY_OLED_PIXEL_SHIFT, false)) {
+            if (!prefs.getBoolean(KEY_OLED_PIXEL_SHIFT, true)) {
                 resetOledShiftToZero()
                 return
             }
@@ -2445,7 +2445,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
     }
 
     private fun syncSystemDndState() {
-        val syncEnabled = prefs.getBoolean(KEY_DND_SYNC_ENABLED, false)
+        val syncEnabled = prefs.getBoolean(KEY_DND_SYNC_ENABLED, true)
         val filter = runCatching { notificationManager.currentInterruptionFilter }
             .getOrDefault(NotificationManager.INTERRUPTION_FILTER_ALL)
         val dndActive = syncEnabled &&
@@ -5733,7 +5733,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
 
     private fun syncOledShiftState() {
         mainHandler.removeCallbacks(oledShiftRunnable)
-        if (prefs.getBoolean(KEY_OLED_PIXEL_SHIFT, false)) {
+        if (prefs.getBoolean(KEY_OLED_PIXEL_SHIFT, true)) {
             mainHandler.postDelayed(oledShiftRunnable, OLED_SHIFT_INTERVAL_MS)
         } else {
             resetOledShiftToZero()

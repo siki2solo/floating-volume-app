@@ -18,6 +18,15 @@ class OfflineOcrFacade(@Suppress("UNUSED_PARAMETER") private val appContext: Con
         onFailure(CORE_UNAVAILABLE_MSG)
     }
 
+    /** Core flavor stub — returns unsupported message so manual drag redaction can proceed cleanly. */
+    fun recognizeLineBoxes(
+        @Suppress("UNUSED_PARAMETER") bitmap: Bitmap,
+        @Suppress("UNUSED_PARAMETER") onSuccess: (List<OcrLineBox>) -> Unit,
+        onFailure: (String) -> Unit
+    ) {
+        onFailure(CORE_UNAVAILABLE_MSG)
+    }
+
     fun recognizeUri(
         @Suppress("UNUSED_PARAMETER") uri: Uri,
         @Suppress("UNUSED_PARAMETER") onSuccess: (String) -> Unit,

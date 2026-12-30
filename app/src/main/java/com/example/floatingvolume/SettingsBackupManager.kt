@@ -238,7 +238,7 @@ object SettingsBackupManager {
             put("headphoneCeilingPct", HeadphoneSafetyGuard.getCeilingPct(prefs))
             put("headphoneReminderMinutes", HeadphoneSafetyGuard.getReminderMinutes(prefs))
             put("volumeHistoryEnabled", VolumeHistoryStore.isEnabled(prefs))
-            put("dndSyncEnabled", prefs.getBoolean(FloatingVolumeService.KEY_DND_SYNC_ENABLED, false))
+            put("dndSyncEnabled", prefs.getBoolean(FloatingVolumeService.KEY_DND_SYNC_ENABLED, true))
             put("dndPresetId", prefs.getString(FloatingVolumeService.KEY_DND_PRESET_ID, "bedtime"))
             put("toolboxFavoritePackages", JSONArray(AndroidToolboxController.parseFavoritesFromPrefs(prefs)))
             // Privacy guard: private VolumeHistoryStore entries are NEVER exported in JSON backups.
@@ -321,7 +321,7 @@ object SettingsBackupManager {
                 put("endTime", prefs.getString(FloatingVolumeService.KEY_QUIET_END, "07:00"))
                 put("presetId", prefs.getString(FloatingVolumeService.KEY_QUIET_PRESET_ID, "bedtime"))
             })
-            put("dndSyncEnabled", prefs.getBoolean(FloatingVolumeService.KEY_DND_SYNC_ENABLED, false))
+            put("dndSyncEnabled", prefs.getBoolean(FloatingVolumeService.KEY_DND_SYNC_ENABLED, true))
             put("dndPresetId", prefs.getString(FloatingVolumeService.KEY_DND_PRESET_ID, "bedtime"))
             put("perAppRulesEnabled", prefs.getBoolean(FloatingVolumeService.KEY_PER_APP_RULES_ENABLED, false))
             put("perAppRules", perAppArr)
