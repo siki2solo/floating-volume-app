@@ -98,26 +98,85 @@ jobs:
           mkdir -p app/libs
           OUT="app/libs/sherpa-onnx.aar"
           rm -f "$OUT"
-          URL="$SHERPA_ONNX_AAR_URL"
-          if [ -z "$URL" ]; then
-            URL=$(python3 - <<'PY'
-          import json, urllib.request
-          req = urllib.request.Request(
-              "https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/latest",
-              headers={"Accept": "application/vnd.github+json", "User-Agent": "ferrite-ci"},
-          )
-          with urllib.request.urlopen(req, timeout=30) as resp:
-              data = json.load(resp)
-          assets = [a["browser_download_url"] for a in data.get("assets", []) if a.get("name", "").endswith(".aar")]
-          preferred = [u for u in assets if "sherpa-onnx-" in u and "tts" not in u.lower()]
-          print((preferred or assets)[0] if (preferred or assets) else "")
+          CANDIDATES=()
+          if [ -n "$SHERPA_ONNX_AAR_URL" ]; then
+            CANDIDATES+=("$SHERPA_ONNX_AAR_URL")
+          else
+            while IFS= read -r line; do
+              [ -n "$line" ] && CANDIDATES+=("$line")
+            done < <(python3 - <<'PY'
+          import json, re, urllib.request
+
+          def fetch_json(url):
+              req = urllib.request.Request(
+                  url,
+                  headers={"Accept": "application/json", "User-Agent": "ferrite-ci"},
+              )
+              with urllib.request.urlopen(req, timeout=25) as resp:
+                  return json.load(resp)
+
+          def semver_key(name):
+              m = re.search(r"(d+).(d+).(d+)", name)
+              return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+
+          urls = []
+          hf_sources = [
+              ("https://huggingface.co/api/models/csukuangfj/sherpa-onnx-libs/tree/main/android/aar",
+               "https://huggingface.co/csukuangfj/sherpa-onnx-libs/resolve/main/"),
+              ("https://huggingface.co/api/datasets/csukuangfj/sherpa-onnx-libs/tree/main/android/aar",
+               "https://huggingface.co/datasets/csukuangfj/sherpa-onnx-libs/resolve/main/"),
+              ("https://huggingface.co/api/models/csukuangfj2/sherpa-onnx-libs/tree/main/android/aar",
+               "https://huggingface.co/csukuangfj2/sherpa-onnx-libs/resolve/main/"),
+              ("https://huggingface.co/api/datasets/csukuangfj2/sherpa-onnx-libs/tree/main/android/aar",
+               "https://huggingface.co/datasets/csukuangfj2/sherpa-onnx-libs/resolve/main/"),
+          ]
+          for api_url, dl_base in hf_sources:
+              try:
+                  items = fetch_json(api_url)
+                  if not isinstance(items, list):
+                      continue
+                  aars = [
+                      it["path"] for it in items
+                      if isinstance(it, dict)
+                      and str(it.get("path", "")).endswith(".aar")
+                      and "tts" not in str(it.get("path", "")).lower()
+                      and "static" not in str(it.get("path", "")).lower()
+                  ]
+                  aars.sort(key=semver_key, reverse=True)
+                  for p in aars[:3]:
+                      urls.append(dl_base + p)
+              except Exception:
+                  pass
+
+          try:
+              releases = fetch_json("https://api.github.com/repos/k2-fsa/sherpa-onnx/releases?per_page=15")
+              for rel in releases if isinstance(releases, list) else []:
+                  for asset in rel.get("assets", []):
+                      name = asset.get("name", "")
+                      if name.endswith(".aar") and "tts" not in name.lower():
+                          urls.append(asset["browser_download_url"])
+          except Exception:
+              pass
+
+          urls.extend([
+              "https://huggingface.co/csukuangfj/sherpa-onnx-libs/resolve/main/android/aar/sherpa-onnx-1.12.35.aar",
+              "https://huggingface.co/csukuangfj/sherpa-onnx-libs/resolve/main/android/aar/sherpa-onnx-1.12.34.aar",
+              "https://huggingface.co/csukuangfj/sherpa-onnx-libs/resolve/main/android/aar/sherpa-onnx-1.12.30.aar",
+              "https://huggingface.co/csukuangfj2/sherpa-onnx-libs/resolve/main/android/aar/sherpa-onnx-1.12.35.aar",
+          ])
+          seen = set()
+          for u in urls:
+              if u not in seen:
+                  seen.add(u)
+                  print(u)
           PY
             )
           fi
-          test -n "$URL" || { echo "::error::Unable to resolve sherpa-onnx Android AAR URL. Set vars.SHERPA_ONNX_AAR_URL."; exit 1; }
-          echo "Downloading sherpa-onnx AAR from $URL"
-          curl -fsSL --retry 3 -o "$OUT" "$URL"
-          python3 - "$OUT" "$SHERPA_ONNX_AAR_SHA256" <<'PY'
+          DOWNLOADED=0
+          for URL in "${CANDIDATES[@]}"; do
+            echo "Trying sherpa-onnx AAR: $URL"
+            if curl -fsSL -L --retry 2 --connect-timeout 20 -o "$OUT" "$URL"; then
+              if python3 - "$OUT" "$SHERPA_ONNX_AAR_SHA256" <<'PY'
           import hashlib, pathlib, sys, zipfile
           aar = pathlib.Path(sys.argv[1])
           expected = sys.argv[2].strip().lower()
@@ -126,12 +185,26 @@ jobs:
               bad = zf.testzip()
               assert bad is None, f"Corrupt AAR entry: {bad}"
           digest = hashlib.sha256(aar.read_bytes()).hexdigest()
-          print(f"sherpa-onnx AAR SHA-256: {digest}")
+          print(f"Verified sherpa-onnx AAR ({aar.stat().st_size} bytes) SHA-256: {digest}")
           if expected:
               assert digest == expected, f"SHA-256 mismatch: expected {expected}, got {digest}"
           else:
               print("::warning::vars.SHERPA_ONNX_AAR_SHA256 not set; pin this digest for reproducible builds.")
           PY
+              then
+                DOWNLOADED=1
+                break
+              else
+                rm -f "$OUT"
+              fi
+            else
+              rm -f "$OUT"
+            fi
+          done
+          if [ "$DOWNLOADED" != "1" ]; then
+            echo "::error::Failed to download a valid sherpa-onnx Android AAR from Hugging Face and GitHub mirrors. Set vars.SHERPA_ONNX_AAR_URL."
+            exit 1
+          fi
 
       - name: Set up Gradle 8.11.1
         uses: gradle/actions/setup-gradle@v6

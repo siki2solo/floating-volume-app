@@ -4956,10 +4956,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             .putString(FloatingVolumeService.KEY_GESTURE_SWIPE_UP_DIAGONAL, gSwipeUpDiag)
             .putString(FloatingVolumeService.KEY_GESTURE_SWIPE_DOWN_DIAGONAL, gSwipeDownDiag)
             .putBoolean(FloatingVolumeService.KEY_HOLD_TO_REPEAT, obj.optBoolean("holdToRepeat", true))
-            .putInt(FloatingVolumeService.KEY_AUTO_DIM_SEC, obj.optInt("autoDimSeconds", 0))
-            .putInt(FloatingVolumeService.KEY_DIM_OPACITY_PCT, obj.optInt("dimOpacityPct", 15))
+            .putInt(FloatingVolumeService.KEY_AUTO_DIM_SEC, obj.optInt("autoDimSeconds", FloatingVolumeService.DEFAULT_AUTO_DIM_SEC))
+            .putInt(FloatingVolumeService.KEY_DIM_OPACITY_PCT, obj.optInt("dimOpacityPct", FloatingVolumeService.DEFAULT_DIM_OPACITY_PCT))
             .putInt(FloatingVolumeService.KEY_VOLUME_STEP, obj.optInt("volumeStep", 1))
-            .putInt(FloatingVolumeService.KEY_MAX_VOLUME_LIMIT_PCT, obj.optInt("maxVolumeLimitPct", 100))
+            .putInt(FloatingVolumeService.KEY_MAX_VOLUME_LIMIT_PCT, obj.optInt("maxVolumeLimitPct", FloatingVolumeService.DEFAULT_MAX_VOLUME_LIMIT_PCT))
             .putBoolean(FloatingVolumeService.KEY_SWIPE_SCRUB, obj.optBoolean("swipeScrub", true))
             .putString(FloatingVolumeService.KEY_SINGLE_TAP_BEHAVIOR, singleTap)
             .putString(FloatingVolumeService.KEY_DISPLAY_MODE, cleanDisplayMode)
@@ -4997,10 +4997,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             gestureSwipeUpDiagonal = prefs.getString(FloatingVolumeService.KEY_GESTURE_SWIPE_UP_DIAGONAL, FloatingVolumeService.DEFAULT_GESTURE_SWIPE_UP_DIAGONAL) ?: FloatingVolumeService.ACTION_ID_HOME,
             gestureSwipeDownDiagonal = prefs.getString(FloatingVolumeService.KEY_GESTURE_SWIPE_DOWN_DIAGONAL, FloatingVolumeService.DEFAULT_GESTURE_SWIPE_DOWN_DIAGONAL) ?: FloatingVolumeService.ACTION_ID_BACK,
             holdToRepeat = prefs.getBoolean(FloatingVolumeService.KEY_HOLD_TO_REPEAT, true),
-            autoDimSec = prefs.getInt(FloatingVolumeService.KEY_AUTO_DIM_SEC, 0),
-            dimOpacityPct = prefs.getInt(FloatingVolumeService.KEY_DIM_OPACITY_PCT, 15),
+            autoDimSec = prefs.getInt(FloatingVolumeService.KEY_AUTO_DIM_SEC, FloatingVolumeService.DEFAULT_AUTO_DIM_SEC),
+            dimOpacityPct = prefs.getInt(FloatingVolumeService.KEY_DIM_OPACITY_PCT, FloatingVolumeService.DEFAULT_DIM_OPACITY_PCT),
             volumeStep = prefs.getInt(FloatingVolumeService.KEY_VOLUME_STEP, 1),
-            maxVolumeLimitPct = prefs.getInt(FloatingVolumeService.KEY_MAX_VOLUME_LIMIT_PCT, 100),
+            maxVolumeLimitPct = prefs.getInt(FloatingVolumeService.KEY_MAX_VOLUME_LIMIT_PCT, FloatingVolumeService.DEFAULT_MAX_VOLUME_LIMIT_PCT),
             swipeScrub = prefs.getBoolean(FloatingVolumeService.KEY_SWIPE_SCRUB, true),
             singleTapBehavior = prefs.getString(FloatingVolumeService.KEY_SINGLE_TAP_BEHAVIOR, FloatingVolumeService.DEFAULT_SINGLE_TAP_BEHAVIOR) ?: FloatingVolumeService.SINGLE_TAP_STEP,
             overlayDisplayMode = prefs.getString(FloatingVolumeService.KEY_DISPLAY_MODE, FloatingVolumeService.DISPLAY_MINIMAL) ?: FloatingVolumeService.DISPLAY_MINIMAL,

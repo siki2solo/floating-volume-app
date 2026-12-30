@@ -239,11 +239,11 @@ object Tier0CommandRouter {
             brightnessRaw = briRaw,
             brightnessMode = briMode,
             extraDimEnabled = prefs.getBoolean("extra_dim_enabled", false),
-            extraDimOpacityPct = prefs.getInt("extra_dim_opacity_pct", 35),
+            extraDimOpacityPct = prefs.getInt("extra_dim_opacity_pct", 49),
             sleepTimerMinutes = prefs.getInt("sleep_timer_minutes", 15),
             sleepTimerEndAtMs = prefs.getLong("sleep_timer_end_ms", 0L),
             activePresetId = prefs.getString("active_preset_id", "custom") ?: "custom",
-            eqPresetId = prefs.getString("eq_preset_id", "flat") ?: "flat",
+            eqPresetId = prefs.getString("eq_preset_id", "vocal") ?: "vocal",
             changedFields = changedFields
         )
     }
