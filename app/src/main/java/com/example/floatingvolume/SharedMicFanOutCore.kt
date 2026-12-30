@@ -309,4 +309,136 @@ object SharedMicFanOutCore {
             SttRoutingMode.SEQUENTIAL_BUFFERED
         }
     }
+
+    /**
+     * Maps Voice Lab short language chips to BCP-47 tags expected by Android SpeechRecognizer.
+     * Returns null for "auto" so the caller omits EXTRA_LANGUAGE and lets the recognizer auto-detect.
+     */
+    fun mapToBcp47Language(code: String?): String? {
+        val norm = code?.trim()?.lowercase(java.util.Locale.US).orEmpty()
+        return when (norm) {
+            "", "auto" -> null
+            "en" -> "en-US"
+            "hi" -> "hi-IN"
+            "ta" -> "ta-IN"
+            "bn" -> "bn-IN"
+            else -> if (norm.contains('-')) code?.trim() else norm
+        }
+    }
+
+    /**
+     * Decodes all standard Android SpeechRecognizer error codes (1..13) into concise inline messages.
+     */
+    fun describeSpeechRecognizerError(errorCode: Int): String = when (errorCode) {
+        1 -> "Network timeout (code 1)"
+        2 -> "Network error (code 2) — check connection or offline pack"
+        3 -> "Audio recording error (code 3)"
+        4 -> "Recognizer server error (code 4)"
+        5 -> "Recognizer client error (code 5)"
+        6 -> "No speech heard — try speaking closer (code 6)"
+        7 -> "No speech match — try again (code 7)"
+        8 -> "Recognizer busy — wait a moment (code 8)"
+        9 -> "Mic permission denied (code 9)"
+        10 -> "Too many requests (code 10)"
+        11 -> "Recognizer server disconnected (code 11)"
+        12 -> "Language not supported (code 12) — install language pack or try auto"
+        13 -> "Language pack unavailable offline (code 13) — retrying online"
+        else -> "Speech recognizer error (code $errorCode)"
+    }
+
+    /**
+     * True for SpeechRecognizer errors where retrying once without EXTRA_PREFER_OFFLINE may succeed.
+     */
+    fun isOfflineRetryableSttError(errorCode: Int): Boolean =
+        errorCode == 2 || errorCode == 12 || errorCode == 13
+
+    /**
+     * Returns true ONLY when every single PCM16 sample in the slice is exact zero.
+     * Quiet-room audio (even +/-1 LSB noise) returns false so we never false-warn users.
+     */
+    fun isAllZeroPcm16(samples: ShortArray, count: Int = samples.size): Boolean {
+        val len = count.coerceIn(0, samples.size)
+        if (len == 0) return false
+        for (i in 0 until len) {
+            if (samples[i] != 0.toShort()) return false
+        }
+        return true
+    }
+
+    /**
+     * Byte-array overload checking whether every little-endian PCM16 sample is exact zero.
+     */
+    fun isAllZeroPcm16(bytes: ByteArray, lengthBytes: Int = bytes.size): Boolean {
+        val usable = (lengthBytes.coerceIn(0, bytes.size)) and 1.inv()
+        if (usable <= 0) return false
+        for (i in 0 until usable) {
+            if (bytes[i] != 0.toByte()) return false
+        }
+        return true
+    }
+
+    private val OFFICIAL_DOWNLOAD_EXACT_HOSTS = setOf(
+        "huggingface.co",
+        "hf.co",
+        "github.com",
+        "alphacephei.com"
+    )
+
+    private val OFFICIAL_DOWNLOAD_SUFFIXES = listOf(
+        ".hf.co",
+        ".huggingface.co",
+        ".github.com",
+        ".githubusercontent.com",
+        ".alphacephei.com"
+    )
+
+    /**
+     * Validates HTTPS-only ASR model download & redirect URLs against the official CDN allowlist
+     * (plus optional explicit BYOM host(s) for importFirst presets).
+     */
+    fun isAllowedAsrDownloadUrl(rawUrl: String?, extraAllowedHosts: Set<String> = emptySet()): Boolean {
+        val trimmed = rawUrl?.trim().orEmpty()
+        if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() || it.code < 0x20 }) return false
+        val uri = try {
+            java.net.URI(trimmed)
+        } catch (_: Throwable) {
+            return false
+        }
+        if (!"https".equals(uri.scheme, ignoreCase = true)) return false
+        if (!uri.rawUserInfo.isNullOrEmpty()) return false
+        val host = uri.host?.lowercase(java.util.Locale.US)?.trimEnd('.') ?: return false
+        if (host.isEmpty()) return false
+        if (host in OFFICIAL_DOWNLOAD_EXACT_HOSTS) return true
+        if (OFFICIAL_DOWNLOAD_SUFFIXES.any { host.endsWith(it) }) return true
+        val normalizedExtras = extraAllowedHosts
+            .map { it.trim().lowercase(java.util.Locale.US).trimEnd('.') }
+            .filter { it.isNotEmpty() }
+        return normalizedExtras.any { host == it }
+    }
+
+    /**
+     * Atomic session generation check used to drop stale async callbacks after Stop/Clear/Restart.
+     */
+    fun isCurrentGeneration(expectedGen: Long, currentGen: Long): Boolean =
+        expectedGen > 0L && expectedGen == currentGen
+
+    /**
+     * Formats download progress honestly: shows percentage when Content-Length is known (> 0),
+     * or live MB downloaded when the server uses chunked transfer encoding.
+     */
+    fun formatDownloadProgressText(downloadedBytes: Long, totalBytes: Long, speedMbPerSec: Double): String {
+        val safeDl = downloadedBytes.coerceAtLeast(0L)
+        val dlMb = safeDl / (1024.0 * 1024.0)
+        val speedPart = if (speedMbPerSec > 0.0) {
+            " (${String.format(java.util.Locale.US, "%.1f", speedMbPerSec)} MB/s)"
+        } else {
+            ""
+        }
+        return if (totalBytes > 0L) {
+            val pct = ((safeDl * 100L) / totalBytes).toInt().coerceIn(0, 100)
+            "${pct}%${speedPart}"
+        } else {
+            "${String.format(java.util.Locale.US, "%.1f", dlMb)} MB${speedPart}"
+        }
+    }
 }

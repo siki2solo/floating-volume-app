@@ -47,14 +47,23 @@ object FerriteExecutors {
     const val IO_MAX_THREADS = 4
     const val ADB_MAX_THREADS = 4
     const val CRYPTO_MAX_THREADS = 2
+    const val VOICE_MIC_MAX_THREADS = 1
+    const val VOICE_WORKER_MAX_THREADS = 2
+    const val VOICE_DOWNLOAD_MAX_THREADS = 2
 
     private val ioSeq = AtomicInteger(1)
     private val adbSeq = AtomicInteger(1)
     private val cryptoSeq = AtomicInteger(1)
+    private val voiceMicSeq = AtomicInteger(1)
+    private val voiceWorkerSeq = AtomicInteger(1)
+    private val voiceDownloadSeq = AtomicInteger(1)
 
     @Volatile private var ioPoolRef: ExecutorService? = null
     @Volatile private var adbPoolRef: ExecutorService? = null
     @Volatile private var cryptoPoolRef: ExecutorService? = null
+    @Volatile private var voiceMicPoolRef: ExecutorService? = null
+    @Volatile private var voiceWorkerPoolRef: ExecutorService? = null
+    @Volatile private var voiceDownloadPoolRef: ExecutorService? = null
 
     private fun daemonFactory(prefix: String, seq: AtomicInteger): ThreadFactory = ThreadFactory { r ->
         Thread(r, "${prefix}-${seq.getAndIncrement()}").apply {
@@ -99,6 +108,27 @@ object FerriteExecutors {
                 ?: newBoundedPool(1, CRYPTO_MAX_THREADS, 64, 30L, "ferrite-crypto", cryptoSeq).also { cryptoPoolRef = it }
         }
 
+    /** Dedicated 1-thread mic capture executor (auto-retires after 30s idle). */
+    val voiceMicPool: ExecutorService
+        get() = voiceMicPoolRef?.takeIf { !it.isShutdown && !it.isTerminated } ?: synchronized(this) {
+            voiceMicPoolRef?.takeIf { !it.isShutdown && !it.isTerminated }
+                ?: newBoundedPool(1, VOICE_MIC_MAX_THREADS, 4, 30L, "ferrite-voice-mic", voiceMicSeq).also { voiceMicPoolRef = it }
+        }
+
+    /** Dedicated 2-thread native ASR worker executor for Slot A + Slot B (auto-retires after 30s idle). */
+    val voiceWorkerPool: ExecutorService
+        get() = voiceWorkerPoolRef?.takeIf { !it.isShutdown && !it.isTerminated } ?: synchronized(this) {
+            voiceWorkerPoolRef?.takeIf { !it.isShutdown && !it.isTerminated }
+                ?: newBoundedPool(2, VOICE_WORKER_MAX_THREADS, 8, 30L, "ferrite-voice-asr", voiceWorkerSeq).also { voiceWorkerPoolRef = it }
+        }
+
+    /** Dedicated 2-thread voice model download executor (auto-retires after 30s idle). */
+    val voiceDownloadPool: ExecutorService
+        get() = voiceDownloadPoolRef?.takeIf { !it.isShutdown && !it.isTerminated } ?: synchronized(this) {
+            voiceDownloadPoolRef?.takeIf { !it.isShutdown && !it.isTerminated }
+                ?: newBoundedPool(2, VOICE_DOWNLOAD_MAX_THREADS, 16, 30L, "ferrite-voice-dl", voiceDownloadSeq).also { voiceDownloadPoolRef = it }
+        }
+
     /** Submits a task to [pool], swallowing [RejectedExecutionException] if shutting down/saturated. */
     fun executeSafe(pool: ExecutorService, task: Runnable): Boolean {
         return try {
@@ -114,6 +144,9 @@ object FerriteExecutors {
     fun executeIo(task: Runnable): Boolean = executeSafe(ioPool, task)
     fun executeAdb(task: Runnable): Boolean = executeSafe(adbPool, task)
     fun executeCrypto(task: Runnable): Boolean = executeSafe(cryptoPool, task)
+    fun executeVoiceMic(task: Runnable): Boolean = executeSafe(voiceMicPool, task)
+    fun executeVoiceWorker(task: Runnable): Boolean = executeSafe(voiceWorkerPool, task)
+    fun executeVoiceDownload(task: Runnable): Boolean = executeSafe(voiceDownloadPool, task)
 
     fun shutdownGracefully(pool: ExecutorService?, timeoutMs: Long = 500L) {
         if (pool == null || pool.isShutdown) return
@@ -131,10 +164,13 @@ object FerriteExecutors {
     fun shutdownAll(timeoutMs: Long = 500L) {
         val pools: List<ExecutorService?>
         synchronized(this) {
-            pools = listOf(ioPoolRef, adbPoolRef, cryptoPoolRef)
+            pools = listOf(ioPoolRef, adbPoolRef, cryptoPoolRef, voiceMicPoolRef, voiceWorkerPoolRef, voiceDownloadPoolRef)
             ioPoolRef = null
             adbPoolRef = null
             cryptoPoolRef = null
+            voiceMicPoolRef = null
+            voiceWorkerPoolRef = null
+            voiceDownloadPoolRef = null
         }
         pools.forEach { shutdownGracefully(it, timeoutMs) }
     }

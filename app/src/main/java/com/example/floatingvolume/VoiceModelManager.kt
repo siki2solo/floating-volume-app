@@ -67,6 +67,7 @@ class VoiceModelManager(context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val activeFlags = ConcurrentHashMap<String, AtomicBoolean>()
     private val pausedFlags = ConcurrentHashMap<String, AtomicBoolean>()
+    private val activeConnections = ConcurrentHashMap<String, HttpURLConnection>()
     private val progressMap = ConcurrentHashMap<String, AsrDownloadProgress>()
 
     fun privateModelsDir(): File = File(appContext.noBackupFilesDir, PRIVATE_ASR_DIR_NAME)
@@ -134,11 +135,19 @@ class VoiceModelManager(context: Context) {
 
     fun pauseDownload(presetId: String) {
         pausedFlags[presetId]?.set(true)
+        val conn = activeConnections[presetId]
+        if (conn != null) {
+            FerriteExecutors.executeIo { runCatching { conn.disconnect() } }
+        }
     }
 
     fun cancelDownload(presetId: String) {
         activeFlags[presetId]?.set(false)
         pausedFlags[presetId]?.set(false)
+        val conn = activeConnections.remove(presetId)
+        if (conn != null) {
+            FerriteExecutors.executeIo { runCatching { conn.disconnect() } }
+        }
         val prev = progressMap[presetId]
         progressMap[presetId] = AsrDownloadProgress(
             presetId = presetId,
@@ -175,7 +184,7 @@ class VoiceModelManager(context: Context) {
 
     /**
      * Starts or resumes a preset download directly into Private storage (noBackupFilesDir/asr_models).
-     * Never follows insecure redirects; validates every URL via ModelUrlPolicy.
+     * Never follows insecure redirects; validates every URL via ModelUrlPolicy and SharedMicFanOutCore CDN allowlist.
      */
     fun startOrResumeDownload(
         preset: AsrModelPreset,
@@ -201,7 +210,24 @@ class VoiceModelManager(context: Context) {
         activeFlags[preset.id] = running
         pausedFlags[preset.id] = paused
 
-        FerriteExecutors.executeSafe(FerriteExecutors.ioPool) {
+        val extraHosts = if (preset.importFirst && !preset.downloadUrl.isNullOrBlank()) {
+            runCatching { URL(preset.downloadUrl).host?.lowercase(Locale.US) }.getOrNull()
+                ?.takeIf { it.isNotBlank() }?.let { setOf(it) } ?: emptySet()
+        } else {
+            emptySet()
+        }
+
+        // Emit immediate status before network I/O so UI never appears stuck
+        emit(
+            onProgress,
+            AsrDownloadProgress(
+                presetId = preset.id,
+                phase = AsrDownloadPhase.DOWNLOADING,
+                currentFileLabel = "Connecting…"
+            )
+        )
+
+        val scheduled = FerriteExecutors.executeVoiceDownload {
             try {
                 val baseDir = privateModelsDir()
                 if (!baseDir.exists() && !baseDir.mkdirs()) {
@@ -222,6 +248,7 @@ class VoiceModelManager(context: Context) {
                             destFile = dest,
                             expectedSha256 = null,
                             displayLabel = preset.localEntryName,
+                            extraAllowedHosts = extraHosts,
                             running = running,
                             paused = paused,
                             baseDownloaded = 0L,
@@ -238,15 +265,15 @@ class VoiceModelManager(context: Context) {
                             destFile = tmpZip,
                             expectedSha256 = null,
                             displayLabel = "${preset.localEntryName}.zip",
+                            extraAllowedHosts = extraHosts,
                             running = running,
                             paused = paused,
                             baseDownloaded = 0L,
                             totalEstimate = 0L,
                             onProgress = onProgress
                         )
-                        if (!running.get()) return@executeSafe
-                        if (paused.get()) return@executeSafe
-                        emit(onProgress, AsrDownloadProgress(preset.id, AsrDownloadPhase.EXTRACTING, currentFileLabel = "Extracting archive..."))
+                        if (!running.get() || paused.get()) return@executeVoiceDownload
+                        emit(onProgress, AsrDownloadProgress(preset.id, AsrDownloadPhase.EXTRACTING, currentFileLabel = "Extracting archive…"))
                         val destDir = File(baseDir, preset.localEntryName)
                         if (destDir.exists()) destDir.deleteRecursively()
                         if (!destDir.mkdirs()) throw IllegalStateException("Could not create bundle directory")
@@ -264,8 +291,7 @@ class VoiceModelManager(context: Context) {
                         val totalExpected = preset.manifestFiles.sumOf { it.expectedBytes.coerceAtLeast(0L) }
                         var doneBytes = 0L
                         for (mf in preset.manifestFiles) {
-                            if (!running.get()) return@executeSafe
-                            if (paused.get()) return@executeSafe
+                            if (!running.get() || paused.get()) return@executeVoiceDownload
                             require(VoiceLabCore.isSafeZipEntryPath(destCanonical, mf.relativePath)) {
                                 "Unsafe manifest file path: ${mf.relativePath}"
                             }
@@ -283,6 +309,7 @@ class VoiceModelManager(context: Context) {
                                 destFile = target,
                                 expectedSha256 = mf.sha256,
                                 displayLabel = mf.relativePath,
+                                extraAllowedHosts = extraHosts,
                                 running = running,
                                 paused = paused,
                                 baseDownloaded = doneBytes,
@@ -294,9 +321,9 @@ class VoiceModelManager(context: Context) {
                     }
                 }
 
-                if (!running.get() || paused.get()) return@executeSafe
+                if (!running.get() || paused.get()) return@executeVoiceDownload
 
-                emit(onProgress, AsrDownloadProgress(preset.id, AsrDownloadPhase.VERIFYING, currentFileLabel = "Verifying files..."))
+                emit(onProgress, AsrDownloadProgress(preset.id, AsrDownloadPhase.VERIFYING, currentFileLabel = "Verifying files…"))
                 val validation = VoiceLabCore.validatePresetDirectory(preset, baseDir)
                 if (validation.state != AsrInstallState.READY) {
                     throw IllegalStateException("Missing files: ${validation.missingFiles.joinToString(", ")}")
@@ -315,15 +342,31 @@ class VoiceModelManager(context: Context) {
                 if (!running.get()) {
                     emit(onProgress, AsrDownloadProgress(preset.id, AsrDownloadPhase.CANCELLED))
                 } else if (paused.get()) {
-                    emit(onProgress, AsrDownloadProgress(preset.id, AsrDownloadPhase.PAUSED, currentFileLabel = "Paused"))
+                    val prev = progressMap[preset.id]
+                    emit(
+                        onProgress,
+                        AsrDownloadProgress(
+                            presetId = preset.id,
+                            phase = AsrDownloadPhase.PAUSED,
+                            downloadedBytes = prev?.downloadedBytes ?: 0L,
+                            totalBytes = prev?.totalBytes ?: 0L,
+                            currentFileLabel = "Paused"
+                        )
+                    )
                 } else {
-                    val safeMsg = LogScrubber.scrub(t.message ?: "Download failed")
+                    val safeMsg = LogScrubber.scrub(formatDownloadFailure(t))
                     emit(onProgress, AsrDownloadProgress(preset.id, AsrDownloadPhase.ERROR, error = safeMsg))
                 }
             } finally {
+                activeConnections.remove(preset.id)?.let { runCatching { it.disconnect() } }
                 activeFlags.remove(preset.id)
                 pausedFlags.remove(preset.id)
             }
+        }
+        if (!scheduled) {
+            activeFlags.remove(preset.id)
+            pausedFlags.remove(preset.id)
+            emit(onProgress, AsrDownloadProgress(preset.id, AsrDownloadPhase.ERROR, error = "Download queue busy — try again"))
         }
     }
 
@@ -411,6 +454,7 @@ class VoiceModelManager(context: Context) {
         destFile: File,
         expectedSha256: String?,
         displayLabel: String,
+        extraAllowedHosts: Set<String>,
         running: AtomicBoolean,
         paused: AtomicBoolean,
         baseDownloaded: Long,
@@ -421,22 +465,41 @@ class VoiceModelManager(context: Context) {
         var existingLen = if (partFile.isFile) partFile.length().coerceAtLeast(0L) else 0L
         var conn: HttpURLConnection? = null
         try {
-            conn = openValidatedHttpsConnection(urlString, existingLen)
-            val code = conn.responseCode
+            emit(
+                onProgress,
+                AsrDownloadProgress(
+                    presetId = presetId,
+                    phase = AsrDownloadPhase.DOWNLOADING,
+                    downloadedBytes = baseDownloaded + existingLen,
+                    totalBytes = totalEstimate,
+                    currentFileLabel = "Connecting… $displayLabel"
+                )
+            )
+            conn = openValidatedHttpsConnection(presetId, urlString, existingLen, extraAllowedHosts, running, paused)
+            if (!running.get() || paused.get()) {
+                return handleInterruptState(presetId, partFile, running, paused, baseDownloaded + existingLen, totalEstimate, displayLabel, onProgress)
+            }
+            var code = conn.responseCode
             if (code == 416) {
-                // Range not satisfiable: assume complete or restart fresh
+                // Range not satisfiable: delete stale .part and retry once cleanly from byte 0
                 partFile.delete()
                 existingLen = 0L
-                conn.disconnect()
-                conn = openValidatedHttpsConnection(urlString, 0L)
+                activeConnections.remove(presetId)
+                runCatching { conn.disconnect() }
+                conn = openValidatedHttpsConnection(presetId, urlString, 0L, extraAllowedHosts, running, paused)
+                if (!running.get() || paused.get()) {
+                    return handleInterruptState(presetId, partFile, running, paused, baseDownloaded, totalEstimate, displayLabel, onProgress)
+                }
+                code = conn.responseCode
             }
-            val finalCode = conn.responseCode
+            val finalCode = code
             if (finalCode == HttpURLConnection.HTTP_OK && existingLen > 0L) {
-                // Server ignored Range header; restart clean
+                // Server ignored Range header; restart clean by truncating .part
                 existingLen = 0L
             }
             if (finalCode !in listOf(HttpURLConnection.HTTP_OK, HttpURLConnection.HTTP_PARTIAL)) {
-                throw IllegalStateException("HTTP $finalCode for $displayLabel")
+                val host = runCatching { conn.url?.host }.getOrNull().orEmpty().ifBlank { "host" }
+                throw IllegalStateException("HTTP $finalCode from $host ($displayLabel)")
             }
             val contentLen = conn.contentLengthLong.takeIf { it > 0L } ?: 0L
             val fileTotal = if (finalCode == HttpURLConnection.HTTP_PARTIAL && contentLen > 0L) {
@@ -487,23 +550,8 @@ class VoiceModelManager(context: Context) {
                 }
             }
 
-            if (!running.get()) {
-                partFile.delete()
-                emit(onProgress, AsrDownloadProgress(presetId, AsrDownloadPhase.CANCELLED))
-                return 0L
-            }
-            if (paused.get()) {
-                emit(
-                    onProgress,
-                    AsrDownloadProgress(
-                        presetId = presetId,
-                        phase = AsrDownloadPhase.PAUSED,
-                        downloadedBytes = baseDownloaded + totalSoFar,
-                        totalBytes = reportedTotal,
-                        currentFileLabel = "Paused · $displayLabel"
-                    )
-                )
-                return totalSoFar
+            if (!running.get() || paused.get()) {
+                return handleInterruptState(presetId, partFile, running, paused, baseDownloaded + totalSoFar, reportedTotal, displayLabel, onProgress)
             }
 
             if (!expectedSha256.isNullOrBlank()) {
@@ -521,16 +569,64 @@ class VoiceModelManager(context: Context) {
             }
             return destFile.length()
         } finally {
-            conn?.disconnect()
+            if (conn != null) {
+                activeConnections.remove(presetId, conn)
+                runCatching { conn.disconnect() }
+            }
         }
     }
 
-    private fun openValidatedHttpsConnection(initialUrl: String, rangeStart: Long): HttpURLConnection {
+    private fun handleInterruptState(
+        presetId: String,
+        partFile: File,
+        running: AtomicBoolean,
+        paused: AtomicBoolean,
+        downloadedBytes: Long,
+        totalBytes: Long,
+        displayLabel: String,
+        onProgress: (AsrDownloadProgress) -> Unit
+    ): Long {
+        if (!running.get()) {
+            partFile.delete()
+            emit(onProgress, AsrDownloadProgress(presetId, AsrDownloadPhase.CANCELLED))
+            return 0L
+        }
+        if (paused.get()) {
+            emit(
+                onProgress,
+                AsrDownloadProgress(
+                    presetId = presetId,
+                    phase = AsrDownloadPhase.PAUSED,
+                    downloadedBytes = downloadedBytes,
+                    totalBytes = totalBytes,
+                    currentFileLabel = "Paused · $displayLabel"
+                )
+            )
+            return downloadedBytes
+        }
+        return downloadedBytes
+    }
+
+    private fun openValidatedHttpsConnection(
+        presetId: String,
+        initialUrl: String,
+        rangeStart: Long,
+        extraAllowedHosts: Set<String>,
+        running: AtomicBoolean,
+        paused: AtomicBoolean
+    ): HttpURLConnection {
         var currentUrl = initialUrl.trim()
         var hops = 0
         while (hops <= MAX_REDIRECTS) {
+            if (!running.get() || paused.get()) {
+                throw IllegalStateException("Download interrupted")
+            }
             require(ModelUrlPolicy.isAllowedModelUrl(currentUrl)) {
                 "Blocked URL by ModelUrlPolicy"
+            }
+            require(SharedMicFanOutCore.isAllowedAsrDownloadUrl(currentUrl, extraAllowedHosts)) {
+                val h = runCatching { URL(currentUrl).host }.getOrNull().orEmpty().ifBlank { "host" }
+                "Host not in ASR CDN allowlist: $h"
             }
             val parsed = URL(currentUrl)
             require(parsed.protocol.equals("https", ignoreCase = true)) {
@@ -540,23 +636,38 @@ class VoiceModelManager(context: Context) {
                 instanceFollowRedirects = false
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
-                setRequestProperty("User-Agent", "Ferrite-Android-VoiceLab/7.9")
+                useCaches = false
+                setRequestProperty("User-Agent", "Ferrite-Android-VoiceLab/7.9.1")
                 if (rangeStart > 0L) {
                     setRequestProperty("Range", "bytes=$rangeStart-")
                 }
             }
+            activeConnections[presetId] = conn
             val code = conn.responseCode
             if (code in REDIRECT_CODES) {
                 val loc = conn.getHeaderField("Location").orEmpty().trim()
-                conn.disconnect()
-                require(loc.isNotEmpty()) { "Redirect missing Location header" }
+                activeConnections.remove(presetId, conn)
+                runCatching { conn.disconnect() }
+                require(loc.isNotEmpty()) { "Redirect missing Location header from ${parsed.host}" }
                 currentUrl = URL(parsed, loc).toString()
                 hops++
                 continue
             }
             return conn
         }
-        throw IllegalStateException("Too many redirects")
+        throw IllegalStateException("Too many redirects (> $MAX_REDIRECTS)")
+    }
+
+    private fun formatDownloadFailure(t: Throwable): String {
+        val raw = t.message?.trim().orEmpty()
+        val kind = t.javaClass.simpleName
+        return when {
+            raw.isNotEmpty() -> if (t is javax.net.ssl.SSLException) "TLS error: $raw" else raw
+            t is java.net.SocketTimeoutException -> "Connection timed out"
+            t is java.net.UnknownHostException -> "Cannot resolve host"
+            t is javax.net.ssl.SSLException -> "TLS handshake failed"
+            else -> "Download failed ($kind)"
+        }
     }
 
     private fun extractZipStrict(zipFile: File, destDir: File, destCanonical: String) {
@@ -657,9 +768,9 @@ class VoiceModelManager(context: Context) {
 
     companion object {
         const val PRIVATE_ASR_DIR_NAME = "asr_models"
-        const val CONNECT_TIMEOUT_MS = 12_000
+        const val CONNECT_TIMEOUT_MS = 15_000
         const val READ_TIMEOUT_MS = 30_000
-        private const val MAX_REDIRECTS = 6
+        private const val MAX_REDIRECTS = 5
         private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
     }
 }

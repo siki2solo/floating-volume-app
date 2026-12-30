@@ -959,10 +959,15 @@ class StorageHubController(
                 }
                 card.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(8)).apply { bottomMargin = dp(4) })
                 card.addView(TextView(context).apply {
+                    val progText = SharedMicFanOutCore.formatDownloadProgressText(
+                        downloadedBytes = prog?.downloadedBytes ?: 0L,
+                        totalBytes = prog?.totalBytes ?: 0L,
+                        speedMbPerSec = prog?.speedMbPerSec ?: 0.0
+                    )
                     text = if (prog?.phase == AsrDownloadPhase.PAUSED) {
-                        "Paused · ${prog.percent}%"
+                        "Paused · $progText"
                     } else {
-                        "${prog?.currentFileLabel.orEmpty()} · ${prog?.percent ?: 0}% · ${String.format(Locale.US, "%.1f", prog?.speedMbPerSec ?: 0.0)} MB/s"
+                        "${prog?.currentFileLabel.orEmpty()} · $progText"
                     }
                     setTextColor(FerriteThemeTokens.ACCENT_CYAN)
                     textSize = 10f
@@ -1064,6 +1069,21 @@ class StorageHubController(
                     },
                     LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(4) }
                 )
+                if (isDownloading || prog?.phase == AsrDownloadPhase.PAUSED) {
+                    row2.addView(
+                        makeGlassButton(
+                            label = "Cancel",
+                            textColor = FerriteThemeTokens.STATUS_ERROR,
+                            fillColor = FerriteThemeTokens.SURFACE_INSET,
+                            strokeColor = FerriteThemeTokens.STATUS_ERROR
+                        ) {
+                            if (AppLockManager.isDuressSessionActive()) return@makeGlassButton
+                            voiceModelManager.cancelDownload(preset.id)
+                            renderActiveTabBody()
+                        },
+                        LinearLayout.LayoutParams(0, dp(48), 0.75f).apply { marginEnd = dp(4) }
+                    )
+                }
             } else if (isCoreBlocked) {
                 row2.addView(
                     makeGlassButton(

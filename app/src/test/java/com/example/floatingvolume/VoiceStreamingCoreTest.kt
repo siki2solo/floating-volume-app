@@ -10,7 +10,8 @@ import org.junit.Test
 /**
  * Zero-Robolectric pure-JVM JUnit 4 suite for SharedMicFanOutCore, RollingWindowSlicer,
  * PrefixStabilizer, manifest/ZIP bundle validation, dual-engine RAM/thermal admission,
- * and API 33+ STT routing fallback.
+ * API 33+ STT routing fallback, BCP-47 mapping, STT error decoding, all-zero PCM detection,
+ * download CDN allowlist, and session generation filtering.
  */
 class VoiceStreamingCoreTest {
 
@@ -176,5 +177,77 @@ class VoiceStreamingCoreTest {
         val bytes = SharedMicFanOutCore.shortsToPcm16Bytes(src)
         val decoded = SharedMicFanOutCore.pcm16BytesToShorts(bytes)
         assertTrue(src.contentEquals(decoded))
+    }
+
+    @Test
+    fun bcp47LanguageMapperAndSttErrorDecoderCoverAllCodes() {
+        assertNull(SharedMicFanOutCore.mapToBcp47Language("auto"))
+        assertNull(SharedMicFanOutCore.mapToBcp47Language(""))
+        assertEquals("en-US", SharedMicFanOutCore.mapToBcp47Language("en"))
+        assertEquals("hi-IN", SharedMicFanOutCore.mapToBcp47Language("HI"))
+        assertEquals("ta-IN", SharedMicFanOutCore.mapToBcp47Language("ta"))
+        assertEquals("bn-IN", SharedMicFanOutCore.mapToBcp47Language("bn"))
+        assertEquals("fr-FR", SharedMicFanOutCore.mapToBcp47Language("fr-FR"))
+
+        for (code in 1..13) {
+            val msg = SharedMicFanOutCore.describeSpeechRecognizerError(code)
+            assertTrue("Missing code $code in '$msg'", msg.contains(code.toString()))
+        }
+        assertTrue(SharedMicFanOutCore.isOfflineRetryableSttError(2))
+        assertTrue(SharedMicFanOutCore.isOfflineRetryableSttError(12))
+        assertTrue(SharedMicFanOutCore.isOfflineRetryableSttError(13))
+        assertFalse(SharedMicFanOutCore.isOfflineRetryableSttError(6))
+        assertFalse(SharedMicFanOutCore.isOfflineRetryableSttError(9))
+    }
+
+    @Test
+    fun exactAllZeroPcmDetectorIgnoresQuietRoomNoise() {
+        assertTrue(SharedMicFanOutCore.isAllZeroPcm16(ShortArray(320) { 0 }))
+        assertFalse(SharedMicFanOutCore.isAllZeroPcm16(ShortArray(0)))
+
+        val quietNoise = ShortArray(320) { 0 }
+        quietNoise[150] = 1
+        assertFalse(SharedMicFanOutCore.isAllZeroPcm16(quietNoise))
+
+        val zeroBytes = ByteArray(640) { 0 }
+        assertTrue(SharedMicFanOutCore.isAllZeroPcm16(zeroBytes, zeroBytes.size))
+        val nonZeroBytes = ByteArray(640) { 0 }
+        nonZeroBytes[639] = 1
+        assertFalse(SharedMicFanOutCore.isAllZeroPcm16(nonZeroBytes, nonZeroBytes.size))
+        // Trailing odd byte beyond PCM16 sample boundary is ignored
+        val oddTrailing = ByteArray(5) { if (it == 4) 7 else 0 }
+        assertTrue(SharedMicFanOutCore.isAllZeroPcm16(oddTrailing, oddTrailing.size))
+    }
+
+    @Test
+    fun downloadAllowlistAndChunkedProgressFormatting() {
+        assertTrue(SharedMicFanOutCore.isAllowedAsrDownloadUrl("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin"))
+        assertTrue(SharedMicFanOutCore.isAllowedAsrDownloadUrl("https://cas-bridge.xethub.hf.co/file.bin"))
+        assertTrue(SharedMicFanOutCore.isAllowedAsrDownloadUrl("https://cdn-lfs-us-1.huggingface.co/repos/abc"))
+        assertTrue(SharedMicFanOutCore.isAllowedAsrDownloadUrl("https://github.com/k2-fsa/sherpa-onnx/releases/download/v1/model.zip"))
+        assertTrue(SharedMicFanOutCore.isAllowedAsrDownloadUrl("https://objects.githubusercontent.com/github-production-release-asset/123"))
+        assertTrue(SharedMicFanOutCore.isAllowedAsrDownloadUrl("https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip"))
+        assertFalse(SharedMicFanOutCore.isAllowedAsrDownloadUrl("http://huggingface.co/model.bin"))
+        assertFalse(SharedMicFanOutCore.isAllowedAsrDownloadUrl("https://evil.example.com/model.bin"))
+        assertFalse(SharedMicFanOutCore.isAllowedAsrDownloadUrl("https://user:pass@huggingface.co/model.bin"))
+        assertFalse(SharedMicFanOutCore.isAllowedAsrDownloadUrl("https://huggingface.co.evil.com/model.bin"))
+        assertTrue(
+            SharedMicFanOutCore.isAllowedAsrDownloadUrl(
+                "https://models.my-host.org/custom.bin",
+                extraAllowedHosts = setOf("models.my-host.org")
+            )
+        )
+
+        assertEquals("50% (2.5 MB/s)", SharedMicFanOutCore.formatDownloadProgressText(50L * 1024L * 1024L, 100L * 1024L * 1024L, 2.5))
+        assertEquals("3.0 MB (1.2 MB/s)", SharedMicFanOutCore.formatDownloadProgressText(3L * 1024L * 1024L, 0L, 1.2))
+        assertEquals("1.5 MB", SharedMicFanOutCore.formatDownloadProgressText((1.5 * 1024.0 * 1024.0).toLong(), -1L, 0.0))
+    }
+
+    @Test
+    fun sessionGenerationCounterFiltersStaleCallbacks() {
+        assertFalse(SharedMicFanOutCore.isCurrentGeneration(0L, 0L))
+        assertTrue(SharedMicFanOutCore.isCurrentGeneration(3L, 3L))
+        assertFalse(SharedMicFanOutCore.isCurrentGeneration(2L, 3L))
+        assertFalse(SharedMicFanOutCore.isCurrentGeneration(4L, 3L))
     }
 }

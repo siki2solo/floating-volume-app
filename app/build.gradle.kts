@@ -32,8 +32,8 @@ android {
         applicationId = "com.example.floatingvolume"
         minSdk = 26
         targetSdk = 35
-        versionCode = 47
-        versionName = "7.9"
+        versionCode = 48
+        versionName = "7.9.1"
         resourceConfigurations += "en"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

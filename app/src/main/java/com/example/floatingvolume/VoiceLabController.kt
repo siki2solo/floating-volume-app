@@ -43,18 +43,17 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Full + Core shared controller for FERRITE v7.9 Voice-Only ASR Lab.
+ * Full + Core shared controller for FERRITE v7.9.1 Voice-Only ASR Lab.
  *
  * Modes:
  * - Live Type: one large real-time typing text window fed directly by the active engine.
+ *   Android STT runs directly on the main thread via SpeechRecognizer (zero pipe deadlock).
  * - Dual Compare: two side-by-side live typing text windows fed from strictly ONE AudioRecord
- *   16 kHz mono PCM16 stream fanned out via SharedMicFanOutCore.
+ *   16 kHz mono PCM16 stream fanned out via SharedMicFanOutCore on dedicated daemon pools.
  *
  * Engine routing:
  * - Full flavor: runs Whisper.cpp, Vosk, and sherpa-onnx natively in-app via NativeAsrBridge.
@@ -63,7 +62,7 @@ import java.util.concurrent.atomic.AtomicReference
  *
  * Storage & security:
  * - Dual-storage model resolution via VoiceModelManager (Private noBackupFilesDir/asr_models
- *   primary + Shared Ferrite/asr_models fallback) with inline one-tap Download button.
+ *   primary + Shared Ferrite/asr_models fallback) with inline Download / Cancel controls.
  * - Full FLAG_SECURE, Duress decoy, LogScrubber, releaseAll(), and pruneVoiceLabClips() hooks.
  */
 class VoiceLabController(
@@ -107,14 +106,20 @@ class VoiceLabController(
     private var advancedBody: LinearLayout? = null
 
     private val isListening = AtomicBoolean(false)
-    private val sessionGen = AtomicReference<Long>(0L)
+    private val isFinalizing = AtomicBoolean(false)
+    private val sessionGen = AtomicLong(0L)
     @Volatile private var activeAudioRecord: AudioRecord? = null
     @Volatile private var activeSessionA: NativeAsrSession? = null
     @Volatile private var activeSessionB: NativeAsrSession? = null
+    @Volatile private var activeReadFd: ParcelFileDescriptor? = null
     @Volatile private var activeWriteFd: ParcelFileDescriptor? = null
     @Volatile private var activeClipFile: File? = null
     @Volatile private var oemPipeRejected: Boolean = false
     @Volatile private var speechRecognizer: SpeechRecognizer? = null
+    @Volatile private var directSttActive: Boolean = false
+    private var activeWatchdogRunnable: Runnable? = null
+    private var activeTimerRunnable: Runnable? = null
+    private var activeFinalizeTimeoutRunnable: Runnable? = null
 
     private var mode: LabMode = LabMode.LIVE_TYPE
     private var selectedLang: String = "auto"
@@ -526,26 +531,49 @@ class VoiceLabController(
 
     fun releaseAll() {
         isListening.set(false)
-        sessionGen.set(sessionGen.get() + 1L)
+        isFinalizing.set(false)
+        directSttActive = false
+        sessionGen.incrementAndGet()
+        cancelScheduledRunnables()
         loopbackClient.cancelInFlight()
-        runCatching { activeWriteFd?.close() }
-        activeWriteFd = null
-        NativeAsrBridge.releaseSession(activeSessionA)
-        NativeAsrBridge.releaseSession(activeSessionB)
+        closePipeFdsSafely()
+        val sessA = activeSessionA
+        val sessB = activeSessionB
         activeSessionA = null
         activeSessionB = null
-        runCatching {
-            activeAudioRecord?.let { rec ->
-                if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) rec.stop()
-                rec.release()
-            }
-        }
+        NativeAsrBridge.releaseSessionAsync(sessA)
+        NativeAsrBridge.releaseSessionAsync(sessB)
+        val rec = activeAudioRecord
         activeAudioRecord = null
+        if (rec != null) {
+            runCatching {
+                if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) rec.stop()
+            }
+            FerriteExecutors.executeIo { runCatching { rec.release() } }
+        }
         if (Looper.myLooper() == Looper.getMainLooper()) {
             destroySpeechRecognizerOnMain()
         } else {
             mainHandler.post { destroySpeechRecognizerOnMain() }
         }
+    }
+
+    private fun cancelScheduledRunnables() {
+        activeWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        activeWatchdogRunnable = null
+        activeTimerRunnable?.let { mainHandler.removeCallbacks(it) }
+        activeTimerRunnable = null
+        activeFinalizeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        activeFinalizeTimeoutRunnable = null
+    }
+
+    private fun closePipeFdsSafely() {
+        val r = activeReadFd
+        val w = activeWriteFd
+        activeReadFd = null
+        activeWriteFd = null
+        runCatching { w?.close() }
+        runCatching { r?.close() }
     }
 
     private fun destroySpeechRecognizerOnMain() {
@@ -631,6 +659,19 @@ class VoiceLabController(
         if (preset.engineKind == EngineKind.LOOPBACK) {
             return Triple("${preset.title} · External runner", false, "")
         }
+        if (modelManager.isDownloading(preset.id)) {
+            val prog = modelManager.getProgress(preset.id)
+            val txt = if ((prog?.downloadedBytes ?: 0L) == 0L && (prog?.totalBytes ?: 0L) <= 0L) {
+                prog?.currentFileLabel?.ifBlank { "Connecting…" } ?: "Connecting…"
+            } else {
+                SharedMicFanOutCore.formatDownloadProgressText(
+                    prog?.downloadedBytes ?: 0L,
+                    prog?.totalBytes ?: 0L,
+                    prog?.speedMbPerSec ?: 0.0
+                )
+            }
+            return Triple("${preset.title} · $txt", true, "Cancel")
+        }
         val resolved = modelManager.resolvePreset(preset)
         if (resolved != null) {
             return Triple("${preset.title} · ${preset.engineKind.label} · ${resolved.location.label}", false, "")
@@ -662,47 +703,170 @@ class VoiceLabController(
 
     private fun triggerInlineDownload(slotId: String) {
         val preset = VoiceLabCore.findPreset(slotId) ?: return
-        setStatus("Downloading ${preset.title}...", FerriteThemeTokens.ACCENT_CYAN)
+        if (modelManager.isDownloading(preset.id)) {
+            modelManager.cancelDownload(preset.id)
+            setStatus("Cancelled ${preset.title} download", FerriteThemeTokens.TEXT_SECONDARY)
+            refreshPaneMetadata()
+            return
+        }
+        setStatus("Connecting… ${preset.title}", FerriteThemeTokens.ACCENT_CYAN)
         modelManager.startOrResumeDownload(preset, NativeAsrBridge.isNativeAvailable()) { p ->
             when (p.phase) {
-                AsrDownloadPhase.DOWNLOADING ->
-                    setStatus("${preset.title} ${p.percent}% (${String.format(Locale.US, "%.1f", p.speedMbPerSec)} MB/s)", FerriteThemeTokens.ACCENT_CYAN)
-                AsrDownloadPhase.EXTRACTING, AsrDownloadPhase.VERIFYING ->
-                    setStatus(p.currentFileLabel.ifBlank { "Verifying..." }, FerriteThemeTokens.ACCENT_PURPLE)
+                AsrDownloadPhase.DOWNLOADING -> {
+                    val label = if (p.downloadedBytes == 0L && p.totalBytes <= 0L) {
+                        p.currentFileLabel.ifBlank { "Connecting…" }
+                    } else {
+                        "${preset.title} · ${SharedMicFanOutCore.formatDownloadProgressText(p.downloadedBytes, p.totalBytes, p.speedMbPerSec)}"
+                    }
+                    setStatus(label, FerriteThemeTokens.ACCENT_CYAN)
+                    refreshPaneMetadata()
+                }
+                AsrDownloadPhase.EXTRACTING, AsrDownloadPhase.VERIFYING -> {
+                    setStatus(p.currentFileLabel.ifBlank { "Verifying…" }, FerriteThemeTokens.ACCENT_PURPLE)
+                    refreshPaneMetadata()
+                }
                 AsrDownloadPhase.COMPLETE -> {
                     setStatus("${preset.title} ready in Private storage", FerriteThemeTokens.STATUS_SUCCESS)
                     refreshPaneMetadata()
                 }
-                AsrDownloadPhase.ERROR ->
+                AsrDownloadPhase.PAUSED -> {
+                    setStatus("${preset.title} paused", FerriteThemeTokens.STATUS_WARNING)
+                    refreshPaneMetadata()
+                }
+                AsrDownloadPhase.CANCELLED -> {
+                    setStatus("${preset.title} cancelled", FerriteThemeTokens.TEXT_SECONDARY)
+                    refreshPaneMetadata()
+                }
+                AsrDownloadPhase.ERROR -> {
                     setStatus("Download error: ${p.error ?: "failed"}", FerriteThemeTokens.STATUS_ERROR)
+                    refreshPaneMetadata()
+                }
                 else -> {}
             }
         }
+        refreshPaneMetadata()
     }
 
     private fun toggleLiveCapture() {
         if (AppLockManager.isDuressSessionActive()) return
+        if (isFinalizing.get()) {
+            setStatus("Finalizing transcripts…", FerriteThemeTokens.ACCENT_CYAN)
+            return
+        }
         if (isListening.get()) {
-            isListening.set(false)
-            btnSpeak?.text = "Speak & Type"
-            setStatus("Finalizing transcripts...", FerriteThemeTokens.ACCENT_CYAN)
+            stopLiveCapture()
             return
         }
         val granted = ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (!granted) {
             pendingStartAfterPermission = true
-            setStatus("Requesting RECORD_AUDIO permission...", FerriteThemeTokens.STATUS_WARNING)
+            setStatus("Requesting RECORD_AUDIO permission…", FerriteThemeTokens.STATUS_WARNING)
             onRequestAudioPermission()
             return
         }
         startLiveCapture()
     }
 
+    private fun stopLiveCapture() {
+        val myGen = sessionGen.get()
+        isListening.set(false)
+        isFinalizing.set(true)
+        btnSpeak?.text = "Finalizing…"
+        setStatus("Finalizing…", FerriteThemeTokens.ACCENT_CYAN)
+        activeTimerRunnable?.let { mainHandler.removeCallbacks(it) }
+        activeTimerRunnable = null
+
+        if (directSttActive) {
+            runCatching { speechRecognizer?.stopListening() }
+            val timeoutRun = Runnable {
+                if (SharedMicFanOutCore.isCurrentGeneration(myGen, sessionGen.get()) && isFinalizing.get()) {
+                    directSttActive = false
+                    destroySpeechRecognizerOnMain()
+                    finishUiAfterCapture(myGen, "Session complete (${VoiceLabCore.formatDurationSec(lastDurationMs)})", FerriteThemeTokens.STATUS_SUCCESS)
+                }
+            }
+            activeFinalizeTimeoutRunnable = timeoutRun
+            mainHandler.postDelayed(timeoutRun, 2_500L)
+            return
+        }
+
+        // Unblock AudioRecord.read() immediately so the capture loop flushes tails and exits cleanly.
+        runCatching {
+            activeAudioRecord?.let { rec ->
+                if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) rec.stop()
+            }
+        }
+    }
+
+    private fun preflightNativeSlot(slotId: String): Pair<Boolean, String?> {
+        if (slotId == BASELINE_ANDROID_STT) return true to null
+        val preset = VoiceLabCore.findPreset(slotId) ?: return false to "Unknown model preset"
+        if (preset.engineKind == EngineKind.LOOPBACK) return true to null
+        if (!NativeAsrBridge.isNativeAvailable()) {
+            return false to "Full edition native engine required"
+        }
+        val resolved = modelManager.resolvePreset(preset)
+        if (resolved == null) {
+            return false to "${preset.title} not downloaded — tap Download below"
+        }
+        return true to null
+    }
+
+    private fun finishUiAfterCapture(myGen: Long, statusMsg: String, statusColor: Int) {
+        if (!SharedMicFanOutCore.isCurrentGeneration(myGen, sessionGen.get())) return
+        cancelScheduledRunnables()
+        isListening.set(false)
+        isFinalizing.set(false)
+        directSttActive = false
+        btnSpeak?.text = "Speak & Type"
+        rmsBar?.progress = 0
+        updateDiffAndCommands()
+        setStatus(statusMsg, statusColor)
+    }
+
     private fun startLiveCapture() {
-        if (AppLockManager.isDuressSessionActive() || isListening.get()) return
-        val myGen = sessionGen.get() + 1L
-        sessionGen.set(myGen)
+        if (AppLockManager.isDuressSessionActive() || isListening.get() || isFinalizing.get()) return
+        cancelScheduledRunnables()
         val isDual = mode == LabMode.DUAL_COMPARE
+        val sttInA = selectedSlotA == BASELINE_ANDROID_STT
+        val sttInB = isDual && selectedSlotB == BASELINE_ANDROID_STT
+
+        // Pre-flight check BEFORE opening AudioRecord so missing models fail fast cleanly.
+        val pfA = if (!sttInA) preflightNativeSlot(selectedSlotA) else (true to null)
+        val pfB = if (isDual && !sttInB) preflightNativeSlot(selectedSlotB) else (true to null)
+        if (!isDual && !sttInA && !pfA.first) {
+            val msg = pfA.second ?: "Model not ready"
+            liveTextTv?.text = msg
+            setStatus(msg, FerriteThemeTokens.STATUS_ERROR)
+            return
+        }
+        if (isDual && !sttInA && !sttInB && !pfA.first && !pfB.first) {
+            val msg = "Neither Slot A nor Slot B is installed — download a model first"
+            paneATextTv?.text = pfA.second ?: "Not installed"
+            paneBTextTv?.text = pfB.second ?: "Not installed"
+            setStatus(msg, FerriteThemeTokens.STATUS_ERROR)
+            return
+        }
+
+        val myGen = sessionGen.incrementAndGet()
+        transcriptA = ""
+        transcriptB = ""
+        lastLatencyAMs = 0L
+        lastLatencyBMs = 0L
+        lastDurationMs = 0L
+        liveTextTv?.text = ""
+        paneATextTv?.text = ""
+        paneBTextTv?.text = ""
+        timerTv?.text = "0.0s / 30.0s"
+        rmsBar?.progress = 0
+
+        val startMs = System.currentTimeMillis()
+
+        // Single-window Live Type with Android STT runs directly on main thread (NO AudioRecord, NO pipe).
+        if (!isDual && sttInA) {
+            startDirectAndroidStt(myGen = myGen, startMs = startMs, preferOffline = false, allowRetry = true)
+            return
+        }
 
         val sample = MemoryPressureAndroidHelper.sample(appContext)
         val ramA = VoiceLabCore.findPreset(selectedSlotA)?.estimatedRamMb ?: 40
@@ -719,46 +883,47 @@ class VoiceLabController(
             return
         }
 
-        transcriptA = ""
-        transcriptB = ""
-        lastLatencyAMs = 0L
-        lastLatencyBMs = 0L
-        liveTextTv?.text = ""
-        paneATextTv?.text = ""
-        paneBTextTv?.text = ""
-        diffTv?.text = if (isDual) "Streaming both windows from 1 mic..." else "Live streaming..."
-
-        val startMs = System.currentTimeMillis()
+        diffTv?.text = if (isDual) "Streaming both windows from 1 mic…" else "Loading engine & listening…"
         isListening.set(true)
         btnSpeak?.text = "Stop"
         setStatus(
-            if (isDual) "Listening (1 AudioRecord -> 2 windows)..." else "Listening live...",
+            if (isDual) "Preparing dual stream (1 mic → 2 windows)…" else "Loading model…",
             FerriteThemeTokens.STATUS_WARNING
         )
 
-        val sttInA = selectedSlotA == BASELINE_ANDROID_STT
-        val sttInB = isDual && selectedSlotB == BASELINE_ANDROID_STT
-        val routing = SharedMicFanOutCore.decideSttRouting(Build.VERSION.SDK_INT, oemPipeRejected)
-        val usePfdPipeForStt = (sttInA || sttInB) && routing == SttRoutingMode.PFD_PIPE_SHARED
-
         var sttPipeWrite: ParcelFileDescriptor? = null
+        val routing = SharedMicFanOutCore.decideSttRouting(Build.VERSION.SDK_INT, oemPipeRejected)
+        val usePfdPipeForStt = isDual && (sttInA || sttInB) && routing == SttRoutingMode.PFD_PIPE_SHARED
+
         if (usePfdPipeForStt) {
             val pipe = runCatching { ParcelFileDescriptor.createPipe() }.getOrNull()
             if (pipe != null) {
                 val readFd = pipe[0]
                 sttPipeWrite = pipe[1]
+                activeReadFd = readFd
                 activeWriteFd = sttPipeWrite
                 mainHandler.post {
-                    startAndroidSttFromPipe(readFd, isSlotB = sttInB && !sttInA, startMs = startMs)
+                    if (SharedMicFanOutCore.isCurrentGeneration(myGen, sessionGen.get()) && isListening.get()) {
+                        startAndroidSttFromPipe(myGen, readFd, isSlotB = sttInB && !sttInA, startMs = startMs)
+                    } else {
+                        closePipeFdsSafely()
+                    }
                 }
+            } else {
+                oemPipeRejected = true
+                setStatus("STT pipe unavailable — native engine running; use Live Type for Android STT", FerriteThemeTokens.STATUS_WARNING)
             }
+        } else if (isDual && (sttInA || sttInB)) {
+            val fallbackMsg = "OEM/API STT pipe unavailable — clip saved; use Live Type for Android STT"
+            if (sttInB && !sttInA) paneBTextTv?.text = fallbackMsg else paneATextTv?.text = fallbackMsg
+            setStatus(fallbackMsg, FerriteThemeTokens.STATUS_WARNING)
         }
 
         if (!sttInA) {
-            activeSessionA = createNativeSlotSession(selectedSlotA, isSlotB = false, adm, startMs)
+            activeSessionA = createNativeSlotSession(myGen, selectedSlotA, isSlotB = false, adm, startMs)
         }
         if (isDual && !sttInB) {
-            activeSessionB = createNativeSlotSession(selectedSlotB, isSlotB = true, adm, startMs)
+            activeSessionB = createNativeSlotSession(myGen, selectedSlotB, isSlotB = true, adm, startMs)
         }
 
         val minBuf = AudioRecord.getMinBufferSize(
@@ -767,27 +932,19 @@ class VoiceLabController(
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(SharedMicFanOutCore.CHUNK_BYTES * 2)
 
-        FerriteExecutors.executeSafe(FerriteExecutors.ioPool) {
+        val scheduled = FerriteExecutors.executeVoiceMic {
             var recorder: AudioRecord? = null
             val pcmBuffer = ByteArrayOutputStream(VoiceLabCore.BYTES_PER_SECOND * 4)
+            var allZeroAccumMs = 0L
+            var warnedAllZero = false
             try {
-                recorder = AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                    VoiceLabCore.SAMPLE_RATE_HZ,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    minBuf * 2
-                )
-                if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-                    throw IllegalStateException("AudioRecord init failed")
-                }
+                recorder = openAudioRecordWithFallback(minBuf * 2, myGen)
                 activeAudioRecord = recorder
-                recorder.startRecording()
 
                 val chunk = ByteArray(SharedMicFanOutCore.CHUNK_BYTES)
                 val pipeOs = sttPipeWrite?.let { ParcelFileDescriptor.AutoCloseOutputStream(it) }
                 try {
-                    while (isListening.get() && sessionGen.get() == myGen && pcmBuffer.size() < VoiceLabCore.MAX_PCM_BYTES) {
+                    while (isListening.get() && SharedMicFanOutCore.isCurrentGeneration(myGen, sessionGen.get()) && pcmBuffer.size() < VoiceLabCore.MAX_PCM_BYTES) {
                         val remaining = VoiceLabCore.MAX_PCM_BYTES - pcmBuffer.size()
                         val read = recorder.read(chunk, 0, chunk.size.coerceAtMost(remaining))
                         if (read > 0) {
@@ -795,21 +952,38 @@ class VoiceLabController(
                             val samples = SharedMicFanOutCore.pcm16BytesToShorts(chunk, read)
                             activeSessionA?.feedPcm16(samples)
                             activeSessionB?.feedPcm16(samples)
-                            if (pipeOs != null) {
+                            if (pipeOs != null && activeWriteFd != null) {
                                 runCatching {
                                     pipeOs.write(chunk, 0, read)
                                     pipeOs.flush()
                                 }
+                            }
+                            val chunkMs = (read.toLong() * 1000L) / VoiceLabCore.BYTES_PER_SECOND.toLong()
+                            if (SharedMicFanOutCore.isAllZeroPcm16(samples)) {
+                                allZeroAccumMs += chunkMs
+                                if (allZeroAccumMs >= 2_000L && !warnedAllZero) {
+                                    warnedAllZero = true
+                                    mainHandler.post {
+                                        if (SharedMicFanOutCore.isCurrentGeneration(myGen, sessionGen.get())) {
+                                            setStatus("Mic returning all zeros — check mute or mic access", FerriteThemeTokens.STATUS_WARNING)
+                                        }
+                                    }
+                                }
+                            } else {
+                                allZeroAccumMs = 0L
+                                warnedAllZero = false
                             }
                             val (db, _) = VoiceLabCore.computeRmsAndPeak(chunk.copyOfRange(0, read))
                             val level = ((db + 60.0) * (100.0 / 60.0)).toInt().coerceIn(0, 100)
                             val durMs = (pcmBuffer.size().toLong() * 1000L) / VoiceLabCore.BYTES_PER_SECOND.toLong()
                             lastDurationMs = durMs
                             mainHandler.post {
-                                rmsBar?.progress = level
-                                timerTv?.text = "${VoiceLabCore.formatDurationSec(durMs)} / 30.0s"
-                                paneAMetaTv?.text = "${lastLatencyAMs}ms · drops ${NativeAsrBridge.getDroppedFrames(activeSessionA)}"
-                                paneBMetaTv?.text = "${lastLatencyBMs}ms · drops ${NativeAsrBridge.getDroppedFrames(activeSessionB)}"
+                                if (SharedMicFanOutCore.isCurrentGeneration(myGen, sessionGen.get())) {
+                                    rmsBar?.progress = level
+                                    timerTv?.text = "${VoiceLabCore.formatDurationSec(durMs)} / 30.0s"
+                                    paneAMetaTv?.text = "${lastLatencyAMs}ms · drops ${NativeAsrBridge.getDroppedFrames(activeSessionA)}"
+                                    paneBMetaTv?.text = "${lastLatencyBMs}ms · drops ${NativeAsrBridge.getDroppedFrames(activeSessionB)}"
+                                }
                             }
                         } else if (read < 0) {
                             break
@@ -817,41 +991,64 @@ class VoiceLabController(
                     }
                 } finally {
                     runCatching { pipeOs?.close() }
-                    runCatching { sttPipeWrite?.close() }
                     if (activeWriteFd === sttPipeWrite) activeWriteFd = null
                 }
 
-                activeSessionA?.flushAndClose()
-                activeSessionB?.flushAndClose()
+                // Transition UI cleanly to Finalizing while native tails flush off-main with bounded latch.
+                isListening.set(false)
+                isFinalizing.set(true)
+                mainHandler.post {
+                    if (SharedMicFanOutCore.isCurrentGeneration(myGen, sessionGen.get())) {
+                        btnSpeak?.text = "Finalizing…"
+                        setStatus("Finalizing…", FerriteThemeTokens.ACCENT_CYAN)
+                    }
+                }
+
+                val sessA = activeSessionA
+                val sessB = activeSessionB
+                sessA?.flushAndClose()
+                sessB?.flushAndClose()
 
                 val rawPcm = pcmBuffer.toByteArray()
                 val evenLen = rawPcm.size - (rawPcm.size % 2)
                 if (evenLen > 0) {
                     val wav = VoiceLabCore.buildWav16kMono(rawPcm.copyOf(evenLen))
                     activeClipFile = writeClipAtomic(wav)
-                    if ((sttInA || sttInB) && !usePfdPipeForStt) {
-                        mainHandler.post {
-                            setStatus("API < 33 or OEM pipe reject — running buffered STT fallback", FerriteThemeTokens.STATUS_WARNING)
-                        }
-                    }
                     if (isDual && selectedSlotB != BASELINE_ANDROID_STT && VoiceLabCore.findPreset(selectedSlotB)?.engineKind == EngineKind.LOOPBACK) {
                         val res = loopbackClient.transcribe(AsrTranscribeRequest(wav, selectedSlotB, selectedLang))
-                        transcriptB = res.error?.let { "ERR: $it" } ?: res.transcript
-                        lastLatencyBMs = res.latencyMs
+                        if (SharedMicFanOutCore.isCurrentGeneration(myGen, sessionGen.get())) {
+                            transcriptB = res.error?.let { "ERR: $it" } ?: res.transcript
+                            lastLatencyBMs = res.latencyMs
+                            mainHandler.post {
+                                if (SharedMicFanOutCore.isCurrentGeneration(myGen, sessionGen.get())) {
+                                    paneBTextTv?.text = transcriptB
+                                }
+                            }
+                        }
                     }
                 }
 
+                sessA?.awaitCompletion(2_500L)
+                sessB?.awaitCompletion(2_500L)
+                if (activeSessionA === sessA) activeSessionA = null
+                if (activeSessionB === sessB) activeSessionB = null
+                NativeAsrBridge.releaseSessionAsync(sessA)
+                NativeAsrBridge.releaseSessionAsync(sessB)
+
                 mainHandler.post {
-                    btnSpeak?.text = "Speak & Type"
-                    rmsBar?.progress = 0
-                    updateDiffAndCommands()
-                    setStatus("Session complete (${VoiceLabCore.formatDurationSec(lastDurationMs)})", FerriteThemeTokens.STATUS_SUCCESS)
+                    finishUiAfterCapture(
+                        myGen,
+                        "Session complete (${VoiceLabCore.formatDurationSec(lastDurationMs)})",
+                        FerriteThemeTokens.STATUS_SUCCESS
+                    )
                 }
             } catch (t: Throwable) {
                 mainHandler.post {
-                    btnSpeak?.text = "Speak & Type"
-                    rmsBar?.progress = 0
-                    setStatus("Mic error: ${LogScrubber.scrub(t.message ?: "error")}", FerriteThemeTokens.STATUS_ERROR)
+                    finishUiAfterCapture(
+                        myGen,
+                        "Mic error: ${LogScrubber.scrub(t.message ?: "error")}",
+                        FerriteThemeTokens.STATUS_ERROR
+                    )
                 }
             } finally {
                 isListening.set(false)
@@ -864,9 +1061,170 @@ class VoiceLabController(
                 if (activeAudioRecord === recorder) activeAudioRecord = null
             }
         }
+        if (!scheduled) {
+            closePipeFdsSafely()
+            NativeAsrBridge.releaseSessionAsync(activeSessionA)
+            NativeAsrBridge.releaseSessionAsync(activeSessionB)
+            activeSessionA = null
+            activeSessionB = null
+            finishUiAfterCapture(myGen, "Mic worker busy — try again", FerriteThemeTokens.STATUS_ERROR)
+        }
+    }
+
+    private fun openAudioRecordWithFallback(bufferSizeBytes: Int, myGen: Long): AudioRecord {
+        val sources = listOf(MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC)
+        var lastError: Throwable? = null
+        for ((idx, source) in sources.withIndex()) {
+            var candidate: AudioRecord? = null
+            try {
+                candidate = AudioRecord(
+                    source,
+                    VoiceLabCore.SAMPLE_RATE_HZ,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufferSizeBytes
+                )
+                if (candidate.state != AudioRecord.STATE_INITIALIZED) {
+                    throw IllegalStateException("AudioRecord init failed (source=$source)")
+                }
+                candidate.startRecording()
+                if (candidate.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                    throw IllegalStateException("AudioRecord failed to start (source=$source)")
+                }
+                if (idx > 0) {
+                    mainHandler.post {
+                        if (SharedMicFanOutCore.isCurrentGeneration(myGen, sessionGen.get())) {
+                            setStatus("Listening live (MIC fallback)…", FerriteThemeTokens.STATUS_WARNING)
+                        }
+                    }
+                }
+                return candidate
+            } catch (t: Throwable) {
+                lastError = t
+                runCatching {
+                    candidate?.let {
+                        if (it.recordingState == AudioRecord.RECORDSTATE_RECORDING) it.stop()
+                        it.release()
+                    }
+                }
+            }
+        }
+        throw lastError ?: IllegalStateException("AudioRecord unavailable on this device")
+    }
+
+    private fun startDirectAndroidStt(
+        myGen: Long,
+        startMs: Long,
+        preferOffline: Boolean,
+        allowRetry: Boolean
+    ) {
+        if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
+            liveTextTv?.text = "Android SpeechRecognizer unavailable — install/enable Google Speech Services or download an in-app model."
+            setStatus("Android SpeechRecognizer unavailable on this device", FerriteThemeTokens.STATUS_ERROR)
+            return
+        }
+        destroySpeechRecognizerOnMain()
+        directSttActive = true
+        isListening.set(true)
+        btnSpeak?.text = "Stop"
+        setStatus("Listening live (Android STT)…", FerriteThemeTokens.STATUS_WARNING)
+
+        val tick = object : Runnable {
+            override fun run() {
+                if (!SharedMicFanOutCore.isCurrentGeneration(myGen, sessionGen.get()) || !isListening.get()) return
+                val dur = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+                lastDurationMs = dur
+                timerTv?.text = "${VoiceLabCore.formatDurationSec(dur)} / 30.0s"
+                if (dur >= 30_000L) {
+                    stopLiveCapture()
+                } else {
+                    mainHandler.postDelayed(this, 200L)
+                }
+            }
+        }
+        activeTimerRunnable = tick
+        mainHandler.postDelayed(tick, 200L)
+
+        try {
+            val sr = SpeechRecognizer.createSpeechRecognizer(appContext)
+            speechRecognizer = sr
+            sr.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {
+                    if (!SharedMicFanOutCore.isCurrentGeneration(myGen, sessionGen.get())) return
+                    setStatus("Listening — speak now…", FerriteThemeTokens.STATUS_WARNING)
+                }
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {
+                    if (!SharedMicFanOutCore.isCurrentGeneration(myGen, sessionGen.get())) return
+                    val level = ((rmsdB + 2f) * 10f).toInt().coerceIn(0, 100)
+                    rmsBar?.progress = level
+                }
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {
+                    if (!SharedMicFanOutCore.isCurrentGeneration(myGen, sessionGen.get())) return
+                    setStatus("Finalizing…", FerriteThemeTokens.ACCENT_CYAN)
+                }
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+                override fun onPartialResults(partialResults: Bundle?) {
+                    if (!SharedMicFanOutCore.isCurrentGeneration(myGen, sessionGen.get())) return
+                    val txt = LogScrubber.scrub(partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty())
+                    if (txt.isEmpty()) return
+                    val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+                    transcriptA = txt
+                    lastLatencyAMs = elapsed
+                    liveTextTv?.text = txt
+                    paneATextTv?.text = txt
+                    updateDiffAndCommands()
+                }
+                override fun onError(error: Int) {
+                    if (!SharedMicFanOutCore.isCurrentGeneration(myGen, sessionGen.get())) return
+                    if (allowRetry && preferOffline && SharedMicFanOutCore.isOfflineRetryableSttError(error)) {
+                        setStatus("Offline pack unavailable — retrying online…", FerriteThemeTokens.STATUS_WARNING)
+                        startDirectAndroidStt(myGen, startMs, preferOffline = false, allowRetry = false)
+                        return
+                    }
+                    val desc = SharedMicFanOutCore.describeSpeechRecognizerError(error)
+                    destroySpeechRecognizerOnMain()
+                    if (transcriptA.isBlank()) {
+                        liveTextTv?.text = desc
+                    }
+                    finishUiAfterCapture(myGen, desc, FerriteThemeTokens.STATUS_ERROR)
+                }
+                override fun onResults(results: Bundle?) {
+                    if (!SharedMicFanOutCore.isCurrentGeneration(myGen, sessionGen.get())) return
+                    val txt = LogScrubber.scrub(results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty())
+                    val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+                    transcriptA = txt.ifBlank { transcriptA }
+                    lastLatencyAMs = elapsed
+                    lastDurationMs = elapsed
+                    liveTextTv?.text = transcriptA.ifBlank { "(no speech detected)" }
+                    paneATextTv?.text = transcriptA.ifBlank { "(no speech detected)" }
+                    destroySpeechRecognizerOnMain()
+                    finishUiAfterCapture(myGen, "Session complete (${VoiceLabCore.formatDurationSec(elapsed)})", FerriteThemeTokens.STATUS_SUCCESS)
+                }
+            })
+            val bcp47 = SharedMicFanOutCore.mapToBcp47Language(selectedLang)
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                if (preferOffline) {
+                    putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                }
+                if (bcp47 != null) {
+                    putExtra(RecognizerIntent.EXTRA_LANGUAGE, bcp47)
+                }
+            }
+            sr.startListening(intent)
+        } catch (t: Throwable) {
+            destroySpeechRecognizerOnMain()
+            val msg = "SpeechRecognizer failed: ${LogScrubber.scrub(t.message ?: "error")}"
+            liveTextTv?.text = msg
+            finishUiAfterCapture(myGen, msg, FerriteThemeTokens.STATUS_ERROR)
+        }
     }
 
     private fun createNativeSlotSession(
+        myGen: Long,
         slotId: String,
         isSlotB: Boolean,
         adm: DualEngineAdmissionResult,
@@ -876,6 +1234,7 @@ class VoiceLabController(
         if (preset.engineKind == EngineKind.LOOPBACK) return null
         if (!NativeAsrBridge.isNativeAvailable()) {
             mainHandler.post {
+                if (!SharedMicFanOutCore.isCurrentGeneration(myGen, sessionGen.get())) return@post
                 val msg = "Full edition native engine required"
                 if (isSlotB) paneBTextTv?.text = msg else { liveTextTv?.text = msg; paneATextTv?.text = msg }
             }
@@ -884,6 +1243,7 @@ class VoiceLabController(
         val resolved = modelManager.resolvePreset(preset)
         if (resolved == null) {
             mainHandler.post {
+                if (!SharedMicFanOutCore.isCurrentGeneration(myGen, sessionGen.get())) return@post
                 val msg = "Model not downloaded — tap Download below"
                 if (isSlotB) paneBTextTv?.text = msg else { liveTextTv?.text = msg; paneATextTv?.text = msg }
             }
@@ -897,58 +1257,92 @@ class VoiceLabController(
             languageCode = selectedLang,
             threadCount = threads,
             onPartial = { txt ->
-                val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
-                if (isSlotB) {
-                    transcriptB = txt
-                    lastLatencyBMs = elapsed
-                    paneBTextTv?.text = txt
-                    paneBMetaTv?.text = "${elapsed}ms · drops ${NativeAsrBridge.getDroppedFrames(activeSessionB)}"
-                } else {
-                    transcriptA = txt
-                    lastLatencyAMs = elapsed
-                    liveTextTv?.text = txt
-                    paneATextTv?.text = txt
-                    paneAMetaTv?.text = "${elapsed}ms · drops ${NativeAsrBridge.getDroppedFrames(activeSessionA)}"
+                if (SharedMicFanOutCore.isCurrentGeneration(myGen, sessionGen.get())) {
+                    val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+                    if (isSlotB) {
+                        transcriptB = txt
+                        lastLatencyBMs = elapsed
+                        paneBTextTv?.text = txt
+                        paneBMetaTv?.text = "${elapsed}ms · drops ${NativeAsrBridge.getDroppedFrames(activeSessionB)}"
+                    } else {
+                        transcriptA = txt
+                        lastLatencyAMs = elapsed
+                        liveTextTv?.text = txt
+                        paneATextTv?.text = txt
+                        paneAMetaTv?.text = "${elapsed}ms · drops ${NativeAsrBridge.getDroppedFrames(activeSessionA)}"
+                    }
+                    updateDiffAndCommands()
                 }
-                updateDiffAndCommands()
             },
             onFinal = { txt ->
-                val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
-                if (isSlotB) {
-                    transcriptB = txt
-                    lastLatencyBMs = elapsed
-                    paneBTextTv?.text = txt.ifBlank { "(no speech detected)" }
-                } else {
-                    transcriptA = txt
-                    lastLatencyAMs = elapsed
-                    liveTextTv?.text = txt.ifBlank { "(no speech detected)" }
-                    paneATextTv?.text = txt.ifBlank { "(no speech detected)" }
+                if (SharedMicFanOutCore.isCurrentGeneration(myGen, sessionGen.get())) {
+                    val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+                    if (isSlotB) {
+                        transcriptB = txt
+                        lastLatencyBMs = elapsed
+                        paneBTextTv?.text = txt.ifBlank { "(no speech detected)" }
+                    } else {
+                        transcriptA = txt
+                        lastLatencyAMs = elapsed
+                        liveTextTv?.text = txt.ifBlank { "(no speech detected)" }
+                        paneATextTv?.text = txt.ifBlank { "(no speech detected)" }
+                    }
+                    updateDiffAndCommands()
                 }
-                updateDiffAndCommands()
             },
             onError = { err ->
-                if (isSlotB) paneBTextTv?.text = "ERR: $err" else { liveTextTv?.text = "ERR: $err"; paneATextTv?.text = "ERR: $err" }
+                if (SharedMicFanOutCore.isCurrentGeneration(myGen, sessionGen.get())) {
+                    if (isSlotB) paneBTextTv?.text = "ERR: $err" else { liveTextTv?.text = "ERR: $err"; paneATextTv?.text = "ERR: $err" }
+                    setStatus("${preset.title}: $err", FerriteThemeTokens.STATUS_ERROR)
+                }
+            },
+            onReady = {
+                if (SharedMicFanOutCore.isCurrentGeneration(myGen, sessionGen.get()) && isListening.get()) {
+                    setStatus("Listening live (${preset.title} ready)…", FerriteThemeTokens.STATUS_WARNING)
+                }
             }
         )
     }
 
-    private fun startAndroidSttFromPipe(readFd: ParcelFileDescriptor, isSlotB: Boolean, startMs: Long) {
+    private fun startAndroidSttFromPipe(myGen: Long, readFd: ParcelFileDescriptor, isSlotB: Boolean, startMs: Long) {
+        val pipeActive = AtomicBoolean(false)
         try {
             destroySpeechRecognizerOnMain()
             if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
-                runCatching { readFd.close() }
+                closePipeFdsSafely()
+                oemPipeRejected = true
+                val msg = "SpeechRecognizer unavailable — native engine continuing"
+                if (isSlotB) paneBTextTv?.text = msg else paneATextTv?.text = msg
                 return
             }
+
+            // 3-second liveness watchdog: prevents OEM services that ignore EXTRA_AUDIO_SOURCE from hanging Dual Compare.
+            val watchdog = Runnable {
+                if (!SharedMicFanOutCore.isCurrentGeneration(myGen, sessionGen.get())) return@Runnable
+                if (!pipeActive.get()) {
+                    oemPipeRejected = true
+                    closePipeFdsSafely()
+                    destroySpeechRecognizerOnMain()
+                    val msg = "OEM STT pipe timed out — native engine continuing; clip saved for fallback"
+                    if (isSlotB) paneBTextTv?.text = msg else paneATextTv?.text = msg
+                    setStatus(msg, FerriteThemeTokens.STATUS_WARNING)
+                }
+            }
+            activeWatchdogRunnable = watchdog
+            mainHandler.postDelayed(watchdog, 3_000L)
+
             val sr = SpeechRecognizer.createSpeechRecognizer(appContext)
             speechRecognizer = sr
             sr.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {}
-                override fun onBeginningOfSpeech() {}
+                override fun onReadyForSpeech(params: Bundle?) { pipeActive.set(true) }
+                override fun onBeginningOfSpeech() { pipeActive.set(true) }
                 override fun onRmsChanged(rmsdB: Float) {}
                 override fun onBufferReceived(buffer: ByteArray?) {}
                 override fun onEndOfSpeech() {}
                 override fun onEvent(eventType: Int, params: Bundle?) {}
                 override fun onPartialResults(partialResults: Bundle?) {
+                    pipeActive.set(true)
+                    if (!SharedMicFanOutCore.isCurrentGeneration(myGen, sessionGen.get())) return
                     val txt = LogScrubber.scrub(partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty())
                     if (txt.isEmpty()) return
                     val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
@@ -960,12 +1354,25 @@ class VoiceLabController(
                     updateDiffAndCommands()
                 }
                 override fun onError(error: Int) {
-                    runCatching { readFd.close() }
-                    oemPipeRejected = true
+                    activeWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+                    activeWatchdogRunnable = null
+                    closePipeFdsSafely()
+                    if (!pipeActive.get() || error == 3 || error == 5 || error == 8 || error == 11 || error == 12 || error == 13) {
+                        oemPipeRejected = true
+                    }
+                    if (SharedMicFanOutCore.isCurrentGeneration(myGen, sessionGen.get())) {
+                        val msg = SharedMicFanOutCore.describeSpeechRecognizerError(error)
+                        if (isSlotB) paneBTextTv?.text = msg else paneATextTv?.text = msg
+                        setStatus("Android STT pipe: $msg", FerriteThemeTokens.STATUS_WARNING)
+                    }
                     destroySpeechRecognizerOnMain()
                 }
                 override fun onResults(results: Bundle?) {
-                    runCatching { readFd.close() }
+                    pipeActive.set(true)
+                    activeWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+                    activeWatchdogRunnable = null
+                    closePipeFdsSafely()
+                    if (!SharedMicFanOutCore.isCurrentGeneration(myGen, sessionGen.get())) return
                     val txt = LogScrubber.scrub(results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty())
                     val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
                     if (isSlotB) {
@@ -977,11 +1384,11 @@ class VoiceLabController(
                     destroySpeechRecognizerOnMain()
                 }
             })
+            val bcp47 = SharedMicFanOutCore.mapToBcp47Language(selectedLang)
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                if (selectedLang != "auto") putExtra(RecognizerIntent.EXTRA_LANGUAGE, selectedLang)
+                if (bcp47 != null) putExtra(RecognizerIntent.EXTRA_LANGUAGE, bcp47)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readFd)
                     putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
@@ -990,9 +1397,11 @@ class VoiceLabController(
                 }
             }
             sr.startListening(intent)
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
             oemPipeRejected = true
-            runCatching { readFd.close() }
+            closePipeFdsSafely()
+            val msg = "STT pipe rejected: ${LogScrubber.scrub(t.message ?: "error")}"
+            if (isSlotB) paneBTextTv?.text = msg else paneATextTv?.text = msg
         }
     }
 

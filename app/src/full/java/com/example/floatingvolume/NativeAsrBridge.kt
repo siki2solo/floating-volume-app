@@ -17,6 +17,8 @@ import org.json.JSONObject
 import org.vosk.Model
 import org.vosk.Recognizer
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -41,6 +43,7 @@ interface NativeAsrSession {
     fun feedPcm16(samples: ShortArray)
     fun flushAndClose()
     fun closeImmediate()
+    fun awaitCompletion(timeoutMs: Long = 2_500L): Boolean
 }
 
 /**
@@ -55,7 +58,8 @@ class WhisperCppEngine(
     private val threadCount: Int,
     private val onPartial: (String) -> Unit,
     private val onFinal: (String) -> Unit,
-    private val onError: (String) -> Unit
+    private val onError: (String) -> Unit,
+    private val onReady: () -> Unit = {}
 ) : NativeAsrSession {
     override val presetId: String = preset.id
     override val engineKind: EngineKind = EngineKind.WHISPER_CPP
@@ -64,6 +68,7 @@ class WhisperCppEngine(
     private val queue = RingFrameQueue(SharedMicFanOutCore.DEFAULT_QUEUE_CAPACITY_FRAMES)
     private val slicer = RollingWindowSlicer(windowMs = 3_000, overlapMs = 500)
     private val running = AtomicBoolean(true)
+    private val doneLatch = CountDownLatch(1)
     @Volatile private var handlePtr: Long = 0L
     private var committedText: String = ""
     private var prevHypothesis: String = ""
@@ -73,23 +78,31 @@ class WhisperCppEngine(
 
     init {
         if (!WhisperCppJni.isLoaded) {
-            onError("libwhisper_asr_jni.so not bundled in this build")
             running.set(false)
+            postError("libwhisper_asr_jni.so not bundled in this build")
+            doneLatch.countDown()
         } else {
-            FerriteExecutors.executeSafe(FerriteExecutors.ioPool) {
+            val scheduled = FerriteExecutors.executeVoiceWorker {
                 try {
                     handlePtr = WhisperCppJni.nativeInitModel(modelFile.absolutePath)
                     if (handlePtr == 0L) {
                         postError("whisper.cpp failed to load ${modelFile.name}")
                         running.set(false)
-                        return@executeSafe
+                        return@executeVoiceWorker
                     }
+                    mainHandler.post { onReady() }
                     workerLoop()
                 } catch (t: Throwable) {
                     postError(LogScrubber.scrub(t.message ?: "whisper.cpp init error"))
                 } finally {
                     releaseNative()
+                    doneLatch.countDown()
                 }
+            }
+            if (!scheduled) {
+                running.set(false)
+                postError("Voice ASR worker pool busy — try again")
+                doneLatch.countDown()
             }
         }
     }
@@ -108,6 +121,9 @@ class WhisperCppEngine(
         if (h != 0L) runCatching { WhisperCppJni.nativeRequestAbort(h) }
         queue.clear()
     }
+
+    override fun awaitCompletion(timeoutMs: Long): Boolean =
+        runCatching { doneLatch.await(timeoutMs.coerceAtLeast(100L), TimeUnit.MILLISECONDS) }.getOrDefault(false)
 
     private fun workerLoop() {
         while (running.get() || queue.size > 0) {
@@ -161,7 +177,8 @@ class VoskStreamingEngine(
     private val modelDir: File,
     private val onPartial: (String) -> Unit,
     private val onFinal: (String) -> Unit,
-    private val onError: (String) -> Unit
+    private val onError: (String) -> Unit,
+    private val onReady: () -> Unit = {}
 ) : NativeAsrSession {
     override val presetId: String = preset.id
     override val engineKind: EngineKind = EngineKind.VOSK
@@ -169,6 +186,7 @@ class VoskStreamingEngine(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val queue = RingFrameQueue(SharedMicFanOutCore.DEFAULT_QUEUE_CAPACITY_FRAMES)
     private val running = AtomicBoolean(true)
+    private val doneLatch = CountDownLatch(1)
     private val committed = StringBuilder()
     @Volatile private var voskModel: Model? = null
     @Volatile private var voskRecognizer: Recognizer? = null
@@ -177,12 +195,13 @@ class VoskStreamingEngine(
         get() = queue.droppedFrames
 
     init {
-        FerriteExecutors.executeSafe(FerriteExecutors.ioPool) {
+        val scheduled = FerriteExecutors.executeVoiceWorker {
             try {
                 val model = Model(modelDir.absolutePath)
                 val recognizer = Recognizer(model, VoiceLabCore.SAMPLE_RATE_HZ.toFloat())
                 voskModel = model
                 voskRecognizer = recognizer
+                mainHandler.post { onReady() }
                 while (running.get() || queue.size > 0) {
                     val frame = queue.poll()
                     if (frame == null) {
@@ -224,7 +243,13 @@ class VoskStreamingEngine(
                 runCatching { voskModel?.close() }
                 voskRecognizer = null
                 voskModel = null
+                doneLatch.countDown()
             }
+        }
+        if (!scheduled) {
+            running.set(false)
+            mainHandler.post { onError("Voice ASR worker pool busy — try again") }
+            doneLatch.countDown()
         }
     }
 
@@ -240,6 +265,9 @@ class VoskStreamingEngine(
         running.set(false)
         queue.clear()
     }
+
+    override fun awaitCompletion(timeoutMs: Long): Boolean =
+        runCatching { doneLatch.await(timeoutMs.coerceAtLeast(100L), TimeUnit.MILLISECONDS) }.getOrDefault(false)
 }
 
 /**
@@ -255,7 +283,8 @@ class SherpaOnnxEngine(
     private val numThreads: Int,
     private val onPartial: (String) -> Unit,
     private val onFinal: (String) -> Unit,
-    private val onError: (String) -> Unit
+    private val onError: (String) -> Unit,
+    private val onReady: () -> Unit = {}
 ) : NativeAsrSession {
     override val presetId: String = preset.id
     override val engineKind: EngineKind = preset.engineKind
@@ -264,6 +293,7 @@ class SherpaOnnxEngine(
     private val queue = RingFrameQueue(SharedMicFanOutCore.DEFAULT_QUEUE_CAPACITY_FRAMES)
     private val slicer = RollingWindowSlicer(windowMs = 3_000, overlapMs = 500)
     private val running = AtomicBoolean(true)
+    private val doneLatch = CountDownLatch(1)
     private var onlineRecognizer: OnlineRecognizer? = null
     private var offlineRecognizer: OfflineRecognizer? = null
 
@@ -271,7 +301,7 @@ class SherpaOnnxEngine(
         get() = queue.droppedFrames
 
     init {
-        FerriteExecutors.executeSafe(FerriteExecutors.ioPool) {
+        val scheduled = FerriteExecutors.executeVoiceWorker {
             try {
                 if (preset.engineKind == EngineKind.SHERPA_STREAMING) {
                     runStreamingZipformer()
@@ -285,7 +315,13 @@ class SherpaOnnxEngine(
                 runCatching { offlineRecognizer?.release() }
                 onlineRecognizer = null
                 offlineRecognizer = null
+                doneLatch.countDown()
             }
+        }
+        if (!scheduled) {
+            running.set(false)
+            mainHandler.post { onError("Voice ASR worker pool busy — try again") }
+            doneLatch.countDown()
         }
     }
 
@@ -312,6 +348,7 @@ class SherpaOnnxEngine(
         val rec = OnlineRecognizer(assetManager = null, config = config)
         onlineRecognizer = rec
         val stream = rec.createStream()
+        mainHandler.post { onReady() }
         var lastText = ""
 
         try {
@@ -382,6 +419,7 @@ class SherpaOnnxEngine(
         // Always pass assetManager = null for downloaded/imported filesystem models
         val rec = OfflineRecognizer(assetManager = null, config = config)
         offlineRecognizer = rec
+        mainHandler.post { onReady() }
 
         var committed = ""
         var prevHyp = ""
@@ -444,6 +482,9 @@ class SherpaOnnxEngine(
         running.set(false)
         queue.clear()
     }
+
+    override fun awaitCompletion(timeoutMs: Long): Boolean =
+        runCatching { doneLatch.await(timeoutMs.coerceAtLeast(100L), TimeUnit.MILLISECONDS) }.getOrDefault(false)
 }
 
 /**
@@ -472,7 +513,8 @@ object NativeAsrBridge {
         threadCount: Int,
         onPartial: (String) -> Unit,
         onFinal: (String) -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        onReady: () -> Unit = {}
     ): NativeAsrSession? {
         val sample = MemoryPressureAndroidHelper.sample(context)
         val allow = MemoryPressureGuard.shouldAllowHeavyLoad(
@@ -487,10 +529,10 @@ object NativeAsrBridge {
         }
 
         val session: NativeAsrSession = when (preset.engineKind) {
-            EngineKind.WHISPER_CPP -> WhisperCppEngine(context, preset, modelPath, languageCode, threadCount, onPartial, onFinal, onError)
-            EngineKind.VOSK -> VoskStreamingEngine(preset, modelPath, onPartial, onFinal, onError)
+            EngineKind.WHISPER_CPP -> WhisperCppEngine(context, preset, modelPath, languageCode, threadCount, onPartial, onFinal, onError, onReady)
+            EngineKind.VOSK -> VoskStreamingEngine(preset, modelPath, onPartial, onFinal, onError, onReady)
             EngineKind.SHERPA_STREAMING, EngineKind.SHERPA_OFFLINE ->
-                SherpaOnnxEngine(preset, modelPath, languageCode, threadCount, onPartial, onFinal, onError)
+                SherpaOnnxEngine(preset, modelPath, languageCode, threadCount, onPartial, onFinal, onError, onReady)
             EngineKind.ANDROID_STT, EngineKind.LOOPBACK -> {
                 onError("Not a native in-process ASR engine")
                 return null
@@ -511,6 +553,26 @@ object NativeAsrBridge {
         if (session == null) return
         session.closeImmediate()
         synchronized(lock) { activeSessions.remove(session) }
+    }
+
+    fun releaseSessionAsync(
+        session: NativeAsrSession?,
+        timeoutMs: Long = 2_500L,
+        onDone: (() -> Unit)? = null
+    ) {
+        if (session == null) {
+            onDone?.invoke()
+            return
+        }
+        session.closeImmediate()
+        synchronized(lock) { activeSessions.remove(session) }
+        val scheduled = FerriteExecutors.executeIo {
+            runCatching { session.awaitCompletion(timeoutMs) }
+            if (onDone != null) {
+                Handler(Looper.getMainLooper()).post { onDone() }
+            }
+        }
+        if (!scheduled) onDone?.invoke()
     }
 
     fun unloadIdle() {

@@ -13,6 +13,7 @@ interface NativeAsrSession {
     fun feedPcm16(samples: ShortArray)
     fun flushAndClose()
     fun closeImmediate()
+    fun awaitCompletion(timeoutMs: Long = 2_500L): Boolean
 }
 
 object NativeAsrBridge {
@@ -29,7 +30,8 @@ object NativeAsrBridge {
         @Suppress("UNUSED_PARAMETER") threadCount: Int,
         @Suppress("UNUSED_PARAMETER") onPartial: (String) -> Unit,
         @Suppress("UNUSED_PARAMETER") onFinal: (String) -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        @Suppress("UNUSED_PARAMETER") onReady: () -> Unit = {}
     ): NativeAsrSession? {
         onError("${preset.title} requires the Full edition native engine")
         return null
@@ -38,6 +40,14 @@ object NativeAsrBridge {
     fun getDroppedFrames(@Suppress("UNUSED_PARAMETER") session: NativeAsrSession?): Long = 0L
 
     fun releaseSession(@Suppress("UNUSED_PARAMETER") session: NativeAsrSession?) {}
+
+    fun releaseSessionAsync(
+        @Suppress("UNUSED_PARAMETER") session: NativeAsrSession?,
+        @Suppress("UNUSED_PARAMETER") timeoutMs: Long = 2_500L,
+        onDone: (() -> Unit)? = null
+    ) {
+        onDone?.invoke()
+    }
 
     fun unloadIdle() {}
 }
