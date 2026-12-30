@@ -2891,7 +2891,7 @@ class DataExportHubController(
             var total = 0L
             val children = dir.listFiles() ?: return 0L
             for (c in children) {
-                if (c.name == "no_backup" || SecretBoundaryGuard.isExcludedPath(c.path)) continue
+                if (c.name == "no_backup" || c.name == "asr_models" || SecretBoundaryGuard.isExcludedPath(c.path)) continue
                 total += if (c.isDirectory) sumDirBytes(c) else c.length().coerceAtLeast(0L)
             }
             return total

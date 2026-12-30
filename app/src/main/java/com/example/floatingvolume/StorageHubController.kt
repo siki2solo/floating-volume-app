@@ -21,6 +21,7 @@ import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import com.example.floatingvolume.sketch.SketchMiniActivity
@@ -29,6 +30,7 @@ import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.util.Locale
 import java.util.zip.ZipInputStream
 
 enum class StorageHubSubTab(val index: Int, val label: String) {
@@ -55,14 +57,39 @@ class StorageHubController(
     private val modelManager: LocalModelManager,
     private val embedInParentScroll: Boolean = false,
     private val isDarkProvider: (() -> Boolean)? = null,
-    private val onOverviewModeChanged: ((Boolean) -> Unit)? = null
+    private val onOverviewModeChanged: ((Boolean) -> Unit)? = null,
+    private val onPickVoiceModelSaf: ((AsrModelPreset) -> Unit)? = null
 ) {
     private var activeTab: StorageHubSubTab = StorageHubSubTab.OVERVIEW
     private var catalogFilter: String = "All"
     private var bodyBox: LinearLayout? = null
     private val tabButtons = mutableMapOf<StorageHubSubTab, Button>()
     private val voiceFacade by lazy { NeuralVoiceFacade(context.applicationContext) }
+    private val voiceModelManager by lazy { VoiceModelManager(context.applicationContext) }
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    fun handleVoiceModelSafUri(preset: AsrModelPreset, uri: Uri) {
+        if (AppLockManager.isDuressSessionActive()) return
+        FerriteBannerHost.show(context, "Importing ${preset.title}...", tone = FerriteBannerHost.Tone.INFO, isDark = true)
+        voiceModelManager.importFromUri(preset, uri) { result ->
+            result.onSuccess { resolved ->
+                FerriteBannerHost.show(
+                    context,
+                    "${preset.title} ready (${resolved.location.label}, ${LocalModelManager.formatSize(resolved.validation.totalBytes)})",
+                    tone = FerriteBannerHost.Tone.SUCCESS,
+                    isDark = true
+                )
+                renderActiveTabBody()
+            }.onFailure { err ->
+                FerriteBannerHost.show(
+                    context,
+                    "Import failed: ${LogScrubber.scrub(err.message ?: "error")}",
+                    tone = FerriteBannerHost.Tone.ERROR,
+                    isDark = true
+                )
+            }
+        }
+    }
 
     private fun isDarkNow(): Boolean = isDarkProvider?.invoke() ?: isDark
 
@@ -773,11 +800,10 @@ class StorageHubController(
             return
         }
 
-        val baseDir = sharedAsrModelsDir()
-        val validations = VoiceLabCore.CURATED_PRESETS.associate { preset ->
-            preset.id to VoiceLabCore.validatePresetDirectory(preset, baseDir)
+        val inspected = VoiceLabCore.CURATED_PRESETS.associate { preset ->
+            preset.id to voiceModelManager.inspectPreset(preset)
         }
-        val readyCount = validations.values.count { it.state == AsrInstallState.READY }
+        val readyCount = inspected.values.count { it.second.state == AsrInstallState.READY }
         val activeId = voiceFacade.activeAsrPresetId()
         val slotA = voiceFacade.activeAsrSlotA()
         val slotB = voiceFacade.activeAsrSlotB()
@@ -799,9 +825,9 @@ class StorageHubController(
             typeface = Typeface.DEFAULT_BOLD
         })
         headerCard.addView(TextView(context).apply {
-            text = "$readyCount/${VoiceLabCore.CURATED_PRESETS.size} ready · ${VoiceLabCore.SHARED_ASR_DIR_REL_PATH}"
+            text = "$readyCount/${VoiceLabCore.CURATED_PRESETS.size} ready · Private noBackup + ${VoiceLabCore.SHARED_ASR_DIR_REL_PATH}"
             setTextColor(FerriteThemeTokens.TEXT_PRIMARY)
-            textSize = 12f
+            textSize = 11f
             typeface = Typeface.MONOSPACE
             fontFeatureSettings = "tnum"
             setPadding(0, dp(4), 0, dp(2))
@@ -812,16 +838,24 @@ class StorageHubController(
             textSize = 11f
             typeface = Typeface.MONOSPACE
             fontFeatureSettings = "tnum"
-            setPadding(0, 0, 0, dp(8))
+            setPadding(0, 0, 0, dp(4))
         })
+        if (!isFullFlavor) {
+            headerCard.addView(TextView(context).apply {
+                text = "Core Lite: built-in Android STT active. Native Whisper/Vosk/sherpa-onnx downloads are in Full edition."
+                setTextColor(FerriteThemeTokens.STATUS_WARNING)
+                textSize = 10f
+                setPadding(0, 0, 0, dp(6))
+            })
+        }
 
         val headerActions = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
         headerActions.addView(
             makeGlassButton(
                 label = "Copy Termux Script",
-                textColor = FerriteThemeTokens.TEXT_ON_ACCENT,
-                fillColor = FerriteThemeTokens.ACCENT_BLUE,
-                strokeColor = FerriteThemeTokens.ACCENT_CYAN
+                textColor = FerriteThemeTokens.TEXT_PRIMARY,
+                fillColor = FerriteThemeTokens.SURFACE_INSET,
+                strokeColor = FerriteThemeTokens.STROKE_PURPLE_RIM
             ) {
                 if (AppLockManager.isDuressSessionActive()) return@makeGlassButton
                 val script = VoiceLabCore.buildTermuxSetupScript(activeId ?: "whisper-tiny-q5_1")
@@ -829,7 +863,7 @@ class StorageHubController(
                 cm?.setPrimaryClip(ClipData.newPlainText("Ferrite ASR Termux Worker", script))
                 FerriteBannerHost.show(
                     context,
-                    "Copied Termux 127.0.0.1:18423 worker script",
+                    "Copied optional Termux 127.0.0.1:18423 worker script",
                     tone = FerriteBannerHost.Tone.SUCCESS,
                     isDark = true
                 )
@@ -858,14 +892,31 @@ class StorageHubController(
         )
 
         VoiceLabCore.CURATED_PRESETS.forEach { preset ->
-            val v = validations[preset.id] ?: VoiceLabCore.validatePresetInstall(preset, emptyMap())
-            val stateColor = when (v.state) {
-                AsrInstallState.READY -> FerriteThemeTokens.STATUS_SUCCESS
-                AsrInstallState.INCOMPLETE -> FerriteThemeTokens.STATUS_WARNING
-                AsrInstallState.IMPORT_FIRST -> FerriteThemeTokens.ACCENT_PURPLE
-                AsrInstallState.NOT_INSTALLED -> FerriteThemeTokens.TEXT_TERTIARY
+            val pair = inspected[preset.id] ?: (AsrStorageLocation.NONE to VoiceLabCore.validatePresetInstall(preset, emptyMap()))
+            val loc = pair.first
+            val v = pair.second
+            val prog = voiceModelManager.getProgress(preset.id)
+            val isDownloading = voiceModelManager.isDownloading(preset.id)
+            val isCoreBlocked = preset.nativeOnly && !isFullFlavor
+
+            val stateColor = when {
+                isCoreBlocked -> FerriteThemeTokens.STATUS_WARNING
+                v.state == AsrInstallState.READY -> FerriteThemeTokens.STATUS_SUCCESS
+                v.state == AsrInstallState.INCOMPLETE -> FerriteThemeTokens.STATUS_WARNING
+                v.state == AsrInstallState.IMPORT_FIRST -> FerriteThemeTokens.ACCENT_PURPLE
+                else -> FerriteThemeTokens.TEXT_TERTIARY
             }
-            val pkgTag = if (preset.packageType == AsrPackageType.SINGLE_FILE) "SINGLE" else "BUNDLE"
+            val pkgTag = when (preset.packageType) {
+                AsrPackageType.SINGLE_FILE -> "SINGLE"
+                AsrPackageType.ZIP_BUNDLE -> "ZIP_BUNDLE"
+                AsrPackageType.MULTI_FILE_MANIFEST -> "MULTI_FILE"
+            }
+            val locTag = when {
+                isCoreBlocked -> "Full edition native engine"
+                preset.engineKind == EngineKind.LOOPBACK && v.state != AsrInstallState.READY -> "External runner"
+                v.state == AsrInstallState.READY -> "${loc.label} · Ready"
+                else -> v.state.label
+            }
             val isSlotA = slotA == preset.id
             val isSlotB = slotB == preset.id
             val isActive = activeId == preset.id
@@ -887,9 +938,9 @@ class StorageHubController(
                 typeface = Typeface.DEFAULT_BOLD
             })
             card.addView(TextView(context).apply {
-                text = "${preset.family.label} · $pkgTag · ${preset.sizeLabel} · ~${preset.estimatedRamMb} MB · ${v.state.label}"
+                text = "${preset.family.label} · $pkgTag · ${preset.sizeLabel} · ~${preset.estimatedRamMb} MB · $locTag"
                 setTextColor(stateColor)
-                textSize = 11f
+                textSize = 10f
                 typeface = Typeface.MONOSPACE
                 fontFeatureSettings = "tnum"
                 setPadding(0, dp(2), 0, dp(2))
@@ -900,6 +951,27 @@ class StorageHubController(
                 textSize = 11f
                 setPadding(0, 0, 0, dp(6))
             })
+
+            if (isDownloading || prog?.phase == AsrDownloadPhase.PAUSED) {
+                val bar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+                    max = 100
+                    progress = prog?.percent ?: 0
+                }
+                card.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(8)).apply { bottomMargin = dp(4) })
+                card.addView(TextView(context).apply {
+                    text = if (prog?.phase == AsrDownloadPhase.PAUSED) {
+                        "Paused · ${prog.percent}%"
+                    } else {
+                        "${prog?.currentFileLabel.orEmpty()} · ${prog?.percent ?: 0}% · ${String.format(Locale.US, "%.1f", prog?.speedMbPerSec ?: 0.0)} MB/s"
+                    }
+                    setTextColor(FerriteThemeTokens.ACCENT_CYAN)
+                    textSize = 10f
+                    typeface = Typeface.MONOSPACE
+                    fontFeatureSettings = "tnum"
+                    setPadding(0, 0, 0, dp(6))
+                })
+            }
+
             if (v.state == AsrInstallState.INCOMPLETE && v.missingFiles.isNotEmpty()) {
                 card.addView(TextView(context).apply {
                     text = "Missing: ${v.missingFiles.joinToString(", ")}"
@@ -956,7 +1028,57 @@ class StorageHubController(
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(0, dp(6), 0, 0)
             }
-            val importLabel = if (preset.packageType == AsrPackageType.SINGLE_FILE) "Import File" else "Import ZIP/Dir"
+            val canDownload = !preset.importFirst && !isCoreBlocked
+            if (canDownload && v.state != AsrInstallState.READY) {
+                val dlLabel = when {
+                    isDownloading -> "Pause"
+                    prog?.phase == AsrDownloadPhase.PAUSED -> "Resume"
+                    else -> "Download"
+                }
+                row2.addView(
+                    makeGlassButton(
+                        label = dlLabel,
+                        textColor = FerriteThemeTokens.TEXT_ON_ACCENT,
+                        fillColor = if (isDownloading) FerriteThemeTokens.STATUS_WARNING else FerriteThemeTokens.ACCENT_CYAN,
+                        strokeColor = FerriteThemeTokens.ACCENT_BLUE
+                    ) {
+                        if (AppLockManager.isDuressSessionActive()) return@makeGlassButton
+                        if (isDownloading) {
+                            voiceModelManager.pauseDownload(preset.id)
+                            renderActiveTabBody()
+                        } else {
+                            voiceModelManager.startOrResumeDownload(preset, isFullFlavor) { p ->
+                                if (p.phase == AsrDownloadPhase.COMPLETE) {
+                                    FerriteBannerHost.show(context, "${preset.title} ready in Private storage", tone = FerriteBannerHost.Tone.SUCCESS, isDark = true)
+                                    renderActiveTabBody()
+                                } else if (p.phase == AsrDownloadPhase.ERROR) {
+                                    FerriteBannerHost.show(context, "Download failed: ${p.error ?: "error"}", tone = FerriteBannerHost.Tone.ERROR, isDark = true)
+                                    renderActiveTabBody()
+                                } else if (p.phase == AsrDownloadPhase.PAUSED || p.phase == AsrDownloadPhase.CANCELLED) {
+                                    renderActiveTabBody()
+                                } else {
+                                    renderActiveTabBody()
+                                }
+                            }
+                        }
+                    },
+                    LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(4) }
+                )
+            } else if (isCoreBlocked) {
+                row2.addView(
+                    makeGlassButton(
+                        label = "Full Edition Only",
+                        textColor = FerriteThemeTokens.TEXT_TERTIARY,
+                        fillColor = FerriteThemeTokens.SURFACE_INSET,
+                        strokeColor = FerriteThemeTokens.STROKE_SUBTLE
+                    ) {
+                        FerriteBannerHost.show(context, "Install Full edition APK for native ${preset.family.label} downloads", tone = FerriteBannerHost.Tone.INFO, isDark = true)
+                    },
+                    LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(4) }
+                )
+            }
+
+            val importLabel = if (preset.packageType == AsrPackageType.SINGLE_FILE) "Import" else "Import ZIP"
             row2.addView(
                 makeGlassButton(
                     label = importLabel,
@@ -965,10 +1087,15 @@ class StorageHubController(
                     strokeColor = FerriteThemeTokens.STROKE_BLUE_RIM
                 ) {
                     if (AppLockManager.isDuressSessionActive()) return@makeGlassButton
-                    showAsrImportDialog(preset)
+                    val safCb = onPickVoiceModelSaf
+                    if (safCb != null) {
+                        safCb(preset)
+                    } else {
+                        showAsrImportDialog(preset)
+                    }
                 },
-                LinearLayout.LayoutParams(0, dp(48), 1f).apply {
-                    if (v.state == AsrInstallState.READY || v.state == AsrInstallState.INCOMPLETE) marginEnd = dp(6)
+                LinearLayout.LayoutParams(0, dp(48), 0.85f).apply {
+                    if (v.state == AsrInstallState.READY || v.state == AsrInstallState.INCOMPLETE) marginEnd = dp(4)
                 }
             )
             if (v.state == AsrInstallState.READY || v.state == AsrInstallState.INCOMPLETE) {
@@ -979,7 +1106,15 @@ class StorageHubController(
                         fillColor = FerriteThemeTokens.SURFACE_INSET,
                         strokeColor = FerriteThemeTokens.STATUS_ERROR
                     ) {
-                        deleteAsrPreset(preset)
+                        voiceModelManager.deletePreset(preset) { deleted ->
+                            FerriteBannerHost.show(
+                                context,
+                                if (deleted) "Deleted ${preset.title}" else "Could not delete ${preset.title}",
+                                tone = if (deleted) FerriteBannerHost.Tone.INFO else FerriteBannerHost.Tone.ERROR,
+                                isDark = true
+                            )
+                            renderActiveTabBody()
+                        }
                     },
                     LinearLayout.LayoutParams(0, dp(48), 0.7f)
                 )
@@ -1111,7 +1246,7 @@ class StorageHubController(
                             throw IllegalStateException("Atomic rename failed")
                         }
                     }
-                    AsrPackageType.BUNDLE_ARCHIVE -> {
+                    AsrPackageType.ZIP_BUNDLE, AsrPackageType.MULTI_FILE_MANIFEST -> {
                         val destDir = File(baseDir, preset.localEntryName)
                         if (destDir.exists()) destDir.deleteRecursively()
                         if (!destDir.mkdirs()) throw IllegalStateException("Could not create bundle directory")

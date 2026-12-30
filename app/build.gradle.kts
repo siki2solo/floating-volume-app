@@ -32,8 +32,8 @@ android {
         applicationId = "com.example.floatingvolume"
         minSdk = 26
         targetSdk = 35
-        versionCode = 46
-        versionName = "7.8"
+        versionCode = 47
+        versionName = "7.9"
         resourceConfigurations += "en"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -183,7 +183,15 @@ android {
 
 androidComponents {
     onVariants(selector().withFlavor("edition" to "core")) { variant ->
-        variant.packaging.jniLibs.excludes.addAll("**/libllm_asm_jni.so", "**/libc++_shared.so")
+        variant.packaging.jniLibs.excludes.addAll(
+            "**/libllm_asm_jni.so",
+            "**/libc++_shared.so",
+            "**/libwhisper_asr_jni.so",
+            "**/libvosk.so",
+            "**/libjnidispatch.so",
+            "**/libsherpa-onnx*.so",
+            "**/libonnxruntime*.so"
+        )
     }
 }
 
@@ -204,6 +212,8 @@ dependencies {
     "fullImplementation"("com.google.ai.edge.litertlm:litertlm-android:0.19.1")
     "fullImplementation"("com.google.mediapipe:tasks-retrieval:1.1.0")
     "fullImplementation"("com.google.mlkit:text-recognition:16.0.1")
+    "fullImplementation"("com.alphacephei:vosk-android:0.3.75")
+    "fullImplementation"(fileTree(mapOf("dir" to "libs", "include" to listOf("sherpa-onnx*.aar"))))
 
     // Automated JVM Unit & Instrumentation Tests
     testImplementation("junit:junit:4.13.2")

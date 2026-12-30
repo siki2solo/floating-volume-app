@@ -53,10 +53,20 @@
 -keep class com.google.mediapipe.** { *; }
 -keep class com.google.mlkit.** { *; }
 
+# Keep in-app Voice ASR native/JNI/JNA bindings (full flavor)
+-keep class com.example.floatingvolume.WhisperCppJni { *; }
+-keep class org.vosk.** { *; }
+-keep class com.k2fsa.sherpa.onnx.** { *; }
+-keep class com.sun.jna.** { *; }
+-keepclassmembers class * extends com.sun.jna.** { *; }
+
 # Targeted -dontwarn rules for optional/unused transitive library references only
 -dontwarn com.google.ai.edge.litertlm.**
 -dontwarn com.google.mediapipe.**
 -dontwarn com.google.mlkit.**
+-dontwarn com.sun.jna.**
+-dontwarn org.vosk.**
+-dontwarn com.k2fsa.sherpa.onnx.**
 -dontwarn javax.annotation.**
 -dontwarn org.codehaus.mojo.animal_sniffer.**
 -dontwarn com.google.errorprone.annotations.**

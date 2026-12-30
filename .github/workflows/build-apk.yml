@@ -56,6 +56,83 @@ jobs:
             git clone --depth 1 https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/llama.cpp
           fi
 
+      - name: Build Isolated whisper.cpp JNI Library (Full flavor, arm64-v8a)
+        env:
+          WHISPER_CPP_SHA: ${{ vars.WHISPER_CPP_SHA }}
+        run: |
+          mkdir -p app/src/full/cpp/whisper_asr app/src/full/jniLibs/arm64-v8a
+          rm -rf app/src/full/cpp/whisper_asr/whisper.cpp /tmp/whisper-asr-build
+          if [ -n "$WHISPER_CPP_SHA" ]; then
+            echo "Checking out pinned whisper.cpp commit: $WHISPER_CPP_SHA"
+            git init app/src/full/cpp/whisper_asr/whisper.cpp
+            git -C app/src/full/cpp/whisper_asr/whisper.cpp remote add origin https://github.com/ggml-org/whisper.cpp.git
+            git -C app/src/full/cpp/whisper_asr/whisper.cpp fetch --depth 1 origin "$WHISPER_CPP_SHA"
+            git -C app/src/full/cpp/whisper_asr/whisper.cpp checkout "$WHISPER_CPP_SHA"
+          else
+            echo "::warning::vars.WHISPER_CPP_SHA not set; cloning tagged whisper.cpp v1.7.4 (--depth 1)."
+            git clone --depth 1 --branch v1.7.4 https://github.com/ggml-org/whisper.cpp.git app/src/full/cpp/whisper_asr/whisper.cpp
+          fi
+          CMAKE_BIN="$ANDROID_HOME/cmake/3.22.1/bin/cmake"
+          NDK_TOOLCHAIN="$ANDROID_HOME/ndk/28.0.13004108/build/cmake/android.toolchain.cmake"
+          "$CMAKE_BIN" -S app/src/full/cpp/whisper_asr -B /tmp/whisper-asr-build \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_TOOLCHAIN" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_OPENMP=OFF \
+            -DGGML_VULKAN=OFF \
+            -DGGML_NATIVE=OFF \
+            -DWHISPER_BUILD_TESTS=OFF \
+            -DWHISPER_BUILD_EXAMPLES=OFF \
+            -DWHISPER_BUILD_SERVER=OFF
+          "$CMAKE_BIN" --build /tmp/whisper-asr-build -j4 --config Release
+          cp /tmp/whisper-asr-build/libwhisper_asr_jni.so app/src/full/jniLibs/arm64-v8a/libwhisper_asr_jni.so
+          ls -lh app/src/full/jniLibs/arm64-v8a/libwhisper_asr_jni.so
+
+      - name: Fetch sherpa-onnx Android AAR (Full flavor)
+        env:
+          SHERPA_ONNX_AAR_URL: ${{ vars.SHERPA_ONNX_AAR_URL }}
+          SHERPA_ONNX_AAR_SHA256: ${{ vars.SHERPA_ONNX_AAR_SHA256 }}
+        run: |
+          mkdir -p app/libs
+          OUT="app/libs/sherpa-onnx.aar"
+          rm -f "$OUT"
+          URL="$SHERPA_ONNX_AAR_URL"
+          if [ -z "$URL" ]; then
+            URL=$(python3 - <<'PY'
+          import json, urllib.request
+          req = urllib.request.Request(
+              "https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/latest",
+              headers={"Accept": "application/vnd.github+json", "User-Agent": "ferrite-ci"},
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              data = json.load(resp)
+          assets = [a["browser_download_url"] for a in data.get("assets", []) if a.get("name", "").endswith(".aar")]
+          preferred = [u for u in assets if "sherpa-onnx-" in u and "tts" not in u.lower()]
+          print((preferred or assets)[0] if (preferred or assets) else "")
+          PY
+            )
+          fi
+          test -n "$URL" || { echo "::error::Unable to resolve sherpa-onnx Android AAR URL. Set vars.SHERPA_ONNX_AAR_URL."; exit 1; }
+          echo "Downloading sherpa-onnx AAR from $URL"
+          curl -fsSL --retry 3 -o "$OUT" "$URL"
+          python3 - "$OUT" "$SHERPA_ONNX_AAR_SHA256" <<'PY'
+          import hashlib, pathlib, sys, zipfile
+          aar = pathlib.Path(sys.argv[1])
+          expected = sys.argv[2].strip().lower()
+          assert aar.exists() and aar.stat().st_size > 100_000, "sherpa-onnx AAR missing or too small"
+          with zipfile.ZipFile(aar, "r") as zf:
+              bad = zf.testzip()
+              assert bad is None, f"Corrupt AAR entry: {bad}"
+          digest = hashlib.sha256(aar.read_bytes()).hexdigest()
+          print(f"sherpa-onnx AAR SHA-256: {digest}")
+          if expected:
+              assert digest == expected, f"SHA-256 mismatch: expected {expected}, got {digest}"
+          else:
+              print("::warning::vars.SHERPA_ONNX_AAR_SHA256 not set; pin this digest for reproducible builds.")
+          PY
+
       - name: Set up Gradle 8.11.1
         uses: gradle/actions/setup-gradle@v6
         with:
@@ -201,11 +278,14 @@ jobs:
           import pathlib, re
           cpp = pathlib.Path("app/src/main/cpp/llm_asm_jni_bridge.cpp").read_text()
           exports = sorted(set(re.findall(r"Java_[A-Za-z0-9_]+", cpp)))
+          wcpp = pathlib.Path("app/src/full/cpp/whisper_asr/whisper_asr_jni_bridge.cpp").read_text()
+          w_exports = sorted(set(re.findall(r"Java_[A-Za-z0-9_]+", wcpp)))
           mapping_path = pathlib.Path("app/build/outputs/mapping/fullRelease/mapping.txt")
           if exports and mapping_path.exists():
               mapping = mapping_path.read_text()
               assert "LlmAsmEngineImpl" in mapping or "NativeTokenCallback" in mapping, "R8 mapping missing LlmAsmEngineImpl/NativeTokenCallback"
-          print(f"OK: verified {len(exports)} JNI export symbols in bridge.")
+              assert "WhisperCppJni" in mapping, "R8 mapping missing WhisperCppJni"
+          print(f"OK: verified {len(exports)} LLM JNI + {len(w_exports)} Whisper ASR JNI export symbols.")
           PY
 
       - name: Verify 16 KB ELF, RELRO & Zip Alignment (Full & Core)

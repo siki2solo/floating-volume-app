@@ -9,4 +9,6 @@
     <exclude domain="root" path="no_backup/app_lock/" />
     <exclude domain="file" path="secrets/" />
     <exclude domain="root" path="no_backup/secrets/" />
+    <exclude domain="file" path="asr_models/" />
+    <exclude domain="root" path="no_backup/asr_models/" />
 </full-backup-content>

@@ -1222,7 +1222,7 @@ class AppStorageManagerController(
         var total = 0L
         val children = dir.listFiles() ?: return 0L
         for (child in children) {
-            if (child.name == "no_backup" || SecretBoundaryGuard.isExcludedPath(child.path)) continue
+            if (child.name == "no_backup" || child.name == "asr_models" || SecretBoundaryGuard.isExcludedPath(child.path)) continue
             total += if (child.isDirectory) sumDirSize(child) else child.length().coerceAtLeast(0L)
         }
         return total
@@ -1236,7 +1236,7 @@ class AppStorageManagerController(
         if (dir == null || !dir.exists() || !dir.isDirectory || SecretBoundaryGuard.isExcludedPath(dir.path)) return
         val children = dir.listFiles() ?: return
         for (child in children) {
-            if (child.name == "no_backup" || SecretBoundaryGuard.isExcludedPath(child.path)) continue
+            if (child.name == "no_backup" || child.name == "asr_models" || SecretBoundaryGuard.isExcludedPath(child.path)) continue
             if (child.isDirectory) {
                 clearDirChildrenSafe(child, freedOut, failedOut)
                 runCatching { child.delete() }

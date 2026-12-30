@@ -157,10 +157,10 @@ class VoiceLabCoreTest {
 
         val shruti = VoiceLabCore.findPreset("shruti-indic")!!
         assertTrue(shruti.importFirst)
-        assertEquals(AsrPackageType.BUNDLE_ARCHIVE, shruti.packageType)
+        assertEquals(AsrPackageType.ZIP_BUNDLE, shruti.packageType)
 
         val vosk = VoiceLabCore.findPreset("vosk-small-en-in-0.4")!!
-        assertEquals(AsrPackageType.BUNDLE_ARCHIVE, vosk.packageType)
+        assertEquals(AsrPackageType.ZIP_BUNDLE, vosk.packageType)
         val partial = VoiceLabCore.validatePresetInstall(vosk, mapOf("am/final.mdl" to 10_000L))
         assertEquals(AsrInstallState.INCOMPLETE, partial.state)
         assertEquals(2, partial.missingFiles.size)

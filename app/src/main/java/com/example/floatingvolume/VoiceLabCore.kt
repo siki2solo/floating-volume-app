@@ -23,11 +23,29 @@ enum class AsrModelFamily(val label: String) {
 
 enum class AsrPackageType {
     SINGLE_FILE,
-    BUNDLE_ARCHIVE
+    ZIP_BUNDLE,
+    MULTI_FILE_MANIFEST
 }
+
+enum class EngineKind(val label: String) {
+    WHISPER_CPP("whisper.cpp"),
+    VOSK("Vosk"),
+    SHERPA_STREAMING("sherpa-onnx stream"),
+    SHERPA_OFFLINE("sherpa-onnx offline"),
+    ANDROID_STT("Android STT"),
+    LOOPBACK("Loopback 18423")
+}
+
+data class AsrManifestFile(
+    val relativePath: String,
+    val url: String,
+    val expectedBytes: Long = 0L,
+    val sha256: String? = null
+)
 
 enum class AsrBackendKind {
     ANDROID_STT,
+    NATIVE_IN_APP,
     LOOPBACK_WORKER
 }
 
@@ -43,13 +61,16 @@ data class AsrModelPreset(
     val title: String,
     val family: AsrModelFamily,
     val packageType: AsrPackageType,
+    val engineKind: EngineKind,
     val sizeLabel: String,
     val estimatedRamMb: Int,
     val languages: List<String>,
     val downloadUrl: String?,
     val localEntryName: String,
     val requiredFiles: List<String>,
+    val manifestFiles: List<AsrManifestFile> = emptyList(),
     val importFirst: Boolean,
+    val nativeOnly: Boolean = true,
     val recommendedBackend: AsrBackendKind,
     val notes: String
 )
@@ -213,6 +234,7 @@ object VoiceLabCore {
             title = "VoxNexus-ASR-en-24M-v1",
             family = AsrModelFamily.VOXNEXUS,
             packageType = AsrPackageType.SINGLE_FILE,
+            engineKind = EngineKind.LOOPBACK,
             sizeLabel = "~24M params",
             estimatedRamMb = 120,
             languages = listOf("en"),
@@ -220,14 +242,16 @@ object VoiceLabCore {
             localEntryName = "VoxNexus-ASR-en-24M-v1.bin",
             requiredFiles = listOf("VoxNexus-ASR-en-24M-v1.bin"),
             importFirst = true,
+            nativeOnly = false,
             recommendedBackend = AsrBackendKind.LOOPBACK_WORKER,
-            notes = "Import-first local weights; place or import into shared Ferrite/asr_models."
+            notes = "Import-first local weights; run via external runner or import into Ferrite/asr_models."
         ),
         AsrModelPreset(
             id = "whisper-tiny-en-q5_1",
             title = "ggml-tiny.en-q5_1.bin",
             family = AsrModelFamily.WHISPER,
             packageType = AsrPackageType.SINGLE_FILE,
+            engineKind = EngineKind.WHISPER_CPP,
             sizeLabel = "32 MB",
             estimatedRamMb = 140,
             languages = listOf("en"),
@@ -235,14 +259,16 @@ object VoiceLabCore {
             localEntryName = "ggml-tiny.en-q5_1.bin",
             requiredFiles = listOf("ggml-tiny.en-q5_1.bin"),
             importFirst = false,
-            recommendedBackend = AsrBackendKind.LOOPBACK_WORKER,
-            notes = "Fastest English-only whisper.cpp quantized build for short commands."
+            nativeOnly = true,
+            recommendedBackend = AsrBackendKind.NATIVE_IN_APP,
+            notes = "Fastest English-only whisper.cpp quantized build running in-app on Full edition."
         ),
         AsrModelPreset(
             id = "whisper-tiny-q5_1",
             title = "ggml-tiny-q5_1.bin",
             family = AsrModelFamily.WHISPER,
             packageType = AsrPackageType.SINGLE_FILE,
+            engineKind = EngineKind.WHISPER_CPP,
             sizeLabel = "32 MB",
             estimatedRamMb = 150,
             languages = listOf("auto", "en", "hi", "ta", "bn"),
@@ -250,14 +276,16 @@ object VoiceLabCore {
             localEntryName = "ggml-tiny-q5_1.bin",
             requiredFiles = listOf("ggml-tiny-q5_1.bin"),
             importFirst = false,
-            recommendedBackend = AsrBackendKind.LOOPBACK_WORKER,
-            notes = "Tiny multilingual whisper.cpp build; force -l hi or -l en for short clips."
+            nativeOnly = true,
+            recommendedBackend = AsrBackendKind.NATIVE_IN_APP,
+            notes = "Tiny multilingual whisper.cpp build; force hi or en for short commands."
         ),
         AsrModelPreset(
             id = "whisper-base-q5_1",
             title = "ggml-base-q5_1.bin",
             family = AsrModelFamily.WHISPER,
             packageType = AsrPackageType.SINGLE_FILE,
+            engineKind = EngineKind.WHISPER_CPP,
             sizeLabel = "60 MB",
             estimatedRamMb = 220,
             languages = listOf("auto", "en", "hi", "ta", "bn"),
@@ -265,14 +293,16 @@ object VoiceLabCore {
             localEntryName = "ggml-base-q5_1.bin",
             requiredFiles = listOf("ggml-base-q5_1.bin"),
             importFirst = false,
-            recommendedBackend = AsrBackendKind.LOOPBACK_WORKER,
+            nativeOnly = true,
+            recommendedBackend = AsrBackendKind.NATIVE_IN_APP,
             notes = "Higher accuracy than tiny for Hinglish/Hindi commands on 4-core phones."
         ),
         AsrModelPreset(
             id = "vosk-small-en-in-0.4",
             title = "vosk-model-small-en-in-0.4",
             family = AsrModelFamily.VOSK,
-            packageType = AsrPackageType.BUNDLE_ARCHIVE,
+            packageType = AsrPackageType.ZIP_BUNDLE,
+            engineKind = EngineKind.VOSK,
             sizeLabel = "36 MB",
             estimatedRamMb = 130,
             languages = listOf("en-IN", "en"),
@@ -280,14 +310,16 @@ object VoiceLabCore {
             localEntryName = "vosk-model-small-en-in-0.4",
             requiredFiles = listOf("am/final.mdl", "conf/model.conf", "graph/HCLr.fst"),
             importFirst = false,
-            recommendedBackend = AsrBackendKind.LOOPBACK_WORKER,
-            notes = "Indian-English Vosk bundle archive; requires extracted am/, conf/, and graph/."
+            nativeOnly = true,
+            recommendedBackend = AsrBackendKind.NATIVE_IN_APP,
+            notes = "Indian-English Vosk ZIP bundle with real-time word-by-word streaming."
         ),
         AsrModelPreset(
             id = "vosk-small-en-us-0.15",
             title = "vosk-model-small-en-us-0.15",
             family = AsrModelFamily.VOSK,
-            packageType = AsrPackageType.BUNDLE_ARCHIVE,
+            packageType = AsrPackageType.ZIP_BUNDLE,
+            engineKind = EngineKind.VOSK,
             sizeLabel = "40 MB",
             estimatedRamMb = 135,
             languages = listOf("en-US", "en"),
@@ -295,14 +327,16 @@ object VoiceLabCore {
             localEntryName = "vosk-model-small-en-us-0.15",
             requiredFiles = listOf("am/final.mdl", "conf/model.conf", "graph/HCLr.fst"),
             importFirst = false,
-            recommendedBackend = AsrBackendKind.LOOPBACK_WORKER,
-            notes = "Lightweight US-English Vosk archive for low-latency streaming tests."
+            nativeOnly = true,
+            recommendedBackend = AsrBackendKind.NATIVE_IN_APP,
+            notes = "Lightweight US-English Vosk ZIP bundle for low-latency live typing."
         ),
         AsrModelPreset(
             id = "sherpa-zipformer-en-20m",
             title = "sherpa-onnx-streaming-zipformer-en-20M",
             family = AsrModelFamily.ZIPFORMER,
-            packageType = AsrPackageType.BUNDLE_ARCHIVE,
+            packageType = AsrPackageType.MULTI_FILE_MANIFEST,
+            engineKind = EngineKind.SHERPA_STREAMING,
             sizeLabel = "42 MB",
             estimatedRamMb = 160,
             languages = listOf("en"),
@@ -314,34 +348,89 @@ object VoiceLabCore {
                 "joiner-epoch-99-avg-1.int8.onnx",
                 "tokens.txt"
             ),
+            manifestFiles = listOf(
+                AsrManifestFile(
+                    "encoder-epoch-99-avg-1.int8.onnx",
+                    "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17/resolve/main/encoder-epoch-99-avg-1.int8.onnx",
+                    expectedBytes = 25_000_000L
+                ),
+                AsrManifestFile(
+                    "decoder-epoch-99-avg-1.int8.onnx",
+                    "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17/resolve/main/decoder-epoch-99-avg-1.int8.onnx",
+                    expectedBytes = 1_400_000L
+                ),
+                AsrManifestFile(
+                    "joiner-epoch-99-avg-1.int8.onnx",
+                    "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17/resolve/main/joiner-epoch-99-avg-1.int8.onnx",
+                    expectedBytes = 350_000L
+                ),
+                AsrManifestFile(
+                    "tokens.txt",
+                    "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17/resolve/main/tokens.txt",
+                    expectedBytes = 6_000L
+                )
+            ),
             importFirst = false,
-            recommendedBackend = AsrBackendKind.LOOPBACK_WORKER,
-            notes = "Streaming Zipformer ONNX bundle; import archive with encoder/decoder/joiner/tokens."
+            nativeOnly = true,
+            recommendedBackend = AsrBackendKind.NATIVE_IN_APP,
+            notes = "Streaming Zipformer ONNX manifest; downloads individual files directly (no .tar.bz2)."
         ),
         AsrModelPreset(
             id = "moonshine-tiny-v2",
-            title = "Moonshine Tiny v2",
+            title = "Moonshine Tiny v2 (int8)",
             family = AsrModelFamily.MOONSHINE,
-            packageType = AsrPackageType.BUNDLE_ARCHIVE,
-            sizeLabel = "~27M params",
+            packageType = AsrPackageType.MULTI_FILE_MANIFEST,
+            engineKind = EngineKind.SHERPA_OFFLINE,
+            sizeLabel = "~30 MB",
             estimatedRamMb = 175,
             languages = listOf("en"),
             downloadUrl = null,
-            localEntryName = "moonshine-tiny-v2",
+            localEntryName = "moonshine-tiny-en-int8",
             requiredFiles = listOf(
-                "encoder_model.onnx",
-                "decoder_model_merged.onnx",
-                "tokenizer.json"
+                "preprocess.onnx",
+                "encode.int8.onnx",
+                "uncached_decode.int8.onnx",
+                "cached_decode.int8.onnx",
+                "tokens.txt"
+            ),
+            manifestFiles = listOf(
+                AsrManifestFile(
+                    "preprocess.onnx",
+                    "https://huggingface.co/csukuangfj/sherpa-onnx-moonshine-tiny-en-int8/resolve/main/preprocess.onnx",
+                    expectedBytes = 180_000L
+                ),
+                AsrManifestFile(
+                    "encode.int8.onnx",
+                    "https://huggingface.co/csukuangfj/sherpa-onnx-moonshine-tiny-en-int8/resolve/main/encode.int8.onnx",
+                    expectedBytes = 8_000_000L
+                ),
+                AsrManifestFile(
+                    "uncached_decode.int8.onnx",
+                    "https://huggingface.co/csukuangfj/sherpa-onnx-moonshine-tiny-en-int8/resolve/main/uncached_decode.int8.onnx",
+                    expectedBytes = 10_000_000L
+                ),
+                AsrManifestFile(
+                    "cached_decode.int8.onnx",
+                    "https://huggingface.co/csukuangfj/sherpa-onnx-moonshine-tiny-en-int8/resolve/main/cached_decode.int8.onnx",
+                    expectedBytes = 10_000_000L
+                ),
+                AsrManifestFile(
+                    "tokens.txt",
+                    "https://huggingface.co/csukuangfj/sherpa-onnx-moonshine-tiny-en-int8/resolve/main/tokens.txt",
+                    expectedBytes = 400_000L
+                )
             ),
             importFirst = false,
-            recommendedBackend = AsrBackendKind.LOOPBACK_WORKER,
-            notes = "Short-utterance edge ASR bundle with encoder, merged decoder, and tokenizer."
+            nativeOnly = true,
+            recommendedBackend = AsrBackendKind.NATIVE_IN_APP,
+            notes = "Short-utterance edge ASR via sherpa-onnx sliding window."
         ),
         AsrModelPreset(
             id = "shruti-indic",
             title = "Shruti Indic",
             family = AsrModelFamily.INDIC,
-            packageType = AsrPackageType.BUNDLE_ARCHIVE,
+            packageType = AsrPackageType.ZIP_BUNDLE,
+            engineKind = EngineKind.LOOPBACK,
             sizeLabel = "Variable",
             estimatedRamMb = 240,
             languages = listOf("hi", "en", "ta", "bn"),
@@ -349,43 +438,82 @@ object VoiceLabCore {
             localEntryName = "shruti-indic",
             requiredFiles = listOf("model.onnx", "tokens.txt"),
             importFirst = true,
+            nativeOnly = false,
             recommendedBackend = AsrBackendKind.LOOPBACK_WORKER,
-            notes = "Import-first Indic ASR bundle; supply local ONNX + tokens.txt or custom mirror URL."
+            notes = "Import-first Indic ASR bundle; supply local ZIP containing model.onnx + tokens.txt."
         ),
         AsrModelPreset(
             id = "zipformer-bilingual-zh-en",
             title = "zipformer-bilingual-zh-en",
             family = AsrModelFamily.ZIPFORMER,
-            packageType = AsrPackageType.BUNDLE_ARCHIVE,
+            packageType = AsrPackageType.MULTI_FILE_MANIFEST,
+            engineKind = EngineKind.SHERPA_STREAMING,
             sizeLabel = "~85 MB",
             estimatedRamMb = 210,
             languages = listOf("zh", "en"),
             downloadUrl = null,
             localEntryName = "zipformer-bilingual-zh-en",
             requiredFiles = listOf(
-                "encoder-epoch-99-avg-1.onnx",
-                "decoder-epoch-99-avg-1.onnx",
-                "joiner-epoch-99-avg-1.onnx",
+                "encoder-epoch-99-avg-1.int8.onnx",
+                "decoder-epoch-99-avg-1.int8.onnx",
+                "joiner-epoch-99-avg-1.int8.onnx",
                 "tokens.txt"
             ),
+            manifestFiles = listOf(
+                AsrManifestFile(
+                    "encoder-epoch-99-avg-1.int8.onnx",
+                    "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20/resolve/main/encoder-epoch-99-avg-1.int8.onnx",
+                    expectedBytes = 75_000_000L
+                ),
+                AsrManifestFile(
+                    "decoder-epoch-99-avg-1.int8.onnx",
+                    "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20/resolve/main/decoder-epoch-99-avg-1.int8.onnx",
+                    expectedBytes = 2_000_000L
+                ),
+                AsrManifestFile(
+                    "joiner-epoch-99-avg-1.int8.onnx",
+                    "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20/resolve/main/joiner-epoch-99-avg-1.int8.onnx",
+                    expectedBytes = 1_000_000L
+                ),
+                AsrManifestFile(
+                    "tokens.txt",
+                    "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20/resolve/main/tokens.txt",
+                    expectedBytes = 80_000L
+                )
+            ),
             importFirst = false,
-            recommendedBackend = AsrBackendKind.LOOPBACK_WORKER,
-            notes = "Bilingual Zipformer ONNX bundle for mixed English/Chinese speech tests."
+            nativeOnly = true,
+            recommendedBackend = AsrBackendKind.NATIVE_IN_APP,
+            notes = "Bilingual Zipformer ONNX streaming manifest for mixed English/Chinese speech."
         ),
         AsrModelPreset(
             id = "sensevoice-small",
-            title = "SenseVoice-small",
+            title = "SenseVoice-small (int8)",
             family = AsrModelFamily.SENSEVOICE,
-            packageType = AsrPackageType.BUNDLE_ARCHIVE,
+            packageType = AsrPackageType.MULTI_FILE_MANIFEST,
+            engineKind = EngineKind.SHERPA_OFFLINE,
             sizeLabel = "~230 MB",
             estimatedRamMb = 360,
             languages = listOf("auto", "en", "zh", "ja", "ko", "yue"),
             downloadUrl = null,
             localEntryName = "sensevoice-small",
             requiredFiles = listOf("model.int8.onnx", "tokens.txt"),
+            manifestFiles = listOf(
+                AsrManifestFile(
+                    "model.int8.onnx",
+                    "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/model.int8.onnx",
+                    expectedBytes = 228_000_000L
+                ),
+                AsrManifestFile(
+                    "tokens.txt",
+                    "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/tokens.txt",
+                    expectedBytes = 320_000L
+                )
+            ),
             importFirst = false,
-            recommendedBackend = AsrBackendKind.LOOPBACK_WORKER,
-            notes = "Fast non-autoregressive ONNX bundle; keep RAM headroom above 512 MB."
+            nativeOnly = true,
+            recommendedBackend = AsrBackendKind.NATIVE_IN_APP,
+            notes = "Fast non-autoregressive ONNX manifest; keep RAM headroom above 512 MB."
         )
     )
 
@@ -842,7 +970,7 @@ object VoiceLabCore {
     }
 
     /**
-     * Pure-JVM validation for SINGLE_FILE vs BUNDLE_ARCHIVE presets.
+     * Pure-JVM validation for SINGLE_FILE, ZIP_BUNDLE, and MULTI_FILE_MANIFEST presets.
      * Keys in [relativeFileSizes] are forward-slash relative paths inside the preset's
      * target file or bundle directory (e.g. "am/final.mdl" or "ggml-tiny-q5_1.bin").
      */
@@ -850,6 +978,9 @@ object VoiceLabCore {
         preset: AsrModelPreset,
         relativeFileSizes: Map<String, Long>
     ): AsrBundleValidation {
+        if (preset.packageType == AsrPackageType.MULTI_FILE_MANIFEST && preset.manifestFiles.isNotEmpty()) {
+            return validateManifestInstall(preset, relativeFileSizes)
+        }
         val cleanMap = relativeFileSizes.entries.associate { (k, v) ->
             k.replace('\\', '/').trimStart('/') to v
         }
@@ -857,6 +988,51 @@ object VoiceLabCore {
         val missing = mutableListOf<String>()
         var totalBytes = 0L
         for (req in preset.requiredFiles) {
+            val reqNorm = req.replace('\\', '/').trimStart('/')
+            val sz = cleanMap[reqNorm]
+            if (sz != null && sz > 0L) {
+                present.add(reqNorm)
+                totalBytes += sz
+            } else {
+                missing.add(reqNorm)
+            }
+        }
+        if (present.isEmpty()) {
+            return AsrBundleValidation(
+                state = if (preset.importFirst) AsrInstallState.IMPORT_FIRST else AsrInstallState.NOT_INSTALLED,
+                presentFiles = emptyList(),
+                missingFiles = missing,
+                totalBytes = 0L
+            )
+        }
+        val state = if (missing.isEmpty()) AsrInstallState.READY else AsrInstallState.INCOMPLETE
+        return AsrBundleValidation(
+            state = state,
+            presentFiles = present,
+            missingFiles = missing,
+            totalBytes = totalBytes
+        )
+    }
+
+    /**
+     * Pure-JVM manifest validation ensuring every declared AsrManifestFile exists with size > 0.
+     */
+    fun validateManifestInstall(
+        preset: AsrModelPreset,
+        relativeFileSizes: Map<String, Long>
+    ): AsrBundleValidation {
+        val cleanMap = relativeFileSizes.entries.associate { (k, v) ->
+            k.replace('\\', '/').trimStart('/') to v
+        }
+        val required = if (preset.manifestFiles.isNotEmpty()) {
+            preset.manifestFiles.map { it.relativePath }
+        } else {
+            preset.requiredFiles
+        }
+        val present = mutableListOf<String>()
+        val missing = mutableListOf<String>()
+        var totalBytes = 0L
+        for (req in required) {
             val reqNorm = req.replace('\\', '/').trimStart('/')
             val sz = cleanMap[reqNorm]
             if (sz != null && sz > 0L) {
@@ -900,10 +1076,15 @@ object VoiceLabCore {
                     sizes[preset.localEntryName] = target.length()
                 }
             }
-            AsrPackageType.BUNDLE_ARCHIVE -> {
+            AsrPackageType.ZIP_BUNDLE, AsrPackageType.MULTI_FILE_MANIFEST -> {
                 if (target.isDirectory) {
                     val rootCanonical = runCatching { target.canonicalPath }.getOrNull() ?: return validatePresetInstall(preset, emptyMap())
-                    for (req in preset.requiredFiles) {
+                    val filesToCheck = if (preset.packageType == AsrPackageType.MULTI_FILE_MANIFEST && preset.manifestFiles.isNotEmpty()) {
+                        preset.manifestFiles.map { it.relativePath }
+                    } else {
+                        preset.requiredFiles
+                    }
+                    for (req in filesToCheck) {
                         if (!isSafeZipEntryPath(rootCanonical, req)) continue
                         val f = File(target, req)
                         if (f.isFile && f.length() > 0L) {

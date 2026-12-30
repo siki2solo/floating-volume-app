@@ -121,6 +121,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     private lateinit var layoutHeaderVoiceLabHit: FrameLayout
     private lateinit var btnHeaderVoiceLab: ImageButton
     private var voiceLabController: VoiceLabController? = null
+    private var pendingVoiceModelSafPreset: AsrModelPreset? = null
     private lateinit var layoutSketchHit: FrameLayout
     private lateinit var btnSketch: ImageButton
     private lateinit var layoutGameHubHit: FrameLayout
@@ -904,6 +905,16 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         voiceLabController?.onRecordAudioPermissionResult(granted)
+    }
+
+    private val pickVoiceModelSafLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val preset = pendingVoiceModelSafPreset
+        pendingVoiceModelSafPreset = null
+        if (uri != null && preset != null) {
+            storageHubController?.handleVoiceModelSafUri(preset, uri)
+        }
     }
 
     private val micPermissionLauncher = registerForActivityResult(
@@ -1910,6 +1921,10 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             isDarkProvider = { isDarkModeActive() },
             onOverviewModeChanged = { showLegacy ->
                 modelsHostContainer.visibility = if (showLegacy) View.VISIBLE else View.GONE
+            },
+            onPickVoiceModelSaf = { preset ->
+                pendingVoiceModelSafPreset = preset
+                pickVoiceModelSafLauncher.launch(arrayOf("*/*"))
             }
         )
         appStorageManagerController = AppStorageManagerController(
@@ -8381,6 +8396,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
         if (decision.unloadHeavyModels || TrimMemoryCompat.shouldUnloadHeavyModels(level)) {
             AsmModelOrchestrator.getInstance(this).onTrimMemory(level)
+            runCatching { NativeAsrBridge.unloadIdle() }
         }
     }
 
