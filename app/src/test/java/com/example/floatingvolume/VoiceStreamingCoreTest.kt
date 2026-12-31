@@ -250,4 +250,53 @@ class VoiceStreamingCoreTest {
         assertFalse(SharedMicFanOutCore.isCurrentGeneration(2L, 3L))
         assertFalse(SharedMicFanOutCore.isCurrentGeneration(4L, 3L))
     }
+
+    @Test
+    fun freeSpacePrecheckEnforcesHeadroomForSingleAndZipBundles() {
+        val mb = 1024L * 1024L
+        // 100 MB single file -> needs 125 + 150 = 275 MB
+        val singleFail = SharedMicFanOutCore.hasEnoughFreeSpace(200L * mb, 100L * mb, isZipBundle = false)
+        assertFalse(singleFail.allowed)
+        assertTrue(singleFail.message.contains("275 MB"))
+        assertTrue(SharedMicFanOutCore.hasEnoughFreeSpace(275L * mb, 100L * mb, isZipBundle = false).allowed)
+
+        // 100 MB zip bundle -> needs 225 + 150 = 375 MB
+        val zipFail = SharedMicFanOutCore.hasEnoughFreeSpace(300L * mb, 100L * mb, isZipBundle = true)
+        assertFalse(zipFail.allowed)
+        assertTrue(zipFail.message.contains("375 MB"))
+        assertTrue(SharedMicFanOutCore.hasEnoughFreeSpace(375L * mb, 100L * mb, isZipBundle = true).allowed)
+
+        // Unknown size -> 200 MB minimum floor
+        assertFalse(SharedMicFanOutCore.hasEnoughFreeSpace(150L * mb, 0L, isZipBundle = false).allowed)
+        assertTrue(SharedMicFanOutCore.hasEnoughFreeSpace(200L * mb, 0L, isZipBundle = false).allowed)
+
+        assertEquals("Retry (Resume from 12.5 MB)", SharedMicFanOutCore.formatRetryFromPartLabel((12.5 * mb).toLong()))
+        assertEquals("Retry", SharedMicFanOutCore.formatRetryFromPartLabel(0L))
+    }
+
+    @Test
+    fun clipRetentionKeepsLastFiveAndProtectsActiveClip() {
+        val clips = (1..7).map { i ->
+            SharedMicFanOutCore.ClipEntry("/cache/clip_$i.wav", i * 1_000L)
+        }
+        val toDelete = SharedMicFanOutCore.selectClipsToDelete(clips, maxKeep = 5, activePath = null)
+        assertEquals(listOf("/cache/clip_2.wav", "/cache/clip_1.wav"), toDelete)
+
+        // Protecting oldest active clip forces eviction of oldest non-active clips instead
+        val protectedDelete = SharedMicFanOutCore.selectClipsToDelete(clips, maxKeep = 5, activePath = "/cache/clip_1.wav")
+        assertFalse(protectedDelete.contains("/cache/clip_1.wav"))
+        assertEquals(2, protectedDelete.size)
+        assertEquals(listOf("/cache/clip_3.wav", "/cache/clip_2.wav"), protectedDelete)
+
+        assertTrue(SharedMicFanOutCore.selectClipsToDelete(clips.take(5), maxKeep = 5).isEmpty())
+    }
+
+    @Test
+    fun whisperSampleCapClampsNegativeZeroAndOversizedBuffers() {
+        assertEquals(0, SharedMicFanOutCore.clampWhisperSampleCount(-100))
+        assertEquals(0, SharedMicFanOutCore.clampWhisperSampleCount(0))
+        assertEquals(48_000, SharedMicFanOutCore.clampWhisperSampleCount(48_000))
+        assertEquals(960_000, SharedMicFanOutCore.clampWhisperSampleCount(960_000))
+        assertEquals(960_000, SharedMicFanOutCore.clampWhisperSampleCount(2_000_000))
+    }
 }

@@ -1133,25 +1133,24 @@ class FloatingAccessibilityService : AccessibilityService() {
                     svc.mainExecutor,
                     object : TakeScreenshotCallback {
                         override fun onSuccess(screenshot: ScreenshotResult) {
+                            var hwBmp: Bitmap? = null
+                            var softBmp: Bitmap? = null
                             try {
-                                val hwBmp = Bitmap.wrapHardwareBuffer(
+                                hwBmp = Bitmap.wrapHardwareBuffer(
                                     screenshot.hardwareBuffer,
                                     screenshot.colorSpace
                                 )
-                                val softBmp = hwBmp?.copy(Bitmap.Config.ARGB_8888, false)
-                                hwBmp?.recycle()
-                                screenshot.hardwareBuffer.close()
-                                if (softBmp != null) {
-                                    lastErrorCode = 0
-                                    onResult(softBmp, 0)
-                                } else {
-                                    lastErrorCode = -1
-                                    onResult(null, -1)
-                                }
-                            } catch (_: Exception) {
-                                try {
-                                    screenshot.hardwareBuffer.close()
-                                } catch (_: Exception) {}
+                                softBmp = hwBmp?.copy(Bitmap.Config.ARGB_8888, false)
+                            } catch (_: Throwable) {
+                                softBmp = null
+                            } finally {
+                                runCatching { hwBmp?.recycle() }
+                                runCatching { screenshot.hardwareBuffer.close() }
+                            }
+                            if (softBmp != null) {
+                                lastErrorCode = 0
+                                onResult(softBmp, 0)
+                            } else {
                                 lastErrorCode = -1
                                 onResult(null, -1)
                             }

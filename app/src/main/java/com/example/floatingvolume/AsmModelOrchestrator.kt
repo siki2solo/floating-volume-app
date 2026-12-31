@@ -516,6 +516,11 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
             }
             evictedOrOomFlag.set(false)
 
+            // Mutual memory arbitration: release any active/idle native ASR slots when RAM is tight
+            if (availMb in 1..1400 || memSample.isLowMemory || memSample.thermalSevere) {
+                runCatching { NativeAsrBridge.unloadIdle() }
+            }
+
             // Close the opposite engine cleanly so two LLM weights are never mapped simultaneously
             if (route == EngineRoute.LITERT_CHAT) {
                 ggufEngine.close()
@@ -1098,6 +1103,14 @@ class AsmModelOrchestrator private constructor(private val appContext: Context) 
     fun cancelGeneration() {
         ggufEngine.cancelGeneration()
         liteRtEngine.cancelGeneration()
+    }
+
+    fun unloadIdleForVoice() {
+        val st = snapshot.status
+        if (st == AsmRuntimeStatus.GENERATING || st == AsmRuntimeStatus.LOADING) return
+        if (st == AsmRuntimeStatus.READY || snapshot.activeModelId != null) {
+            unloadModelAsync("Released idle LLM for Voice Lab")
+        }
     }
 
     fun unloadModelAsync(reason: String? = null, onDone: (() -> Unit)? = null) {

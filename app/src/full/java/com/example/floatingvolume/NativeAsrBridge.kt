@@ -134,7 +134,12 @@ class WhisperCppEngine(
             }
             val window = slicer.appendAndTakeWindow(frame)
             if (window != null && handlePtr != 0L && running.get()) {
-                val raw = WhisperCppJni.nativeTranscribePcm16(handlePtr, window, languageCode, threadCount).trim()
+                val safeWin = if (window.size > SharedMicFanOutCore.MAX_WHISPER_SAMPLES) {
+                    window.copyOfRange(window.size - SharedMicFanOutCore.MAX_WHISPER_SAMPLES, window.size)
+                } else {
+                    window
+                }
+                val raw = WhisperCppJni.nativeTranscribePcm16(handlePtr, safeWin, languageCode, threadCount).orEmpty().trim()
                 if (raw.isNotEmpty()) {
                     val stabilized = PrefixStabilizer.stabilize(committedText, prevHypothesis, raw)
                     committedText = stabilized.committedPrefix
@@ -146,8 +151,13 @@ class WhisperCppEngine(
         }
         val tail = slicer.snapshotCurrent()
         if (tail.size >= 4_000 && handlePtr != 0L) {
+            val safeTail = if (tail.size > SharedMicFanOutCore.MAX_WHISPER_SAMPLES) {
+                tail.copyOfRange(tail.size - SharedMicFanOutCore.MAX_WHISPER_SAMPLES, tail.size)
+            } else {
+                tail
+            }
             val raw = runCatching {
-                WhisperCppJni.nativeTranscribePcm16(handlePtr, tail, languageCode, threadCount).trim()
+                WhisperCppJni.nativeTranscribePcm16(handlePtr, safeTail, languageCode, threadCount).orEmpty().trim()
             }.getOrDefault("")
             if (raw.isNotEmpty()) {
                 val stabilized = PrefixStabilizer.stabilize(committedText, prevHypothesis, raw)
@@ -575,6 +585,8 @@ object NativeAsrBridge {
         if (!scheduled) onDone?.invoke()
     }
 
+    fun hasActiveEngines(): Boolean = synchronized(lock) { activeSessions.isNotEmpty() }
+
     fun unloadIdle() {
         val snapshot = synchronized(lock) {
             val copy = activeSessions.toList()
@@ -582,5 +594,17 @@ object NativeAsrBridge {
             copy
         }
         snapshot.forEach { runCatching { it.closeImmediate() } }
+    }
+
+    fun unloadAll() {
+        unloadIdle()
+    }
+
+    fun onHostMemoryPressure(critical: Boolean) {
+        if (critical) {
+            unloadAll()
+        } else {
+            unloadIdle()
+        }
     }
 }

@@ -441,4 +441,101 @@ object SharedMicFanOutCore {
             "${String.format(java.util.Locale.US, "%.1f", dlMb)} MB${speedPart}"
         }
     }
+
+    /** Hard cap on PCM16 samples forwarded to whisper.cpp (60s @ 16 kHz). */
+    const val MAX_WHISPER_SAMPLES: Int = 960_000
+
+    /** Default bounded retention cap for saved Voice Lab .wav clips. */
+    const val MAX_SAVED_CLIPS: Int = 5
+
+    /** Safety headroom added on top of estimated model download bytes (150 MB). */
+    const val FREE_SPACE_HEADROOM_BYTES: Long = 150L * 1024L * 1024L
+
+    /** Minimum free bytes required when a preset's expected byte size is unknown (200 MB). */
+    const val UNKNOWN_SIZE_MIN_FREE_BYTES: Long = 200L * 1024L * 1024L
+
+    data class SpaceCheckResult(
+        val allowed: Boolean,
+        val requiredBytes: Long,
+        val availableBytes: Long,
+        val message: String
+    )
+
+    data class ClipEntry(
+        val path: String,
+        val lastModifiedMs: Long
+    )
+
+    /**
+     * Clamps PCM16 sample counts cleanly to [0, MAX_WHISPER_SAMPLES].
+     */
+    fun clampWhisperSampleCount(sampleCount: Int): Int =
+        sampleCount.coerceIn(0, MAX_WHISPER_SAMPLES)
+
+    /**
+     * Pre-flight free-space check for model downloads:
+     * - SINGLE_FILE / MULTI_FILE_MANIFEST: expectedBytes * 1.25 + 150 MB
+     * - ZIP_BUNDLE: expectedBytes * 2.25 + 150 MB (archive + extracted payload)
+     * - Unknown size (<= 0): 200 MB floor
+     */
+    fun hasEnoughFreeSpace(
+        availableBytes: Long,
+        expectedModelBytes: Long,
+        isZipBundle: Boolean
+    ): SpaceCheckResult {
+        val avail = availableBytes.coerceAtLeast(0L)
+        val required = if (expectedModelBytes <= 0L) {
+            UNKNOWN_SIZE_MIN_FREE_BYTES
+        } else {
+            val multiplier = if (isZipBundle) 2.25 else 1.25
+            val scaled = (expectedModelBytes.toDouble() * multiplier).toLong().coerceAtLeast(expectedModelBytes)
+            scaled + FREE_SPACE_HEADROOM_BYTES
+        }
+        val availMb = avail / (1024L * 1024L)
+        val needMb = (required + (1024L * 1024L - 1L)) / (1024L * 1024L)
+        return if (avail >= required) {
+            SpaceCheckResult(true, required, avail, "OK (${availMb} MB free, need ${needMb} MB)")
+        } else {
+            SpaceCheckResult(false, required, avail, "Low storage: need ${needMb} MB free, only ${availMb} MB available")
+        }
+    }
+
+    /**
+     * Formats explicit resume label when a partial download (.part) is preserved.
+     */
+    fun formatRetryFromPartLabel(partialBytes: Long): String {
+        val mb = partialBytes.coerceAtLeast(0L) / (1024.0 * 1024.0)
+        return if (partialBytes > 0L) {
+            "Retry (Resume from ${String.format(java.util.Locale.US, "%.1f", mb)} MB)"
+        } else {
+            "Retry"
+        }
+    }
+
+    /**
+     * Pure-JVM keep-last-N clip eviction selector.
+     * Always protects [activePath] and deletes oldest clips beyond [maxKeep].
+     */
+    fun selectClipsToDelete(
+        entries: List<ClipEntry>,
+        maxKeep: Int = MAX_SAVED_CLIPS,
+        activePath: String? = null
+    ): List<String> {
+        val keepLimit = maxKeep.coerceAtLeast(0)
+        if (entries.size <= keepLimit) return emptyList()
+        val sortedNewestFirst = entries.sortedWith(
+            compareByDescending<ClipEntry> { it.lastModifiedMs }.thenByDescending { it.path }
+        )
+        val keepSet = HashSet<String>()
+        if (!activePath.isNullOrBlank()) {
+            keepSet.add(activePath)
+        }
+        for (entry in sortedNewestFirst) {
+            if (keepSet.size >= keepLimit) break
+            keepSet.add(entry.path)
+        }
+        return sortedNewestFirst
+            .filter { it.path !in keepSet && (activePath.isNullOrBlank() || it.path != activePath) }
+            .map { it.path }
+    }
 }

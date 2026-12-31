@@ -49,5 +49,11 @@ object NativeAsrBridge {
         onDone?.invoke()
     }
 
+    fun hasActiveEngines(): Boolean = false
+
     fun unloadIdle() {}
+
+    fun unloadAll() {}
+
+    fun onHostMemoryPressure(@Suppress("UNUSED_PARAMETER") critical: Boolean) {}
 }

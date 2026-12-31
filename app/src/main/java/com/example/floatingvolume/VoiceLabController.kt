@@ -47,7 +47,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Full + Core shared controller for FERRITE v7.9.1 Voice-Only ASR Lab.
+ * Full + Core shared controller for FERRITE v8.0 Voice-Only ASR Lab.
  *
  * Modes:
  * - Live Type: one large real-time typing text window fed directly by the active engine.
@@ -120,6 +120,19 @@ class VoiceLabController(
     private var activeWatchdogRunnable: Runnable? = null
     private var activeTimerRunnable: Runnable? = null
     private var activeFinalizeTimeoutRunnable: Runnable? = null
+    private var shieldListenerRegistered: Boolean = false
+    private val shieldVisibilityListener: (Boolean) -> Unit = { shielded ->
+        if (shielded) {
+            mainHandler.post {
+                if (isListening.get() || isFinalizing.get() || directSttActive || activeAudioRecord != null) {
+                    releaseAll()
+                    btnSpeak?.text = "Speak & Type"
+                    rmsBar?.progress = 0
+                }
+                setStatus("Paused while App Lock Shield is active", FerriteThemeTokens.STATUS_WARNING)
+            }
+        }
+    }
 
     private var mode: LabMode = LabMode.LIVE_TYPE
     private var selectedLang: String = "auto"
@@ -155,10 +168,12 @@ class VoiceLabController(
             }
         }
         dialog.setOnDismissListener {
+            unregisterShieldListener()
             releaseAll()
             clearViewRefs()
             sheetDialog = null
         }
+        registerShieldListener()
 
         val root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -529,7 +544,22 @@ class VoiceLabController(
         }
     }
 
+    private fun registerShieldListener() {
+        if (!shieldListenerRegistered) {
+            shieldListenerRegistered = true
+            DeviceAppLockOverlay.addShieldVisibilityListener(shieldVisibilityListener)
+        }
+    }
+
+    private fun unregisterShieldListener() {
+        if (shieldListenerRegistered) {
+            shieldListenerRegistered = false
+            DeviceAppLockOverlay.removeShieldVisibilityListener(shieldVisibilityListener)
+        }
+    }
+
     fun releaseAll() {
+        unregisterShieldListener()
         isListening.set(false)
         isFinalizing.set(false)
         directSttActive = false
@@ -676,6 +706,11 @@ class VoiceLabController(
         if (resolved != null) {
             return Triple("${preset.title} · ${preset.engineKind.label} · ${resolved.location.label}", false, "")
         }
+        val partialBytes = modelManager.getPartialBytes(preset)
+        if (partialBytes > 0L) {
+            val retryLbl = SharedMicFanOutCore.formatRetryFromPartLabel(partialBytes)
+            return Triple("${preset.title} · Interrupted (.part saved)", !preset.importFirst, retryLbl)
+        }
         val label = if (preset.importFirst) "Import in Storage" else "Download ${preset.sizeLabel}"
         return Triple("${preset.title} · Not installed", !preset.importFirst, label)
     }
@@ -749,6 +784,10 @@ class VoiceLabController(
 
     private fun toggleLiveCapture() {
         if (AppLockManager.isDuressSessionActive()) return
+        if (DeviceAppLockOverlay.isShieldOrAudioGuardActive()) {
+            setStatus("Paused while App Lock Shield is active", FerriteThemeTokens.STATUS_WARNING)
+            return
+        }
         if (isFinalizing.get()) {
             setStatus("Finalizing transcripts…", FerriteThemeTokens.ACCENT_CYAN)
             return
@@ -826,7 +865,20 @@ class VoiceLabController(
 
     private fun startLiveCapture() {
         if (AppLockManager.isDuressSessionActive() || isListening.get() || isFinalizing.get()) return
+        if (DeviceAppLockOverlay.isShieldOrAudioGuardActive()) {
+            setStatus("Paused while App Lock Shield is active", FerriteThemeTokens.STATUS_WARNING)
+            return
+        }
         cancelScheduledRunnables()
+        // Mutual memory arbitration: release idle local LLM if headroom is tight before loading native ASR
+        val hasNativeSlot = (selectedSlotA != BASELINE_ANDROID_STT && VoiceLabCore.findPreset(selectedSlotA)?.nativeOnly == true) ||
+            (mode == LabMode.DUAL_COMPARE && selectedSlotB != BASELINE_ANDROID_STT && VoiceLabCore.findPreset(selectedSlotB)?.nativeOnly == true)
+        if (hasNativeSlot) {
+            val sample = MemoryPressureAndroidHelper.sample(appContext)
+            if (sample.isLowMemory || sample.thermalSevere || (sample.availableRamMb in 1..1400)) {
+                runCatching { AsmModelOrchestrator.getInstance(appContext).unloadIdleForVoice() }
+            }
+        }
         val isDual = mode == LabMode.DUAL_COMPARE
         val sttInA = selectedSlotA == BASELINE_ANDROID_STT
         val sttInB = isDual && selectedSlotB == BASELINE_ANDROID_STT
@@ -1491,6 +1543,7 @@ class VoiceLabController(
             tmp.delete()
             throw IllegalStateException("Atomic clip save failed")
         }
+        runCatching { pruneVoiceLabClips(appContext, keepCount = SharedMicFanOutCore.MAX_SAVED_CLIPS, activeClipFile = dest) }
         return dest
     }
 
@@ -1586,15 +1639,34 @@ class VoiceLabController(
 
         fun clipsDir(context: Context): File = File(context.cacheDir, "voice_lab_clips")
 
-        fun pruneVoiceLabClips(context: Context, activeClipFile: File? = null): Int {
+        fun countSavedClips(context: Context): Int {
             val dir = clipsDir(context)
             if (!dir.exists()) return 0
-            val activeCanonical = runCatching { activeClipFile?.canonicalPath }.getOrNull()
+            return dir.listFiles()?.count { it.isFile && it.name.endsWith(".wav", ignoreCase = true) } ?: 0
+        }
+
+        fun pruneVoiceLabClips(
+            context: Context,
+            keepCount: Int = SharedMicFanOutCore.MAX_SAVED_CLIPS,
+            activeClipFile: File? = null
+        ): Int {
+            val dir = clipsDir(context)
+            if (!dir.exists()) return 0
+            val files = dir.listFiles()?.filter { it.isFile } ?: return 0
+            val entries = files.map { f ->
+                val canon = runCatching { f.canonicalPath }.getOrElse { f.absolutePath }
+                SharedMicFanOutCore.ClipEntry(canon, f.lastModified())
+            }
+            val activeCanon = runCatching { activeClipFile?.canonicalPath }.getOrNull()
+            val toDelete = SharedMicFanOutCore.selectClipsToDelete(
+                entries = entries,
+                maxKeep = keepCount,
+                activePath = activeCanon
+            ).toSet()
             var removed = 0
-            dir.listFiles()?.forEach { f ->
-                if (!f.isFile) return@forEach
-                val sameActive = activeCanonical != null && runCatching { f.canonicalPath == activeCanonical }.getOrDefault(false)
-                if (!sameActive && f.delete()) removed++
+            files.forEach { f ->
+                val canon = runCatching { f.canonicalPath }.getOrElse { f.absolutePath }
+                if (canon in toDelete && f.delete()) removed++
             }
             return removed
         }

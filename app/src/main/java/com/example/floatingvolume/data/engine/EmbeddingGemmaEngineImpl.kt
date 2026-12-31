@@ -89,7 +89,7 @@ class EmbeddingGemmaEngineImpl(private val appContext: Context) : Closeable {
                 lastError = null
             }.onFailure { err ->
                 lastError = err.message ?: "UniversalEmbedder init failed (BM25 fallback active)"
-                Log.w(TAG, "EmbeddingGemma init notice: $lastError", err)
+                Log.w(TAG, LogScrubber.scrub("EmbeddingGemma init notice: $lastError (${err.javaClass.simpleName})"))
             }
         }.get()
     }
@@ -108,7 +108,7 @@ class EmbeddingGemmaEngineImpl(private val appContext: Context) : Closeable {
                 val resultObj = method.invoke(inst, clean) ?: return@runCatching null
                 extractNormalizedFloatVector(resultObj)
             }.onFailure {
-                Log.w(TAG, "embedText failed: ${it.message}")
+                Log.w(TAG, LogScrubber.scrub("embedText failed: ${it.javaClass.simpleName}"))
             }.getOrNull()
         }.get()
     }
@@ -132,7 +132,7 @@ class EmbeddingGemmaEngineImpl(private val appContext: Context) : Closeable {
                 val resultObj = method.invoke(inst, mpImage) ?: return@runCatching null
                 extractNormalizedFloatVector(resultObj)
             }.onFailure {
-                Log.w(TAG, "embedImage failed: ${it.message}")
+                Log.w(TAG, LogScrubber.scrub("embedImage failed: ${it.javaClass.simpleName}"))
             }.getOrNull()
         }.get()
     }

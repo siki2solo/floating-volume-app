@@ -145,7 +145,7 @@ class LiteRtEngineImpl(private val appContext: Context) : Closeable {
                         backendLabel = buildBackendLabel(useGpu = true)
                         return@runCatching
                     }
-                    Log.w(TAG, "LiteRT GPU init failed (${gpuRes.exceptionOrNull()?.message}); checking fallback")
+                    Log.w(TAG, LogScrubber.scrub("LiteRT GPU init failed (${gpuRes.exceptionOrNull()?.javaClass?.simpleName ?: "error"}); checking fallback"))
                     if (delegateMode == ModelProfileRegistry.DELEGATE_GPU) {
                         throw gpuRes.exceptionOrNull() ?: IllegalStateException("LiteRT GPU backend failed.")
                     }
@@ -681,7 +681,7 @@ class LiteRtEngineImpl(private val appContext: Context) : Closeable {
                 out.toByteArray()
             }
         } catch (t: Throwable) {
-            Log.w(TAG, "encodeBitmapForVisionBudget failed", t)
+            Log.w(TAG, LogScrubber.scrub("encodeBitmapForVisionBudget failed: ${t.javaClass.simpleName}"))
             null
         } finally {
             val tmp = scaled

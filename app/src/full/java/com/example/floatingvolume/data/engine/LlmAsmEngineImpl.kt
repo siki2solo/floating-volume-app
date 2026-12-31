@@ -300,7 +300,7 @@ class LlmAsmEngineImpl : Closeable {
             System.loadLibrary("llm_asm_jni")
             true
         } catch (t: Throwable) {
-            Log.e(TAG, "Failed to load libllm_asm_jni.so", t)
+            Log.e(TAG, LogScrubber.scrub("Failed to load libllm_asm_jni.so: ${t.javaClass.simpleName}"))
             false
         }
 
@@ -333,7 +333,7 @@ class LlmAsmEngineImpl : Closeable {
                 }
                 Triple(rgb, w, h)
             } catch (t: Throwable) {
-                Log.w(TAG, "bitmapToRgbBytes failed", t)
+                Log.w(TAG, LogScrubber.scrub("bitmapToRgbBytes failed: ${t.javaClass.simpleName}"))
                 null
             } finally {
                 val tmp = scaled

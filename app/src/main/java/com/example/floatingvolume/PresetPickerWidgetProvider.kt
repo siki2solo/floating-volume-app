@@ -113,7 +113,8 @@ class PresetPickerWidgetProvider : AppWidgetProvider() {
                     val (pid, pname) = pair
                     rv.setViewVisibility(viewId, View.VISIBLE)
                     val isAct = pid == activeId
-                    rv.setTextViewText(viewId, if (isAct) "● $pname" else pname)
+                    rv.setTextViewText(viewId, if (isAct) "$pname · ON" else pname)
+                    rv.setTextColor(viewId, if (isAct) 0xFF38BDF8.toInt() else 0xFFE2E8F0.toInt())
                     val selectIntent = Intent(context, PresetPickerWidgetProvider::class.java).apply {
                         action = ACTION_PRESET_WIDGET_SELECT
                         putExtra(EXTRA_PRESET_ID, pid)

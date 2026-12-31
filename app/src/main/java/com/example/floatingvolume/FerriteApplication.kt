@@ -33,6 +33,7 @@ class FerriteApplication : Application() {
         }
         FerriteExecutors.executeIo {
             runCatching { ZArchiverController.pruneStagingDirs(this, forceAll = true) }
+            runCatching { VoiceLabController.pruneVoiceLabClips(this, keepCount = SharedMicFanOutCore.MAX_SAVED_CLIPS) }
         }
     }
 
@@ -49,10 +50,16 @@ class FerriteApplication : Application() {
             runCatching {
                 ZArchiverController.pruneStagingDirs(this, forceAll = false)
             }
+            runCatching {
+                VoiceLabController.pruneVoiceLabClips(this, keepCount = SharedMicFanOutCore.MAX_SAVED_CLIPS)
+            }
         }
         if (decision.unloadHeavyModels || TrimMemoryCompat.shouldTrimBackgroundCaches(level)) {
             runCatching {
                 AsmModelOrchestrator.getInstance(this).onTrimMemory(level)
+            }
+            runCatching {
+                NativeAsrBridge.onHostMemoryPressure(critical = decision.unloadHeavyModels)
             }
         }
     }
@@ -63,9 +70,11 @@ class FerriteApplication : Application() {
         runCatching { FerriteAppIconCache.clear() }
         runCatching { FilesThumbnailLoader.clearCache() }
         runCatching { ZArchiverController.pruneStagingDirs(this, forceAll = false) }
+        runCatching { VoiceLabController.pruneVoiceLabClips(this, keepCount = SharedMicFanOutCore.MAX_SAVED_CLIPS) }
         runCatching {
             AsmModelOrchestrator.getInstance(this)
                 .onTrimMemory(MemoryPressureGuard.LEVEL_COMPLETE)
         }
+        runCatching { NativeAsrBridge.onHostMemoryPressure(critical = true) }
     }
 }

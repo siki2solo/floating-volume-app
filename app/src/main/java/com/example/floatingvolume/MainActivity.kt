@@ -3488,10 +3488,22 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         val hasOverlay = Settings.canDrawOverlays(this)
         val running = FloatingVolumeService.isInstanceRunning
         val density = resources.displayMetrics.density
+        fun statusDotDrawable(color: Int): android.graphics.drawable.GradientDrawable {
+            val sizePx = (7f * density + 0.5f).toInt().coerceAtLeast(6)
+            return android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.OVAL
+                setColor(color)
+                setSize(sizePx, sizePx)
+            }
+        }
+        tvHeaderServicePill.compoundDrawablePadding = (5f * density + 0.5f).toInt()
         when {
             !hasOverlay -> {
-                tvHeaderServicePill.text = "! FIX"
+                tvHeaderServicePill.text = "FIX"
                 tvHeaderServicePill.setTextColor(FerriteThemeTokens.STATUS_WARNING)
+                tvHeaderServicePill.setCompoundDrawablesWithIntrinsicBounds(
+                    statusDotDrawable(FerriteThemeTokens.STATUS_WARNING), null, null, null
+                )
                 tvHeaderServicePill.background = FerriteThemeTokens.glassPillDrawable(
                     density = density,
                     active = true,
@@ -3500,8 +3512,11 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 layoutHeaderServiceHit.contentDescription = "Overlay permission missing. Tap to fix"
             }
             running -> {
-                tvHeaderServicePill.text = "● ON"
+                tvHeaderServicePill.text = "ON"
                 tvHeaderServicePill.setTextColor(FerriteThemeTokens.ACCENT_CYAN)
+                tvHeaderServicePill.setCompoundDrawablesWithIntrinsicBounds(
+                    statusDotDrawable(FerriteThemeTokens.ACCENT_CYAN), null, null, null
+                )
                 tvHeaderServicePill.background = FerriteThemeTokens.glassPillDrawable(
                     density = density,
                     active = true,
@@ -3510,8 +3525,11 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 layoutHeaderServiceHit.contentDescription = "Overlay service active. Tap to stop; long press for quick actions"
             }
             else -> {
-                tvHeaderServicePill.text = "○ OFF"
+                tvHeaderServicePill.text = "OFF"
                 tvHeaderServicePill.setTextColor(FerriteThemeTokens.TEXT_TERTIARY)
+                tvHeaderServicePill.setCompoundDrawablesWithIntrinsicBounds(
+                    statusDotDrawable(FerriteThemeTokens.TEXT_TERTIARY), null, null, null
+                )
                 tvHeaderServicePill.background = FerriteThemeTokens.glassPillDrawable(
                     density = density,
                     active = false,
@@ -9116,8 +9134,20 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                         dlg.dismiss()
                     }
                 }
+                if (isAct) {
+                    val dotSize = dpI(7)
+                    row.addView(View(this).apply {
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.OVAL
+                            setColor(Color.parseColor(if (dark) "#06B6D4" else "#0891B2"))
+                        }
+                        layoutParams = LinearLayout.LayoutParams(dotSize, dotSize).apply {
+                            marginEnd = dpI(7)
+                        }
+                    })
+                }
                 row.addView(TextView(this).apply {
-                    text = if (isAct) "● $pname" else pname
+                    text = pname
                     setTextColor(Color.parseColor(if (isAct) (if (dark) "#06B6D4" else "#0891B2") else (if (dark) "#F2F2F5" else "#0F172A")))
                     setTypeface(null, if (isAct) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
                     layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -68,6 +69,54 @@ inline size_t incompleteUtf8TailBytes(const std::string& s) {
     return (have < expected) ? have : 0;
 }
 
+inline jstring toSafeJString(JNIEnv* env, const std::string& text) {
+    if (env == nullptr) return nullptr;
+    if (text.empty()) {
+        jstring empty = env->NewStringUTF("");
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return nullptr;
+        }
+        return empty;
+    }
+    const jsize byteLen = static_cast<jsize>(std::min<size_t>(text.size(), static_cast<size_t>(INT32_MAX)));
+    jbyteArray bytes = env->NewByteArray(byteLen);
+    if (bytes == nullptr || env->ExceptionCheck()) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        if (bytes != nullptr) env->DeleteLocalRef(bytes);
+        return nullptr;
+    }
+    env->SetByteArrayRegion(bytes, 0, byteLen, reinterpret_cast<const jbyte*>(text.data()));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        env->DeleteLocalRef(bytes);
+        return nullptr;
+    }
+    jclass strClass = env->FindClass("java/lang/String");
+    if (strClass == nullptr || env->ExceptionCheck()) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(bytes);
+        if (strClass != nullptr) env->DeleteLocalRef(strClass);
+        return nullptr;
+    }
+    jmethodID ctor = env->GetMethodID(strClass, "<init>", "([BLjava/lang/String;)V");
+    jstring utf8Charset = env->NewStringUTF("UTF-8");
+    jstring result = nullptr;
+    if (ctor != nullptr && utf8Charset != nullptr && !env->ExceptionCheck()) {
+        result = static_cast<jstring>(env->NewObject(strClass, ctor, bytes, utf8Charset));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            result = nullptr;
+        }
+    } else if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+    }
+    if (utf8Charset != nullptr) env->DeleteLocalRef(utf8Charset);
+    env->DeleteLocalRef(strClass);
+    env->DeleteLocalRef(bytes);
+    return result;
+}
+
 inline void emitBufferedUtf8(
     JNIEnv* env,
     jobject callback,
@@ -86,7 +135,7 @@ inline void emitBufferedUtf8(
     std::string emitStr = utf8Carry.substr(0, readyLen);
     utf8Carry.erase(0, readyLen);
 
-    jstring jTok = env->NewStringUTF(emitStr.c_str());
+    jstring jTok = toSafeJString(env, emitStr);
     if (jTok != nullptr) {
         env->CallVoidMethod(callback, onTokenMethod, jTok);
         env->DeleteLocalRef(jTok);
@@ -680,9 +729,9 @@ Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeGetLastError(
     jobject /* thiz */,
     jlong handlePtr
 ) {
-    if (handlePtr == 0L) return env->NewStringUTF("");
+    if (handlePtr == 0L) return toSafeJString(env, "");
     auto* handle = reinterpret_cast<LlmAsmHandle*>(handlePtr);
-    return env->NewStringUTF(handle->lastError.c_str());
+    return toSafeJString(env, handle->lastError);
 }
 
 JNIEXPORT jstring JNICALL
@@ -692,16 +741,16 @@ Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeGetQuantLabel
     jlong handlePtr
 ) {
 #if defined(FERRITE_HAS_LLAMA_MTMD) && FERRITE_HAS_LLAMA_MTMD == 1
-    if (handlePtr == 0L) return env->NewStringUTF("GGUF");
+    if (handlePtr == 0L) return toSafeJString(env, "GGUF");
     auto* handle = reinterpret_cast<LlmAsmHandle*>(handlePtr);
     std::string label = handle->modelDesc.empty() ? "llama.cpp" : handle->modelDesc;
     if (handle->mtmd != nullptr) {
         label += " + Vision";
     }
-    return env->NewStringUTF(label.c_str());
+    return toSafeJString(env, label);
 #else
     (void)handlePtr;
-    return env->NewStringUTF("Stub");
+    return toSafeJString(env, "Stub");
 #endif
 }
 
@@ -711,7 +760,7 @@ Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeGetDiagnostic
     jobject /* thiz */,
     jlong handlePtr
 ) {
-    if (handlePtr == 0L) return env->NewStringUTF("No native handle.");
+    if (handlePtr == 0L) return toSafeJString(env, "No native handle.");
     auto* handle = reinterpret_cast<LlmAsmHandle*>(handlePtr);
     std::ostringstream oss;
 #if defined(FERRITE_HAS_LLAMA_MTMD) && FERRITE_HAS_LLAMA_MTMD == 1
@@ -722,7 +771,7 @@ Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeGetDiagnostic
 #else
     oss << "Engine: Stub (clone llama.cpp before building)";
 #endif
-    return env->NewStringUTF(oss.str().c_str());
+    return toSafeJString(env, oss.str());
 }
 
 JNIEXPORT jint JNICALL

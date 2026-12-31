@@ -2374,6 +2374,7 @@ class DataExportHubController(
             if (lower == "local_adb_last_host" || lower == "local_adb_last_port" ||
                 lower.contains("adb_identity") || lower.contains("adb_rsa") ||
                 lower.contains("broker_registry") || lower.contains("termux_bridge_token") ||
+                lower.contains("voice_asr_token") || lower.contains("asr_models") ||
                 lower.contains("authorized_apps") || lower.contains("app_lock") ||
                 lower.contains("applock") || lower.contains("duress_secret") ||
                 lower.contains("master_secret")
@@ -2383,7 +2384,7 @@ class DataExportHubController(
 
         fun redactSecretsFromText(text: String): String {
             var res = text
-            res = res.replace(Regex("""(mcp_bearer_token|asm_hf_bearer_token|termux_bridge_token|adb_rsa_priv|local_adb_last_host|local_adb_last_port|app_lock_secret|duress_secret)\s*[:=]\s*[^\s,;]+""", RegexOption.IGNORE_CASE), "$1=[REDACTED]")
+            res = res.replace(Regex("""(mcp_bearer_token|asm_hf_bearer_token|termux_bridge_token|voice_asr_token|adb_rsa_priv|local_adb_last_host|local_adb_last_port|app_lock_secret|duress_secret)\s*[:=]\s*[^\s,;]+""", RegexOption.IGNORE_CASE), "$1=[REDACTED]")
             res = res.replace(Regex("""Bearer\s+[A-Za-z0-9._~+/=-]{6,}""", RegexOption.IGNORE_CASE), "Bearer [REDACTED]")
             return res
         }

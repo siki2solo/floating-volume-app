@@ -52,6 +52,43 @@ class LockSettingsSheet(
     private var activeTabIndex: Int = 0 // 0 = FERRITE Lock, 1 = Protected Apps
     private var appsFilterMode: Int = 0 // 0 = All, 1 = Protected, 2 = Stealth
     private var appsSearchQuery: String = ""
+    private val countdownHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var countdownRunnable: Runnable? = null
+
+    private fun stopTempUnlockCountdown() {
+        countdownRunnable?.let { countdownHandler.removeCallbacks(it) }
+        countdownRunnable = null
+    }
+
+    private fun computeBiometricReadinessLabel(): Pair<String, String> {
+        return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            val bm = activity.getSystemService(android.hardware.biometrics.BiometricManager::class.java)
+            when (bm?.canAuthenticate(android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_WEAK)) {
+                android.hardware.biometrics.BiometricManager.BIOMETRIC_SUCCESS ->
+                    "Biometric Ready" to "#10B981"
+                android.hardware.biometrics.BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED ->
+                    "Not Enrolled — Master Lock Fallback Active" to "#F59E0B"
+                else -> "Device Credential Fallback" to "#38BDF8"
+            }
+        } else if (android.os.Build.VERSION.SDK_INT == android.os.Build.VERSION_CODES.Q) {
+            val bm = activity.getSystemService(android.hardware.biometrics.BiometricManager::class.java)
+            @Suppress("DEPRECATION")
+            when (bm?.canAuthenticate()) {
+                android.hardware.biometrics.BiometricManager.BIOMETRIC_SUCCESS ->
+                    "Biometric Ready" to "#10B981"
+                android.hardware.biometrics.BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED ->
+                    "Not Enrolled — Master Lock Fallback Active" to "#F59E0B"
+                else -> "Device Credential Fallback" to "#38BDF8"
+            }
+        } else {
+            val km = activity.getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager
+            if (km?.isDeviceSecure == true) {
+                "Device Credential Fallback" to "#38BDF8"
+            } else {
+                "Not Enrolled — Master Lock Fallback Active" to "#F59E0B"
+            }
+        }
+    }
 
     private fun dp(v: Float): Int = (v * activity.resources.displayMetrics.density + 0.5f).toInt()
 
@@ -75,7 +112,10 @@ class LockSettingsSheet(
         d.setOnDismissListener {
             trackedDialogs.remove(d)
             dialogRepainters.remove(d)
-            if (dialog === d) dialog = null
+            if (dialog === d) {
+                stopTempUnlockCountdown()
+                dialog = null
+            }
         }
     }
 
@@ -670,6 +710,16 @@ class LockSettingsSheet(
         // Security toggles card
         val togglesCard = makeCard(cardBg, strokeHex)
         togglesCard.addView(sectionHeader("Security Options", textPri))
+        val (bioLabel, bioColorHex) = computeBiometricReadinessLabel()
+        togglesCard.addView(TextView(activity).apply {
+            text = bioLabel
+            textSize = 11f
+            setTypeface(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD)
+            setTextColor(Color.parseColor(bioColorHex))
+            setPadding(dp(2f), dp(2f), dp(2f), dp(6f))
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        })
         togglesCard.addView(makeSwitchRow("Device Fingerprint / Keyguard", "Use biometric prompt or screen lock fallback", cfg.biometricEnabled, textPri, textSec) { checked ->
             manager.updatePolicy { it.copy(biometricEnabled = checked) }
             onPolicyChanged()
@@ -1086,10 +1136,18 @@ class LockSettingsSheet(
                     setTypeface(null, Typeface.BOLD)
                     setTextColor(textPri)
                 })
+                val isTempUnlockedNow = rule != null && rule.enabled &&
+                    AppLockManager.isStealthMode(rule.protectionMode) &&
+                    AppLockManager.isTemporaryStealthUnlockActive(rule, android.os.SystemClock.elapsedRealtime())
                 val badgeText = when {
                     rule == null || !rule.enabled -> pkg
-                    AppLockManager.isStealthMode(rule.protectionMode) && AppLockManager.isTemporaryStealthUnlockActive(rule, android.os.SystemClock.elapsedRealtime()) ->
-                        if (rule.tempUnlockUntilScreenOff) "Temp Unlock (Until Screen Off)" else "Temp Unlock Active"
+                    isTempUnlockedNow && rule != null ->
+                        ReadinessDiagnostics.formatTempUnlockRemaining(
+                            nowElapsedMs = android.os.SystemClock.elapsedRealtime(),
+                            setElapsedMs = rule.tempUnlockSetElapsedMs,
+                            untilElapsedMs = rule.tempUnlockUntilElapsedMs,
+                            untilScreenOff = rule.tempUnlockUntilScreenOff
+                        ) ?: "Temp Unlock Active"
                     rule.protectionMode == AppLockManager.ProtectionMode.STEALTH_FAKE_CRASH -> "Stealth · Fake Crash"
                     rule.protectionMode == AppLockManager.ProtectionMode.STEALTH_CUSTOM_MESSAGE -> "Stealth · Custom Message"
                     rule.protectionMode == AppLockManager.ProtectionMode.BIOMETRIC_ONLY -> "Fingerprint / Keyguard"
@@ -1098,11 +1156,19 @@ class LockSettingsSheet(
                     rule.protectionMode == AppLockManager.ProtectionMode.CUSTOM_PATTERN -> "Custom Pattern"
                     else -> "Master Lock"
                 }
-                labels.addView(TextView(activity).apply {
+                val badgeView = TextView(activity).apply {
                     text = badgeText
                     textSize = 11f
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    if (isTempUnlockedNow) {
+                        typeface = android.graphics.Typeface.MONOSPACE
+                        fontFeatureSettings = "tnum"
+                    }
                     setTextColor(
-                        if (rule?.enabled == true && AppLockManager.isStealthMode(rule.protectionMode)) {
+                        if (isTempUnlockedNow) {
+                            Color.parseColor("#38BDF8")
+                        } else if (rule?.enabled == true && AppLockManager.isStealthMode(rule.protectionMode)) {
                             Color.parseColor("#F59E0B")
                         } else if (rule?.enabled == true) {
                             Color.parseColor("#2563EB")
@@ -1110,8 +1176,60 @@ class LockSettingsSheet(
                             textSec
                         }
                     )
-                })
+                }
+                labels.addView(badgeView)
                 topRow.addView(labels, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                if (isTempUnlockedNow && rule != null) {
+                    val relockBtn = Button(activity).apply {
+                        isAllCaps = false
+                        text = "Re-Lock"
+                        textSize = 11f
+                        minWidth = 0
+                        minHeight = dp(48f)
+                        setPadding(dp(10f), 0, dp(10f), 0)
+                        setTextColor(Color.parseColor("#38BDF8"))
+                        background = GradientDrawable().apply {
+                            cornerRadius = dp(8f).toFloat()
+                            setColor(Color.parseColor("#111625"))
+                            setStroke(dp(1f), Color.parseColor("#38BDF8"))
+                        }
+                        setOnClickListener {
+                            manager.clearTemporaryStealthUnlock(pkg)
+                            onPolicyChanged()
+                            stopTempUnlockCountdown()
+                            show(forceSetupWizard = false)
+                        }
+                    }
+                    topRow.addView(relockBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        marginEnd = dp(6f)
+                    })
+                    if (!rule.tempUnlockUntilScreenOff) {
+                        val ticker = object : Runnable {
+                            override fun run() {
+                                if (dialog == null || dialog?.isShowing != true || !isActivitySafe()) {
+                                    stopTempUnlockCountdown()
+                                    return
+                                }
+                                val rem = ReadinessDiagnostics.formatTempUnlockRemaining(
+                                    nowElapsedMs = android.os.SystemClock.elapsedRealtime(),
+                                    setElapsedMs = rule.tempUnlockSetElapsedMs,
+                                    untilElapsedMs = rule.tempUnlockUntilElapsedMs,
+                                    untilScreenOff = false
+                                )
+                                if (rem == null) {
+                                    badgeView.text = "Stealth · Re-Locked"
+                                    stopTempUnlockCountdown()
+                                } else {
+                                    badgeView.text = rem
+                                    countdownHandler.postDelayed(this, 1_000L)
+                                }
+                            }
+                        }
+                        stopTempUnlockCountdown()
+                        countdownRunnable = ticker
+                        countdownHandler.postDelayed(ticker, 1_000L)
+                    }
+                }
                 val sw = Switch(activity).apply {
                     isChecked = rule?.enabled == true
                     minWidth = dp(48f)

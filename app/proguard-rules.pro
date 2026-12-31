@@ -41,12 +41,6 @@
 -keep class com.example.floatingvolume.GamingPresetTileService
 -keep class com.example.floatingvolume.QuickSketchTileService
 -keep class com.example.floatingvolume.SmartScreenshotTileService
--keep class com.example.floatingvolume.StorageHubController
--keep class com.example.floatingvolume.ModelStudioSheet
--keep class com.example.floatingvolume.ModelCompareSheet
--keep class com.example.floatingvolume.LibraryItemViews
--keep class com.example.floatingvolume.NeuralVoiceFacade
--keep class com.example.floatingvolume.HeaderSearchSheet
 
 # Keep LiteRT-LM, MediaPipe UniversalEmbedder, and ML Kit Text Recognition reflection/native bindings (full flavor)
 -keep class com.google.ai.edge.litertlm.** { *; }

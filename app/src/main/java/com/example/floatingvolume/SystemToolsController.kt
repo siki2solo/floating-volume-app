@@ -430,6 +430,10 @@ class SystemToolsController(
     private lateinit var tvShellMeta: TextView
     private lateinit var scrollShellOutput: ScrollView
     private lateinit var tvShellOutput: TextView
+    private val recentShellCommands = mutableListOf<String>()
+    private var recentShellScroll: HorizontalScrollView? = null
+    private var recentShellRow: LinearLayout? = null
+    private var lastReadinessJson: String = ""
 
     fun attach() {
         if (AppLockManager.isDuressSessionActive()) {
@@ -1475,6 +1479,8 @@ class SystemToolsController(
                         (appCtx.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager)
                             ?.isIgnoringBatteryOptimizations(appCtx.packageName) == true
                     }.getOrDefault(false)
+                    val voiceMgr = VoiceModelManager(appCtx)
+                    val voiceFacade = NeuralVoiceFacade(appCtx)
                     val json = ReadinessDiagnostics.buildReadinessJson(
                         ReadinessDiagnostics.ReadinessSnapshot(
                             timestampMs = System.currentTimeMillis(),
@@ -1494,9 +1500,16 @@ class SystemToolsController(
                             daemonRunning = isAdbConnected(),
                             termuxBridgeActive = termuxBridge?.isRunning() == true,
                             logScrubberSelfTestOk = LogScrubber.selfTest(),
-                            privacyStampCacheSize = PrivacyFrameGuard.OutboundFrameStampCache.size()
+                            privacyStampCacheSize = PrivacyFrameGuard.OutboundFrameStampCache.size(),
+                            voiceAsrEdition = if (NativeAsrBridge.isNativeAvailable()) "full" else "core",
+                            voiceInstalledModelCount = runCatching { voiceMgr.installedModelCount() }.getOrDefault(0),
+                            voiceActiveSlotA = voiceFacade.activeAsrSlotA() ?: VoiceLabController.BASELINE_ANDROID_STT,
+                            voiceActiveSlotB = voiceFacade.activeAsrSlotB() ?: "none",
+                            voiceClipCount = runCatching { VoiceLabController.countSavedClips(appCtx) }.getOrDefault(0),
+                            voiceFreeSpaceMb = runCatching { voiceMgr.availableFreeSpaceBytes() / (1024L * 1024L) }.getOrDefault(0L)
                         )
                     )
+                    lastReadinessJson = json
                     val target = java.io.File(
                         java.io.File(appCtx.filesDir, ReadinessDiagnostics.DIAGNOSTICS_SUBDIR),
                         ReadinessDiagnostics.READINESS_FILE_NAME
@@ -1519,7 +1532,91 @@ class SystemToolsController(
                 }
             }
         }
+        val btnCopyReadiness = Button(activity).apply {
+            isAllCaps = false
+            text = "Copy Readiness Summary"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener {
+                if (AppLockManager.isDuressSessionActive()) return@setOnClickListener
+                val summary = lastReadinessJson.ifBlank {
+                    val mem = MemoryPressureAndroidHelper.sample(activity.applicationContext)
+                    val voiceMgr = VoiceModelManager(activity.applicationContext)
+                    val voiceFacade = NeuralVoiceFacade(activity.applicationContext)
+                    ReadinessDiagnostics.buildReadinessJson(
+                        ReadinessDiagnostics.ReadinessSnapshot(
+                            timestampMs = System.currentTimeMillis(),
+                            versionName = BuildConfig.VERSION_NAME,
+                            versionCode = BuildConfig.VERSION_CODE,
+                            apiLevel = Build.VERSION.SDK_INT,
+                            memoryTier = MemoryPressureAndroidHelper.evaluate(activity.applicationContext, 0).tier.name,
+                            memoryReason = "snapshot",
+                            availableRamMb = mem.availableRamMb,
+                            totalRamMb = mem.totalRamMb,
+                            isLowMemory = mem.isLowMemory,
+                            thermalSevere = mem.thermalSevere,
+                            wifiConnected = false,
+                            devOptionsEnabled = false,
+                            batteryUnrestricted = false,
+                            accessibilityEnabled = FloatingAccessibilityService.isRunning(),
+                            daemonRunning = isAdbConnected(),
+                            termuxBridgeActive = termuxBridge?.isRunning() == true,
+                            logScrubberSelfTestOk = LogScrubber.selfTest(),
+                            privacyStampCacheSize = PrivacyFrameGuard.OutboundFrameStampCache.size(),
+                            voiceAsrEdition = if (NativeAsrBridge.isNativeAvailable()) "full" else "core",
+                            voiceInstalledModelCount = runCatching { voiceMgr.installedModelCount() }.getOrDefault(0),
+                            voiceActiveSlotA = voiceFacade.activeAsrSlotA() ?: VoiceLabController.BASELINE_ANDROID_STT,
+                            voiceActiveSlotB = voiceFacade.activeAsrSlotB() ?: "none",
+                            voiceClipCount = runCatching { VoiceLabController.countSavedClips(activity.applicationContext) }.getOrDefault(0),
+                            voiceFreeSpaceMb = runCatching { voiceMgr.availableFreeSpaceBytes() / (1024L * 1024L) }.getOrDefault(0L)
+                        )
+                    )
+                }
+                val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("FERRITE Readiness", summary))
+                tvReadinessStatus.text = "Copied scrubbed readiness summary (${summary.length} B)"
+                tvReadinessStatus.setTextColor(FerriteThemeTokens.ACCENT_CYAN)
+                Toast.makeText(activity, "Readiness summary copied", Toast.LENGTH_SHORT).show()
+            }
+        }
+        val btnResetPositions = Button(activity).apply {
+            isAllCaps = false
+            text = "Reset Floating Positions"
+            minHeight = dp(48)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener {
+                if (AppLockManager.isDuressSessionActive()) return@setOnClickListener
+                val p = FloatingVolumeService.openCanonicalPrefs(activity)
+                p.edit()
+                    .remove(FloatingVolumeService.KEY_POS_X_PORTRAIT)
+                    .remove(FloatingVolumeService.KEY_POS_Y_PORTRAIT)
+                    .remove(FloatingVolumeService.KEY_POS_X_LANDSCAPE)
+                    .remove(FloatingVolumeService.KEY_POS_Y_LANDSCAPE)
+                    .remove(FloatingVolumeService.KEY_BRIGHTNESS_POS_X_PORTRAIT)
+                    .remove(FloatingVolumeService.KEY_BRIGHTNESS_POS_Y_PORTRAIT)
+                    .remove(FloatingVolumeService.KEY_BRIGHTNESS_POS_X_LANDSCAPE)
+                    .remove(FloatingVolumeService.KEY_BRIGHTNESS_POS_Y_LANDSCAPE)
+                    .remove(SmartScreenshotController.KEY_ORB_PORT_X)
+                    .remove(SmartScreenshotController.KEY_ORB_PORT_Y)
+                    .remove(SmartScreenshotController.KEY_ORB_LAND_X)
+                    .remove(SmartScreenshotController.KEY_ORB_LAND_Y)
+                    .remove(LocalAiAgentController.KEY_AI_ORB_PORT_X)
+                    .remove(LocalAiAgentController.KEY_AI_ORB_PORT_Y)
+                    .remove(LocalAiAgentController.KEY_AI_ORB_LAND_X)
+                    .remove(LocalAiAgentController.KEY_AI_ORB_LAND_Y)
+                    .apply()
+                tvReadinessStatus.text = "Floating orb & edge handle positions reset to defaults."
+                tvReadinessStatus.setTextColor(FerriteThemeTokens.STATUS_SUCCESS)
+                Toast.makeText(activity, "Floating positions reset", Toast.LENGTH_SHORT).show()
+            }
+        }
+        themedSecondaryButtons.add(btnCopyReadiness)
+        themedSecondaryButtons.add(btnResetPositions)
         diagBox.addView(btnExportReadiness, matchWrap(top = dp(6)))
+        diagBox.addView(btnCopyReadiness, matchWrap(top = dp(6)))
+        diagBox.addView(btnResetPositions, matchWrap(top = dp(6)))
         diagBox.addView(tvReadinessStatus, matchWrap())
         card.addView(diagBox, matchWrap())
     }
@@ -1926,7 +2023,20 @@ class SystemToolsController(
         runRow.addView(btnCopyShellOutput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(4) })
         runRow.addView(btnSaveShellLog, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(4) })
         runRow.addView(btnClearShellOutput, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        shellCard.addView(runRow, matchWrap(bottom = dp(8)))
+        shellCard.addView(runRow, matchWrap(bottom = dp(6)))
+
+        val histRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val histScroll = HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
+            visibility = View.GONE
+            addView(histRow)
+        }
+        recentShellRow = histRow
+        recentShellScroll = histScroll
+        shellCard.addView(histScroll, matchWrap(bottom = dp(6)))
 
         val filterConsoleRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -4821,6 +4931,37 @@ class SystemToolsController(
         applyTheme(isDark)
     }
 
+    private fun refreshRecentShellChips() {
+        val row = recentShellRow ?: return
+        val scroll = recentShellScroll ?: return
+        row.removeAllViews()
+        if (recentShellCommands.isEmpty()) {
+            scroll.visibility = View.GONE
+            return
+        }
+        scroll.visibility = View.VISIBLE
+        recentShellCommands.forEach { cmd ->
+            val label = if (cmd.length > 26) "${cmd.take(25)}…" else cmd
+            val chip = Button(activity).apply {
+                isAllCaps = false
+                text = label
+                minWidth = 0
+                minHeight = dp(48)
+                setPadding(dp(10), 0, dp(10), 0)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setTextColor(FerriteThemeTokens.ACCENT_CYAN)
+                background = makeRoundedBg("#111625", "#26324A", 10f)
+                setOnClickListener {
+                    etShellCommand.setText(cmd)
+                    etShellCommand.setSelection(cmd.length)
+                }
+            }
+            row.addView(chip, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(6)
+            })
+        }
+    }
+
     // ---- Dual-Mode Shell (UID 2000 or Sandbox sh fallback) ----
 
     private fun runShellCommand(rawCommand: String, skipDangerCheck: Boolean = false) {
@@ -4845,6 +4986,10 @@ class SystemToolsController(
             Toast.makeText(activity, "A command is already running — tap Stop first", Toast.LENGTH_SHORT).show()
             return
         }
+        val updatedHistory = ReadinessDiagnostics.pushShellHistory(recentShellCommands, command)
+        recentShellCommands.clear()
+        recentShellCommands.addAll(updatedHistory)
+        refreshRecentShellChips()
         val useAdb = isAdbConnected()
         shellStopRequested.set(false)
         shellTimedOut.set(false)

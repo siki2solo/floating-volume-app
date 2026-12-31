@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.StatFs
 import android.provider.OpenableColumns
 import java.io.BufferedInputStream
 import java.io.File
@@ -133,6 +134,31 @@ class VoiceModelManager(context: Context) {
         }.getOrDefault(0L)
     }
 
+    fun availableFreeSpaceBytes(): Long {
+        val dir = privateModelsDir()
+        if (!dir.exists()) runCatching { dir.mkdirs() }
+        val probe = if (dir.exists()) dir else appContext.filesDir
+        return runCatching { StatFs(probe.absolutePath).availableBytes.coerceAtLeast(0L) }.getOrDefault(0L)
+    }
+
+    fun getPartialBytes(preset: AsrModelPreset): Long {
+        val baseDir = privateModelsDir()
+        if (!baseDir.exists()) return 0L
+        return runCatching {
+            when (preset.packageType) {
+                AsrPackageType.SINGLE_FILE -> File(baseDir, "${preset.localEntryName}.part").takeIf { it.isFile }?.length() ?: 0L
+                AsrPackageType.ZIP_BUNDLE -> File(baseDir, "${preset.localEntryName}.zip.part").takeIf { it.isFile }?.length() ?: 0L
+                AsrPackageType.MULTI_FILE_MANIFEST -> {
+                    val destDir = File(baseDir, preset.localEntryName)
+                    if (!destDir.exists()) 0L
+                    else destDir.walkTopDown().filter { it.isFile && it.name.endsWith(".part") }.sumOf { it.length().coerceAtLeast(0L) }
+                }
+            }
+        }.getOrDefault(0L)
+    }
+
+    fun installedModelCount(): Int = listInstalledPresetIds().size
+
     fun pauseDownload(presetId: String) {
         pausedFlags[presetId]?.set(true)
         val conn = activeConnections[presetId]
@@ -236,6 +262,23 @@ class VoiceModelManager(context: Context) {
                 val baseCanonical = baseDir.canonicalPath
                 require(VoiceLabCore.isSafeZipEntryPath(baseCanonical, preset.localEntryName)) {
                     "Invalid local entry name"
+                }
+
+                // Pre-flight StatFs free-space check before opening any HTTPS stream
+                val expectedBytes = when (preset.packageType) {
+                    AsrPackageType.MULTI_FILE_MANIFEST -> preset.manifestFiles.sumOf { it.expectedBytes.coerceAtLeast(0L) }
+                    else -> estimatePresetBytes(preset)
+                }
+                val existingPart = getPartialBytes(preset)
+                val remainingEstimate = if (expectedBytes > 0L) (expectedBytes - existingPart).coerceAtLeast(0L) else 0L
+                val availBytes = runCatching { StatFs(baseDir.absolutePath).availableBytes.coerceAtLeast(0L) }.getOrDefault(Long.MAX_VALUE)
+                val spaceCheck = SharedMicFanOutCore.hasEnoughFreeSpace(
+                    availableBytes = availBytes,
+                    expectedModelBytes = remainingEstimate,
+                    isZipBundle = preset.packageType == AsrPackageType.ZIP_BUNDLE
+                )
+                if (!spaceCheck.allowed) {
+                    throw IllegalStateException(spaceCheck.message)
                 }
 
                 when (preset.packageType) {
@@ -354,8 +397,15 @@ class VoiceModelManager(context: Context) {
                         )
                     )
                 } else {
-                    val safeMsg = LogScrubber.scrub(formatDownloadFailure(t))
-                    emit(onProgress, AsrDownloadProgress(preset.id, AsrDownloadPhase.ERROR, error = safeMsg))
+                    val partialBytes = getPartialBytes(preset)
+                    val baseErr = LogScrubber.scrub(formatDownloadFailure(t))
+                    val safeMsg = if (partialBytes > 0L) {
+                        val mb = String.format(Locale.US, "%.1f", partialBytes / (1024.0 * 1024.0))
+                        "$baseErr — saved $mb MB (.part); tap Retry to resume"
+                    } else {
+                        baseErr
+                    }
+                    emit(onProgress, AsrDownloadProgress(preset.id, AsrDownloadPhase.ERROR, downloadedBytes = partialBytes, error = safeMsg))
                 }
             } finally {
                 activeConnections.remove(preset.id)?.let { runCatching { it.disconnect() } }
@@ -637,7 +687,7 @@ class VoiceModelManager(context: Context) {
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
                 useCaches = false
-                setRequestProperty("User-Agent", "Ferrite-Android-VoiceLab/7.9.1")
+                setRequestProperty("User-Agent", "Ferrite-Android-VoiceLab/8.0")
                 if (rangeStart > 0L) {
                     setRequestProperty("Range", "bytes=$rangeStart-")
                 }
@@ -772,5 +822,16 @@ class VoiceModelManager(context: Context) {
         const val READ_TIMEOUT_MS = 30_000
         private const val MAX_REDIRECTS = 5
         private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
+        private fun estimatePresetBytes(preset: AsrModelPreset): Long {
+            val raw = preset.sizeLabel.trim().uppercase(Locale.US)
+            val m = Regex("""(d+(?:.d+)?)s*(GB|MB|KB)""").find(raw) ?: return 0L
+            val num = m.groupValues[1].toDoubleOrNull() ?: return 0L
+            return when (m.groupValues[2]) {
+                "GB" -> (num * 1024.0 * 1024.0 * 1024.0).toLong()
+                "MB" -> (num * 1024.0 * 1024.0).toLong()
+                "KB" -> (num * 1024.0).toLong()
+                else -> 0L
+            }.coerceAtLeast(0L)
+        }
     }
 }

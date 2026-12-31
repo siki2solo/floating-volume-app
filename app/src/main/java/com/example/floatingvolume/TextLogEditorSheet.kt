@@ -263,9 +263,52 @@ class TextLogEditorSheet(
         val btnSave = makeActionButton("Save", dark, primary = true) { }
         btnSave.isEnabled = false
         btnSave.visibility = if (effectiveReadOnly) View.GONE else View.VISIBLE
-        val btnClose = makeActionButton("Close", dark, primary = false) {
-            runCatching { dialog.dismiss() }
+        var savedBaselineText: String = ""
+        var isDirty = false
+        var suppressDirtyCheck = false
+        val requestCloseWithGuard = {
+            if (!isDirty || effectiveReadOnly || isClosed.get()) {
+                isDirty = false
+                runCatching { dialog.dismiss() }
+            } else if (isActivitySafe()) {
+                FerriteDialogCompat.showDialog(
+                    context = activity,
+                    isDark = isDarkThemeProvider(),
+                    title = "Discard unsaved changes?",
+                    message = "Your edits have not been saved yet.",
+                    positiveLabel = "Discard",
+                    onPositive = {
+                        isDirty = false
+                        runCatching { dialog.dismiss() }
+                    },
+                    negativeLabel = "Keep Editing"
+                )
+            } else {
+                isDirty = false
+                runCatching { dialog.dismiss() }
+            }
         }
+        val btnClose = makeActionButton("Close", dark, primary = false) {
+            requestCloseWithGuard()
+        }
+        dialog.setCanceledOnTouchOutside(false)
+        dialog.setOnKeyListener { _, keyCode, event ->
+            if (keyCode == android.view.KeyEvent.KEYCODE_BACK && event.action == android.view.KeyEvent.ACTION_UP && isDirty && !effectiveReadOnly && !isClosed.get()) {
+                requestCloseWithGuard()
+                true
+            } else {
+                false
+            }
+        }
+        editor.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                if (suppressDirtyCheck || effectiveReadOnly) return
+                isDirty = (s?.toString().orEmpty() != savedBaselineText)
+                btnSave.text = if (isDirty) "Save *" else "Save"
+            }
+        })
         btnRow.addView(btnCopy, weighted(0.9f, dp(6)))
         btnRow.addView(btnDigests, weighted(1f, dp(6)))
         if (!effectiveReadOnly) {
@@ -349,6 +392,9 @@ class TextLogEditorSheet(
                     if (isClosed.get() || !dialog.isShowing) return@post
                     btnSave.isEnabled = true
                     if (err == null) {
+                        savedBaselineText = String(payload, Charsets.UTF_8)
+                        isDirty = false
+                        btnSave.text = "Save"
                         statusTv.text = "Saved ${formatBytes(payload.size.toLong())} atomically"
                         Toast.makeText(activity, "Saved", Toast.LENGTH_SHORT).show()
                         onSaved()
@@ -376,12 +422,17 @@ class TextLogEditorSheet(
                 if (isClosed.get() || !dialog.isShowing) return@post
                 when (loaded.status) {
                     LoadStatus.OK -> {
+                        suppressDirtyCheck = true
+                        savedBaselineText = loaded.text
+                        isDirty = false
+                        btnSave.text = "Save"
                         val ext = title.substringAfterLast('.', "").lowercase(Locale.ROOT)
                         if (loaded.text.length <= 262_144 && ext in setOf("json", "xml", "kt", "log", "md")) {
                             editor.setText(buildSyntaxSpannable(loaded.text, ext, isDarkThemeProvider()))
                         } else {
                             editor.setText(loaded.text)
                         }
+                        suppressDirtyCheck = false
                         editor.isEnabled = true
                         btnSave.isEnabled = !effectiveReadOnly
                         statusTv.text = "${formatBytes(loaded.byteSize)} • ${loaded.text.count { it == '\n' } + 1} line(s) • UTF-8"

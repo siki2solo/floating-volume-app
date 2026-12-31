@@ -23,6 +23,9 @@ class FerriteBrokerProvider : ContentProvider() {
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
         val ctx = context ?: return errorBundle("UNAVAILABLE", "Context unavailable")
+        if (isDuressFacadeActive()) {
+            return buildDuressDecoyBundle(method)
+        }
         val callingUid = Binder.getCallingUid()
         val packages = runCatching { ctx.packageManager.getPackagesForUid(callingUid) }.getOrNull()
         val callerPkg = packages?.firstOrNull()?.takeIf { LocalAdbEngine.validatePackageName(it) }
@@ -68,10 +71,6 @@ class FerriteBrokerProvider : ContentProvider() {
         if (command.isBlank() || command.contains('\u0000') || command.toByteArray(Charsets.UTF_8).size > MAX_COMMAND_BYTES) {
             BrokerAuthRegistry.recordAudit(callerPkg, command, -1, "INVALID_CMD")
             return errorBundle("INVALID_COMMAND", "Command must be non-empty, <= 16 KB, and free of NUL bytes.")
-        }
-
-        if (isDuressFacadeActive()) {
-            return buildDuressDecoyBundle(method)
         }
 
         val prefs = FloatingVolumeService.openCanonicalPrefs(ctx)

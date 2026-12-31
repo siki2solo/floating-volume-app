@@ -25,8 +25,8 @@ import com.example.floatingvolume.gamehub.CrosshairOverlayController
 /**
  * Lightweight transparent trampoline Activity for external app BiometricPrompt / Keyguard auth.
  *
- * Manifest flags: exported=false, excludeFromRecents=true, noHistory=true,
- * launchMode=singleInstance, taskAffinity=${applicationId}.lock_auth.
+ * Manifest flags: exported=false, excludeFromRecents=true,
+ * launchMode=singleTop, taskAffinity=${applicationId}.lock_auth (noHistory intentionally omitted so slow PIN/biometric UI survives).
  *
  * Gives its root view an opaque FLAG_SECURE backing while authenticating so zero frames of the
  * blocked app flash behind it, yields DeviceAppLockOverlay WITHOUT releasing AudioGuard, and
@@ -42,6 +42,9 @@ class LockAuthActivity : Activity() {
     private var authCompletedSuccess: Boolean = false
     private var authLaunched: Boolean = false
     private var waitingForSystemCredential: Boolean = false
+    private var credentialIntentDispatched: Boolean = false
+    private var credentialResultReceived: Boolean = false
+    private var credentialWatchdog: Runnable? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -69,6 +72,14 @@ class LockAuthActivity : Activity() {
         super.onResume()
         DeviceAppLockOverlay.notifyAuthActivityActive(true)
         runCatching { CrosshairOverlayController.hideTouchLock() }
+        if (credentialIntentDispatched && !credentialResultReceived && !authCompletedSuccess) {
+            // System credential UI closed/dropped without firing onActivityResult — recover cleanly
+            waitingForSystemCredential = false
+            credentialIntentDispatched = false
+            clearCredentialWatchdog()
+            finishWithFailure(requestMasterFallback = false)
+            return
+        }
         if (!authLaunched) {
             authLaunched = true
             uiHandler.post { launchBiometricOrKeyguard() }
@@ -206,10 +217,15 @@ class LockAuthActivity : Activity() {
         )
         if (confirmIntent != null) {
             waitingForSystemCredential = true
+            credentialIntentDispatched = true
+            credentialResultReceived = false
+            scheduleCredentialWatchdog()
             @Suppress("DEPRECATION")
             runCatching { startActivityForResult(confirmIntent, REQ_DEVICE_CREDENTIAL) }
                 .onFailure {
+                    clearCredentialWatchdog()
                     waitingForSystemCredential = false
+                    credentialIntentDispatched = false
                     finishWithFailure(requestMasterFallback = true)
                 }
         } else {
@@ -217,12 +233,33 @@ class LockAuthActivity : Activity() {
         }
     }
 
+    private fun scheduleCredentialWatchdog() {
+        clearCredentialWatchdog()
+        val r = Runnable {
+            if (!authCompletedSuccess && !credentialResultReceived && waitingForSystemCredential) {
+                waitingForSystemCredential = false
+                credentialIntentDispatched = false
+                finishWithFailure(requestMasterFallback = false)
+            }
+        }
+        credentialWatchdog = r
+        uiHandler.postDelayed(r, CREDENTIAL_WAIT_TIMEOUT_MS)
+    }
+
+    private fun clearCredentialWatchdog() {
+        credentialWatchdog?.let { uiHandler.removeCallbacks(it) }
+        credentialWatchdog = null
+    }
+
     @Deprecated("Required for API 26-28 Keyguard fallback trampoline")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
         @Suppress("DEPRECATION")
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_DEVICE_CREDENTIAL) {
+            credentialResultReceived = true
+            credentialIntentDispatched = false
             waitingForSystemCredential = false
+            clearCredentialWatchdog()
             if (resultCode == RESULT_OK) {
                 finishWithSuccess()
             } else {
@@ -235,6 +272,8 @@ class LockAuthActivity : Activity() {
         if (authCompletedSuccess) return
         authCompletedSuccess = true
         waitingForSystemCredential = false
+        credentialIntentDispatched = false
+        clearCredentialWatchdog()
         DeviceAppLockOverlay.clearAuthYieldLease()
         DeviceAppLockOverlay.onExternalAuthResult(targetPkg, isAntiTamper, success = true, requestMasterFallback = false)
         finish()
@@ -249,6 +288,8 @@ class LockAuthActivity : Activity() {
     private fun finishWithFailure(requestMasterFallback: Boolean) {
         if (authCompletedSuccess) return
         waitingForSystemCredential = false
+        credentialIntentDispatched = false
+        clearCredentialWatchdog()
         DeviceAppLockOverlay.clearAuthYieldLease()
         DeviceAppLockOverlay.onExternalAuthResult(targetPkg, isAntiTamper, success = false, requestMasterFallback = requestMasterFallback)
         finish()
@@ -261,6 +302,7 @@ class LockAuthActivity : Activity() {
     }
 
     override fun onDestroy() {
+        clearCredentialWatchdog()
         cancelSignal?.cancel()
         cancelSignal = null
         // Only clear the ~50s yield lease on genuine finish — never while waiting for system credential UI.
@@ -278,5 +320,6 @@ class LockAuthActivity : Activity() {
         const val EXTRA_APP_LABEL = "extra_lock_auth_label"
         const val EXTRA_IS_ANTI_TAMPER = "extra_lock_auth_anti_tamper"
         private const val REQ_DEVICE_CREDENTIAL = 4107
+        private const val CREDENTIAL_WAIT_TIMEOUT_MS = 45_000L
     }
 }

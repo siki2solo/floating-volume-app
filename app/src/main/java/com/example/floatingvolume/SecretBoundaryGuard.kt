@@ -19,18 +19,22 @@ object SecretBoundaryGuard {
     const val DIR_ADB_IDENTITY = "adb_identity"
     const val DIR_BROKER_REGISTRY = "broker_registry"
     const val DIR_APP_LOCK = "app_lock"
+    const val DIR_ASR_MODELS = "asr_models"
 
     val EXCLUDED_DIRS: Set<String> = linkedSetOf(
         DIR_ADB_IDENTITY,
         DIR_BROKER_REGISTRY,
-        DIR_APP_LOCK
+        DIR_APP_LOCK,
+        DIR_ASR_MODELS
     )
 
     private val SENSITIVE_KEY_MARKERS: List<String> = listOf(
         "adb_identity",
         "broker_registry",
         "app_lock",
+        "asr_models",
         "termux_bridge_token",
+        "voice_asr_token",
         "daemon_session",
         "master_secret",
         "duress_secret",

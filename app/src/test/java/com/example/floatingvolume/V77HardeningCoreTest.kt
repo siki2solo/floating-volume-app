@@ -218,4 +218,104 @@ class V77HardeningCoreTest {
         assertFalse(json.contains(secret))
         assertTrue(json.contains("[REDACTED]"))
     }
+
+    @Test
+    fun secretBoundaryGuard_excludesAsrModelsAndFlagsVoiceToken() {
+        assertTrue(SecretBoundaryGuard.EXCLUDED_DIRS.contains(SecretBoundaryGuard.DIR_ASR_MODELS))
+        assertTrue(SecretBoundaryGuard.isExcludedPath("/data/user/0/pkg/no_backup/asr_models/tiny.bin"))
+        assertTrue(SecretBoundaryGuard.isExcludedPath("../asr_models/model.onnx"))
+        assertTrue(SecretBoundaryGuard.isExcludedPath("foo\\asr_models\\bar"))
+        assertFalse(SecretBoundaryGuard.isExcludedPath("/data/user/0/pkg/files/notes.txt"))
+        assertTrue(SecretBoundaryGuard.isSensitiveKey("voice_asr_token"))
+        assertTrue(SecretBoundaryGuard.isSensitiveKey("ASR_MODELS_CACHE"))
+        assertFalse(SecretBoundaryGuard.isSensitiveKey("volume_step_size"))
+    }
+
+    @Test
+    fun readinessDiagnostics_emitsScrubbedVoiceSection() {
+        val secret = "hf_VoiceReadinessSecret123456"
+        val json = ReadinessDiagnostics.buildReadinessJson(
+            ReadinessDiagnostics.ReadinessSnapshot(
+                timestampMs = 1_735_000_000_000L,
+                versionName = "8.0",
+                versionCode = 49,
+                apiLevel = 35,
+                memoryTier = "NORMAL",
+                memoryReason = "ok",
+                availableRamMb = 2400,
+                totalRamMb = 6144,
+                isLowMemory = false,
+                thermalSevere = false,
+                wifiConnected = true,
+                devOptionsEnabled = true,
+                batteryUnrestricted = true,
+                accessibilityEnabled = true,
+                daemonRunning = false,
+                termuxBridgeActive = false,
+                logScrubberSelfTestOk = true,
+                privacyStampCacheSize = 0,
+                voiceAsrEdition = "full-native",
+                voiceInstalledModelCount = 2,
+                voiceActiveSlotA = "whisper-tiny-q5_1 \"ok\"",
+                voiceActiveSlotB = "bearer $secret",
+                voiceClipCount = 3,
+                voiceFreeSpaceMb = 4096L
+            )
+        )
+        assertTrue(json.contains("\"voice\": {"))
+        assertTrue(json.contains("\"edition\": \"full-native\""))
+        assertTrue(json.contains("\"installedModels\": 2"))
+        assertTrue(json.contains("\"savedClips\": 3"))
+        assertTrue(json.contains("\"freeSpaceMb\": 4096"))
+        assertTrue(json.contains("\\\"ok\\\""))
+        assertFalse(json.contains(secret))
+    }
+
+    @Test
+    fun readinessDiagnostics_pushShellHistoryDedupsCapsAndDropsSecrets() {
+        var hist = emptyList<String>()
+        hist = ReadinessDiagnostics.pushShellHistory(hist, "dumpsys battery")
+        hist = ReadinessDiagnostics.pushShellHistory(hist, "getprop ro.build.version.release")
+        hist = ReadinessDiagnostics.pushShellHistory(hist, "dumpsys battery")
+        assertEquals(listOf("dumpsys battery", "getprop ro.build.version.release"), hist)
+
+        // Secret-bearing commands are dropped
+        val afterSecret = ReadinessDiagnostics.pushShellHistory(hist, "export voice_asr_token=abc123")
+        assertEquals(hist, afterSecret)
+        val afterBearer = ReadinessDiagnostics.pushShellHistory(hist, "curl -H 'Authorization: Bearer secret'")
+        assertEquals(hist, afterBearer)
+
+        // Strict 5-item cap
+        hist = ReadinessDiagnostics.pushShellHistory(hist, "cmd3")
+        hist = ReadinessDiagnostics.pushShellHistory(hist, "cmd4")
+        hist = ReadinessDiagnostics.pushShellHistory(hist, "cmd5")
+        hist = ReadinessDiagnostics.pushShellHistory(hist, "cmd6")
+        assertEquals(ReadinessDiagnostics.MAX_SHELL_HISTORY, hist.size)
+        assertEquals("cmd6", hist.first())
+        assertFalse(hist.contains("getprop ro.build.version.release"))
+    }
+
+    @Test
+    fun readinessDiagnostics_formatTempUnlockRemainingHandlesAllCases() {
+        assertEquals(
+            "Until Screen Off",
+            ReadinessDiagnostics.formatTempUnlockRemaining(1000L, 500L, 0L, untilScreenOff = true)
+        )
+        assertEquals(
+            "2m 05s left",
+            ReadinessDiagnostics.formatTempUnlockRemaining(10_000L, 5_000L, 135_000L, untilScreenOff = false)
+        )
+        assertEquals(
+            "9s left",
+            ReadinessDiagnostics.formatTempUnlockRemaining(10_000L, 5_000L, 18_200L, untilScreenOff = false)
+        )
+        assertEquals(
+            null,
+            ReadinessDiagnostics.formatTempUnlockRemaining(20_000L, 5_000L, 20_000L, untilScreenOff = false)
+        )
+        assertEquals(
+            null,
+            ReadinessDiagnostics.formatTempUnlockRemaining(4_000L, 5_000L, 20_000L, untilScreenOff = false)
+        )
+    }
 }

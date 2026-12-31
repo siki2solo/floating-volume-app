@@ -1077,9 +1077,22 @@ class SmartScreenshotController(
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 val opts = ActivityOptions.makeBasic()
-                    .setPendingIntentCreatorBackgroundActivityStartMode(
+                if (Build.VERSION.SDK_INT >= 36) {
+                    // API 36: MODE_BACKGROUND_ACTIVITY_START_ALLOW_IF_VISIBLE == 4 (compileSdk=35 safe)
+                    runCatching {
+                        opts.setPendingIntentCreatorBackgroundActivityStartMode(4)
+                    }.onFailure {
+                        @Suppress("DEPRECATION")
+                        opts.setPendingIntentCreatorBackgroundActivityStartMode(
+                            ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                        )
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    opts.setPendingIntentCreatorBackgroundActivityStartMode(
                         ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
                     )
+                }
                 pendingIntent.send(context, 0, null, null, null, null, opts.toBundle())
             } else {
                 context.startActivity(intent)
