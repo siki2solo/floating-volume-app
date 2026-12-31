@@ -7,6 +7,7 @@ import java.io.File
  * Full-flavor facade for optional offline neural ASR (Qwen3-ASR) and neural TTS
  * (Kokoro / Qwen3-TTS) model slots. Falls back cleanly to Android system
  * SpeechRecognizer / TextToSpeech whenever no neural weights are installed.
+ * NeuralVoiceFacade manages neural model slots and fallback hint strings, while live in-process Whisper.cpp / Vosk / Sherpa-ONNX runs in NativeAsrBridge.kt.
  */
 class NeuralVoiceFacade(private val appContext: Context) {
 

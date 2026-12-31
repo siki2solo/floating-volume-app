@@ -413,25 +413,38 @@ object ModelStudioSheet {
             llamaCard.addView(loadRow)
 
             val etLora = EditText(context).apply {
-                hint = "Optional LoRA adapter path"
+                hint = "LoRA adapter path (Pending native support)"
                 setText(working.loraAdapterPath)
-                setTextColor(fg)
+                setTextColor(muted)
                 setHintTextColor(muted)
+                isEnabled = false
+                isFocusable = false
+                isFocusableInTouchMode = false
+                alpha = 0.65f
                 minHeight = dp(48)
                 textSize = 12f
             }
             val etDraft = EditText(context).apply {
-                hint = "Optional Draft Model path (MTP / DFlash2)"
+                hint = "Draft model path (Pending native support)"
                 setText(working.draftModelPath)
-                setTextColor(fg)
+                setTextColor(muted)
                 setHintTextColor(muted)
+                isEnabled = false
+                isFocusable = false
+                isFocusableInTouchMode = false
+                alpha = 0.65f
                 minHeight = dp(48)
                 textSize = 12f
             }
+            val tvPending = TextView(context).apply {
+                text = "Pending native support: LoRA, Draft Model, Chat Template override, and CPU core pinning."
+                textSize = 11f
+                setTextColor(muted)
+                setPadding(0, dp(4), 0, 0)
+            }
             llamaCard.addView(etLora)
             llamaCard.addView(etDraft)
-
-            root.tag = Pair(etLora, etDraft)
+            llamaCard.addView(tvPending)
         }
 
         scroll.addView(content)
@@ -462,16 +475,11 @@ object ModelStudioSheet {
             setOnClickListener {
                 val seedVal = etSeed.text.toString().trim().toIntOrNull() ?: -1
                 val stops = etStops.text.toString().split(",").map { it.trim() }.filter { it.isNotEmpty() }
-                val pair = root.tag as? Pair<*, *>
-                val lora = (pair?.first as? EditText)?.text?.toString()?.trim().orEmpty()
-                val draft = (pair?.second as? EditText)?.text?.toString()?.trim().orEmpty()
                 val saved = orchestrator.saveStudioProfile(
                     working.copy(
                         systemPrompt = etSystemPrompt.text.toString().trim().ifEmpty { working.systemPrompt },
                         seed = seedVal,
-                        stopSequences = stops,
-                        loraAdapterPath = lora.ifEmpty { working.loraAdapterPath },
-                        draftModelPath = draft.ifEmpty { working.draftModelPath }
+                        stopSequences = stops
                     )
                 )
                 onApplied(saved)

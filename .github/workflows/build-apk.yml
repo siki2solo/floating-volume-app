@@ -291,7 +291,10 @@ jobs:
           assert "PBKDF2_ITERATIONS = 310_000" in alm, "AppLockManager PBKDF2 below 310k"
           eb = pathlib.Path("app/src/main/java/com/example/floatingvolume/EncryptedBackupCodec.kt").read_text()
           assert "PBKDF2_ITERATIONS = 310_000" in eb, "EncryptedBackupCodec PBKDF2 below 310k"
-          print("OK: all Ferrite v7.6 static invariants passed.")
+          gradle_txt = pathlib.Path("app/build.gradle.kts").read_text()
+          ver_match = re.search(r'versionName\s*=\s*"([^"]+)"', gradle_txt)
+          ver = ver_match.group(1) if ver_match else "unknown"
+          print(f"OK: all Ferrite v{ver} static invariants passed.")
           PY
 
       - name: Run JVM Unit Tests (Full & Core)

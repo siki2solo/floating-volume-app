@@ -1,4 +1,4 @@
-# Ferrite Architecture & Quality Overhaul Status (v7.7)
+# Ferrite Architecture & Quality Overhaul Status (v8.1)
 
 ## Implemented Immediately
 - **Wave 0 Security, Manifest & CI Gates**
@@ -32,3 +32,6 @@
 ## v7.7 Hardening & AI Grounding (Pass 1 + Pass 2)
 - **Pass 1**: Added `MemoryPressureGuard.kt` (+ API 34+/29+ `MemoryPressureAndroidHelper.kt`), `LogScrubber.kt` (512-entry LRU, Luhn PAN, word-boundary short tokens, `selfTest()`), `PrivacyFrameGuard.kt` (+ single-copy `#E4E9EF` `PrivacyFrameAndroidHelper.kt`, 32x32 luma check, 64-entry SHA-256 stamp LRU), `ReadinessDiagnostics.kt` (+ `48dp+` Export Readiness JSON button in `SystemToolsController`), hardened `TermuxHttpBridge.kt` (`Origin` 403, strict `host:port`, `Transfer-Encoding` 400, 1 MB / 16 KB body split), and `V77HardeningCoreTest.kt`.
 - **Pass 2**: Preserved `flagDefault|flagReportViewIds|flagRetrieveInteractiveWindows|flagInputMethodEditor` in `accessibility_service_config.xml` (+ API 33+ `FLAG_INPUT_METHOD_EDITOR` in `onServiceConnected()`), added `TypedTextMatcher.kt` (4-level typing cascade + hard password/secret clipboard ban), `AgentGroundingCore.kt` (Set-of-Mark `1..48`, `DELTA:` diff with `>65%` full fallback, `7,200`-char cap, `StaleTreeVerifier` with `85 ms` settle / `12 dp` tolerance, `DispatchStateGuard` no-retry lock), `V77AgentGroundingTest.kt`, and bumped `versionCode = 45`, `versionName = "7.7"`.
+
+## v8.1 Consistency Cleanup Pass
+- Aligned native `nativeLoadModelStudioEx` JNI knobs (wired `nBatch`, `nUbatch`, `flashAttn`, `loadMode`, `minP`, `seed`; marked `tmplOverride`, `loraPath`, `draftPath`, and `corePinMode` as Pending native support in `ModelStudioSheet.kt`), documented reserved ARM64 NEON assembly symbols, updated stale PBKDF2/Chess/NeuralVoiceFacade KDocs, made the CI static-invariants banner parse `versionName` dynamically from `app/build.gradle.kts`, and bumped to `versionCode = 50`, `versionName = "8.1"`.

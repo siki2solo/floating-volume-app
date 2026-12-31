@@ -4,10 +4,10 @@ import kotlin.math.abs
 import kotlin.random.Random
 
 /**
- * Pure-Kotlin Chess engine (~1400-1800 Elo on mobile depth 5-7, 0 KB native bloat):
+ * Pure-Kotlin Chess engine (unthrottled mobile depth 5-7 estimate ~1400-1800 Elo, 0 KB native bloat):
  * - Alpha-beta + quiescence + MVV-LVA + bounded transposition table
  * - Tapered piece-square evaluation + endgame king activity
- * - Multi-PV line extraction + 20 human-like bot personas across 400..2050 Elo
+ * - Multi-PV line extraction + 20 human-like bot personas across 420..2080 Elo
  */
 object ChessEngineCore {
 

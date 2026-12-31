@@ -772,7 +772,7 @@ class AppLockManager(
     }
 
     /**
-     * Off-main-thread 120k-round PBKDF2 verification with input debounce guard.
+     * Off-main-thread 310k-round PBKDF2 verification (PBKDF2_ITERATIONS) with input debounce guard.
      */
     fun verifyMasterOrDuressAsync(
         candidate: String,

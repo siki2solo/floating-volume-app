@@ -28,6 +28,9 @@
 
 extern "C" {
 #if defined(__aarch64__)
+// Reserved ARM64 NEON kernels exported by llm_asm_arm64_neon.S.
+// Currently not invoked inside runInferenceLoop (llama.cpp executes its own ggml kernels);
+// symbols are retained for future direct wiring and static/object completeness.
 float ferrite_asm_q8_0_vec_dot(const void* q8_weights, const void* q8_activations, int64_t num_blocks);
 float ferrite_asm_q4_0_vec_dot(const void* q4_weights, const void* q8_activations, int64_t num_blocks);
 float ferrite_asm_q4_k_vec_dot(const void* q4_k_weights, const void* q8_activations, int64_t num_super_blocks);
@@ -215,16 +218,48 @@ struct HasNoMmapField : std::false_type {};
 template <typename T>
 struct HasNoMmapField<T, std::void_t<decltype(std::declval<T>().no_mmap)>> : std::true_type {};
 
+template <typename T, typename = void>
+struct HasNUbatchField : std::false_type {};
 template <typename T>
-inline void configureModelParamsCompat(T& mparams) {
+struct HasNUbatchField<T, std::void_t<decltype(std::declval<T>().n_ubatch)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct HasFlashAttnTypeField : std::false_type {};
+template <typename T>
+struct HasFlashAttnTypeField<T, std::void_t<decltype(std::declval<T>().flash_attn_type)>> : std::true_type {};
+
+template <typename T, typename = void>
+struct HasFlashAttnBoolField : std::false_type {};
+template <typename T>
+struct HasFlashAttnBoolField<T, std::void_t<decltype(std::declval<T>().flash_attn)>> : std::true_type {};
+
+template <typename T>
+inline void configureModelParamsCompat(T& mparams, int loadMode = 0) {
+    // Kotlin ModelLoadMode ordinal mapping: 0 = MMAP, 1 = MLOCK, 2 = STANDARD (no mmap)
+    const bool useMmap = (loadMode != 2);
+    const bool useMlock = (loadMode == 1);
     if constexpr (HasUseMmapField<T>::value) {
-        mparams.use_mmap = true;
+        mparams.use_mmap = useMmap;
     }
     if constexpr (HasUseMlockField<T>::value) {
-        mparams.use_mlock = false;
+        mparams.use_mlock = useMlock;
     }
     if constexpr (HasNoMmapField<T>::value) {
-        mparams.no_mmap = false;
+        mparams.no_mmap = !useMmap;
+    }
+}
+
+template <typename T>
+inline void configureStudioContextParamsCompat(T& cparams, int safeBatch, int safeUbatch, bool flashAttn) {
+    cparams.n_batch = static_cast<uint32_t>(std::max(1, std::min(safeBatch, static_cast<int>(cparams.n_ctx))));
+    if constexpr (HasNUbatchField<T>::value) {
+        cparams.n_ubatch = static_cast<uint32_t>(std::max(1, std::min(safeUbatch, static_cast<int>(cparams.n_batch))));
+    }
+    if constexpr (HasFlashAttnTypeField<T>::value) {
+        using FaType = std::decay_t<decltype(cparams.flash_attn_type)>;
+        cparams.flash_attn_type = static_cast<FaType>(flashAttn ? 1 : 0);
+    } else if constexpr (HasFlashAttnBoolField<T>::value) {
+        cparams.flash_attn = flashAttn;
     }
 }
 
@@ -235,6 +270,8 @@ struct LlmAsmHandle {
 
     int nCtx = 2048;
     int nThreads = 4;
+    float minP = 0.0f;
+    int seed = -1;
     std::string modelDesc;
     std::string mmprojPath;
     std::string lastError;
@@ -495,8 +532,12 @@ static int runInferenceLoop(
     llama_sampler_chain_add(sampler, createPenaltiesSamplerCompat(64, clampedRepeat, clampedPresence));
     llama_sampler_chain_add(sampler, llama_sampler_init_top_k(clampedTopK));
     llama_sampler_chain_add(sampler, llama_sampler_init_top_p(std::clamp(topP, 0.30f, 1.00f), 1));
+    if (handle->minP > 0.0f) {
+        llama_sampler_chain_add(sampler, llama_sampler_init_min_p(std::clamp(handle->minP, 0.0f, 1.0f), 1));
+    }
     llama_sampler_chain_add(sampler, llama_sampler_init_temp(std::clamp(temperature, 0.01f, 1.50f)));
-    llama_sampler_chain_add(sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+    const uint32_t distSeed = (handle->seed >= 0) ? static_cast<uint32_t>(handle->seed) : LLAMA_DEFAULT_SEED;
+    llama_sampler_chain_add(sampler, llama_sampler_init_dist(distSeed));
 
     llama_batch nextBatch = llama_batch_init(1, 0, 1);
     std::string utf8Carry;
@@ -555,6 +596,8 @@ static int runInferenceLoop(
 struct LlmAsmHandle {
     int nCtx = 2048;
     int nThreads = 4;
+    float minP = 0.0f;
+    int seed = -1;
     std::string lastError = "llama.cpp + libmtmd sources were not bundled at native build time.";
     std::atomic<bool> cancelRequested{false};
     std::mutex sessionMutex;
@@ -562,19 +605,19 @@ struct LlmAsmHandle {
 
 #endif
 
-} // namespace
-
-extern "C" {
-
-JNIEXPORT jlong JNICALL
-Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeLoadModelEx(
+static jlong loadModelInternal(
     JNIEnv* env,
-    jobject /* thiz */,
     jstring jModelPath,
     jstring jMmprojPath,
     jint nCtx,
     jint nThreads,
-    jint kvPrecision
+    jint kvPrecision,
+    bool flashAttn,
+    int loadMode,
+    int nBatch,
+    int nUbatch,
+    float minP,
+    int seed
 ) {
     auto* handle = new LlmAsmHandle();
     const std::string modelPath = jstringToUtf8(env, jModelPath);
@@ -583,15 +626,17 @@ Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeLoadModelEx(
     handle->nCtx = std::clamp(static_cast<int>(nCtx), 512, 8192);
     const int hw = static_cast<int>(sysconf(_SC_NPROCESSORS_ONLN));
     handle->nThreads = std::clamp(static_cast<int>(nThreads), 1, std::max(1, hw > 0 ? hw : 4));
-    handle->mmprojPath = mmprojPath;
+    handle->minP = std::clamp(minP, 0.0f, 1.0f);
+    handle->seed = seed;
 
 #if defined(FERRITE_HAS_LLAMA_MTMD) && FERRITE_HAS_LLAMA_MTMD == 1
+    handle->mmprojPath = mmprojPath;
     std::call_once(gLlamaBackendOnce, []() {
         llama_backend_init();
     });
 
     auto mparams = llama_model_default_params();
-    configureModelParamsCompat(mparams);
+    configureModelParamsCompat(mparams, loadMode);
 
     handle->model = llama_model_load_from_file(modelPath.c_str(), mparams);
     if (handle->model == nullptr) {
@@ -602,9 +647,11 @@ Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeLoadModelEx(
 
     auto cparams = llama_context_default_params();
     cparams.n_ctx = static_cast<uint32_t>(handle->nCtx);
-    cparams.n_batch = static_cast<uint32_t>(std::min(512, handle->nCtx));
     cparams.n_threads = handle->nThreads;
     cparams.n_threads_batch = handle->nThreads;
+    const int safeBatch = std::clamp(nBatch, 32, 2048);
+    const int safeUbatch = std::clamp(nUbatch, 16, safeBatch);
+    configureStudioContextParamsCompat(cparams, safeBatch, safeUbatch, flashAttn);
     configureKvCachePrecisionCompat(cparams, static_cast<int>(kvPrecision));
 
     handle->ctx = llama_init_from_model(handle->model, cparams);
@@ -633,10 +680,39 @@ Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeLoadModelEx(
     handle->lastError.clear();
 #else
     (void)kvPrecision;
+    (void)flashAttn;
+    (void)loadMode;
+    (void)nBatch;
+    (void)nUbatch;
     ASM_LOGE("%s", handle->lastError.c_str());
 #endif
 
     return reinterpret_cast<jlong>(handle);
+}
+
+} // namespace
+
+extern "C" {
+
+JNIEXPORT jlong JNICALL
+Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeLoadModelEx(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jstring jModelPath,
+    jstring jMmprojPath,
+    jint nCtx,
+    jint nThreads,
+    jint kvPrecision
+) {
+    return loadModelInternal(
+        env, jModelPath, jMmprojPath, nCtx, nThreads, kvPrecision,
+        /* flashAttn = */ false,
+        /* loadMode = */ 0,
+        /* nBatch = */ 512,
+        /* nUbatch = */ 256,
+        /* minP = */ 0.0f,
+        /* seed = */ -1
+    );
 }
 
 JNIEXPORT jlong JNICALL
@@ -656,7 +732,7 @@ Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeLoadModel(
 JNIEXPORT jlong JNICALL
 Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeLoadModelStudioEx(
     JNIEnv* env,
-    jobject thiz,
+    jobject /* thiz */,
     jstring jModelPath,
     jstring jMmprojPath,
     jint nCtx,
@@ -673,33 +749,30 @@ Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeLoadModelStud
     jstring jDraftPath,
     jint corePinMode
 ) {
-    // Safe fallback guard: always delegates to nativeLoadModelEx while applying
-    // verified tuning fields conditionally so any upstream llama.cpp revision compiles.
+    // Wired: nBatch, nUbatch (SFINAE), flashAttn (SFINAE), loadMode (SFINAE), minP, seed.
+    // Pending native support (marked read-only / labeled in ModelStudioSheet.kt):
+    // jChatTemplateOverride, jLoraPath, jDraftPath, corePinMode.
+    (void)jChatTemplateOverride;
+    (void)jLoraPath;
+    (void)jDraftPath;
+    (void)corePinMode;
+
     const int safeBatch = std::clamp(static_cast<int>(nBatch), 32, 2048);
     const int safeUbatch = std::clamp(static_cast<int>(nUbatch), 16, safeBatch);
-    const std::string tmplOverride = jstringToUtf8(env, jChatTemplateOverride);
-    const std::string loraPath = jstringToUtf8(env, jLoraPath);
-    const std::string draftPath = jstringToUtf8(env, jDraftPath);
-    (void)flashAttn;
-    (void)loadMode;
-    (void)minP;
-    (void)seed;
-    (void)corePinMode;
-    (void)safeUbatch;
-    (void)tmplOverride;
-    (void)loraPath;
-    (void)draftPath;
-    jlong ptr = Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeLoadModelEx(
-        env, thiz, jModelPath, jMmprojPath, nCtx, nThreads, kvPrecision
+    const int safeLoadMode = std::clamp(static_cast<int>(loadMode), 0, 2);
+    const float safeMinP = std::clamp(static_cast<float>(minP), 0.0f, 1.0f);
+    jlong ptr = loadModelInternal(
+        env, jModelPath, jMmprojPath, nCtx, nThreads, kvPrecision,
+        flashAttn == JNI_TRUE, safeLoadMode, safeBatch, safeUbatch, safeMinP, static_cast<int>(seed)
     );
 #if defined(FERRITE_HAS_LLAMA_MTMD) && FERRITE_HAS_LLAMA_MTMD == 1
     if (ptr != 0L) {
         auto* handle = reinterpret_cast<LlmAsmHandle*>(ptr);
         if (handle->lastError.empty()) {
             ASM_LOGI(
-                "Studio knobs applied safely (batch=%d, ubatch=%d, fa=%d, load=%d, minP=%.3f, seed=%d, pin=%d)",
-                safeBatch, safeUbatch, flashAttn ? 1 : 0, static_cast<int>(loadMode),
-                static_cast<double>(minP), static_cast<int>(seed), static_cast<int>(corePinMode)
+                "Studio knobs wired (batch=%d, ubatch=%d, fa=%d, load=%d, minP=%.3f, seed=%d); pending=(tmpl, lora, draft, pin=%d)",
+                safeBatch, safeUbatch, flashAttn ? 1 : 0, safeLoadMode,
+                static_cast<double>(safeMinP), static_cast<int>(seed), static_cast<int>(corePinMode)
             );
         }
     }
