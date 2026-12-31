@@ -2,6 +2,7 @@ package com.example.floatingvolume
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -309,12 +310,10 @@ class V77HardeningCoreTest {
             "9s left",
             ReadinessDiagnostics.formatTempUnlockRemaining(10_000L, 5_000L, 18_200L, untilScreenOff = false)
         )
-        assertEquals(
-            null,
+        assertNull(
             ReadinessDiagnostics.formatTempUnlockRemaining(20_000L, 5_000L, 20_000L, untilScreenOff = false)
         )
-        assertEquals(
-            null,
+        assertNull(
             ReadinessDiagnostics.formatTempUnlockRemaining(4_000L, 5_000L, 20_000L, untilScreenOff = false)
         )
     }

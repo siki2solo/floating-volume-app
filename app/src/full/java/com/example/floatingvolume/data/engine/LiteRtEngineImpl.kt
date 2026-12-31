@@ -13,6 +13,7 @@ import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.MessageCallback
 import com.google.ai.edge.litertlm.SamplerConfig
+import com.example.floatingvolume.LogScrubber
 import com.example.floatingvolume.ModelProfileRegistry
 import com.example.floatingvolume.ThinkingBudgetMode
 import com.example.floatingvolume.VisionTokenBudget

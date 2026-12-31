@@ -276,12 +276,13 @@ class TextLogEditorSheet(
                     isDark = isDarkThemeProvider(),
                     title = "Discard unsaved changes?",
                     message = "Your edits have not been saved yet.",
-                    positiveLabel = "Discard",
+                    positiveText = "Discard",
+                    positiveDestructive = true,
                     onPositive = {
                         isDirty = false
                         runCatching { dialog.dismiss() }
                     },
-                    negativeLabel = "Keep Editing"
+                    negativeText = "Keep Editing"
                 )
             } else {
                 isDirty = false

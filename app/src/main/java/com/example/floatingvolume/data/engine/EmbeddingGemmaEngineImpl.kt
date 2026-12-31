@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.os.Build
 import android.util.Log
+import com.example.floatingvolume.LogScrubber
 import java.io.Closeable
 import java.io.File
 import java.io.RandomAccessFile

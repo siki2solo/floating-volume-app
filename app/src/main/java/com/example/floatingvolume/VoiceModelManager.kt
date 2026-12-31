@@ -157,7 +157,7 @@ class VoiceModelManager(context: Context) {
         }.getOrDefault(0L)
     }
 
-    fun installedModelCount(): Int = listInstalledPresetIds().size
+    fun installedModelCount(): Int = scanAllReadyIds().size
 
     fun pauseDownload(presetId: String) {
         pausedFlags[presetId]?.set(true)

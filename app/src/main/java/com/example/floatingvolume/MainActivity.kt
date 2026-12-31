@@ -8410,7 +8410,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         }
         if (decision.pruneStaging) {
             runCatching { ZArchiverController.pruneStagingDirs(this, forceAll = false) }
-            runCatching { VoiceLabController.pruneVoiceLabClips(this, voiceLabController?.getActiveClipFile()) }
+            runCatching { VoiceLabController.pruneVoiceLabClips(this, keepCount = SharedMicFanOutCore.MAX_SAVED_CLIPS, activeClipFile = voiceLabController?.getActiveClipFile()) }
         }
         if (decision.unloadHeavyModels || TrimMemoryCompat.shouldUnloadHeavyModels(level)) {
             AsmModelOrchestrator.getInstance(this).onTrimMemory(level)

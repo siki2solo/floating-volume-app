@@ -2,6 +2,7 @@ package com.example.floatingvolume.data.engine
 
 import android.graphics.Bitmap
 import android.util.Log
+import com.example.floatingvolume.LogScrubber
 import java.io.Closeable
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
