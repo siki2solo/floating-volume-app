@@ -9,7 +9,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
-import java.util.Random
+import java.security.SecureRandom
 
 class AppLockTest {
 
@@ -26,12 +26,13 @@ class AppLockTest {
 
     @Test
     fun scrambledKeypad_containsEveryDigitExactlyOnce() {
-        val first = AppLockManager.buildScrambledKeypadDigits(Random(11L))
-        val second = AppLockManager.buildScrambledKeypadDigits(Random(99L))
-        assertEquals(10, first.size)
-        assertEquals((0..9).toSet(), first.toSet())
-        assertEquals((0..9).toSet(), second.toSet())
-        assertNotEquals(first, second)
+        val rng = SecureRandom()
+        val samples = (0 until 5).map { AppLockManager.buildScrambledKeypadDigits(rng) }
+        samples.forEach { digits ->
+            assertEquals(10, digits.size)
+            assertEquals((0..9).toSet(), digits.toSet())
+        }
+        assertTrue("Expected scrambled keypad to produce varying permutations", samples.distinct().size >= 2)
     }
 
     @Test
