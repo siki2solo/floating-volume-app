@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -24,6 +25,7 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
@@ -138,6 +140,14 @@ class HomeDashboardController(
     private var tvHomeRecoveryBody: TextView? = null
     private var btnHomeRecoveryFix: TextView? = null
     private var tvHomeServiceHint: TextView? = null
+    private var cardHomeCoreHealth: LinearLayout? = null
+    private var tvHomeCoreHealthBody: TextView? = null
+    private var btnHomeHealthDnd: TextView? = null
+    private var btnHomeHealthSysVol: TextView? = null
+    private var btnHomeHealthOem: TextView? = null
+    private var swHomeUnplugGuard: Switch? = null
+    private var swHomeVolumeLock: Switch? = null
+    private var btnHomeSafeDefaults: TextView? = null
     private var cardHomeAccessibilityTip: View? = null
     private var rowHomeSlimeCompanion: View? = null
     private var homeSlimeAvatarHost: FrameLayout? = null
@@ -208,6 +218,7 @@ class HomeDashboardController(
         tvHomeRecoveryBody = activity.findViewById(R.id.tvHomeRecoveryBody)
         btnHomeRecoveryFix = activity.findViewById(R.id.btnHomeRecoveryFix)
         tvHomeServiceHint = activity.findViewById(R.id.tvHomeServiceHint)
+        ensureCoreHealthCardInjected()
         cardHomeAccessibilityTip = activity.findViewById(R.id.cardHomeAccessibilityTip)
         rowHomeSlimeCompanion = activity.findViewById(R.id.rowHomeSlimeCompanion)
         homeSlimeAvatarHost = activity.findViewById(R.id.homeSlimeAvatarHost)
@@ -1197,6 +1208,172 @@ class HomeDashboardController(
             tvHomeServiceHint?.visibility = if (hasOverlay && running) View.GONE else View.VISIBLE
         }
         cardHomeAccessibilityTip?.visibility = if (hasA11y) View.GONE else View.VISIBLE
+        refreshCoreHealthCard(hasOverlay, running)
+    }
+
+    private fun ensureCoreHealthCardInjected() {
+        val anchor = tvHomeServiceHint ?: return
+        val parent = anchor.parent as? LinearLayout ?: return
+        if (cardHomeCoreHealth != null) return
+        val idx = parent.indexOfChild(anchor)
+        if (idx < 0) return
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0D1322"))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), Color.parseColor("#1E3A5F"))
+            }
+            contentDescription = "Core Health Self-Check card"
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(10)
+            }
+        }
+        val title = TextView(activity).apply {
+            text = "Core Health Self-Check"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#E2E8F0"))
+            contentDescription = "Core Health Self-Check"
+        }
+        val body = TextView(activity).apply {
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#94A3B8"))
+            typeface = Typeface.MONOSPACE
+            setPadding(0, dp(6), 0, dp(8))
+        }
+        val btnRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        fun makeHealthBtn(label: String, cd: String, strokeHex: String, onClick: () -> Unit): TextView {
+            return TextView(activity).apply {
+                text = label
+                textSize = 11f
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                minHeight = dp(48)
+                setTextColor(Color.parseColor("#E2E8F0"))
+                contentDescription = cd
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#111C33"))
+                    cornerRadius = dp(8).toFloat()
+                    setStroke(dp(1), Color.parseColor(strokeHex))
+                }
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                setOnClickListener { onClick() }
+            }
+        }
+        val btnDnd = makeHealthBtn("DND Access", "Open Do Not Disturb Policy Access settings", "#0EA5E9") {
+            runCatching {
+                activity.startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+            }
+        }
+        val btnSysVol = makeHealthBtn("System Vol", "Open Android system volume panel", "#22D3EE") {
+            runCatching {
+                val am = activity.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+                am.adjustStreamVolume(android.media.AudioManager.STREAM_MUSIC, android.media.AudioManager.ADJUST_SAME, android.media.AudioManager.FLAG_SHOW_UI)
+            }
+        }
+        val btnOem = makeHealthBtn("OEM Autostart", "Open OEM background autostart settings", "#F59E0B") {
+            val target = OemAutostartHelper.resolveFirstSupportedIntent(activity)
+            if (target != null) {
+                runCatching { activity.startActivity(target) }
+            }
+        }
+        btnRow.addView(btnDnd, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        btnRow.addView(btnSysVol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        btnRow.addView(btnOem, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+        val swUnplug = Switch(activity).apply {
+            text = "Unplug Mute Guard (mute media on disconnect)"
+            textSize = 12f
+            minHeight = dp(48)
+            setTextColor(Color.parseColor("#CBD5E1"))
+            contentDescription = "Toggle unplug mute guard"
+            isChecked = prefs.getBoolean(FloatingVolumeService.KEY_UNPLUG_MUTE_GUARD, false)
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean(FloatingVolumeService.KEY_UNPLUG_MUTE_GUARD, checked).apply()
+            }
+        }
+        val swVolLock = Switch(activity).apply {
+            text = "Volume Lock / Pocket Guard"
+            textSize = 12f
+            minHeight = dp(48)
+            setTextColor(Color.parseColor("#CBD5E1"))
+            contentDescription = "Toggle volume lock pocket guard"
+            isChecked = prefs.getBoolean(FloatingVolumeService.KEY_VOLUME_LOCK_ENABLED, false)
+            setOnCheckedChangeListener { _, checked ->
+                prefs.edit().putBoolean(FloatingVolumeService.KEY_VOLUME_LOCK_ENABLED, checked).apply()
+            }
+        }
+        val btnResetSafe = makeHealthBtn("Restore Safe Defaults", "Restore neutral privacy-safe default settings", "#334155") {
+            prefs.edit()
+                .putBoolean(FloatingVolumeService.KEY_EQ_ENABLED, false)
+                .putString(FloatingVolumeService.KEY_EQ_PRESET_ID, "flat")
+                .putString(FloatingVolumeService.KEY_EQ_BANDS_CSV, "0,0,0,0,0")
+                .putBoolean(FloatingVolumeService.KEY_CLIPBOARD_VAULT_ENABLED, false)
+                .putBoolean(FloatingVolumeService.KEY_ASSISTIVE_MENU_ENABLED, false)
+                .putString(FloatingVolumeService.KEY_GESTURE_DOUBLE_TAP, FloatingVolumeService.ACTION_ID_MUTE)
+                .putBoolean(FloatingVolumeService.KEY_VOLUME_LOCK_ENABLED, false)
+                .putString(FloatingVolumeService.KEY_PILL_EDGE_ANCHOR, "right")
+                .putFloat(FloatingVolumeService.KEY_PILL_POS_X_FRAC_PORTRAIT, 1f)
+                .putFloat(FloatingVolumeService.KEY_PILL_POS_X_FRAC_LANDSCAPE, 1f)
+                .apply()
+            swVolLock.isChecked = false
+            Toast.makeText(activity, "Safe defaults restored", Toast.LENGTH_SHORT).show()
+        }
+
+        card.addView(title)
+        card.addView(body)
+        card.addView(btnRow)
+        card.addView(swUnplug)
+        card.addView(swVolLock)
+        card.addView(btnResetSafe, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(6)
+        })
+        parent.addView(card, idx + 1)
+        cardHomeCoreHealth = card
+        tvHomeCoreHealthBody = body
+        btnHomeHealthDnd = btnDnd
+        btnHomeHealthSysVol = btnSysVol
+        btnHomeHealthOem = btnOem
+        swHomeUnplugGuard = swUnplug
+        swHomeVolumeLock = swVolLock
+        btnHomeSafeDefaults = btnResetSafe
+    }
+
+    private fun refreshCoreHealthCard(hasOverlay: Boolean, running: Boolean) {
+        val body = tvHomeCoreHealthBody ?: return
+        val nm = activity.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager
+        val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val am = activity.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager
+        val notifOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            androidx.core.content.ContextCompat.checkSelfPermission(activity, android.Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        } else true
+        val dndOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            nm?.isNotificationPolicyAccessGranted == true
+        } else true
+        val battOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            pm?.isIgnoringBatteryOptimizations(activity.packageName) == true
+        } else true
+        val isFixed = am?.isVolumeFixed == true
+        val oem = OemAutostartHelper.detectFamily().displayName
+        val bootReason = prefs.getString(BootRecoveryState.KEY_LAST_BOOT_BLOCK_REASON, BootRecoveryState.REASON_NONE).orEmpty()
+        val bootText = if (bootReason.isBlank()) "OK" else BootRecoveryState.formatReasonLabel(bootReason)
+        body.text = buildString {
+            append("Overlay: "); append(if (hasOverlay) "OK" else "MISSING")
+            append("  ·  Service: "); append(if (running) "ACTIVE" else "PAUSED")
+            append("\nNotifications: "); append(if (notifOk) "OK" else "NEEDED")
+            append("  ·  DND Policy: "); append(if (dndOk) "OK" else "RESTRICTED")
+            append("\nBattery: "); append(if (battOk) "UNRESTRICTED" else "OPTIMIZED")
+            append("\nOutput: "); append(CoreVolumeStateHelper.isVolumeFixedLabel(isFixed))
+            append("\nOEM: "); append(oem)
+            append("\nLast Boot: "); append(bootText)
+        }
+        swHomeUnplugGuard?.isChecked = prefs.getBoolean(FloatingVolumeService.KEY_UNPLUG_MUTE_GUARD, false)
+        swHomeVolumeLock?.isChecked = prefs.getBoolean(FloatingVolumeService.KEY_VOLUME_LOCK_ENABLED, false)
     }
 
     private fun bindVolumeUndoStrip() {

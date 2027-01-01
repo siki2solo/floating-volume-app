@@ -5257,6 +5257,10 @@ class ZArchiverController(
                 } catch (t: Throwable) {
                     t.message ?: t.javaClass.simpleName
                 }
+                if (copyErr == SAME_LOCATION_SENTINEL) {
+                    failMsg = "Skipped ${src.name} (already in destination folder)"
+                    continue
+                }
                 if (copyErr == null) {
                     bytesDone += src.sizeBytes.coerceAtLeast(0L)
                     if (entry.op == ClipboardOp.MOVE) {
@@ -5292,7 +5296,7 @@ class ZArchiverController(
     private fun pasteItemToLocalDir(src: BrowserItem, destParent: File, scanPaths: MutableList<String>): String? {
         val target = File(destParent, src.name)
         if (src.localFile != null) {
-            if (src.localFile.canonicalPath == target.canonicalPath) return null
+            if (src.localFile.canonicalPath == target.canonicalPath) return SAME_LOCATION_SENTINEL
             if (src.isDirectory) {
                 if (!src.localFile.copyRecursively(target, overwrite = true)) return "Directory copy failed"
             } else {
@@ -5339,7 +5343,7 @@ class ZArchiverController(
         if (LocalAdbEngine.isProtectedCriticalRoot(destPath)) return "Blocked protected root"
         if (src.adbPath != null) {
             val safeSrc = LocalAdbEngine.normalizeStoragePath(src.adbPath) ?: return "Invalid source"
-            if (safeSrc == destPath) return null
+            if (safeSrc == destPath) return SAME_LOCATION_SENTINEL
             val res = engine.executeShellV2(
                 "cp -r ${LocalAdbEngine.shellSingleQuote(safeSrc)} ${LocalAdbEngine.shellSingleQuote(destPath)}",
                 timeoutMs = 120_000L
@@ -6133,6 +6137,7 @@ class ZArchiverController(
     }
 
     companion object {
+        private const val SAME_LOCATION_SENTINEL = "__FERRITE_SAME_DIR__"
         const val STAGING_MAX_AGE_MS = 15L * 60L * 1000L
         private val activeTempPaths = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 

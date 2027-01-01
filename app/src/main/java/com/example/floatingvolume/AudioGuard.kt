@@ -172,6 +172,12 @@ class AudioGuard(
                 }
                 didMute = mutedRes
             }
+            if (!didMute && focusGranted) {
+                runCatching {
+                    focusRequest?.let { req -> am.abandonAudioFocusRequest(req) }
+                }
+                focusRequest = null
+            }
             machine.markDidMuteStream(didMute)?.let { updated ->
                 persistSnapshotFile(updated)
             }

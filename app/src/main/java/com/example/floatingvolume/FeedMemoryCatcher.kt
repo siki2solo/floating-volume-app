@@ -57,6 +57,7 @@ object FeedMemoryCatcher {
     }
 
     fun offerTextFeed(context: Context, title: String, content: String) {
+        if (AppLockManager.isDuressSessionActive()) return
         val clean = content.trim()
         if (clean.length < 4) return
         val appCtx = context.applicationContext
@@ -72,6 +73,7 @@ object FeedMemoryCatcher {
     }
 
     fun offerScreenshotFeed(context: Context, imageFile: File, ocrHint: String = "") {
+        if (AppLockManager.isDuressSessionActive()) return
         if (!imageFile.exists() || imageFile.length() < 64L) return
         val appCtx = context.applicationContext
         mainHandler.post {
@@ -86,8 +88,10 @@ object FeedMemoryCatcher {
     }
 
     fun ingestTextAndNotify(context: Context, title: String, text: String) {
+        if (AppLockManager.isDuressSessionActive()) return
         val appCtx = context.applicationContext
         ioExecutor.execute {
+            if (AppLockManager.isDuressSessionActive()) return@execute
             val orch = AsmModelOrchestrator.getInstance(appCtx)
             val store = AsmChatRagStore(appCtx)
             val ingestRes = store.ingestTextDocumentWithStatus(
@@ -115,11 +119,22 @@ object FeedMemoryCatcher {
     }
 
     fun ingestScreenshotAndNotify(context: Context, imageFile: File, ocrHint: String) {
+        if (AppLockManager.isDuressSessionActive()) return
         val appCtx = context.applicationContext
         ioExecutor.execute {
+            if (AppLockManager.isDuressSessionActive()) return@execute
             val orch = AsmModelOrchestrator.getInstance(appCtx)
             val store = AsmChatRagStore(appCtx)
-            val bmp = runCatching { BitmapFactory.decodeFile(imageFile.absolutePath) }.getOrNull()
+            val bmp = runCatching {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(imageFile.absolutePath, bounds)
+                var sample = 1
+                while (bounds.outWidth / (sample * 2) >= 1024 || bounds.outHeight / (sample * 2) >= 1024) sample *= 2
+                BitmapFactory.decodeFile(
+                    imageFile.absolutePath,
+                    BitmapFactory.Options().apply { inSampleSize = sample }
+                )
+            }.getOrNull()
             val vec = if (bmp != null) {
                 try {
                     orch.embedImageForRag(bmp)

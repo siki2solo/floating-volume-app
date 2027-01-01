@@ -4301,12 +4301,15 @@ class SystemToolsController(
                                     appsExecutor.execute {
                                         val r = engine.executeShellV2("pm $sub $quotedPkg $quotedPerm", timeoutMs = 10_000L)
                                         mainHandler.post {
-                                            if (r.exitCode == 0) {
-                                                Toast.makeText(activity, "$shortName ${sub}d", Toast.LENGTH_SHORT).show()
+                                            val pmFailed = r.stdout.contains("Failure [") || r.stderr.contains("Failure [")
+                                            if (r.exitCode == 0 && !pmFailed) {
+                                                val past = if (granted) "revoked" else "granted"
+                                                Toast.makeText(activity, "$shortName $past", Toast.LENGTH_SHORT).show()
                                                 dialog.dismiss()
                                                 showPermissionsAndAppOpsDialog(app)
                                             } else {
-                                                Toast.makeText(activity, "Failed: ${r.stderr.take(80)}", Toast.LENGTH_SHORT).show()
+                                                val msg = r.stderr.ifBlank { r.stdout }.take(80)
+                                                Toast.makeText(activity, "Failed: $msg", Toast.LENGTH_SHORT).show()
                                             }
                                         }
                                     }
@@ -4335,7 +4338,10 @@ class SystemToolsController(
                 inRuntime = true
                 continue
             }
-            if (inRuntime && line.isEmpty()) break
+            if (inRuntime && line.startsWith("User ") && line.endsWith(":") && !line.startsWith("User 0:")) {
+                inRuntime = false
+                continue
+            }
             if (inRuntime && line.contains("granted=")) {
                 val perm = line.substringBefore(':').trim()
                 if (PERM_NAME_REGEX.matches(perm)) {
@@ -4349,7 +4355,7 @@ class SystemToolsController(
     private fun parseAppOps(output: String, targets: List<String>): Map<String, String> {
         val map = mutableMapOf<String, String>()
         for (rawLine in output.lineSequence()) {
-            val line = rawLine.trim()
+            val line = rawLine.trim().removePrefix("Uid mode:").trim()
             for (op in targets) {
                 if (line.startsWith("$op:")) {
                     val mode = line.substringAfter(':').trim().substringBefore(' ').substringBefore(';').trim()

@@ -47,19 +47,15 @@ class FerriteApplication : Application() {
             runCatching { FilesThumbnailLoader.onTrimMemory(level) }
         }
         if (decision.pruneStaging || TrimMemoryCompat.shouldTrimBackgroundCaches(level)) {
-            runCatching {
-                ZArchiverController.pruneStagingDirs(this, forceAll = false)
-            }
-            runCatching {
-                VoiceLabController.pruneVoiceLabClips(this, keepCount = SharedMicFanOutCore.MAX_SAVED_CLIPS)
+            FerriteExecutors.executeIo {
+                runCatching { ZArchiverController.pruneStagingDirs(this, forceAll = false) }
+                runCatching { VoiceLabController.pruneVoiceLabClips(this, keepCount = SharedMicFanOutCore.MAX_SAVED_CLIPS) }
             }
         }
         if (decision.unloadHeavyModels || TrimMemoryCompat.shouldTrimBackgroundCaches(level)) {
-            runCatching {
-                AsmModelOrchestrator.getInstance(this).onTrimMemory(level)
-            }
-            runCatching {
-                NativeAsrBridge.onHostMemoryPressure(critical = decision.unloadHeavyModels)
+            FerriteExecutors.executeIo {
+                runCatching { AsmModelOrchestrator.getInstance(this).onTrimMemory(level) }
+                runCatching { NativeAsrBridge.onHostMemoryPressure(critical = decision.unloadHeavyModels) }
             }
         }
     }
@@ -69,12 +65,14 @@ class FerriteApplication : Application() {
         super.onLowMemory()
         runCatching { FerriteAppIconCache.clear() }
         runCatching { FilesThumbnailLoader.clearCache() }
-        runCatching { ZArchiverController.pruneStagingDirs(this, forceAll = false) }
-        runCatching { VoiceLabController.pruneVoiceLabClips(this, keepCount = SharedMicFanOutCore.MAX_SAVED_CLIPS) }
-        runCatching {
-            AsmModelOrchestrator.getInstance(this)
-                .onTrimMemory(MemoryPressureGuard.LEVEL_COMPLETE)
+        FerriteExecutors.executeIo {
+            runCatching { ZArchiverController.pruneStagingDirs(this, forceAll = false) }
+            runCatching { VoiceLabController.pruneVoiceLabClips(this, keepCount = SharedMicFanOutCore.MAX_SAVED_CLIPS) }
+            runCatching {
+                AsmModelOrchestrator.getInstance(this)
+                    .onTrimMemory(MemoryPressureGuard.LEVEL_COMPLETE)
+            }
+            runCatching { NativeAsrBridge.onHostMemoryPressure(critical = true) }
         }
-        runCatching { NativeAsrBridge.onHostMemoryPressure(critical = true) }
     }
 }

@@ -205,7 +205,7 @@ class SlimeEvolutionManager(
      */
     fun getChatPersonaPrompt(isToolRoutingPass: Boolean = false, modelNameOrId: String = ""): String {
         if (isToolRoutingPass) return ""
-        val lower = modelNameOrId.lowercase()
+        val lower = modelNameOrId.lowercase(java.util.Locale.ROOT)
         if (lower.contains("functiongemma") || lower.contains("mobile-actions")) return ""
         return getActiveForm().chatPersonaPrompt
     }

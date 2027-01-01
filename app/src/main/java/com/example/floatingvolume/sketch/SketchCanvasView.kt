@@ -141,7 +141,7 @@ class SketchCanvasView(
             engine.activeColor = picked
             onColorPicked?.invoke(picked)
             onHapticTick?.invoke()
-            onStatusChanged?.invoke("Picked #${String.format("%06X", picked and 0xFFFFFF)}")
+            onStatusChanged?.invoke("Picked #${String.format(java.util.Locale.ROOT, "%06X", picked and 0xFFFFFF)}")
             invalidate()
         }
         holdPickArmed = false

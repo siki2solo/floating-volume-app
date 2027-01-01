@@ -1,0 +1,16 @@
+# Full-flavor-only R8 keep rules (scoped out of Core so Core shrinks aggressively)
+-keep class com.example.floatingvolume.data.engine.LlmAsmEngineImpl { *; }
+-keep class com.example.floatingvolume.data.engine.LlmAsmEngineImpl$* { *; }
+-keep class com.example.floatingvolume.data.engine.LiteRtEngineImpl { *; }
+-keep class com.example.floatingvolume.data.engine.EmbeddingGemmaEngineImpl { *; }
+-keep class com.example.floatingvolume.WhisperCppJni { *; }
+-keep class com.google.ai.edge.litertlm.** { *; }
+-keep class com.google.mediapipe.** { *; }
+-keep class com.google.mlkit.** { *; }
+-keep class org.vosk.** { *; }
+-keep class com.k2fsa.sherpa.onnx.** { *; }
+-keep class com.sun.jna.** { *; }
+-dontwarn com.google.ai.edge.litertlm.**
+-dontwarn com.google.mediapipe.**
+-dontwarn com.k2fsa.sherpa.onnx.**
+-dontwarn org.vosk.**

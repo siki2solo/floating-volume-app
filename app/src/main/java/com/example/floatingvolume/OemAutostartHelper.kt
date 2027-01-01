@@ -33,6 +33,10 @@ object OemAutostartHelper {
             "Tecno / Infinix / Itel (HiOS / XOS)",
             "Phone Master -> Auto-Start Management ON -> Battery Optimization: Don't Optimize."
         ),
+        HONOR(
+            "Honor (MagicOS)",
+            "System Manager -> App Launch -> Manage Manually (Auto-launch, Secondary launch, Run in background)."
+        ),
         STOCK(
             "Android Battery Settings",
             "App Info -> App Battery Usage -> Unrestricted."
@@ -46,6 +50,7 @@ object OemAutostartHelper {
             id.contains("oppo") || id.contains("realme") || id.contains("oneplus") -> OemFamily.OPPO_ONEPLUS
             id.contains("vivo") || id.contains("iqoo") -> OemFamily.VIVO
             id.contains("samsung") -> OemFamily.SAMSUNG
+            id.contains("honor") -> OemFamily.HONOR
             id.contains("tecno") || id.contains("infinix") || id.contains("itel") || id.contains("transsion") -> OemFamily.TRANSSION
             else -> OemFamily.STOCK
         }
@@ -75,11 +80,23 @@ object OemAutostartHelper {
                 list.add(Intent().setComponent(ComponentName("com.transsion.phonemanager", "com.transsion.phonemanager.autostart.AutoStartManagementActivity")))
                 list.add(Intent().setComponent(ComponentName("com.transsion.phonemaster", "com.transsion.phonemaster.com.activity.MainActivity")))
             }
+            OemFamily.HONOR -> {
+                list.add(Intent().setComponent(ComponentName("com.hihonor.systemmanager", "com.hihonor.systemmanager.startupmgr.ui.StartupNormalAppListActivity")))
+                list.add(Intent().setComponent(ComponentName("com.hihonor.systemmanager", "com.hihonor.systemmanager.optimize.process.ProtectActivity")))
+                list.add(Intent().setComponent(ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity")))
+            }
             OemFamily.STOCK -> {
                 list.add(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
             }
         }
         list.add(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
         return list
+    }
+
+    fun resolveFirstSupportedIntent(context: android.content.Context, family: OemFamily = detectFamily()): Intent? {
+        val pm = context.packageManager
+        return candidateIntents(context.packageName, family).firstOrNull { candidate ->
+            runCatching { candidate.resolveActivity(pm) != null }.getOrDefault(false)
+        }
     }
 }

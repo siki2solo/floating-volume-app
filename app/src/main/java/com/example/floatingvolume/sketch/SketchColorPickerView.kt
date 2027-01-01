@@ -79,7 +79,7 @@ class SketchColorPickerView(
         topRow.addView(afterSwatch, LayoutParams(dp(38), dp(36)).apply { marginEnd = dp(8) })
 
         hexEt.apply {
-            setText(String.format("#%08X", currentColor))
+            setText(String.format(java.util.Locale.ROOT, "#%08X", currentColor))
             typeface = Typeface.MONOSPACE
             textSize = 12.5f
             setTextColor(fg)
@@ -217,7 +217,7 @@ class SketchColorPickerView(
         rgbValTv.text = "RGB(${Color.red(currentColor)}, ${Color.green(currentColor)}, ${Color.blue(currentColor)}) · H:${hsv[0].roundToInt()}° S:${(hsv[1] * 100).roundToInt()}% V:${(hsv[2] * 100).roundToInt()}%"
         afterSwatch.background = swatchBg(currentColor, Color.parseColor("#06B6D4"))
         if (updateHex) {
-            hexEt.setText(String.format("#%08X", currentColor))
+            hexEt.setText(String.format(java.util.Locale.ROOT, "#%08X", currentColor))
         }
         rebuildHarmonies()
         rebuildSwatchRows()

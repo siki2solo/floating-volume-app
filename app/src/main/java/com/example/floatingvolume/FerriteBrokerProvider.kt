@@ -43,7 +43,9 @@ class FerriteBrokerProvider : ContentProvider() {
                     BrokerAuthRegistry.ClientDecision.DENY -> "DENIED"
                     BrokerAuthRegistry.ClientDecision.ASK -> "PENDING_APPROVAL"
                 })
-                putBoolean(KEY_CERT_MISMATCH, mismatch)
+                if (decision == BrokerAuthRegistry.ClientDecision.ALLOW) {
+                    putBoolean(KEY_CERT_MISMATCH, mismatch)
+                }
                 putString(KEY_CALLER, callerPkg)
             }
         }

@@ -140,7 +140,8 @@ class EmbeddingGemmaEngineImpl(private val appContext: Context) : Closeable {
 
     override fun close() {
         if (closed.compareAndSet(false, true)) {
-            executor.submit { closeInternal() }
+            runCatching { executor.submit { closeInternal() } }
+            executor.shutdown()
         }
     }
 
@@ -230,10 +231,17 @@ class EmbeddingGemmaEngineImpl(private val appContext: Context) : Closeable {
         fun cosineSimilarity(a: FloatArray, b: FloatArray): Double {
             if (a.isEmpty() || a.size != b.size) return 0.0
             var dot = 0.0
+            var normASq = 0.0
+            var normBSq = 0.0
             for (i in a.indices) {
-                dot += (a[i] * b[i]).toDouble()
+                val av = a[i].toDouble()
+                val bv = b[i].toDouble()
+                dot += av * bv
+                normASq += av * av
+                normBSq += bv * bv
             }
-            return dot
+            val denom = sqrt(normASq) * sqrt(normBSq)
+            return if (denom <= 1e-12) 0.0 else dot / denom
         }
     }
 }

@@ -1923,7 +1923,7 @@ class DataExportHubController(
                 val allPresets = modelManager.getAllModelsIncludingByom()
                 val activePath = modelManager.getActiveModelPath()
                 val pinnedId = modelManager.getPinnedModelId()
-                val hfConfigured = !prefs.getString(ModelProfileRegistry.PREF_HF_TOKEN, "").isNullOrBlank()
+                val hfConfigured = NoBackupSecretStore.readSecret("hf_bearer_token", prefs, ModelProfileRegistry.PREF_HF_TOKEN).isNotBlank()
                 val modelsArr = JSONArray()
 
                 for (preset in allPresets) {
@@ -1987,7 +1987,7 @@ class DataExportHubController(
                     val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
                     pm?.currentThermalStatus?.toString() ?: "0"
                 } else "n/a"
-                val hfConfigured = !prefs.getString(ModelProfileRegistry.PREF_HF_TOKEN, "").isNullOrBlank()
+                val hfConfigured = NoBackupSecretStore.readSecret("hf_bearer_token", prefs, ModelProfileRegistry.PREF_HF_TOKEN).isNotBlank()
                 val mcpRedacted = LocalMcpBridgeClient.redactedDiagnosticsSummary(prefs)
                 val ftsLabel = runCatching { ragStore.getFtsModeLabel() }.getOrDefault("BM25+RRF")
                 val ragCount = runCatching { ragStore.getDocumentCount() }.getOrDefault(0)

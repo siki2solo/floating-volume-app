@@ -451,28 +451,30 @@ class TextLogEditorSheet(
 
     private fun buildSyntaxSpannable(src: String, ext: String, dark: Boolean): SpannableStringBuilder {
         val sb = SpannableStringBuilder(src)
-        val keyColor = Color.parseColor(if (dark) "#22D3EE" else "#0284C7")
-        val strColor = Color.parseColor(if (dark) "#34D399" else "#059669")
-        val warnColor = Color.parseColor(if (dark) "#F87171" else "#DC2626")
-        val pattern = when (ext) {
-            "json" -> Regex("\"([^\"\\]|\\.)*\"\\s*:")
-            "xml" -> Regex("</?[A-Za-z0-9_.:-]+|\\s[A-Za-z0-9_.:-]+=")
-            "kt" -> Regex("\\b(fun|val|var|class|object|if|else|when|return|import|package|private|override|suspend)\\b")
-            "log" -> Regex("(?m)^.*\\b(ERROR|FATAL|Exception|FAIL|WARN)\\b.*$")
-            else -> Regex("(?m)^#{1,4}\\s+.*$")
-        }
-        var count = 0
-        for (m in pattern.findAll(src)) {
-            if (count++ > 1500) break
-            val col = when {
-                ext == "log" -> warnColor
-                ext == "json" -> keyColor
-                ext == "xml" && m.value.startsWith(" ") -> strColor
-                else -> keyColor
+        return runCatching {
+            val keyColor = Color.parseColor(if (dark) "#22D3EE" else "#0284C7")
+            val strColor = Color.parseColor(if (dark) "#34D399" else "#059669")
+            val warnColor = Color.parseColor(if (dark) "#F87171" else "#DC2626")
+            val pattern = when (ext) {
+                "json" -> Regex("\"([^\"\\\\]|\\\\.)*\"\\s*:")
+                "xml" -> Regex("</?[A-Za-z0-9_.:-]+|\\s[A-Za-z0-9_.:-]+=")
+                "kt" -> Regex("\\b(fun|val|var|class|object|if|else|when|return|import|package|private|override|suspend)\\b")
+                "log" -> Regex("(?m)^.*\\b(ERROR|FATAL|Exception|FAIL|WARN)\\b.*$")
+                else -> Regex("(?m)^#{1,4}\\s+.*$")
             }
-            sb.setSpan(ForegroundColorSpan(col), m.range.first, m.range.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        }
-        return sb
+            var count = 0
+            for (m in pattern.findAll(src)) {
+                if (count++ > 1500) break
+                val col = when {
+                    ext == "log" -> warnColor
+                    ext == "json" -> keyColor
+                    ext == "xml" && m.value.startsWith(" ") -> strColor
+                    else -> keyColor
+                }
+                sb.setSpan(ForegroundColorSpan(col), m.range.first, m.range.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            sb
+        }.getOrElse { SpannableStringBuilder(src) }
     }
 
     private fun makeActionButton(label: String, dark: Boolean, primary: Boolean, onClick: () -> Unit): Button {

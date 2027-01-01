@@ -76,7 +76,7 @@ class SmartScreenshotController(
     private val windowManager: WindowManager,
     private val prefs: SharedPreferences,
     private val onHideServiceOverlays: (Boolean) -> Unit,
-    private val onEnsureMediaProjectionForeground: (Boolean) -> Unit,
+    private val onEnsureMediaProjectionForeground: (Boolean) -> Boolean,
     private val onProjectionSessionStateChanged: (Boolean) -> Unit = {}
 ) {
     private val handler = Handler(Looper.getMainLooper())
@@ -521,7 +521,10 @@ class SmartScreenshotController(
         updatePinnedWindowsVisibility(true)
         OverlayCoordinator.beginCaptureHide()
         onHideServiceOverlays(true)
-        onEnsureMediaProjectionForeground(true)
+        if (!onEnsureMediaProjectionForeground(true)) {
+            abortCaptureAndRestore("Screen capture blocked by Android foreground policy", releaseProjection = false)
+            return
+        }
         // Wait 420ms so the system MediaProjection consent popup finishes fading out over the outside app
         handler.postDelayed({
             captureSingleFrameWithMediaProjection(resultCode, data, mode)
@@ -1219,7 +1222,6 @@ class SmartScreenshotController(
                         copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(dstBytes))
                     }
                 }
-                img.close()
 
                 if (isKeepProjectionAliveEnabled()) {
                     scheduleProjectionIdleTimeout()
@@ -1236,9 +1238,12 @@ class SmartScreenshotController(
                     stopKeepAliveProjectionSession(showToast = false)
                 }
                 openSelectionWithBitmap(cropped, captureMode)
+            } catch (_: OutOfMemoryError) {
+                abortCaptureAndRestore("Low memory while capturing frame", releaseProjection = true)
             } catch (_: Exception) {
-                try { img.close() } catch (_: Exception) {}
                 abortCaptureAndRestore("Unable to capture screen frame", releaseProjection = true)
+            } finally {
+                runCatching { img.close() }
             }
         }, handler)
     }
@@ -1252,19 +1257,23 @@ class SmartScreenshotController(
         if (width == projectionWidth && height == projectionHeight && densityDpi == projectionDensityDpi) {
             return
         }
+        var newReader: ImageReader? = null
         try {
             // Android 14/15 safe resize: keep existing VirtualDisplay alive (never call createVirtualDisplay twice)
-            val newReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-            attachImageReaderListener(newReader, width, height)
+            val created = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+            newReader = created
+            attachImageReaderListener(created, width, height)
             vd.resize(width, height, densityDpi)
-            vd.setSurface(newReader.surface)
+            vd.setSurface(created.surface)
             val oldReader = imageReader
-            imageReader = newReader
+            imageReader = created
+            newReader = null
             projectionWidth = width
             projectionHeight = height
             projectionDensityDpi = densityDpi
             try { oldReader?.close() } catch (_: Exception) {}
         } catch (_: Exception) {
+            try { newReader?.close() } catch (_: Exception) {}
             stopKeepAliveProjectionSession(showToast = false)
         }
     }
@@ -2333,8 +2342,10 @@ class SmartScreenshotController(
                 val cW = (contentRectInBmp.right - contentRectInBmp.left) * dr.width()
                 val cH = (contentRectInBmp.bottom - contentRectInBmp.top) * dr.height()
 
-                if (activeBrushTool == CutoutBrushTool.REDACT && liveDragStart != null && liveDragEnd != null) {
-                    val nr = CutoutEditorCore.mapDragToRedactRect(liveDragStart!!, liveDragEnd!!)
+                val dragStart = liveDragStart
+                val dragEnd = liveDragEnd
+                if (activeBrushTool == CutoutBrushTool.REDACT && dragStart != null && dragEnd != null) {
+                    val nr = CutoutEditorCore.mapDragToRedactRect(dragStart, dragEnd)
                     val rx = RectF(
                         cLeft + nr.left * cW,
                         cTop + nr.top * cH,
@@ -2348,11 +2359,11 @@ class SmartScreenshotController(
                     p.strokeWidth = dpF(1.5f)
                     p.color = Color.parseColor("#AA38BDF8")
                     canvas.drawRoundRect(rx, dpF(4f), dpF(4f), p)
-                } else if (activeBrushTool == CutoutBrushTool.ARROW && liveDragStart != null && liveDragEnd != null) {
-                    val sx = cLeft + liveDragStart!!.x * cW
-                    val sy = cTop + liveDragStart!!.y * cH
-                    val ex = cLeft + liveDragEnd!!.x * cW
-                    val ey = cTop + liveDragEnd!!.y * cH
+                } else if (activeBrushTool == CutoutBrushTool.ARROW && dragStart != null && dragEnd != null) {
+                    val sx = cLeft + dragStart.x * cW
+                    val sy = cTop + dragStart.y * cH
+                    val ex = cLeft + dragEnd.x * cW
+                    val ey = cTop + dragEnd.y * cH
                     val sw = max(2f, brushWidthNormForLevel(brushSizeLevel) * max(cW, cH))
                     drawArrowOnCanvas(canvas, sx, sy, ex, ey, brushColor, sw, p)
                 } else if ((activeBrushTool == CutoutBrushTool.PEN || activeBrushTool == CutoutBrushTool.HIGHLIGHTER) && liveStrokePoints.size >= 2) {

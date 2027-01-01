@@ -51,7 +51,7 @@ object NoBackupSecretStore {
                 if (clean.isEmpty()) {
                     if (f.exists()) f.delete()
                 } else {
-                    f.writeText(clean, Charsets.UTF_8)
+                    SecretBoundaryGuard.writePrivate0600Atomic(f, clean)
                     tightenPermissions(f)
                 }
             }

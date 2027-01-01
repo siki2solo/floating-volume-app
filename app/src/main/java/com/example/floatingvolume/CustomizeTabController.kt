@@ -232,6 +232,7 @@ class CustomizeTabController(
 
             val swDual = Switch(activity).apply {
                 text = "Dual Edge Handle (opposite edge mirror)"
+                contentDescription = "Enable dual edge handles mirrored on both sides of the screen"
                 minHeight = dp(48)
                 setTextColor(Color.parseColor(if (isDarkTheme) "#CBD5E1" else "#334155"))
                 isChecked = prefs.getBoolean(FloatingVolumeService.KEY_DUAL_HANDLE_ENABLED, false)
@@ -245,7 +246,8 @@ class CustomizeTabController(
             hCard.addView(swDual)
 
             val swSnap = Switch(activity).apply {
-                text = "Per-App Vertical Snap Memory"
+                text = "Remember pill height per app"
+                contentDescription = "Remember floating pill vertical height per app"
                 minHeight = dp(48)
                 setTextColor(Color.parseColor(if (isDarkTheme) "#CBD5E1" else "#334155"))
                 isChecked = prefs.getBoolean(FloatingVolumeService.KEY_PER_APP_SNAP_MEMORY, false)
@@ -262,7 +264,7 @@ class CustomizeTabController(
             }.getOrDefault(Color.parseColor("#00E5FF"))
             val hsv = FloatArray(3).also { Color.colorToHSV(curColor, it) }
             val tvHex = TextView(activity).apply {
-                text = String.format("HSV Accent #%06X", 0xFFFFFF and curColor)
+                text = String.format(java.util.Locale.ROOT, "HSV Accent #%06X", 0xFFFFFF and curColor)
                 textSize = 11.5f
                 setTextColor(Color.parseColor(if (isDarkTheme) "#94A3B8" else "#475569"))
                 setPadding(0, dp(4), 0, dp(2))
@@ -282,7 +284,7 @@ class CustomizeTabController(
             fun applyHsvAccent() {
                 val c = Color.HSVToColor(floatArrayOf(sbHue.progress.toFloat(), sbSat.progress / 100f, 1f))
                 prefs.edit().putInt(FloatingVolumeService.KEY_OVERLAY_COLOR, c).apply()
-                tvHex.text = String.format("HSV Accent #%06X", 0xFFFFFF and c)
+                tvHex.text = String.format(java.util.Locale.ROOT, "HSV Accent #%06X", 0xFFFFFF and c)
                 updateHandlePreview()
                 updatePanelPreview()
                 onFullResync()
@@ -315,7 +317,7 @@ class CustomizeTabController(
                     Color.colorToHSV(dynColor, hsv)
                     sbHue.progress = hsv[0].toInt().coerceIn(0, 360)
                     sbSat.progress = (hsv[1] * 100f).toInt().coerceIn(0, 100)
-                    tvHex.text = String.format("Dynamic #%06X", 0xFFFFFF and dynColor)
+                    tvHex.text = String.format(java.util.Locale.ROOT, "Dynamic #%06X", 0xFFFFFF and dynColor)
                     onFullResync()
                     refresh()
                 }
@@ -406,6 +408,7 @@ class CustomizeTabController(
                     val next = if (cur == "vertical") "horizontal" else "vertical"
                     prefs.edit().putString(FloatingVolumeService.KEY_PANEL_ORIENTATION, next).apply()
                     text = "Orient: ${next.replaceFirstChar { it.uppercase() }}"
+                    contentDescription = "Panel orientation: $next. Tap to switch orientation."
                     updatePanelPreview()
                     onFullResync()
                 }
@@ -420,11 +423,16 @@ class CustomizeTabController(
                     val next = if (cur == "pct") "db" else "pct"
                     prefs.edit().putString(FloatingVolumeService.KEY_PANEL_DB_READOUT, next).apply()
                     text = if (next == "db") "Readout: dB" else "Readout: %"
+                    contentDescription = if (next == "db") "Volume readout: decibels. Tap to switch to percentage." else "Volume readout: percentage. Tap to switch to decibels."
                     onFullResync()
                 }
             }
-            btnOrient.text = "Orient: ${(prefs.getString(FloatingVolumeService.KEY_PANEL_ORIENTATION, "vertical") ?: "vertical").replaceFirstChar { it.uppercase() }}"
-            btnDbReadout.text = if (prefs.getString(FloatingVolumeService.KEY_PANEL_DB_READOUT, "pct") == "db") "Readout: dB" else "Readout: %"
+            val initOrient = prefs.getString(FloatingVolumeService.KEY_PANEL_ORIENTATION, "vertical") ?: "vertical"
+            btnOrient.text = "Orient: ${initOrient.replaceFirstChar { it.uppercase() }}"
+            btnOrient.contentDescription = "Panel orientation: $initOrient. Tap to switch orientation."
+            val initReadout = prefs.getString(FloatingVolumeService.KEY_PANEL_DB_READOUT, "pct") ?: "pct"
+            btnDbReadout.text = if (initReadout == "db") "Readout: dB" else "Readout: %"
+            btnDbReadout.contentDescription = if (initReadout == "db") "Volume readout: decibels. Tap to switch to percentage." else "Volume readout: percentage. Tap to switch to decibels."
             styleSimplePill(btnOrient, false)
             styleSimplePill(btnDbReadout, false)
             toggleRow.addView(btnOrient, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(6) })
@@ -441,6 +449,7 @@ class CustomizeTabController(
             dimPresets.forEachIndexed { idx, (label, op, warm) ->
                 val pBtn = TextView(activity).apply {
                     text = label
+                    contentDescription = "Apply $label extra dim preset: $op percent opacity, $warm percent warmth"
                     gravity = Gravity.CENTER
                     minHeight = dp(48)
                     textSize = 11f
@@ -464,6 +473,7 @@ class CustomizeTabController(
 
             val swDusk = Switch(activity).apply {
                 text = "Extra Dim Dusk-to-Dawn (19:00–06:30)"
+                contentDescription = "Automatically enable extra dim between 7:00 PM and 6:30 AM"
                 minHeight = dp(48)
                 setTextColor(Color.parseColor(if (isDarkTheme) "#CBD5E1" else "#334155"))
                 isChecked = prefs.getBoolean(FloatingVolumeService.KEY_EXTRA_DIM_DUSK_DAWN, false)
@@ -487,6 +497,7 @@ class CustomizeTabController(
                     val next = if (cur == "linear") "exponential" else "linear"
                     prefs.edit().putString(FloatingVolumeService.KEY_SLEEP_TIMER_FADE_CURVE, next).apply()
                     text = "Fade: ${next.replaceFirstChar { it.uppercase() }}"
+                    contentDescription = "Sleep timer fade curve: $next. Tap to switch curve."
                 }
             }
             val btnEndAct = TextView(activity).apply {
@@ -504,14 +515,19 @@ class CustomizeTabController(
                         "mute_pause" -> "End: Mute+Pause"
                         else -> "End: Pause"
                     }
+                    contentDescription = "Sleep timer end action: ${text.toString().removePrefix("End: ")}. Tap to cycle."
                 }
             }
-            btnCurve.text = "Fade: ${(prefs.getString(FloatingVolumeService.KEY_SLEEP_TIMER_FADE_CURVE, "linear") ?: "linear").replaceFirstChar { it.uppercase() }}"
-            btnEndAct.text = when (prefs.getString(FloatingVolumeService.KEY_SLEEP_TIMER_END_ACTION, "pause")) {
+            val initCurve = prefs.getString(FloatingVolumeService.KEY_SLEEP_TIMER_FADE_CURVE, "linear") ?: "linear"
+            btnCurve.text = "Fade: ${initCurve.replaceFirstChar { it.uppercase() }}"
+            btnCurve.contentDescription = "Sleep timer fade curve: $initCurve. Tap to switch curve."
+            val initEndAct = prefs.getString(FloatingVolumeService.KEY_SLEEP_TIMER_END_ACTION, "pause")
+            btnEndAct.text = when (initEndAct) {
                 "pause_lock" -> "End: Pause+Lock"
                 "mute_pause" -> "End: Mute+Pause"
                 else -> "End: Pause"
             }
+            btnEndAct.contentDescription = "Sleep timer end action: ${btnEndAct.text.toString().removePrefix("End: ")}. Tap to cycle."
             styleSimplePill(btnCurve, false)
             styleSimplePill(btnEndAct, false)
             sleepCfgRow.addView(btnCurve, LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginEnd = dp(6) })
@@ -520,6 +536,7 @@ class CustomizeTabController(
 
             val swShake = Switch(activity).apply {
                 text = "Shake to Extend Sleep Timer (+10m, active timer only)"
+                contentDescription = "Shake device to extend an active sleep timer by 10 minutes"
                 minHeight = dp(48)
                 setTextColor(Color.parseColor(if (isDarkTheme) "#CBD5E1" else "#334155"))
                 isChecked = prefs.getBoolean(FloatingVolumeService.KEY_SLEEP_TIMER_SHAKE_EXTEND, false)
@@ -1214,7 +1231,7 @@ class CustomizeTabController(
             prefs.getInt(FloatingVolumeService.KEY_OVERLAY_COLOR, Color.parseColor("#00E5FF"))
         }.getOrDefault(Color.parseColor("#00E5FF"))
         val isLeft = prefs.getInt(FloatingVolumeService.KEY_POS_X_PORTRAIT, 9999) < 300
-        val mode = prefs.getString(FloatingVolumeService.KEY_DISPLAY_MODE, "floating") ?: "floating"
+        val mode = prefs.getString(FloatingVolumeService.KEY_DISPLAY_MODE, "minimal") ?: "minimal"
         val iconStyle = prefs.getString(
             FloatingVolumeService.KEY_HANDLE_ICON_STYLE,
             FloatingVolumeService.DEFAULT_HANDLE_ICON_STYLE

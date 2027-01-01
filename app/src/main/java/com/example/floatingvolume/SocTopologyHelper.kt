@@ -37,6 +37,8 @@ object SocTopologyHelper {
             2 -> "Moderate"
             3 -> "Severe"
             4 -> "Critical"
+            5 -> "Emergency"
+            6 -> "Shutdown"
             else -> "Unknown"
         }
         return SocTopologyInfo(

@@ -574,13 +574,17 @@ class GoogleLensSearchClient(
                 filePathCallback: ValueCallback<Array<Uri>>?,
                 fileChooserParams: FileChooserParams?
             ): Boolean {
+                val curUrl = webView?.url.orEmpty()
+                val originAllowed = curUrl.startsWith("https://lens.google.com/") || curUrl == "https://lens.google.com"
                 val uri = cachedUploadFileUri
-                if (uri != null && filePathCallback != null) {
+                if (originAllowed && uri != null && filePathCallback != null) {
+                    cachedUploadFileUri = null
                     filePathCallback.onReceiveValue(arrayOf(uri))
                     return true
                 }
                 pendingFileCallback?.onReceiveValue(null)
-                pendingFileCallback = filePathCallback
+                pendingFileCallback = null
+                filePathCallback.onReceiveValue(null)
                 return false
             }
         }
@@ -601,7 +605,9 @@ class GoogleLensSearchClient(
                 val u = url.orEmpty()
                 if (u.isBlank() || u == "about:blank") return
                 lastSearchFinalUrl = u
-                try { CookieManager.getInstance().flush() } catch (_: Exception) {}
+                FerriteExecutors.executeIo {
+                    try { CookieManager.getInstance().flush() } catch (_: Exception) {}
+                }
 
                 val reqId = activeRequestId
                 if (activeCallback == null || reqId == 0) return
@@ -714,13 +720,13 @@ class GoogleLensSearchClient(
                 val obj = imgArr.optJSONObject(i) ?: continue
                 val thumb = obj.optString("thumbnailUrl", "").trim()
                 val rawTitle = obj.optString("title", "").trim()
-                val rawDomain = obj.optString("sourceDomain", "").trim().lowercase()
+                val rawDomain = obj.optString("sourceDomain", "").trim().lowercase(java.util.Locale.ROOT)
                 val targetUrl = obj.optString("targetUrl", "").trim()
                 if (thumb.isBlank() || targetUrl.isBlank()) continue
                 if (!isGenuineExternalMatch(rawTitle, rawDomain, thumb, targetUrl)) continue
                 val title = rawTitle.ifBlank { rawDomain.ifBlank { "Visual Match" } }
                 val domain = rawDomain.ifBlank { "web" }
-                val tdKey = "${title.lowercase()}|$domain"
+                val tdKey = "${title.lowercase(java.util.Locale.ROOT)}|$domain"
                 if (!seenThumb.add(thumb) || !seenTarget.add(targetUrl) || !seenTitleDomain.add(tdKey)) continue
                 images.add(
                     RelatedImageItem(
@@ -1047,10 +1053,10 @@ class GoogleLensSearchClient(
         thumbUrl: String,
         targetUrl: String
     ): Boolean {
-        val lowTitle = title.trim().lowercase()
-        val lowDomain = domain.trim().lowercase()
-        val lowThumb = thumbUrl.trim().lowercase()
-        val lowTarget = targetUrl.trim().lowercase()
+        val lowTitle = title.trim().lowercase(java.util.Locale.ROOT)
+        val lowDomain = domain.trim().lowercase(java.util.Locale.ROOT)
+        val lowThumb = thumbUrl.trim().lowercase(java.util.Locale.ROOT)
+        val lowTarget = targetUrl.trim().lowercase(java.util.Locale.ROOT)
 
         val blockedTitleTerms = listOf(
             "visually searched image",
@@ -1165,10 +1171,10 @@ class GoogleLensSearchClient(
         text.split("\n").forEach { rawLine ->
             val line = rawLine.replace(Regex("\\s+"), " ").trim()
             if (line.length < 3) return@forEach
-            val lower = line.lowercase()
+            val lower = line.lowercase(java.util.Locale.ROOT)
             if (lower in noiseExact) return@forEach
             if (noisePrefixes.any { lower.startsWith(it) }) return@forEach
-            if (effectivePrompt.isNotBlank() && lower == effectivePrompt.lowercase()) return@forEach
+            if (effectivePrompt.isNotBlank() && lower == effectivePrompt.lowercase(java.util.Locale.ROOT)) return@forEach
             if (seenLines.add(lower)) {
                 keptLines.add(line)
             }
@@ -1263,7 +1269,7 @@ class GoogleLensSearchClient(
             val authorityAndRest = trimmed.substring(8)
             val authority = authorityAndRest.substringBefore('/').substringBefore('?').substringBefore('#')
             if (authority.contains('@') || authority.isEmpty()) return false
-            val host = authority.substringBefore(':').lowercase()
+            val host = authority.substringBefore(':').lowercase(java.util.Locale.ROOT)
             if (ALLOWED_HOSTS.contains(host)) return true
             return host.endsWith(".google.com") && !host.contains("..")
         }

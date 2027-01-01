@@ -9,6 +9,7 @@ import android.os.Build
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Calendar
+import java.util.TimeZone
 
 /**
  * Pure-Kotlin v7.2 Scheduled Presets, Rule Conflict Dry-Run Simulator,
@@ -218,40 +219,86 @@ object ScheduleRuleEngine {
             .apply()
     }
 
+    /**
+     * Pure-Kotlin DST-safe next schedule boundary calculator honoring daysMask (0=Sun..6=Sat).
+     * Walks up to 8 calendar days ahead via Calendar.add(DAY_OF_YEAR, 1) so spring/fall DST
+     * transitions never shift wall-clock triggers by an hour.
+     */
+    fun computeNextScheduleWindowMs(
+        rules: List<ScheduledPresetRule>,
+        nowMs: Long,
+        tz: TimeZone = TimeZone.getDefault()
+    ): Long? {
+        val enabled = rules.filter { it.enabled && it.daysMask != 0 }
+        if (enabled.isEmpty()) return null
+        var bestMs: Long? = null
+        val baseCal = Calendar.getInstance(tz).apply {
+            timeInMillis = nowMs
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        for (dayOffset in 0..7) {
+            val dayCal = (baseCal.clone() as Calendar).apply {
+                add(Calendar.DAY_OF_YEAR, dayOffset)
+            }
+            val dow = dayCal.get(Calendar.DAY_OF_WEEK) - 1 // 0=Sun..6=Sat
+            val prevDow = (dow + 6) % 7
+            for (r in enabled) {
+                val startDayMatches = (r.daysMask and (1 shl dow)) != 0
+                val endDayMatches = if (r.startMinutes < r.endMinutes) {
+                    startDayMatches
+                } else if (r.startMinutes > r.endMinutes) {
+                    // Overnight rule started on previous day and ends on this morning
+                    (r.daysMask and (1 shl prevDow)) != 0
+                } else {
+                    startDayMatches
+                }
+                if (startDayMatches) {
+                    val startCal = (dayCal.clone() as Calendar).apply {
+                        set(Calendar.HOUR_OF_DAY, r.startMinutes / 60)
+                        set(Calendar.MINUTE, r.startMinutes % 60)
+                        set(Calendar.SECOND, 0)
+                        set(Calendar.MILLISECOND, 0)
+                    }
+                    val t = startCal.timeInMillis
+                    if (t > nowMs && (bestMs == null || t < bestMs)) bestMs = t
+                }
+                if (endDayMatches && r.endMinutes != r.startMinutes) {
+                    val endCal = (dayCal.clone() as Calendar).apply {
+                        set(Calendar.HOUR_OF_DAY, r.endMinutes / 60)
+                        set(Calendar.MINUTE, r.endMinutes % 60)
+                        set(Calendar.SECOND, 0)
+                        set(Calendar.MILLISECOND, 0)
+                    }
+                    val t = endCal.timeInMillis
+                    if (t > nowMs && (bestMs == null || t < bestMs)) bestMs = t
+                }
+            }
+            if (bestMs != null && dayOffset >= 1) break
+        }
+        return bestMs
+    }
+
     fun scheduleNextInexactWindow(context: Context, prefs: SharedPreferences, nowMs: Long = System.currentTimeMillis()) {
         val rules = parseSchedulesJson(prefs.getString(PREF_SCHEDULED_RULES, "") ?: "").filter { it.enabled }
         val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val pi = PendingIntent.getBroadcast(
             context,
             SCHEDULE_ALARM_REQ_CODE,
-            Intent(context, BootReceiver::class.java).apply { action = ACTION_SCHEDULE_WINDOW_TICK },
+            Intent(context, ScheduleWindowTickReceiver::class.java).apply { action = ACTION_SCHEDULE_WINDOW_TICK },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         am.cancel(pi)
-        if (rules.isEmpty()) return
-
-        val cal = Calendar.getInstance().apply { timeInMillis = nowMs }
-        val nowMin = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
-        var minDeltaMin = 24 * 60
-        for (r in rules) {
-            for (boundary in intArrayOf(r.startMinutes, r.endMinutes)) {
-                val delta = if (boundary > nowMin) boundary - nowMin else (24 * 60 - nowMin) + boundary
-                if (delta in 1 until minDeltaMin) {
-                    minDeltaMin = delta
-                }
-            }
-        }
-        val triggerAtMs = nowMs + minDeltaMin * 60_000L
-        val windowLengthMs = 120_000L
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
-            am.setWindow(AlarmManager.RTC_WAKEUP, triggerAtMs, windowLengthMs, pi)
+        val triggerAtMs = computeNextScheduleWindowMs(rules, nowMs) ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pi)
         } else {
-            am.set(AlarmManager.RTC_WAKEUP, triggerAtMs, pi)
+            am.setWindow(AlarmManager.RTC_WAKEUP, triggerAtMs, 120_000L, pi)
         }
     }
 
     fun formatMinutes(minuteOfDay: Int): String {
         val m = minuteOfDay.coerceIn(0, 1439)
-        return String.format("%02d:%02d", m / 60, m % 60)
+        return String.format(java.util.Locale.ROOT, "%02d:%02d", m / 60, m % 60)
     }
 }

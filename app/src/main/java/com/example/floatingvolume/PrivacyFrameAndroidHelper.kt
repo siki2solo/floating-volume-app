@@ -61,11 +61,20 @@ object PrivacyFrameAndroidHelper {
     ): Boolean {
         if (isSecureError || captureErrorCode < 0) return true
         if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return false
+        var tempSoft: Bitmap? = null
         return try {
+            val readable = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+                bitmap.config == Bitmap.Config.HARDWARE
+            ) {
+                tempSoft = bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return false
+                tempSoft
+            } else {
+                bitmap
+            }
             val grid = PrivacyFrameGuard.LUMA_SAMPLE_GRID
             val samples = IntArray(grid * grid)
-            val w = bitmap.width
-            val h = bitmap.height
+            val w = readable.width
+            val h = readable.height
             var idx = 0
             for (gy in 0 until grid) {
                 val y = ((gy.toLong() * (h - 1).coerceAtLeast(0)) / (grid - 1).coerceAtLeast(1)).toInt()
@@ -73,12 +82,14 @@ object PrivacyFrameAndroidHelper {
                 for (gx in 0 until grid) {
                     val x = ((gx.toLong() * (w - 1).coerceAtLeast(0)) / (grid - 1).coerceAtLeast(1)).toInt()
                         .coerceIn(0, w - 1)
-                    samples[idx++] = bitmap.getPixel(x, y)
+                    samples[idx++] = readable.getPixel(x, y)
                 }
             }
             PrivacyFrameGuard.FlagSecureDetector.isLikelyBlankOrSecure(samples, grid, grid)
         } catch (_: Throwable) {
             false
+        } finally {
+            tempSoft?.let { if (!it.isRecycled) it.recycle() }
         }
     }
 }

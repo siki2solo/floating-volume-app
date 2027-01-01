@@ -6,6 +6,7 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <unordered_set>
 #include <vector>
 #include "whisper.h"
 
@@ -18,6 +19,9 @@ struct WhisperSlotHandle {
     std::mutex mutex;
     std::atomic<bool> abortFlag{false};
 };
+
+std::mutex gWhisperRegistryMutex;
+std::unordered_set<jlong> gActiveWhisperHandles;
 
 bool abortCallback(void* user_data) {
     if (!user_data) return false;
@@ -103,12 +107,19 @@ Java_com_example_floatingvolume_WhisperCppJni_nativeInitModel(JNIEnv* env, jobje
         return 0L;
     }
     handle->ctx = ctx;
-    return reinterpret_cast<jlong>(handle);
+    const jlong ptr = reinterpret_cast<jlong>(handle);
+    {
+        std::lock_guard<std::mutex> regLock(gWhisperRegistryMutex);
+        gActiveWhisperHandles.insert(ptr);
+    }
+    return ptr;
 }
 
 JNIEXPORT void JNICALL
 Java_com_example_floatingvolume_WhisperCppJni_nativeRequestAbort(JNIEnv* /*env*/, jobject /*thiz*/, jlong ptr) {
     if (ptr == 0L) return;
+    std::lock_guard<std::mutex> regLock(gWhisperRegistryMutex);
+    if (gActiveWhisperHandles.find(ptr) == gActiveWhisperHandles.end()) return;
     auto* handle = reinterpret_cast<WhisperSlotHandle*>(ptr);
     handle->abortFlag.store(true, std::memory_order_relaxed);
 }
@@ -180,8 +191,15 @@ Java_com_example_floatingvolume_WhisperCppJni_nativeTranscribePcm16(
 JNIEXPORT void JNICALL
 Java_com_example_floatingvolume_WhisperCppJni_nativeFreeModel(JNIEnv* /*env*/, jobject /*thiz*/, jlong ptr) {
     if (ptr == 0L) return;
-    auto* handle = reinterpret_cast<WhisperSlotHandle*>(ptr);
-    handle->abortFlag.store(true, std::memory_order_relaxed);
+    WhisperSlotHandle* handle = nullptr;
+    {
+        std::lock_guard<std::mutex> regLock(gWhisperRegistryMutex);
+        auto it = gActiveWhisperHandles.find(ptr);
+        if (it == gActiveWhisperHandles.end()) return;
+        gActiveWhisperHandles.erase(it);
+        handle = reinterpret_cast<WhisperSlotHandle*>(ptr);
+        handle->abortFlag.store(true, std::memory_order_relaxed);
+    }
     {
         std::lock_guard<std::mutex> lock(handle->mutex);
         if (handle->ctx) {

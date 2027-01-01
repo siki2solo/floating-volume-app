@@ -117,7 +117,7 @@ class WhisperCppEngine(
 
     override fun closeImmediate() {
         running.set(false)
-        val h = handlePtr
+        val h = synchronized(this) { handlePtr }
         if (h != 0L) runCatching { WhisperCppJni.nativeRequestAbort(h) }
         queue.clear()
     }
@@ -133,13 +133,14 @@ class WhisperCppEngine(
                 continue
             }
             val window = slicer.appendAndTakeWindow(frame)
-            if (window != null && handlePtr != 0L && running.get()) {
+            val activeHandle = synchronized(this) { handlePtr }
+            if (window != null && activeHandle != 0L && running.get()) {
                 val safeWin = if (window.size > SharedMicFanOutCore.MAX_WHISPER_SAMPLES) {
                     window.copyOfRange(window.size - SharedMicFanOutCore.MAX_WHISPER_SAMPLES, window.size)
                 } else {
                     window
                 }
-                val raw = WhisperCppJni.nativeTranscribePcm16(handlePtr, safeWin, languageCode, threadCount).orEmpty().trim()
+                val raw = WhisperCppJni.nativeTranscribePcm16(activeHandle, safeWin, languageCode, threadCount).orEmpty().trim()
                 if (raw.isNotEmpty()) {
                     val stabilized = PrefixStabilizer.stabilize(committedText, prevHypothesis, raw)
                     committedText = stabilized.committedPrefix
@@ -150,14 +151,15 @@ class WhisperCppEngine(
             }
         }
         val tail = slicer.snapshotCurrent()
-        if (tail.size >= 4_000 && handlePtr != 0L) {
+        val tailHandle = synchronized(this) { handlePtr }
+        if (tail.size >= 4_000 && tailHandle != 0L) {
             val safeTail = if (tail.size > SharedMicFanOutCore.MAX_WHISPER_SAMPLES) {
                 tail.copyOfRange(tail.size - SharedMicFanOutCore.MAX_WHISPER_SAMPLES, tail.size)
             } else {
                 tail
             }
             val raw = runCatching {
-                WhisperCppJni.nativeTranscribePcm16(handlePtr, safeTail, languageCode, threadCount).orEmpty().trim()
+                WhisperCppJni.nativeTranscribePcm16(tailHandle, safeTail, languageCode, threadCount).orEmpty().trim()
             }.getOrDefault("")
             if (raw.isNotEmpty()) {
                 val stabilized = PrefixStabilizer.stabilize(committedText, prevHypothesis, raw)
@@ -169,8 +171,11 @@ class WhisperCppEngine(
     }
 
     private fun releaseNative() {
-        val h = handlePtr
-        handlePtr = 0L
+        val h = synchronized(this) {
+            val old = handlePtr
+            handlePtr = 0L
+            old
+        }
         if (h != 0L) runCatching { WhisperCppJni.nativeFreeModel(h) }
     }
 
@@ -510,8 +515,10 @@ object NativeAsrBridge {
     fun isEngineAvailable(kind: EngineKind): Boolean = when (kind) {
         EngineKind.WHISPER_CPP -> WhisperCppJni.isLoaded
         EngineKind.VOSK -> runCatching { Class.forName("org.vosk.Model"); true }.getOrDefault(false)
-        EngineKind.SHERPA_STREAMING, EngineKind.SHERPA_OFFLINE ->
+        EngineKind.SHERPA_STREAMING ->
             runCatching { Class.forName("com.k2fsa.sherpa.onnx.OnlineRecognizer"); true }.getOrDefault(false)
+        EngineKind.SHERPA_OFFLINE ->
+            runCatching { Class.forName("com.k2fsa.sherpa.onnx.OfflineRecognizer"); true }.getOrDefault(false)
         EngineKind.ANDROID_STT, EngineKind.LOOPBACK -> true
     }
 

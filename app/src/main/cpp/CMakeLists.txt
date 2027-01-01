@@ -60,8 +60,10 @@ else()
     )
 endif()
 
-# Android 15/16+ 16 KB memory page alignment invariant for arm64-v8a + safe linker section GC
+# Android 15/16+ 16 KB memory page alignment invariant for arm64-v8a + RELRO + hidden symbols
 target_link_options(llm_asm_jni PRIVATE
     "-Wl,-z,max-page-size=16384"
+    "-Wl,-z,relro,-z,now"
+    "-Wl,--exclude-libs,ALL"
     "-Wl,--gc-sections"
 )

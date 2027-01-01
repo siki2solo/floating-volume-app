@@ -32,8 +32,8 @@ android {
         applicationId = "com.example.floatingvolume"
         minSdk = 26
         targetSdk = 35
-        versionCode = 50
-        versionName = "8.1"
+        versionCode = 51
+        versionName = "8.2"
         resourceConfigurations += "en"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -67,6 +67,7 @@ android {
             isDefault = true
             buildConfigField("boolean", "IS_FULL_EDITION", "true")
             buildConfigField("String", "EDITION_NAME", "\"Full AI\"")
+            proguardFile("src/full/proguard-rules.pro")
         }
         create("core") {
             dimension = "edition"
@@ -139,10 +140,19 @@ android {
                 }
             }
             val releaseConfig = signingConfigs.getByName("release")
+            val allowDebugSigning = (project.findProperty("allowDebugSigning")?.toString()?.toBoolean() == true)
             signingConfig = if (releaseConfig.storeFile?.exists() == true) {
                 releaseConfig
+            } else if (allowDebugSigning) {
+                logger.warn("WARNING: Release build using DEBUG signing (-PallowDebugSigning=true).")
+                signingConfigs.getByName("debug")
             } else {
-                logger.warn("WARNING: Release build falling back to DEBUG signing!")
+                val isReleaseTask = gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }
+                if (isReleaseTask) {
+                    throw org.gradle.api.GradleException(
+                        "Release signing keystore not found. Provide RELEASE_KEYSTORE_PATH/secrets or pass -PallowDebugSigning=true for local unsigned verification."
+                    )
+                }
                 signingConfigs.getByName("debug")
             }
         }

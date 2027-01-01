@@ -13,7 +13,6 @@ import java.security.SecureRandom
 import java.util.Base64
 import java.util.Collections
 import java.util.Locale
-import java.util.Random
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -871,14 +870,14 @@ class AppLockManager(
         }
     }
 
+    private val appFailedCounts = mutableMapOf<String, Int>()
+    private val appLockoutSetElapsedMs = mutableMapOf<String, Long>()
+    private val appLockoutUntilElapsedMs = mutableMapOf<String, Long>()
+
     fun verifyAppSecretSync(packageName: String, candidate: String): VerifyResult {
         val customRec: SecretRecord?
         synchronized(lock) {
             val now = elapsedClock()
-            val rem = computeRemainingLockoutMs(now, config.lockoutSetElapsedMs, config.lockoutUntilElapsedMs)
-            if (rem > 0L) {
-                return VerifyResult(VerifyStatus.LOCKED_OUT, remainingLockoutMs = rem, failedCount = config.failedCount)
-            }
             val rule = appRules[packageName]
             val wantsCustom = rule != null && (
                 rule.protectionMode == ProtectionMode.CUSTOM_PIN ||
@@ -886,6 +885,18 @@ class AppLockManager(
                     rule.protectionMode == ProtectionMode.CUSTOM_PATTERN
                 )
             customRec = if (wantsCustom) appSecrets[packageName] else null
+            if (customRec != null) {
+                val appSet = appLockoutSetElapsedMs[packageName] ?: 0L
+                val appUntil = appLockoutUntilElapsedMs[packageName] ?: 0L
+                val rem = computeRemainingLockoutMs(now, appSet, appUntil)
+                if (rem > 0L) {
+                    return VerifyResult(VerifyStatus.LOCKED_OUT, remainingLockoutMs = rem, failedCount = appFailedCounts[packageName] ?: 0)
+                }
+                if (appUntil > 0L) {
+                    appLockoutSetElapsedMs.remove(packageName)
+                    appLockoutUntilElapsedMs.remove(packageName)
+                }
+            }
         }
         if (customRec == null) {
             return verifyMasterOrDuressSync(candidate, unlockAppOnMatch = false)
@@ -894,22 +905,22 @@ class AppLockManager(
         val ok = norm.isNotEmpty() && verifySecretRecord(norm, customRec)
         if (ok) {
             synchronized(lock) {
-                config = config.copy(failedCount = 0, lockoutSetElapsedMs = 0L, lockoutUntilElapsedMs = 0L)
-                persistConfigLocked()
+                appFailedCounts.remove(packageName)
+                appLockoutSetElapsedMs.remove(packageName)
+                appLockoutUntilElapsedMs.remove(packageName)
                 recordLogLocked(packageName, "CUSTOM_${customRec.mode.name}", LockOutcome.UNLOCKED)
                 return VerifyResult(VerifyStatus.MATCH_MASTER)
             }
         }
         synchronized(lock) {
-            val nextFails = config.failedCount + 1
+            val nextFails = (appFailedCounts[packageName] ?: 0) + 1
+            appFailedCounts[packageName] = nextFails
             val lockoutDur = computeLockoutDurationMs(nextFails).coerceAtMost(MAX_LOCKOUT_MS)
             val now = elapsedClock()
-            config = if (lockoutDur > 0L) {
-                config.copy(failedCount = nextFails, lockoutSetElapsedMs = now, lockoutUntilElapsedMs = now + lockoutDur)
-            } else {
-                config.copy(failedCount = nextFails)
+            if (lockoutDur > 0L) {
+                appLockoutSetElapsedMs[packageName] = now
+                appLockoutUntilElapsedMs[packageName] = now + lockoutDur
             }
-            persistConfigLocked()
             recordLogLocked(packageName, "CUSTOM_${customRec.mode.name}", if (lockoutDur > 0L) LockOutcome.LOCKOUT else LockOutcome.FAILED)
             return VerifyResult(
                 status = if (lockoutDur > 0L) VerifyStatus.LOCKED_OUT else VerifyStatus.MISMATCH,
@@ -1292,7 +1303,7 @@ class AppLockManager(
             }
         }
 
-        fun buildScrambledKeypadDigits(random: Random = Random()): List<Int> {
+        fun buildScrambledKeypadDigits(random: SecureRandom = SecureRandom()): List<Int> {
             val digits = (0..9).toMutableList()
             for (i in digits.size - 1 downTo 1) {
                 val j = random.nextInt(i + 1)

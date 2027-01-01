@@ -442,7 +442,11 @@ class LiteRtEngineImpl(private val appContext: Context) : Closeable {
                 }
             }
 
-            doneLatch.await(180L, TimeUnit.SECONDS)
+            val completed = doneLatch.await(180L, TimeUnit.SECONDS)
+            if (!completed && errorRef.get() == null) {
+                runCatching { conv.cancelProcess() }
+                errorRef.set(IllegalStateException("LiteRT generation timed out after 180s"))
+            }
         } catch (t: Throwable) {
             errorRef.set(t)
         } finally {

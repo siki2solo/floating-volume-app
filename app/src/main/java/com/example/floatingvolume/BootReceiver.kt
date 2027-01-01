@@ -15,9 +15,7 @@ class BootReceiver : BroadcastReceiver() {
         val prefs = FloatingVolumeService.openCanonicalPrefs(context)
 
         if (action == Intent.ACTION_TIME_CHANGED ||
-            action == Intent.ACTION_TIMEZONE_CHANGED ||
-            action == ScheduleRuleEngine.ACTION_SCHEDULE_WINDOW_TICK ||
-            action == "com.example.floatingvolume.ACTION_SCHEDULE_WINDOW_TICK"
+            action == Intent.ACTION_TIMEZONE_CHANGED
         ) {
             ScheduleRuleEngine.scheduleNextInexactWindow(context, prefs)
             if (action == Intent.ACTION_TIME_CHANGED || action == Intent.ACTION_TIMEZONE_CHANGED) {
@@ -44,6 +42,9 @@ class BootReceiver : BroadcastReceiver() {
             prefs.edit().putLong(BootRecoveryState.KEY_LAST_PKG_REPLACED_MS, nowMs).apply()
             runCatching { ScheduleRuleEngine.scheduleNextInexactWindow(context, prefs) }
             runCatching { TileRefreshCompat.requestAllTiles(context) }
+            if (prefs.getBoolean(FloatingVolumeService.KEY_IS_SERVICE_RUNNING, false)) {
+                postOverlayRecoveryNotification(context)
+            }
             return
         }
 
@@ -79,9 +80,61 @@ class BootReceiver : BroadcastReceiver() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
                 BootRecoveryState.recordBootBlock(prefs, BootRecoveryState.REASON_FGS_NOT_ALLOWED, nowMs)
             } else {
-                BootRecoveryState.recordBootBlock(prefs, BootRecoveryState.REASON_SECURITY_EXCEPTION, nowMs)
+                android.util.Log.w("FerriteBoot", "Unexpected boot FGS error: ${e.javaClass.simpleName}", e)
+                BootRecoveryState.recordBootBlock(prefs, BootRecoveryState.REASON_UNKNOWN, nowMs)
             }
         }
         runCatching { TileRefreshCompat.requestAllTiles(context) }
+    }
+
+    private fun postOverlayRecoveryNotification(context: Context) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? android.app.NotificationManager ?: return
+        val chId = "ferrite_recovery_channel"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            nm.createNotificationChannel(
+                android.app.NotificationChannel(
+                    chId,
+                    "FERRITE Recovery",
+                    android.app.NotificationManager.IMPORTANCE_LOW
+                )
+            )
+        }
+        val pi = android.app.PendingIntent.getActivity(
+            context,
+            8101,
+            Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+        )
+        val notif = androidx.core.app.NotificationCompat.Builder(context, chId)
+            .setSmallIcon(android.R.drawable.ic_lock_silent_mode_off)
+            .setContentTitle("Ferrite updated")
+            .setContentText("Tap to restore your floating volume overlay")
+            .setAutoCancel(true)
+            .setPriority(androidx.core.app.NotificationCompat.PRIORITY_LOW)
+            .setContentIntent(pi)
+            .build()
+        runCatching { nm.notify(8101, notif) }
+    }
+}
+
+class ScheduleWindowTickReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val action = intent.action ?: return
+        if (action != ScheduleRuleEngine.ACTION_SCHEDULE_WINDOW_TICK &&
+            action != "com.example.floatingvolume.ACTION_SCHEDULE_WINDOW_TICK"
+        ) return
+        val prefs = FloatingVolumeService.openCanonicalPrefs(context)
+        ScheduleRuleEngine.scheduleNextInexactWindow(context, prefs)
+        if (FloatingVolumeService.isInstanceRunning && Settings.canDrawOverlays(context)) {
+            runCatching {
+                context.startService(
+                    Intent(context, FloatingVolumeService::class.java).apply {
+                        this.action = FloatingVolumeService.ACTION_REFRESH_APPEARANCE
+                    }
+                )
+            }
+        }
     }
 }

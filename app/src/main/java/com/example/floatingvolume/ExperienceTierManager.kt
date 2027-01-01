@@ -37,10 +37,19 @@ object ExperienceTierManager {
     fun getTier(prefs: SharedPreferences): Tier {
         val raw = prefs.getString(KEY_EXPERIENCE_TIER, null)
         if (!raw.isNullOrBlank()) return Tier.fromId(raw)
-        val hasPowerSignals = prefs.getBoolean("app_lock_enabled", false) ||
-            prefs.getBoolean("local_ai_enabled", false) ||
-            prefs.getBoolean("adb_enabled", false)
-        return if (hasPowerSignals) Tier.POWER else Tier.POWER
+        val hasPowerSignals = prefs.getBoolean(KEY_TIER_MOD_APPLOCK, false) ||
+            prefs.getBoolean(KEY_TIER_MOD_AI_CHAT, false) ||
+            prefs.getBoolean(KEY_TIER_MOD_ADB, false) ||
+            !prefs.getString("asm_selected_model_id", null).isNullOrBlank()
+        return if (hasPowerSignals) Tier.POWER else Tier.ESSENTIAL
+    }
+
+    /** Initializes new installs on ESSENTIAL without overriding an existing user or upgrade tier. */
+    fun initDefaultForFreshInstall(prefs: SharedPreferences): Tier {
+        val existing = prefs.getString(KEY_EXPERIENCE_TIER, null)
+        if (!existing.isNullOrBlank()) return Tier.fromId(existing)
+        setTier(prefs, Tier.ESSENTIAL)
+        return Tier.ESSENTIAL
     }
 
     fun setTier(prefs: SharedPreferences, tier: Tier) {

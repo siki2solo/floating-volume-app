@@ -125,6 +125,8 @@ class LlmAsmEngineImpl : Closeable {
 
     fun hasVisionSupport(): Boolean = isLoaded() && visionEnabled
 
+    private val handleLock = java.util.concurrent.locks.ReentrantReadWriteLock()
+
     fun loadModelBlocking(
         modelFile: File,
         mmprojFile: File? = null,
@@ -137,7 +139,6 @@ class LlmAsmEngineImpl : Closeable {
             require(modelFile.exists() && modelFile.length() > 64L) {
                 "GGUF model file is missing or incomplete: ${modelFile.name}"
             }
-            closeActiveHandle()
             closed.set(false)
             val mmprojPath = mmprojFile
                 ?.takeIf { it.exists() && it.length() > 64L }
@@ -194,8 +195,19 @@ class LlmAsmEngineImpl : Closeable {
             } else {
                 "llama.cpp NEON $quant (KV $kvPrecisionLabel)"
             }
-            loadedContextWindow = nCtx
-            nativeHandle.set(ptr)
+            val prevPtr: Long
+            handleLock.writeLock().lock()
+            try {
+                prevPtr = nativeHandle.getAndSet(ptr)
+                loadedContextWindow = nCtx
+                visionEnabled = hasVis
+            } finally {
+                handleLock.writeLock().unlock()
+            }
+            if (prevPtr != 0L) {
+                nativeCancel(prevPtr)
+                nativeFreeModel(prevPtr)
+            }
         }
     }
 
@@ -213,55 +225,76 @@ class LlmAsmEngineImpl : Closeable {
         imageHeight: Int = 0,
         onToken: (String) -> Unit
     ): Int {
-        val ptr = nativeHandle.get()
-        if (ptr == 0L) {
-            onToken("No GGUF model is loaded in ARM64 NEON runtime.")
-            return -1
-        }
-        val roles = history.map { it.first }.toTypedArray()
-        val contents = history.map { it.second }.toTypedArray()
-        val cb = object : NativeTokenCallback {
-            override fun onToken(token: String) {
-                onToken(token)
+        handleLock.readLock().lock()
+        try {
+            val ptr = nativeHandle.get()
+            if (ptr == 0L) {
+                onToken("No GGUF model is loaded in ARM64 NEON runtime.")
+                return -1
             }
+            val roles = history.map { it.first }.toTypedArray()
+            val contents = history.map { it.second }.toTypedArray()
+            val cb = object : NativeTokenCallback {
+                override fun onToken(token: String) {
+                    onToken(token)
+                }
+            }
+            val useVision = imageRgb != null && imageWidth > 0 && imageHeight > 0 && visionEnabled
+            return nativeGenerateMultimodalEx(
+                ptr,
+                systemPrompt,
+                roles,
+                contents,
+                if (useVision) imageRgb else null,
+                if (useVision) imageWidth else 0,
+                if (useVision) imageHeight else 0,
+                maxTokens.coerceIn(64, 4096),
+                temperature.coerceIn(0.05f, 1.50f),
+                topP.coerceIn(0.30f, 1.00f),
+                topK.coerceIn(1, 128),
+                presencePenalty.coerceIn(0.0f, 2.0f),
+                repeatPenalty.coerceIn(0.80f, 1.50f),
+                cb
+            )
+        } finally {
+            handleLock.readLock().unlock()
         }
-        val useVision = imageRgb != null && imageWidth > 0 && imageHeight > 0 && visionEnabled
-        return nativeGenerateMultimodalEx(
-            ptr,
-            systemPrompt,
-            roles,
-            contents,
-            if (useVision) imageRgb else null,
-            if (useVision) imageWidth else 0,
-            if (useVision) imageHeight else 0,
-            maxTokens.coerceIn(64, 4096),
-            temperature.coerceIn(0.05f, 1.50f),
-            topP.coerceIn(0.30f, 1.00f),
-            topK.coerceIn(1, 128),
-            presencePenalty.coerceIn(0.0f, 2.0f),
-            repeatPenalty.coerceIn(0.80f, 1.50f),
-            cb
-        )
     }
 
     fun getNativeDiagnostics(): String {
-        val ptr = nativeHandle.get()
-        if (ptr == 0L) return "Standby (no GGUF weights mapped)"
-        return runCatching { nativeGetDiagnostics(ptr) }
-            .getOrElse { "Diagnostics unavailable: ${it.message}" }
+        handleLock.readLock().lock()
+        return try {
+            val ptr = nativeHandle.get()
+            if (ptr == 0L) "Standby (no GGUF weights mapped)"
+            else runCatching { nativeGetDiagnostics(ptr) }
+                .getOrElse { "Diagnostics unavailable: ${it.message}" }
+        } finally {
+            handleLock.readLock().unlock()
+        }
     }
 
     fun cancelGeneration() {
-        val ptr = nativeHandle.get()
-        if (ptr != 0L) {
-            nativeCancel(ptr)
+        handleLock.readLock().lock()
+        try {
+            val ptr = nativeHandle.get()
+            if (ptr != 0L) {
+                nativeCancel(ptr)
+            }
+        } finally {
+            handleLock.readLock().unlock()
         }
     }
 
     private fun closeActiveHandle() {
-        val ptr = nativeHandle.getAndSet(0L)
-        loadedContextWindow = 0
-        visionEnabled = false
+        val ptr: Long
+        handleLock.writeLock().lock()
+        try {
+            ptr = nativeHandle.getAndSet(0L)
+            loadedContextWindow = 0
+            visionEnabled = false
+        } finally {
+            handleLock.writeLock().unlock()
+        }
         if (ptr != 0L) {
             nativeCancel(ptr)
             nativeFreeModel(ptr)

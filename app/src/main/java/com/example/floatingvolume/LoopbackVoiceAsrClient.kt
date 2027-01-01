@@ -89,8 +89,8 @@ class LoopbackVoiceAsrClient(
             val out = socket.getOutputStream()
             out.write(req.toByteArray(Charsets.US_ASCII))
             out.flush()
-            val statusLine = readHeaderChunk(socket, maxBytes = 1024)
-            statusLine.contains("200")
+            val firstLine = readHeaderChunk(socket, maxBytes = 1024).lineSequence().firstOrNull().orEmpty()
+            Regex("^HTTP/1\\.[01]\\s+200(\\s|$)").containsMatchIn(firstLine.trim())
         } catch (_: Throwable) {
             false
         } finally {

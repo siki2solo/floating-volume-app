@@ -36,6 +36,7 @@ object HeadphoneSafetyGuard {
     const val KEY_REMINDER_MINUTES = "headphone_reminder_minutes"
     const val KEY_DEVICE_CAP_WIRED = "headphone_cap_wired_pct"
     const val KEY_DEVICE_CAP_BT = "headphone_cap_bt_pct"
+    const val KEY_DEVICE_CAP_BT_PREFIX = "headphone_cap_bt_hash_"
     const val KEY_DEVICE_CAP_SPEAKER = "headphone_cap_speaker_pct"
     const val KEY_DAILY_DOSE_DAY = "headphone_daily_dose_day"
     const val KEY_DAILY_DOSE_PCT = "headphone_daily_dose_pct"
@@ -120,6 +121,37 @@ object HeadphoneSafetyGuard {
         return "speaker"
     }
 
+    fun getBtDeviceCapPct(prefs: SharedPreferences, btDeviceHash: String): Int {
+        if (btDeviceHash.isBlank()) return getDeviceCapPct(prefs, "bt")
+        val fallback = getDeviceCapPct(prefs, "bt")
+        return prefs.getInt(KEY_DEVICE_CAP_BT_PREFIX + btDeviceHash, fallback).coerceIn(30, 100)
+    }
+
+    fun setBtDeviceCapPct(prefs: SharedPreferences, btDeviceHash: String, pct: Int) {
+        if (btDeviceHash.isBlank()) {
+            setDeviceCapPct(prefs, "bt", pct)
+            return
+        }
+        prefs.edit().putInt(KEY_DEVICE_CAP_BT_PREFIX + btDeviceHash, pct.coerceIn(30, 100)).apply()
+    }
+
+    fun detectActiveBtDeviceHash(audioManager: AudioManager): String {
+        val devices = runCatching { audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }.getOrNull() ?: return ""
+        for (dev in devices) {
+            val isBt = dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+            if (isBt) {
+                val raw = runCatching { dev.address }.getOrNull().orEmpty()
+                    .ifBlank { dev.productName?.toString().orEmpty() }
+                if (raw.isNotBlank()) {
+                    return CoreVolumeStateHelper.hashBtAddress(raw)
+                }
+            }
+        }
+        return ""
+    }
+
     fun getDailyDosePct(prefs: SharedPreferences): Int {
         val mins = getActiveListeningMinutes()
         val persisted = prefs.getInt(KEY_DAILY_DOSE_PCT, 0).coerceIn(0, 150)
@@ -178,7 +210,13 @@ object HeadphoneSafetyGuard {
         if (!isEnabled(prefs) || stream != AudioManager.STREAM_MUSIC || !isHeadphoneOutputActive(audioManager)) {
             return maxVol
         }
-        return computeCeilingIndex(maxVol, getCeilingPct(prefs))
+        val route = detectActiveRouteKey(audioManager)
+        val effectivePct = if (route == "bt") {
+            getBtDeviceCapPct(prefs, detectActiveBtDeviceHash(audioManager))
+        } else {
+            getDeviceCapPct(prefs, route)
+        }
+        return computeCeilingIndex(maxVol, effectivePct)
     }
 
     fun enforceCeilingIfHeadphones(

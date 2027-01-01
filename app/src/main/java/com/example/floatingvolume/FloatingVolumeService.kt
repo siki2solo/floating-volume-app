@@ -26,6 +26,7 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
+import android.database.ContentObserver
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -143,6 +144,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
     private var lastShakeExtendMs = 0L
     private var lastClipSearchQuery = ""
     private var lastAppliedScheduleId = ""
+    private var preSchedulePresetId = ""
+    private var volumeContentObserver: ContentObserver? = null
     private lateinit var layoutParams: WindowManager.LayoutParams
     private lateinit var brightnessLayoutParams: WindowManager.LayoutParams
     private val overlayDrawable = GradientDrawable()
@@ -177,10 +180,12 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
     private val trackedHistoryStreams = intArrayOf(
         AudioManager.STREAM_MUSIC,
         AudioManager.STREAM_RING,
+        AudioManager.STREAM_NOTIFICATION,
         AudioManager.STREAM_ALARM,
         AudioManager.STREAM_VOICE_CALL
     )
     private val preMuteVolumes = mutableMapOf<Int, Int>()
+    private val multiAppVolumeRestore = CoreVolumeStateHelper.MultiAppVolumeRestoreMap()
     private var preAppSavedStream: Int? = null
     private var preAppSavedVolume: Int? = null
     private var preAppRestoreOnExit = false
@@ -212,7 +217,9 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
     private var lastFullscreenDetected = false
     private var receiversRegistered = false
     private var writeSettingsPromptedThisSession = false
-    private var dndWarningShownThisSession = false
+    @Volatile private var lastDndWarningMs = 0L
+    @Volatile private var lastFixedVolumeHintMs = 0L
+    private var lastForegroundMatchedRule = false
     private var isHostAppForeground = isHostAppInForeground
     private var hostForegroundTempWoken = false
 
@@ -337,6 +344,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             val remMs = endMs - System.currentTimeMillis()
             if (remMs <= 0L) {
                 prefs.edit().putLong(KEY_SLEEP_TIMER_END_MS, 0L).apply()
+                val restoreStream = sleepFadeStream ?: AudioManager.STREAM_MUSIC
+                val restoreVol = sleepFadeInitialVol
                 sleepFadeInitialVol = null
                 sleepFadeStream = null
                 syncSleepShakeSensor(false)
@@ -344,8 +353,15 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_PAUSE, "Sleep timer finished — media paused")
                 if (endAction == "mute_pause") {
                     safeSetStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
-                } else if (endAction == "pause_lock") {
-                    FloatingAccessibilityService.performNavAction(this@FloatingVolumeService, ACTION_ID_LOCK_SCREEN)
+                } else {
+                    if (restoreVol != null && restoreVol > 0) {
+                        mainHandler.postDelayed({
+                            safeSetStreamVolume(restoreStream, restoreVol, 0)
+                        }, 600L)
+                    }
+                    if (endAction == "pause_lock") {
+                        FloatingAccessibilityService.performNavAction(this@FloatingVolumeService, ACTION_ID_LOCK_SCREEN)
+                    }
                 }
                 refreshPercentBadge()
                 handleGlyphView?.invalidate()
@@ -414,27 +430,40 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 VOLUME_CHANGED_ACTION -> {
-                    val capRes = HeadphoneSafetyGuard.enforceCeilingIfHeadphones(
-                        context = this@FloatingVolumeService,
-                        prefs = prefs,
-                        audioManager = audioManager,
-                        stream = AudioManager.STREAM_MUSIC,
-                        showToast = true
-                    )
-                    if (capRes.clamped) {
-                        recordTrackedVolumeHistory(
-                            AudioManager.STREAM_MUSIC,
-                            capRes.oldVol,
-                            capRes.newVol,
-                            "Headphone Guard",
-                            "Ceiling ${HeadphoneSafetyGuard.getCeilingPct(prefs)}%"
+                    val changedStream = intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_TYPE", -1)
+                    if (changedStream == -1 || changedStream == AudioManager.STREAM_MUSIC) {
+                        val capRes = HeadphoneSafetyGuard.enforceCeilingIfHeadphones(
+                            context = this@FloatingVolumeService,
+                            prefs = prefs,
+                            audioManager = audioManager,
+                            stream = AudioManager.STREAM_MUSIC,
+                            showToast = true
                         )
-                    } else {
-                        val nowElapsed = SystemClock.elapsedRealtime()
-                        trackedHistoryStreams.forEach { s ->
+                        if (capRes.clamped) {
+                            recordTrackedVolumeHistory(
+                                AudioManager.STREAM_MUSIC,
+                                capRes.oldVol,
+                                capRes.newVol,
+                                "Headphone Guard",
+                                "Ceiling ${HeadphoneSafetyGuard.getCeilingPct(prefs)}%"
+                            )
+                        }
+                    }
+                    val nowElapsed = SystemClock.elapsedRealtime()
+                    val pendingRecords = mutableListOf<Triple<Int, Int, Int>>()
+                    trackedHistoryStreams.forEach { s ->
+                        if (changedStream == -1 || s == changedStream) {
                             val cur = audioManager.getStreamVolume(s)
                             val prev = lastObservedVolByStream[s]
                             if (prev != null && prev != cur && nowElapsed > (internalVolSuppressUntilMs[s] ?: 0L)) {
+                                pendingRecords.add(Triple(s, prev, cur))
+                            }
+                            lastObservedVolByStream[s] = cur
+                        }
+                    }
+                    if (pendingRecords.isNotEmpty()) {
+                        clipboardIoExecutor.execute {
+                            pendingRecords.forEach { (s, prev, cur) ->
                                 val maxV = audioManager.getStreamMaxVolume(s).coerceAtLeast(1)
                                 VolumeHistoryStore.record(
                                     context = this@FloatingVolumeService,
@@ -445,7 +474,6 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                                     source = "System / Key"
                                 )
                             }
-                            lastObservedVolByStream[s] = cur
                         }
                     }
                     refreshPercentBadge()
@@ -454,6 +482,23 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                     refreshForegroundNotification()
                 }
                 Intent.ACTION_HEADSET_PLUG -> {
+                    scheduleAudioDeviceCheck(forceApplyOnEnable = false)
+                }
+                AudioManager.ACTION_AUDIO_BECOMING_NOISY -> {
+                    val guardOn = prefs.getBoolean(KEY_UNPLUG_MUTE_GUARD, false)
+                    val curMusic = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                    val isMuted = audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
+                    if (CoreVolumeStateHelper.shouldTriggerUnplugMuteGuard(guardOn, curMusic, isMuted)) {
+                        preMuteVolumes[AudioManager.STREAM_MUSIC] = curMusic
+                        persistPreMuteVolumes()
+                        safeAdjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI)
+                        recordTrackedVolumeHistory(AudioManager.STREAM_MUSIC, curMusic, audioManager.getStreamVolume(AudioManager.STREAM_MUSIC), "Unplug Guard")
+                        refreshPercentBadge()
+                        handleGlyphView?.invalidate()
+                        syncMiniSliderCallback?.invoke()
+                        refreshForegroundNotification()
+                        Toast.makeText(this@FloatingVolumeService, "Audio unplugged · Media muted", Toast.LENGTH_SHORT).show()
+                    }
                     scheduleAudioDeviceCheck(forceApplyOnEnable = false)
                 }
                 Intent.ACTION_SCREEN_OFF -> {
@@ -492,11 +537,22 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                     scheduleAudioDeviceCheck(forceApplyOnEnable = false)
                 }
                 BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
-                    lastConnectedBtAddress = ""
-                    lastConnectedBtName = ""
-                    val ov = ScheduleRuleEngine.getTempOverrideStatus(prefs)
-                    if (ov.active && ov.untilBtDisconnect) {
-                        ScheduleRuleEngine.clearTempOverride(prefs)
+                    val dev: BluetoothDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+                    }
+                    val discAddr = try { dev?.address ?: "" } catch (_: Exception) { "" }
+                    val matchesActive = lastConnectedBtAddress.isEmpty() || discAddr.isEmpty() ||
+                        discAddr.equals(lastConnectedBtAddress, ignoreCase = true)
+                    if (matchesActive) {
+                        lastConnectedBtAddress = ""
+                        lastConnectedBtName = ""
+                        val ov = ScheduleRuleEngine.getTempOverrideStatus(prefs)
+                        if (ov.active && ov.untilBtDisconnect) {
+                            ScheduleRuleEngine.clearTempOverride(prefs)
+                        }
                     }
                     scheduleAudioDeviceCheck(forceApplyOnEnable = false)
                 }
@@ -554,6 +610,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             isInstanceRunning = false
             prefs.edit().putBoolean(KEY_IS_SERVICE_RUNNING, false).apply()
             requestTileRefresh()
+            runCatching { notificationManager.cancel(NOTIFICATION_ID) }
             stopSelf()
             return
         }
@@ -562,6 +619,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         prefs.edit().putBoolean(KEY_IS_SERVICE_RUNNING, true).apply()
         requestTileRefresh()
 
+        preMuteVolumes.clear()
+        preMuteVolumes.putAll(CoreVolumeStateHelper.parsePreMuteVolumes(prefs.getString(KEY_PRE_MUTE_VOLUMES, "")))
         seedObservedStreamVolumes()
         createFullscreenSentinel()
         createFloatingOverlay()
@@ -590,7 +649,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             windowManager = windowManager,
             prefs = prefs,
             onHideServiceOverlays = {},
-            onEnsureMediaProjectionForeground = {},
+            onEnsureMediaProjectionForeground = { false },
             onProjectionSessionStateChanged = {}
         ).also { smartScreenshotController = it }
         aiAgentController = LocalAiAgentController(
@@ -633,6 +692,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         val sysFilter = IntentFilter().apply {
             addAction(VOLUME_CHANGED_ACTION)
             addAction(Intent.ACTION_HEADSET_PLUG)
+            addAction(AudioManager.ACTION_AUDIO_BECOMING_NOISY)
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(NotificationManager.ACTION_INTERRUPTION_FILTER_CHANGED)
@@ -645,6 +705,20 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
         }
         ContextCompat.registerReceiver(this, bluetoothEventReceiver, btFilter, ContextCompat.RECEIVER_EXPORTED)
+        // Supplement hidden VOLUME_CHANGED_ACTION OEM broadcast with a lifecycle-paired ContentObserver
+        val volObserver = object : ContentObserver(mainHandler) {
+            override fun onChange(selfChange: Boolean) {
+                super.onChange(selfChange)
+                if (!isInstanceRunning) return
+                refreshPercentBadge()
+                handleGlyphView?.invalidate()
+                syncMiniSliderCallback?.invoke()
+            }
+        }
+        runCatching {
+            contentResolver.registerContentObserver(Settings.System.CONTENT_URI, true, volObserver)
+            volumeContentObserver = volObserver
+        }
         receiversRegistered = true
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -716,10 +790,20 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 toggleTorch()
             }
             ACTION_START_SLEEP_TIMER -> {
-                startOrExtendSleepTimer()
+                if (intent.hasExtra("target_end_ms")) {
+                    syncSleepTimerLoop()
+                    requestTileRefresh()
+                } else {
+                    startOrExtendSleepTimer()
+                }
             }
             ACTION_EXTEND_SLEEP_TIMER_15M -> {
-                extendSleepTimer15m()
+                if (intent.hasExtra("target_end_ms")) {
+                    syncSleepTimerLoop()
+                    requestTileRefresh()
+                } else {
+                    extendSleepTimer15m()
+                }
             }
             ACTION_CANCEL_SLEEP_TIMER -> {
                 cancelSleepTimer()
@@ -895,6 +979,10 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             try { prefs.unregisterOnSharedPreferenceChangeListener(this) } catch (_: Exception) {}
             try { unregisterReceiver(systemEventReceiver) } catch (_: Exception) {}
             try { unregisterReceiver(bluetoothEventReceiver) } catch (_: Exception) {}
+            volumeContentObserver?.let { obs ->
+                runCatching { contentResolver.unregisterContentObserver(obs) }
+                volumeContentObserver = null
+            }
         }
         runCatching { clipboardIoExecutor.shutdownNow() }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -1319,9 +1407,10 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         }
     }
 
-    private fun applyTargetVolumeForBtRule(targetVolPct: Int, restoreOnDisconnect: Boolean) {
+    private fun applyTargetVolumeForBtRule(targetVolPct: Int, restoreOnDisconnect: Boolean, streamOverride: Int? = null) {
         if (targetVolPct !in 0..100) return
-        val s = getSelectedAudioStream()
+        if (CoreVolumeStateHelper.shouldSuppressBtAutoRuleForCallMode(audioManager.mode)) return
+        val s = streamOverride ?: AudioManager.STREAM_MUSIC
         if (preBtSavedStream != null && preBtSavedStream != s) {
             restorePreBtVolumeIfNeeded()
         }
@@ -1918,10 +2007,10 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         }
     }
 
-    private fun updateForegroundTypeForMediaProjection(includeMediaProjection: Boolean) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+    private fun updateForegroundTypeForMediaProjection(includeMediaProjection: Boolean): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return true
         val notification = buildForegroundNotification(buildNotificationStatusText())
-        try {
+        return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 val fgsType = if (includeMediaProjection) {
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
@@ -1937,8 +2026,19 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
                 )
             }
-        } catch (_: Exception) {
-            // Fallback silently if OS declines FGS type transition
+            true
+        } catch (e: Exception) {
+            android.util.Log.w("FerriteOverlay", "mediaProjection FGS transition rejected (enable=$includeMediaProjection)", e)
+            if (includeMediaProjection) {
+                mainHandler.post {
+                    Toast.makeText(
+                        this,
+                        "Screen capture permission denied by Android. Please retry.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+            false
         }
     }
 
@@ -2237,6 +2337,11 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 gravity = Gravity.TOP or Gravity.START
                 x = xPos
                 y = yPos
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
             }
             val baseColor = prefs.getInt(KEY_OVERLAY_COLOR, DEFAULT_COLOR)
             val r = dpToPx(10).toFloat()
@@ -2452,8 +2557,8 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             filter != NotificationManager.INTERRUPTION_FILTER_ALL &&
             filter != NotificationManager.INTERRUPTION_FILTER_UNKNOWN
         if (dndActive && !lastDndActive) {
-            lastDndActive = true
             if (isQuietHoursCurrentlyActive()) return
+            lastDndActive = true
             val targetId = prefs.getString(KEY_DND_PRESET_ID, DEFAULT_QUIET_PRESET_ID) ?: DEFAULT_QUIET_PRESET_ID
             val curId = prefs.getString("active_preset_id", "") ?: ""
             if (curId.isNotEmpty() && curId != targetId) {
@@ -2505,13 +2610,11 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                     .roundToInt()
                     .coerceIn(0, maxAllowed)
                 val prevVol = audioManager.getStreamVolume(stream)
-                try {
-                    audioManager.setStreamVolume(stream, target, AudioManager.FLAG_SHOW_UI)
-                    val actual = audioManager.getStreamVolume(stream)
-                    recordTrackedVolumeHistory(stream, prevVol, actual, "AI Agent")
-                    wakeFromIdleAndScheduleDim()
-                    syncMiniSliderCallback?.invoke()
-                } catch (_: Exception) {}
+                if (!safeSetStreamVolume(stream, target, AudioManager.FLAG_SHOW_UI)) return
+                val actual = audioManager.getStreamVolume(stream)
+                recordTrackedVolumeHistory(stream, prevVol, actual, "AI Agent")
+                wakeFromIdleAndScheduleDim()
+                syncMiniSliderCallback?.invoke()
             }
             "set_brightness" -> {
                 val pctStr = intent.getStringExtra("arg_percent")?.trim().orEmpty().ifBlank { arg1 }
@@ -3203,14 +3306,54 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         }
     }
 
-    private fun notifyDndRestricted() {
-        if (!dndWarningShownThisSession) {
-            dndWarningShownThisSession = true
+    private fun persistPreMuteVolumes() {
+        val raw = CoreVolumeStateHelper.serializePreMuteVolumes(preMuteVolumes)
+        prefs.edit().putString(KEY_PRE_MUTE_VOLUMES, raw).apply()
+    }
+
+    private fun showFixedVolumeHint() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastFixedVolumeHintMs > 4_000L) {
+            lastFixedVolumeHintMs = now
             mainHandler.post {
                 Toast.makeText(
                     this,
-                    "Do Not Disturb restricts Ringtone mute/volume changes",
+                    "Fixed volume output · opening system volume panel",
                     Toast.LENGTH_SHORT
+                ).show()
+                runCatching {
+                    audioManager.adjustStreamVolume(getSelectedAudioStream(), AudioManager.ADJUST_SAME, AudioManager.FLAG_SHOW_UI)
+                }
+            }
+        }
+    }
+
+    private fun setRingerModeSafe(targetMode: Int) {
+        val policyOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            notificationManager.isNotificationPolicyAccessGranted
+        } else true
+        if (CoreVolumeStateHelper.requiresDndPolicyForRingerMode(targetMode, policyOk)) {
+            notifyDndRestricted()
+            return
+        }
+        try {
+            audioManager.ringerMode = targetMode
+            syncMiniSliderCallback?.invoke()
+            refreshForegroundNotification()
+        } catch (_: SecurityException) {
+            notifyDndRestricted()
+        }
+    }
+
+    private fun notifyDndRestricted() {
+        val now = SystemClock.elapsedRealtime()
+        if (CoreVolumeStateHelper.shouldNotifyDndCooldown(lastDndWarningMs, now, 30_000L)) {
+            lastDndWarningMs = now
+            mainHandler.post {
+                Toast.makeText(
+                    this,
+                    "Do Not Disturb restricts Ringtone changes · Grant DND access in Home Health",
+                    Toast.LENGTH_LONG
                 ).show()
             }
         }
@@ -3218,20 +3361,25 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
 
     private fun toggleMuteSelectedStream() {
         val stream = getSelectedAudioStream()
+        if (audioManager.isVolumeFixed) {
+            showFixedVolumeHint()
+            return
+        }
         val wasMuted = audioManager.isStreamMute(stream)
         val curVol = audioManager.getStreamVolume(stream)
         recordVolumeUndoSnapshot(stream, curVol, if (wasMuted || curVol == 0) "Unmute" else "Mute")
         if (wasMuted || curVol == 0) {
-            safeAdjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_SHOW_UI)
-            if (audioManager.getStreamVolume(stream) == 0) {
+            val adjOk = safeAdjustStreamVolume(stream, AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_SHOW_UI)
+            if (adjOk && audioManager.getStreamVolume(stream) == 0) {
                 val restoreVol = (preMuteVolumes[stream] ?: (audioManager.getStreamMaxVolume(stream) / 3).coerceAtLeast(1))
                     .coerceIn(1, getMaxAllowedVolume(stream))
                 safeSetStreamVolume(stream, restoreVol, AudioManager.FLAG_SHOW_UI)
             }
         } else {
             preMuteVolumes[stream] = curVol
-            safeAdjustStreamVolume(stream, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI)
-            if (!audioManager.isStreamMute(stream) && audioManager.getStreamVolume(stream) > 0) {
+            persistPreMuteVolumes()
+            val adjOk = safeAdjustStreamVolume(stream, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI)
+            if (CoreVolumeStateHelper.shouldAttemptFallbackSetZero(adjOk, audioManager.isStreamMute(stream), audioManager.getStreamVolume(stream))) {
                 safeSetStreamVolume(stream, 0, AudioManager.FLAG_SHOW_UI)
             }
         }
@@ -3811,22 +3959,26 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             val maxAllowed = getMaxAllowedVolume(s)
             val curVol = audioManager.getStreamVolume(s).coerceIn(0, maxAllowed)
             val muted = curVol == 0 || audioManager.isStreamMute(s)
+            val isFixed = audioManager.isVolumeFixed
             seekBar.max = maxAllowed
+            seekBar.isEnabled = !isFixed
+            seekBar.alpha = if (isFixed) 0.45f else 1f
             if (!isPrimaryBarScrubbing && seekBar.progress != curVol) {
                 seekBar.progress = curVol
             }
-            val pct = ((curVol.toFloat() / maxVol) * 100f).roundToInt().coerceIn(0, 100)
+            val pct = CoreVolumeStateHelper.levelToPercent(curVol, maxVol)
             val useDb = prefs.getString(KEY_PANEL_DB_READOUT, "pct") == "db"
             val readoutTxt = if (useDb) {
                 if (curVol <= 0) "-∞ dB" else String.format(java.util.Locale.US, "%.1f dB", 20.0 * kotlin.math.log10(curVol.toDouble() / maxVol.toDouble()))
             } else {
                 "$pct%"
             }
+            val fixedSuffix = if (isFixed) " · Fixed" else ""
             titleTv.text = when (drawerTab) {
                 "eq" -> if (skin == SKIN_NOTHING_DOT) "5-BAND EQ // DSP" else "5-Band Equalizer"
                 "clips" -> if (skin == SKIN_NOTHING_DOT) "CLIPBOARD // VAULT" else "Clipboard Vault"
                 "assist" -> if (skin == SKIN_NOTHING_DOT) "ASSISTIVE // HUB" else "Assistive Touch Hub"
-                else -> "${getStreamLabel()} $readoutTxt ($curVol/$maxVol)"
+                else -> "${getStreamLabel()} $readoutTxt ($curVol/$maxVol)$fixedSuffix"
             }
             val posLocked = isPositionLocked()
             btnLockQuick.text = if (posLocked) "🔒" else "🔓"
@@ -3868,7 +4020,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             val sleepMins = prefs.getInt(KEY_SLEEP_TIMER_MINUTES, DEFAULT_SLEEP_TIMER_MINUTES)
             if (endMs > nowMs) {
                 val remSec = ((endMs - nowMs) / 1000L).coerceAtLeast(0L)
-                btnQuickSleep.text = String.format("Sleep %d:%02d", remSec / 60L, remSec % 60L)
+                btnQuickSleep.text = String.format(java.util.Locale.ROOT, "Sleep %d:%02d", remSec / 60L, remSec % 60L)
                 btnQuickSleep.background = makeServicePill("#2E1065", "#8B5CF6", 8f)
                 btnQuickSleep.setTextColor(Color.parseColor("#DDD6FE"))
             } else {
@@ -3955,6 +4107,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         val streams = listOf(
             STREAM_MUSIC to "Med",
             STREAM_RING to "Ring",
+            STREAM_NOTIFICATION to "Notif",
             STREAM_ALARM to "Alrm",
             STREAM_VOICE to "Call"
         )
@@ -4085,6 +4238,46 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         actionRow.addView(btnMute, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.4f).apply { marginEnd = gap })
         actionRow.addView(btnUp, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         volContainer.addView(actionRow)
+
+        val ringerRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val ringerDefs = listOf(
+            AudioManager.RINGER_MODE_NORMAL to "Ring",
+            AudioManager.RINGER_MODE_VIBRATE to "Vibrate",
+            AudioManager.RINGER_MODE_SILENT to "Silent"
+        )
+        ringerDefs.forEachIndexed { rIdx, (rMode, rLabel) ->
+            val rBtn = Button(this).apply {
+                text = rLabel
+                textSize = 10f
+                isAllCaps = false
+                setSingleLine(true)
+                contentDescription = "Set ringer mode to $rLabel"
+                minWidth = 0
+                minimumWidth = 0
+                minHeight = dpToPx(32)
+                minimumHeight = dpToPx(32)
+                setPadding(dpToPx(4), dpToPx(4), dpToPx(4), dpToPx(4))
+                val active = audioManager.ringerMode == rMode
+                background = makeServicePill(if (active) accentFillHex else pillFillHex, if (active) accentStrokeHex else pillStrokeHex, 7f)
+                setTextColor(Color.parseColor(if (active) accentTextHex else textSecondaryHex))
+                setOnClickListener {
+                    setRingerModeSafe(rMode)
+                    for (c in 0 until ringerRow.childCount) {
+                        val child = ringerRow.getChildAt(c) as? Button ?: continue
+                        val sel = c == rIdx && audioManager.ringerMode == rMode
+                        child.background = makeServicePill(if (sel) accentFillHex else pillFillHex, if (sel) accentStrokeHex else pillStrokeHex, 7f)
+                        child.setTextColor(Color.parseColor(if (sel) accentTextHex else textSecondaryHex))
+                    }
+                    resetMiniSliderTimeout()
+                }
+            }
+            ringerRow.addView(rBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (rIdx < ringerDefs.size - 1) marginEnd = gap
+            })
+        }
+        volContainer.addView(ringerRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dpToPx(6)
+        })
 
         btnQuickUndoVol.apply {
             text = "↩ Undo Volume"
@@ -4238,6 +4431,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         val mixerStreamDefs = listOf(
             AudioManager.STREAM_MUSIC to "Med",
             AudioManager.STREAM_RING to "Ring",
+            AudioManager.STREAM_NOTIFICATION to "Notif",
             AudioManager.STREAM_ALARM to "Alrm",
             AudioManager.STREAM_VOICE_CALL to "Call"
         )
@@ -4252,6 +4446,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                 textSize = 10f
                 isAllCaps = false
                 setSingleLine(true)
+                contentDescription = "Toggle mute for $mLabel"
                 minWidth = 0
                 minimumWidth = 0
                 minHeight = 0
@@ -4266,6 +4461,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                         safeSetStreamVolume(mStream, restore, 0)
                     } else {
                         preMuteVolumes[mStream] = audioManager.getStreamVolume(mStream)
+                        persistPreMuteVolumes()
                         safeSetStreamVolume(mStream, 0, 0)
                     }
                     syncSliderUi()
@@ -4934,8 +5130,13 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
                     val rawEntries = runCatching { ragStore.listClipboardVaultEntries(25) }.getOrDefault(emptyList())
                     val nowMs = System.currentTimeMillis()
                     val otpRegex = Regex("\\b\\d{4,8}\\b")
+                    val otpContextRegex = Regex("\\b(otp|code|verify|verification|pin|passcode|token|2fa|auth)\\b", RegexOption.IGNORE_CASE)
                     val activeEntries = rawEntries.filter { entry ->
-                        val looksOtp = entry.rawText.length <= 24 && otpRegex.containsMatchIn(entry.rawText)
+                        val trimmed = entry.rawText.trim()
+                        val looksOtp = trimmed.length <= 48 &&
+                            otpRegex.containsMatchIn(trimmed) &&
+                            (trimmed.all { it.isDigit() || it == '-' || it == ' ' } && trimmed.count { it.isDigit() } in 4..8 ||
+                                otpContextRegex.containsMatchIn(trimmed))
                         val expired = looksOtp && (nowMs - entry.createdAtMs > 30_000L)
                         if (expired) {
                             runCatching { ragStore.deleteClipboardVaultEntry(entry.id) }
@@ -5343,6 +5544,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
     private fun getStreamLabel(): String {
         return when (prefs.getString(KEY_AUDIO_STREAM, DEFAULT_STREAM)) {
             STREAM_RING -> "RING"
+            STREAM_NOTIFICATION -> "NOTIF"
             STREAM_ALARM -> "ALARM"
             STREAM_VOICE -> "CALL"
             else -> "MEDIA"
@@ -5352,6 +5554,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
     private fun getSelectedAudioStream(): Int {
         return when (prefs.getString(KEY_AUDIO_STREAM, DEFAULT_STREAM)) {
             STREAM_RING -> AudioManager.STREAM_RING
+            STREAM_NOTIFICATION -> AudioManager.STREAM_NOTIFICATION
             STREAM_ALARM -> AudioManager.STREAM_ALARM
             STREAM_VOICE -> AudioManager.STREAM_VOICE_CALL
             else -> AudioManager.STREAM_MUSIC
@@ -5502,13 +5705,28 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
 
     private fun setVolumeClamped(target: Int, source: String = "Step") {
         val stream = getSelectedAudioStream()
+        if (audioManager.isVolumeFixed) {
+            showFixedVolumeHint()
+            return
+        }
+        if (prefs.getBoolean(KEY_VOLUME_LOCK_ENABLED, false) &&
+            (source == "Step" || source == "Edge Scrub" || source == "Slider")
+        ) {
+            mainHandler.post {
+                Toast.makeText(this, "Volume Lock active · long-press pill to unlock", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
         val prev = audioManager.getStreamVolume(stream)
         val maxVol = audioManager.getStreamMaxVolume(stream).coerceAtLeast(1)
         val maxAllowed = getMaxAllowedVolume(stream)
         val clamped = target.coerceIn(0, maxAllowed)
-        safeSetStreamVolume(stream, clamped, AudioManager.FLAG_SHOW_UI)
+        if (!safeSetStreamVolume(stream, clamped, AudioManager.FLAG_SHOW_UI)) return
         val actual = audioManager.getStreamVolume(stream)
-        val actualPct = ((actual.toFloat() / maxVol) * 100f).roundToInt().coerceIn(0, 100)
+        if (source != "Per-App Rule" && lastForegroundPackage.isNotBlank()) {
+            multiAppVolumeRestore.onUserManualChange(lastForegroundPackage, stream, actual)
+        }
+        val actualPct = CoreVolumeStateHelper.levelToPercent(actual, maxVol)
         val milestone = when {
             actual == maxAllowed && target > maxAllowed -> 999
             actualPct >= 99 -> 100
@@ -5814,6 +6032,11 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             gravity = Gravity.TOP or Gravity.START
             x = rawX
             y = rawY
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
         }
 
         val sunTv = TextView(this).apply {
@@ -6190,15 +6413,29 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
     }
 
     private fun restorePreAppVolumeIfNeeded() {
-        val savedStream = preAppSavedStream ?: return
-        val savedVol = preAppSavedVolume
-        val shouldRestore = preAppRestoreOnExit
+        val restores = if (lastForegroundPackage.isNotBlank()) {
+            listOfNotNull(multiAppVolumeRestore.onLeaveApp(lastForegroundPackage))
+        } else {
+            multiAppVolumeRestore.clearAll()
+        }
+        val legacyStream = preAppSavedStream
+        val legacyVol = preAppSavedVolume
+        val legacyRestore = preAppRestoreOnExit
         preAppSavedStream = null
         preAppSavedVolume = null
         preAppRestoreOnExit = false
-        if (shouldRestore && savedVol != null) {
-            val maxAllowed = getMaxAllowedVolume(savedStream)
-            safeSetStreamVolume(savedStream, savedVol.coerceIn(0, maxAllowed), 0)
+        val effective = if (restores.isNotEmpty()) {
+            restores
+        } else if (legacyRestore && legacyStream != null && legacyVol != null) {
+            listOf(legacyStream to legacyVol)
+        } else {
+            emptyList()
+        }
+        if (effective.isNotEmpty()) {
+            effective.forEach { (savedStream, savedVol) ->
+                val maxAllowed = getMaxAllowedVolume(savedStream)
+                safeSetStreamVolume(savedStream, savedVol.coerceIn(0, maxAllowed), 0)
+            }
             refreshPercentBadge()
             handleGlyphView?.invalidate()
             syncMiniSliderCallback?.invoke()
@@ -6211,20 +6448,24 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         val rExit = ruleObj.optBoolean("restoreVolumeOnExit", true)
         if (tVol in 0..100) {
             val s = getSelectedAudioStream()
-            if (preAppSavedStream != null && preAppSavedStream != s) {
-                restorePreAppVolumeIfNeeded()
-            }
-            if (preAppSavedStream == null) {
-                preAppSavedStream = s
-                preAppSavedVolume = audioManager.getStreamVolume(s)
-                preAppRestoreOnExit = rExit
-            } else {
-                preAppRestoreOnExit = preAppRestoreOnExit || rExit
-            }
             val curVolBeforeRule = audioManager.getStreamVolume(s)
             val maxV = audioManager.getStreamMaxVolume(s).coerceAtLeast(1)
             val maxAllowed = getMaxAllowedVolume(s)
             val targetLevel = ((tVol / 100f) * maxV).roundToInt().coerceIn(0, maxAllowed)
+            if (lastForegroundPackage.isNotBlank()) {
+                multiAppVolumeRestore.onEnterApp(lastForegroundPackage, s, curVolBeforeRule, targetLevel, rExit)
+            } else {
+                if (preAppSavedStream != null && preAppSavedStream != s) {
+                    restorePreAppVolumeIfNeeded()
+                }
+                if (preAppSavedStream == null) {
+                    preAppSavedStream = s
+                    preAppSavedVolume = curVolBeforeRule
+                    preAppRestoreOnExit = rExit
+                } else {
+                    preAppRestoreOnExit = preAppRestoreOnExit || rExit
+                }
+            }
             val appName = ruleObj.optString("appLabel", "App rule").ifBlank { "App rule" }
             if (targetLevel != curVolBeforeRule) {
                 recordVolumeUndoSnapshot(s, curVolBeforeRule, appName)
@@ -6342,9 +6583,19 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             val activeSched = schedRules.firstOrNull { ScheduleRuleEngine.isScheduleActiveAt(it, dow, nowMin) }
             val activeSchedId = activeSched?.id.orEmpty()
             if (activeSchedId != lastAppliedScheduleId) {
+                val prevSchedId = lastAppliedScheduleId
                 lastAppliedScheduleId = activeSchedId
                 if (activeSched != null) {
+                    if (prevSchedId.isEmpty()) {
+                        preSchedulePresetId = prefs.getString("active_preset_id", "") ?: ""
+                    }
                     findPresetById(activeSched.presetId)?.let { applyPresetFromService(it, isManualTap = false) }
+                } else if (preSchedulePresetId.isNotEmpty() && preSchedulePresetId != "custom") {
+                    val toRestore = preSchedulePresetId
+                    preSchedulePresetId = ""
+                    findPresetById(toRestore)?.let { applyPresetFromService(it, isManualTap = false) }
+                } else {
+                    preSchedulePresetId = ""
                 }
             }
         }
@@ -6357,8 +6608,13 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             return
         }
         if (fgPkgNow.isEmpty() || fgPkgNow == packageName || fgPkgNow == lastForegroundPackage) return
+        val wasMatchedApp = lastForegroundMatchedRule
+        val nextMatchedPresetId = matchedRuleNow?.optString("presetId")
         lastForegroundPackage = fgPkgNow
-        prefs.edit().putBoolean(KEY_MANUAL_OVERRIDE, false).apply()
+        lastForegroundMatchedRule = !nextMatchedPresetId.isNullOrEmpty()
+        if (CoreVolumeStateHelper.shouldClearManualOverride(nextMatchedPresetId, wasMatchedApp)) {
+            prefs.edit().putBoolean(KEY_MANUAL_OVERRIDE, false).apply()
+        }
 
         if (prefs.getBoolean(KEY_PER_APP_SNAP_MEMORY, false)) {
             val snapKey = "app_y_snap_" + fgPkgNow
@@ -6585,6 +6841,7 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             val e = prefs.edit()
             fun putIntDef(k: String, v: Int) { if (!prefs.contains(k)) e.putInt(k, v) }
             fun putLongDef(k: String, v: Long) { if (!prefs.contains(k)) e.putLong(k, v) }
+            fun putFloatDef(k: String, v: Float) { if (!prefs.contains(k)) e.putFloat(k, v) }
             fun putBoolDef(k: String, v: Boolean) { if (!prefs.contains(k)) e.putBoolean(k, v) }
             fun putStrDef(k: String, v: String) { if (!prefs.contains(k)) e.putString(k, v) }
 
@@ -6617,15 +6874,17 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             putIntDef(KEY_BRIGHTNESS_WIDTH_DP, 12)
             putIntDef(KEY_BRIGHTNESS_HEIGHT_DP, 160)
             putBoolDef(KEY_SHOW_BRIGHTNESS_IN_SLIDER, true)
-            putIntDef(KEY_POS_X_PORTRAIT, 696)
+            putStrDef(KEY_PILL_EDGE_ANCHOR, "right")
+            putFloatDef(KEY_PILL_POS_X_FRAC_PORTRAIT, 1f)
+            putFloatDef(KEY_PILL_POS_X_FRAC_LANDSCAPE, 1f)
+            putBoolDef(KEY_UNPLUG_MUTE_GUARD, false)
+            putBoolDef(KEY_VOLUME_LOCK_ENABLED, false)
             putIntDef(KEY_POS_Y_PORTRAIT, 333)
-            putIntDef(KEY_POS_X_LANDSCAPE, 1626)
             putIntDef(KEY_POS_Y_LANDSCAPE, 260)
             putIntDef(KEY_BRIGHTNESS_POS_X_PORTRAIT, 0)
             putIntDef(KEY_BRIGHTNESS_POS_Y_PORTRAIT, 736)
-            putIntDef(KEY_BRIGHTNESS_POS_X_LANDSCAPE, 1483)
             putIntDef(KEY_BRIGHTNESS_POS_Y_LANDSCAPE, 158)
-            putStrDef(KEY_GESTURE_DOUBLE_TAP, ACTION_ID_SMART_SCREENSHOT)
+            putStrDef(KEY_GESTURE_DOUBLE_TAP, ACTION_ID_MUTE)
             putStrDef(KEY_GESTURE_TRIPLE_TAP, ACTION_ID_NONE)
             putStrDef(KEY_GESTURE_INWARD_FLICK, ACTION_ID_NONE)
             putStrDef(KEY_GESTURE_LOCKED_LONG_PRESS, ACTION_ID_NONE)
@@ -6637,22 +6896,22 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             putStrDef(KEY_QUIET_PRESET_ID, "bedtime")
             putBoolDef(KEY_PER_APP_RULES_ENABLED, false)
             putStrDef(KEY_AUDIO_DEVICE_MODE, DEVICE_MODE_TOAST)
-            putStrDef(KEY_HEADPHONE_PRESET_ID, "bedtime")
-            putStrDef(KEY_SPEAKER_PRESET_ID, "gaming")
+            putStrDef(KEY_HEADPHONE_PRESET_ID, "default")
+            putStrDef(KEY_SPEAKER_PRESET_ID, "default")
             putBoolDef(KEY_BT_DEVICE_RULES_ENABLED, true)
             putStrDef(KEY_VOLUME_PANEL_SKIN, SKIN_ANDROID14)
             putBoolDef(KEY_SHOW_ALL_STREAMS, true)
             putBoolDef(KEY_EXTRA_DIM_ENABLED, false)
             putIntDef(KEY_EXTRA_DIM_OPACITY_PCT, 49)
             putIntDef(KEY_EXTRA_DIM_WARMTH_PCT, 30)
-            putBoolDef(KEY_EQ_ENABLED, true)
-            putStrDef(KEY_EQ_PRESET_ID, "vocal")
-            putStrDef(KEY_EQ_BANDS_CSV, "-2,1,6,5,1")
-            putIntDef(KEY_EQ_BASS_BOOST_PCT, 20)
-            putBoolDef(KEY_CLIPBOARD_VAULT_ENABLED, true)
+            putBoolDef(KEY_EQ_ENABLED, false)
+            putStrDef(KEY_EQ_PRESET_ID, "flat")
+            putStrDef(KEY_EQ_BANDS_CSV, "0,0,0,0,0")
+            putIntDef(KEY_EQ_BASS_BOOST_PCT, 0)
+            putBoolDef(KEY_CLIPBOARD_VAULT_ENABLED, false)
             putBoolDef(KEY_EDGE_GESTURES_ENABLED, true)
-            putBoolDef(KEY_ASSISTIVE_MENU_ENABLED, true)
-            putStrDef(KEY_ASSISTIVE_ACTIONS, "flashlight,lock_screen,smart_screenshot,screenshot,back,home,recents,rotate_toggle,mute")
+            putBoolDef(KEY_ASSISTIVE_MENU_ENABLED, false)
+            putStrDef(KEY_ASSISTIVE_ACTIONS, "flashlight,lock_screen,screenshot,back,home,recents,rotate_toggle,mute")
             putIntDef(KEY_SLEEP_TIMER_MINUTES, 15)
             putBoolDef(KEY_SLEEP_TIMER_FADE_AUDIO, true)
             putBoolDef(SmartScreenshotController.KEY_SMART_SHOT_ENABLED, false)
@@ -6682,14 +6941,14 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
             putBoolDef(SlimeEvolutionManager.KEY_UNLOCK_ALL, false)
             putBoolDef(SlimeEvolutionManager.KEY_POKE_QUIPS_ENABLED, true)
             putStrDef(AgentCompanionRegistry.KEY_PERSONALITY_LONG_PRESS, AgentCompanionRegistry.LONG_PRESS_SLIME_POKE)
-            putBoolDef(SlimeSalienceSensor.KEY_PROACTIVE_SENSORS_ENABLED, true)
-            putBoolDef(SlimeSalienceSensor.KEY_CLIPBOARD_NUDGE_ENABLED, true)
-            putBoolDef(AgentVoiceLoopController.KEY_VOICE_AUTO_CONTINUE, true)
+            putBoolDef(SlimeSalienceSensor.KEY_PROACTIVE_SENSORS_ENABLED, false)
+            putBoolDef(SlimeSalienceSensor.KEY_CLIPBOARD_NUDGE_ENABLED, false)
+            putBoolDef(AgentVoiceLoopController.KEY_VOICE_AUTO_CONTINUE, false)
             putBoolDef(LocalMcpBridgeClient.KEY_MCP_ENABLED, false)
             putStrDef(LocalMcpBridgeClient.KEY_MCP_ENDPOINT, "http://127.0.0.1:8787/mcp")
             putBoolDef(KEY_EDGE_HANDLE_ENABLED, true)
             putBoolDef(KEY_CUSTOM_PANEL_ENABLED, true)
-            putBoolDef(KEY_OEM_AUTOSTART_CONFIRMED, true)
+            putBoolDef(KEY_OEM_AUTOSTART_CONFIRMED, false)
             putBoolDef(HeadphoneSafetyGuard.KEY_GUARD_ENABLED, false)
             putIntDef(HeadphoneSafetyGuard.KEY_CEILING_PCT, 70)
             putIntDef(HeadphoneSafetyGuard.KEY_REMINDER_MINUTES, 90)
@@ -6875,8 +7134,16 @@ class FloatingVolumeService : Service(), SharedPreferences.OnSharedPreferenceCha
         const val DEVICE_MODE_AUTO = "auto_apply"
         const val DEVICE_MODE_TOAST = "toast_confirm"
 
+        const val KEY_PRE_MUTE_VOLUMES = "v81_pre_mute_volumes_csv"
+        const val KEY_UNPLUG_MUTE_GUARD = "v81_unplug_mute_guard"
+        const val KEY_VOLUME_LOCK_ENABLED = "v81_volume_lock_enabled"
+        const val KEY_PILL_EDGE_ANCHOR = "v81_pill_edge_anchor"
+        const val KEY_PILL_POS_X_FRAC_PORTRAIT = "v81_pill_pos_x_frac_portrait"
+        const val KEY_PILL_POS_X_FRAC_LANDSCAPE = "v81_pill_pos_x_frac_landscape"
+
         const val STREAM_MUSIC = "music"
         const val STREAM_RING = "ring"
+        const val STREAM_NOTIFICATION = "notification"
         const val STREAM_ALARM = "alarm"
         const val STREAM_VOICE = "voice"
         const val DEFAULT_STREAM = "music"

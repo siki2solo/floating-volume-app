@@ -198,10 +198,29 @@ object ArchiveInspectorSheet {
                     if (entry.name == entryPath && !entry.isDirectory) {
                         val safeName = entry.name.substringAfterLast('/').ifBlank { "entry.bin" }
                         val target = File(canonicalDest, safeName).canonicalFile
-                        if (!target.path.startsWith(canonicalDest.path)) {
+                        val allowedPrefix = canonicalDest.path + File.separator
+                        if (!target.path.startsWith(allowedPrefix)) {
                             throw SecurityException("Zip slip blocked")
                         }
-                        target.outputStream().use { out -> zis.copyTo(out) }
+                        val maxExtractBytes = 256L * 1024L * 1024L
+                        var totalRead = 0L
+                        val buf = ByteArray(16 * 1024)
+                        try {
+                            target.outputStream().use { out ->
+                                while (true) {
+                                    val n = zis.read(buf)
+                                    if (n < 0) break
+                                    totalRead += n
+                                    if (totalRead > maxExtractBytes) {
+                                        throw SecurityException("Archive entry exceeds 256 MB safety cap")
+                                    }
+                                    out.write(buf, 0, n)
+                                }
+                            }
+                        } catch (e: Exception) {
+                            runCatching { if (target.exists()) target.delete() }
+                            throw e
+                        }
                         extracted = target
                         break
                     }

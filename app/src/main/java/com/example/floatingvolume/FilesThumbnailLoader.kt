@@ -81,7 +81,7 @@ object FilesThumbnailLoader {
         squareCrop: Boolean,
         targetPx: Int = DEFAULT_TARGET_PX
     ) {
-        val key = "${file.absolutePath}|${file.lastModified()}|${file.length()}|${kind.name}|$squareCrop"
+        val key = "${file.absolutePath}|${file.lastModified()}|${file.length()}|${kind.name}|$squareCrop|$targetPx"
         imageView.tag = key
         imageView.scaleType = if (squareCrop) ImageView.ScaleType.CENTER_CROP else ImageView.ScaleType.FIT_CENTER
 
@@ -92,13 +92,19 @@ object FilesThumbnailLoader {
 
         val gen = generation.get()
         val appCtx = context.applicationContext
+        val viewRef = java.lang.ref.WeakReference(imageView)
         FerriteExecutors.ioPool.execute {
-            if (generation.get() != gen) return@execute
+            if (generation.get() != gen || viewRef.get() == null) return@execute
             val bmp = runCatching { decodeThumbnail(appCtx, file, kind, targetPx, squareCrop) }.getOrNull() ?: return@execute
+            if (generation.get() != gen) {
+                if (!bmp.isRecycled) bmp.recycle()
+                return@execute
+            }
             memoryCache.put(key, bmp)
             mainHandler.post {
-                if (generation.get() == gen && imageView.tag == key && !bmp.isRecycled) {
-                    imageView.setImageBitmap(bmp)
+                val target = viewRef.get() ?: return@post
+                if (generation.get() == gen && target.tag == key && !bmp.isRecycled) {
+                    target.setImageBitmap(bmp)
                 }
             }
         }
@@ -128,7 +134,7 @@ object FilesThumbnailLoader {
         val w = opts.outWidth; val h = opts.outHeight
         if (w <= 0 || h <= 0) return null
         var sample = 1
-        while (w / (sample * 2) >= targetPx && h / (sample * 2) >= targetPx) sample *= 2
+        while (w / (sample * 2) >= targetPx || h / (sample * 2) >= targetPx) sample *= 2
         val decodeOpts = BitmapFactory.Options().apply {
             inSampleSize = sample
             inPreferredConfig = Bitmap.Config.RGB_565
@@ -154,7 +160,18 @@ object FilesThumbnailLoader {
         return try {
             mmr.setDataSource(file.absolutePath)
             val art = mmr.embeddedPicture ?: return null
-            val bmp = BitmapFactory.decodeByteArray(art, 0, art.size) ?: return null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(art, 0, art.size, bounds)
+            val w = bounds.outWidth
+            val h = bounds.outHeight
+            if (w <= 0 || h <= 0) return null
+            var sample = 1
+            while (w / (sample * 2) >= targetPx || h / (sample * 2) >= targetPx) sample *= 2
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            val bmp = BitmapFactory.decodeByteArray(art, 0, art.size, decodeOpts) ?: return null
             scaleDown(bmp, targetPx)
         } finally {
             runCatching { mmr.release() }

@@ -389,9 +389,19 @@ class AgentToolEngine(
                 val pct = call.args["percent"]?.toIntOrNull()?.coerceIn(0, 100) ?: 50
                 val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
                 if (am != null) {
-                    val maxV = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-                    am.setStreamVolume(AudioManager.STREAM_MUSIC, (pct * maxV) / 100, 0)
-                    AgentToolResult(true, call.name, "Set media volume to $pct%.", isMutating = true)
+                    if (am.isVolumeFixed) {
+                        AgentToolResult(false, call.name, "Audio output has fixed volume.")
+                    } else {
+                        val maxV = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                        val ok = runCatching {
+                            am.setStreamVolume(AudioManager.STREAM_MUSIC, (pct * maxV) / 100, 0)
+                        }.isSuccess
+                        if (ok) {
+                            AgentToolResult(true, call.name, "Set media volume to $pct%.", isMutating = true)
+                        } else {
+                            AgentToolResult(false, call.name, "Do Not Disturb or system policy blocked volume change.")
+                        }
+                    }
                 } else {
                     AgentToolResult(false, call.name, "AudioManager unavailable.")
                 }
@@ -407,7 +417,7 @@ class AgentToolEngine(
                 val mins = call.args["minutes"]?.toIntOrNull()?.coerceIn(0, 180) ?: 20
                 val endMs = if (mins > 0) System.currentTimeMillis() + mins * 60_000L else 0L
                 prefs.edit().putLong("sleep_timer_end_ms", endMs).apply()
-                AgentToolResult(true, call.name, if (mins > 0) "Sleep Timer armed for ${mins}m." else "Sleep Timer cancelled.", isMutating = true)
+                AgentToolResult(true, call.name, if (mins > 0) "Sleep timer armed for ${mins}m." else "Sleep timer cancelled.", isMutating = true)
             }
 
             "apply_eq_preset" -> {

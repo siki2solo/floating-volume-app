@@ -4837,7 +4837,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             customView = container,
             positiveText = "Apply",
             onPositive = {
-                onPicked(String.format("#%06X", 0xFFFFFF and currentColor))
+                onPicked(String.format(java.util.Locale.ROOT, "#%06X", 0xFFFFFF and currentColor))
             },
             negativeText = "Cancel",
             isDark = isDarkModeActive()
@@ -4994,7 +4994,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
 
     private fun captureCurrentSettingsAsPreset(id: String, name: String): JSONObject {
         val colorInt = prefs.getInt(FloatingVolumeService.KEY_OVERLAY_COLOR, FloatingVolumeService.DEFAULT_COLOR)
-        val colorHex = String.format("#%06X", 0xFFFFFF and colorInt)
+        val colorHex = String.format(java.util.Locale.ROOT, "#%06X", 0xFFFFFF and colorInt)
         val hapticStrength = prefs.getString(
             FloatingVolumeService.KEY_HAPTIC_STRENGTH,
             FloatingVolumeService.DEFAULT_HAPTIC_STRENGTH
@@ -6538,7 +6538,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             val hour = parts.getOrNull(0)?.toIntOrNull() ?: 22
             val minVal = parts.getOrNull(1)?.toIntOrNull() ?: 0
             TimePickerDialog(this, { _, h, m ->
-                val formatted = String.format("%02d:%02d", h, m)
+                val formatted = String.format(java.util.Locale.ROOT, "%02d:%02d", h, m)
                 prefs.edit().putString(prefKey, formatted).apply()
                 btn.text = "$labelPrefix: $formatted"
             }, hour, minVal, true).show()
@@ -6702,7 +6702,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
                 setColor(colorInt)
                 setStroke(dpI(1), Color.parseColor(if (isDarkModeActive()) "#334155" else "#CBD5E1"))
             }
-            tvColorHex.text = String.format("#%06X", 0xFFFFFF and colorInt)
+            tvColorHex.text = String.format(java.util.Locale.ROOT, "#%06X", 0xFFFFFF and colorInt)
             updateHandleColorSwatchesUi(colorInt)
             updateOrientationPreviewBox()
         }
@@ -7207,7 +7207,7 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
             setColor(colorInt)
             setStroke(dpI(1), Color.parseColor(if (isDarkModeActive()) "#334155" else "#CBD5E1"))
         }
-        tvColorHex.text = String.format("#%06X", 0xFFFFFF and colorInt)
+        tvColorHex.text = String.format(java.util.Locale.ROOT, "#%06X", 0xFFFFFF and colorInt)
         updateHandleColorSwatchesUi(colorInt)
         updatingColorSliders = false
         updateOrientationPreviewBox()
@@ -9008,8 +9008,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
         val manual = !duress && prefs.getBoolean(FloatingVolumeService.KEY_MANUAL_OVERRIDE, false)
         val expMs = prefs.getLong(PresetPriorityResolver.KEY_OVERRIDE_EXPIRES_MS, 0L)
         val btDisc = prefs.getBoolean(PresetPriorityResolver.KEY_OVERRIDE_UNTIL_BT_DISCONNECT, false)
-        val safetyOn = prefs.getBoolean("headphone_safety_enabled", false)
-        val safetyMax = prefs.getInt("headphone_max_pct", 100)
+        val safetyOn = prefs.getBoolean(HeadphoneSafetyGuard.KEY_GUARD_ENABLED, false)
+        val safetyMax = prefs.getInt(HeadphoneSafetyGuard.KEY_CEILING_PCT, 100)
         val activeCandidate = PresetRuleCandidate(
             activeId,
             resolveHeaderPresetShortLabel(activeId),
@@ -9663,6 +9663,8 @@ class MainActivity : AppCompatActivity(), SharedPreferences.OnSharedPreferenceCh
     }
 
     override fun onDestroy() {
+        uiHandler.removeCallbacksAndMessages(null)
+        FerriteBannerHost.dismiss()
         if (screenOffReceiverRegistered) {
             runCatching { unregisterReceiver(appLockScreenOffReceiver) }
             screenOffReceiverRegistered = false

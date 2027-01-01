@@ -16,12 +16,15 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-apk:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    outputs:
+      version_name: ${{ steps.meta.outputs.version_name }}
+      version_code: ${{ steps.meta.outputs.version_code }}
 
     steps:
       - name: Checkout Repository
@@ -116,7 +119,7 @@ jobs:
                   return json.load(resp)
 
           def semver_key(name):
-              m = re.search(r"(d+).(d+).(d+)", name)
+              m = re.search(r"(\d+)\.(\d+)\.(\d+)", name)
               return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
 
           urls = []
@@ -231,13 +234,14 @@ jobs:
             echo "$RAW_B64" | base64 --decode > app/release.p12
             echo "RELEASE_KEYSTORE_PATH=release.p12" >> $GITHUB_ENV
             echo "RELEASE_KEYSTORE_PASSWORD=$RAW_SPASS" >> $GITHUB_ENV
-            echo "RELEASE_KEY_ALIAS=${RAW_ALIAS:-floatingvolume}" >> $GITHUB_ENV
+            echo "RELEASE_KEY_ALIAS=${RAW_ALIAS}" >> $GITHUB_ENV
             echo "RELEASE_KEY_PASSWORD=${RAW_KPASS:-$RAW_SPASS}" >> $GITHUB_ENV
           else
             if [ "${{ inputs.allow_ephemeral_debug }}" != "true" ]; then
               echo "::error::KEYSTORE_BASE64 secret is not configured. Refusing to mint an ephemeral keystore that breaks in-place upgrades."
               exit 1
             fi
+            EPHEMERAL_PW="$(openssl rand -hex 16)"
             echo "KEYSTORE_BASE64 not set; generating ephemeral debug PKCS12 keystore (allow_ephemeral_debug=true)..."
             keytool -genkeypair -v \
               -keystore app/release.p12 \
@@ -245,14 +249,14 @@ jobs:
               -keyalg RSA \
               -keysize 2048 \
               -validity 10000 \
-              -alias floatingvolume \
-              -storepass floatingvolume \
-              -keypass floatingvolume \
+              -alias ephemeral-ci-debug \
+              -storepass "$EPHEMERAL_PW" \
+              -keypass "$EPHEMERAL_PW" \
               -dname "CN=Floating Volume, OU=Mobile, O=FloatingVolume, L=Local, ST=State, C=US"
             echo "RELEASE_KEYSTORE_PATH=release.p12" >> $GITHUB_ENV
-            echo "RELEASE_KEYSTORE_PASSWORD=floatingvolume" >> $GITHUB_ENV
-            echo "RELEASE_KEY_ALIAS=floatingvolume" >> $GITHUB_ENV
-            echo "RELEASE_KEY_PASSWORD=floatingvolume" >> $GITHUB_ENV
+            echo "RELEASE_KEYSTORE_PASSWORD=$EPHEMERAL_PW" >> $GITHUB_ENV
+            echo "RELEASE_KEY_ALIAS=ephemeral-ci-debug" >> $GITHUB_ENV
+            echo "RELEASE_KEY_PASSWORD=$EPHEMERAL_PW" >> $GITHUB_ENV
           fi
 
       - name: Ferrite Static Invariants Gate
@@ -317,8 +321,8 @@ jobs:
       - name: Rename Signed Release APKs (Full & Core)
         run: |
           mkdir -p dist-apk
-          FULL_APK=$(find app/build/outputs/apk/full/release -maxdepth 1 -name '*.apk' | head -n 1)
-          CORE_APK=$(find app/build/outputs/apk/core/release -maxdepth 1 -name '*.apk' | head -n 1)
+          FULL_APK=$(find app/build/outputs/apk/full/release -maxdepth 1 -name '*.apk' | sort | head -n 1)
+          CORE_APK=$(find app/build/outputs/apk/core/release -maxdepth 1 -name '*.apk' | sort | head -n 1)
           test -n "$FULL_APK" && cp "$FULL_APK" "dist-apk/floating-volume-v${{ steps.meta.outputs.version_name }}-full-build${{ steps.meta.outputs.version_code }}.apk"
           test -n "$CORE_APK" && cp "$CORE_APK" "dist-apk/floating-volume-v${{ steps.meta.outputs.version_name }}-core-build${{ steps.meta.outputs.version_code }}.apk"
 
@@ -392,7 +396,8 @@ jobs:
           for so in sorted(root.rglob("*.so")):
               is_third_party = so.name.startswith(THIRD_PARTY_PREFIXES)
               out = subprocess.check_output([readelf, "-Wl", str(so)], text=True)
-              loads = re.findall(r"LOAD\s+0x[0-9a-f]+\s+(0x[0-9a-f]+)\s+0x[0-9a-f]+\s+0x[0-9a-f]+\s+(0x[0-9a-f]+)\s+\S+\s+(0x[0-9a-f]+)", out)
+              loads = re.findall(r"LOAD\s+0x[0-9a-f]+\s+(0x[0-9a-f]+)\s+0x[0-9a-f]+\s+0x[0-9a-f]+\s+(0x[0-9a-f]+)\s+[RWE ]{1,3}\s+(0x[0-9a-f]+)", out)
+              assert loads, f"{so.name}: failed to parse any PT_LOAD segments from llvm-readelf -Wl"
               bad_align = [align for _, _, align in loads if int(align, 16) < 0x4000]
               if bad_align:
                   msg = f"{so.name}: LOAD align {bad_align[0]} < 0x4000"
@@ -430,10 +435,22 @@ jobs:
           path: app/build/outputs/mapping/**/mapping.txt
           if-no-files-found: warn
 
+  publish-release:
+    needs: build-apk
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download APK Artifacts
+        uses: actions/download-artifact@v5
+        with:
+          name: floating-volume-v${{ needs.build-apk.outputs.version_name }}-apks
+          path: dist-apk
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: v${{ steps.meta.outputs.version_name }}-b${{ steps.meta.outputs.version_code }}
-          name: Floating Volume v${{ steps.meta.outputs.version_name }} (Build ${{ steps.meta.outputs.version_code }})
+          tag_name: v${{ needs.build-apk.outputs.version_name }}-b${{ needs.build-apk.outputs.version_code }}
+          name: Floating Volume v${{ needs.build-apk.outputs.version_name }} (Build ${{ needs.build-apk.outputs.version_code }})
           files: dist-apk/*.apk
           generate_release_notes: true

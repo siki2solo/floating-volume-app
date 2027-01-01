@@ -33,6 +33,7 @@ object BootRecoveryState {
     const val REASON_FGS_NOT_ALLOWED = "fgs_not_allowed"
     const val REASON_SECURITY_EXCEPTION = "security_exception"
     const val REASON_OVERLAY_REVOKED = "overlay_revoked"
+    const val REASON_UNKNOWN = "unknown"
 
     const val RECOVERY_WINDOW_MS = 48L * 3600_000L
 
@@ -50,6 +51,7 @@ object BootRecoveryState {
             REASON_FGS_NOT_ALLOWED -> "Android 15/16 blocked background overlay start on boot"
             REASON_SECURITY_EXCEPTION -> "System denied overlay service start after reboot"
             REASON_OVERLAY_REVOKED -> "Draw-over-apps permission was revoked after reboot"
+            REASON_UNKNOWN -> "Overlay could not auto-start (unexpected error)"
             else -> "Overlay could not auto-start after last reboot"
         }
     }
@@ -85,6 +87,7 @@ object BootRecoveryState {
             REASON_OVERLAY_REVOKED -> "Boot paused · Overlay permission needed (tap)"
             REASON_FGS_NOT_ALLOWED -> "Boot paused · Tap to start overlay or allow Autostart"
             REASON_SECURITY_EXCEPTION -> "Boot paused · Security restriction (tap to recover)"
+            REASON_UNKNOWN -> "Boot paused · Unexpected error (tap to recover)"
             else -> "Boot paused · Tap to recover overlay"
         }
     }
@@ -110,6 +113,264 @@ object TrimMemoryCompat {
 
     fun shouldUnloadHeavyModels(level: Int): Boolean {
         return level >= LEVEL_COMPLETE
+    }
+}
+
+/**
+ * Pure-Kotlin core volume state helpers (zero android.* deps, directly unit-testable on JVM):
+ * - Persisted pre-mute map serialization (streamId:volume CSV)
+ * - DND/mute double-write guard
+ * - Unplug mute guard decision
+ * - 1% fine-step volume scrubbing math
+ * - 3-way Ringer Mode helpers (0=SILENT, 1=VIBRATE, 2=NORMAL)
+ * - Per-app volume restore state machine respecting manual user overrides
+ */
+object CoreVolumeStateHelper {
+    const val RINGER_SILENT = 0
+    const val RINGER_VIBRATE = 1
+    const val RINGER_NORMAL = 2
+
+    fun serializePreMuteVolumes(map: Map<Int, Int>): String {
+        if (map.isEmpty()) return ""
+        return map.entries
+            .filter { it.key >= 0 && it.value >= 0 }
+            .sortedBy { it.key }
+            .joinToString(",") { "${it.key}:${it.value}" }
+    }
+
+    fun parsePreMuteVolumes(raw: String?): MutableMap<Int, Int> {
+        val out = mutableMapOf<Int, Int>()
+        if (raw.isNullOrBlank()) return out
+        raw.split(",").forEach { token ->
+            val parts = token.trim().split(":")
+            if (parts.size == 2) {
+                val streamId = parts[0].toIntOrNull()
+                val vol = parts[1].toIntOrNull()
+                if (streamId != null && vol != null && streamId >= 0 && vol >= 0) {
+                    out[streamId] = vol
+                }
+            }
+        }
+        return out
+    }
+
+    fun shouldAttemptFallbackSetZero(
+        adjustSucceeded: Boolean,
+        isNowMuted: Boolean,
+        currentVolume: Int
+    ): Boolean {
+        return adjustSucceeded && !isNowMuted && currentVolume > 0
+    }
+
+    fun shouldTriggerUnplugMuteGuard(
+        guardEnabled: Boolean,
+        currentVolume: Int,
+        isMuted: Boolean
+    ): Boolean {
+        return guardEnabled && !isMuted && currentVolume > 0
+    }
+
+    fun fineStepPercentToLevel(percent: Int, maxVol: Int, maxAllowed: Int): Int {
+        val safeMax = maxVol.coerceAtLeast(1)
+        val safeAllowed = maxAllowed.coerceIn(0, safeMax)
+        val clampedPct = percent.coerceIn(0, 100)
+        return ((clampedPct / 100.0) * safeMax).toInt().let { floorVal ->
+            val rounded = kotlin.math.round((clampedPct / 100.0) * safeMax).toInt()
+            if (clampedPct == 0) 0 else rounded.coerceAtLeast(if (floorVal > 0) floorVal else 0)
+        }.coerceIn(0, safeAllowed)
+    }
+
+    fun levelToPercent(level: Int, maxVol: Int): Int {
+        val safeMax = maxVol.coerceAtLeast(1)
+        return kotlin.math.round((level.coerceIn(0, safeMax).toDouble() / safeMax) * 100.0).toInt().coerceIn(0, 100)
+    }
+
+    fun requiresDndPolicyForRingerMode(targetMode: Int, policyAccessGranted: Boolean): Boolean {
+        return targetMode == RINGER_SILENT && !policyAccessGranted
+    }
+
+    fun ringerModeLabel(mode: Int): String {
+        return when (mode) {
+            RINGER_SILENT -> "Silent"
+            RINGER_VIBRATE -> "Vibrate"
+            else -> "Ring"
+        }
+    }
+
+    fun nextRingerMode(current: Int): Int {
+        return when (current) {
+            RINGER_NORMAL -> RINGER_VIBRATE
+            RINGER_VIBRATE -> RINGER_SILENT
+            else -> RINGER_NORMAL
+        }
+    }
+
+    fun isVolumeFixedLabel(isFixed: Boolean): String {
+        return if (isFixed) "Fixed output (use System Panel)" else "Variable output"
+    }
+
+    class PerAppVolumeRestoreState {
+        var activePackage: String? = null
+            private set
+        var savedStream: Int? = null
+            private set
+        var savedVolume: Int? = null
+            private set
+        var appliedVolume: Int? = null
+            private set
+        var restoreOnExit: Boolean = false
+            private set
+        var userOverrodeInApp: Boolean = false
+            private set
+
+        fun onEnterApp(
+            pkg: String,
+            stream: Int,
+            currentVolume: Int,
+            targetVolume: Int,
+            shouldRestoreOnExit: Boolean
+        ) {
+            if (savedStream == null || savedStream != stream) {
+                savedStream = stream
+                savedVolume = currentVolume
+                userOverrodeInApp = false
+                restoreOnExit = shouldRestoreOnExit
+            } else {
+                restoreOnExit = restoreOnExit || shouldRestoreOnExit
+            }
+            activePackage = pkg
+            appliedVolume = targetVolume
+        }
+
+        fun onUserManualChange(stream: Int, newVolume: Int) {
+            val s = savedStream ?: return
+            val applied = appliedVolume
+            if (s == stream && applied != null && newVolume != applied) {
+                userOverrodeInApp = true
+            }
+        }
+
+        fun onLeaveApp(): Pair<Int, Int>? {
+            val s = savedStream
+            val v = savedVolume
+            val shouldRestore = restoreOnExit && !userOverrodeInApp
+            activePackage = null
+            savedStream = null
+            savedVolume = null
+            appliedVolume = null
+            restoreOnExit = false
+            userOverrodeInApp = false
+            return if (shouldRestore && s != null && v != null) (s to v) else null
+        }
+    }
+
+    /**
+     * Multi-app volume restore map keyed by package name so switching between
+     * multiple ruled apps never drops an earlier app's pre-entry baseline.
+     */
+    class MultiAppVolumeRestoreMap {
+        data class Entry(
+            val stream: Int,
+            val savedVolume: Int,
+            val appliedVolume: Int,
+            val restoreOnExit: Boolean,
+            var userOverrode: Boolean = false
+        )
+
+        private val entries = LinkedHashMap<String, Entry>()
+
+        fun onEnterApp(
+            pkg: String,
+            stream: Int,
+            currentVolume: Int,
+            targetVolume: Int,
+            restoreOnExit: Boolean
+        ) {
+            if (pkg.isBlank()) return
+            val existing = entries[pkg]
+            if (existing == null || existing.stream != stream) {
+                entries[pkg] = Entry(
+                    stream = stream,
+                    savedVolume = currentVolume,
+                    appliedVolume = targetVolume,
+                    restoreOnExit = restoreOnExit,
+                    userOverrode = false
+                )
+            } else {
+                entries[pkg] = existing.copy(
+                    appliedVolume = targetVolume,
+                    restoreOnExit = existing.restoreOnExit || restoreOnExit
+                )
+            }
+        }
+
+        fun onUserManualChange(pkg: String, stream: Int, newVolume: Int) {
+            val e = entries[pkg] ?: return
+            if (e.stream == stream && newVolume != e.appliedVolume) {
+                e.userOverrode = true
+            }
+        }
+
+        fun onLeaveApp(pkg: String): Pair<Int, Int>? {
+            val e = entries.remove(pkg) ?: return null
+            return if (e.restoreOnExit && !e.userOverrode) (e.stream to e.savedVolume) else null
+        }
+
+        fun clearAll(): List<Pair<Int, Int>> {
+            val restores = entries.values
+                .filter { it.restoreOnExit && !it.userOverrode }
+                .map { it.stream to it.savedVolume }
+            entries.clear()
+            return restores
+        }
+
+        fun activeCount(): Int = entries.size
+    }
+
+    fun shouldSuppressBtAutoRuleForCallMode(audioMode: Int): Boolean {
+        return audioMode == 2 /* MODE_IN_CALL */ || audioMode == 3 /* MODE_IN_COMMUNICATION */
+    }
+
+    fun shouldClearManualOverride(matchedRulePresetId: String?, wasInMatchedApp: Boolean): Boolean {
+        return !matchedRulePresetId.isNullOrBlank() || wasInMatchedApp
+    }
+
+    fun shouldNotifyDndCooldown(lastShownMs: Long, nowMs: Long, cooldownMs: Long = 30_000L): Boolean {
+        if (lastShownMs <= 0L) return true
+        if (nowMs < lastShownMs) return true
+        return (nowMs - lastShownMs) >= cooldownMs
+    }
+
+    fun normalizedXToPixel(frac: Float, screenW: Int, handleW: Int, edgeAnchor: String): Int {
+        val maxX = (screenW - handleW).coerceAtLeast(0)
+        return when (edgeAnchor) {
+            "left" -> 0
+            "right" -> maxX
+            else -> (frac.coerceIn(0f, 1f) * maxX).toInt().coerceIn(0, maxX)
+        }
+    }
+
+    fun pixelXToNormalized(xPx: Int, screenW: Int, handleW: Int): Float {
+        val maxX = (screenW - handleW).coerceAtLeast(1)
+        return (xPx.coerceIn(0, maxX).toFloat() / maxX.toFloat()).coerceIn(0f, 1f)
+    }
+
+    fun hashBtAddress(rawAddress: String): String {
+        val trimmed = rawAddress.trim().uppercase(Locale.US)
+        if (trimmed.isEmpty()) return ""
+        return try {
+            val md = java.security.MessageDigest.getInstance("SHA-256")
+            val digest = md.digest(trimmed.toByteArray(Charsets.UTF_8))
+            buildString(12) {
+                for (i in 0 until minOf(6, digest.size)) {
+                    val v = digest[i].toInt() and 0xFF
+                    append("0123456789abcdef"[v ushr 4])
+                    append("0123456789abcdef"[v and 0x0F])
+                }
+            }
+        } catch (_: Exception) {
+            trimmed.hashCode().toUInt().toString(16)
+        }
     }
 }
 
@@ -435,11 +696,8 @@ object SleepTimerActions {
             runCatching {
                 appCtx.startService(
                     Intent(appCtx, FloatingVolumeService::class.java).apply {
-                        action = if (addMinutes == 15 && curEnd > nowMs) {
-                            FloatingVolumeService.ACTION_EXTEND_SLEEP_TIMER_15M
-                        } else {
-                            FloatingVolumeService.ACTION_START_SLEEP_TIMER
-                        }
+                        action = FloatingVolumeService.ACTION_START_SLEEP_TIMER
+                        putExtra("target_end_ms", nextEnd)
                     }
                 )
             }

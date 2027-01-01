@@ -109,13 +109,14 @@ object ReadinessDiagnostics {
 
     private val SECRET_CMD_MARKERS = listOf(
         "bearer ", "authorization:", "voice_asr_token", "termux_bridge_token",
-        "hf_token", "asm_hf_bearer", "mcp_bearer", "app_lock_secret", "duress_secret", "adbkey"
+        "hf_token", "hf_", "asm_hf_bearer", "mcp_bearer", "app_lock_secret",
+        "duress_secret", "adbkey", "api_key=", "apikey=", "password=", "passwd=", "secret="
     )
 
     fun pushShellHistory(existing: List<String>, rawCommand: String): List<String> {
         val clean = LogScrubber.scrub(rawCommand.trim())
         if (clean.isEmpty() || clean.length > 256) return existing.take(MAX_SHELL_HISTORY)
-        val lower = clean.lowercase()
+        val lower = clean.lowercase(java.util.Locale.ROOT)
         if (SECRET_CMD_MARKERS.any { lower.contains(it) }) return existing.take(MAX_SHELL_HISTORY)
         val dedup = existing.filter { it != clean }
         return (listOf(clean) + dedup).take(MAX_SHELL_HISTORY)

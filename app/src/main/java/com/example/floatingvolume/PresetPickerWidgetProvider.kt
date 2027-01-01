@@ -96,7 +96,7 @@ class PresetPickerWidgetProvider : AppWidgetProvider() {
             val duress = AppLockManager.isDuressSessionActive()
             val rv = RemoteViews(context.packageName, R.layout.widget_preset_picker)
             val opacityPct = prefs.getInt(FloatingVolumeService.KEY_WIDGET_OPACITY_PCT, 92).coerceIn(35, 100)
-            rv.setInt(R.id.presetWidgetRoot, "setImageAlpha", (opacityPct * 255) / 100)
+            rv.setInt(R.id.presetWidgetBg, "setImageAlpha", (opacityPct * 255) / 100)
 
             val presets = if (duress) emptyList() else parseTopPresets(prefs)
             val activeId = if (duress) "" else (prefs.getString("active_preset_id", "") ?: "")

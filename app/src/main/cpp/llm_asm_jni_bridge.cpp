@@ -619,7 +619,8 @@ static jlong loadModelInternal(
     float minP,
     int seed
 ) {
-    auto* handle = new LlmAsmHandle();
+    auto* handle = new (std::nothrow) LlmAsmHandle();
+    if (!handle) return 0L;
     const std::string modelPath = jstringToUtf8(env, jModelPath);
     const std::string mmprojPath = jstringToUtf8(env, jMmprojPath);
 
@@ -942,10 +943,15 @@ Java_com_example_floatingvolume_data_engine_LlmAsmEngineImpl_nativeGenerateMulti
     std::vector<uint8_t> rgbBuf;
     if (jImageRgb != nullptr && imageWidth > 0 && imageHeight > 0) {
         const jsize len = env->GetArrayLength(jImageRgb);
-        const jsize expected = imageWidth * imageHeight * 3;
-        if (len >= expected) {
-            rgbBuf.resize(static_cast<size_t>(expected));
-            env->GetByteArrayRegion(jImageRgb, 0, expected, reinterpret_cast<jbyte*>(rgbBuf.data()));
+        const int64_t expected64 = static_cast<int64_t>(imageWidth) * static_cast<int64_t>(imageHeight) * 3LL;
+        constexpr int64_t kMaxRgbBytes = 64LL * 1024LL * 1024LL;
+        if (expected64 > 0 && expected64 <= kMaxRgbBytes && static_cast<int64_t>(len) >= expected64) {
+            rgbBuf.resize(static_cast<size_t>(expected64));
+            env->GetByteArrayRegion(jImageRgb, 0, static_cast<jsize>(expected64), reinterpret_cast<jbyte*>(rgbBuf.data()));
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                rgbBuf.clear();
+            }
         }
     }
 

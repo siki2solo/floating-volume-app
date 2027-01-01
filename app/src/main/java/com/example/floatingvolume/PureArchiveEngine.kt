@@ -1734,7 +1734,9 @@ object PureArchiveEngine {
         encryptedPayload: ByteArray,
         aesMeta: WinZipAesMeta,
         password: String,
-        expectedCrc32: Long
+        expectedCrc32: Long,
+        maxOutBytes: Long = 256L * 1024L * 1024L,
+        entryName: String = "entry"
     ): ByteArray {
         val saltLen = aesMeta.saltBytes
         val minLen = saltLen + 2 + WINZIP_HMAC_TAG_BYTES
@@ -1758,8 +1760,13 @@ object PureArchiveEngine {
         }
         val decryptedComp = winZipAesCtrTransform(keys.aesKey, ciphertext)
         val plain = when (aesMeta.actualMethod) {
-            ZIP_METHOD_STORE -> decryptedComp
-            ZIP_METHOD_DEFLATE -> inflateRawBytes(decryptedComp)
+            ZIP_METHOD_STORE -> {
+                if (decryptedComp.size.toLong() > maxOutBytes) {
+                    throw ArchiveLimitExceededException("Entry exceeds uncompressed safety limit: $entryName")
+                }
+                decryptedComp
+            }
+            ZIP_METHOD_DEFLATE -> inflateRawBytes(decryptedComp, maxOutBytes, encryptedPayload.size.toLong(), entryName)
             else -> throw IOException("Unsupported WinZip AES compression method: ${aesMeta.actualMethod}")
         }
         // AE-1 requires verifying full uncompressed CRC-32; AE-2 stores CRC = 0 (authenticated by HMAC).
@@ -1851,7 +1858,9 @@ object PureArchiveEngine {
         compressionMethod: Int,
         flags: Int,
         dosTime: Int,
-        expectedCrc32: Long
+        expectedCrc32: Long,
+        maxOutBytes: Long = 256L * 1024L * 1024L,
+        entryName: String = "entry"
     ): ByteArray {
         if (encryptedPayload.size < 12) {
             throw IOException("Corrupt ZipCrypto entry (truncated 12-byte header)")
@@ -1868,8 +1877,13 @@ object PureArchiveEngine {
         }
         val body = cipher.decryptBytes(encryptedPayload.copyOfRange(12, encryptedPayload.size))
         val plain = when (compressionMethod) {
-            ZIP_METHOD_STORE -> body
-            ZIP_METHOD_DEFLATE -> inflateRawBytes(body)
+            ZIP_METHOD_STORE -> {
+                if (body.size.toLong() > maxOutBytes) {
+                    throw ArchiveLimitExceededException("Entry exceeds uncompressed safety limit: $entryName")
+                }
+                body
+            }
+            ZIP_METHOD_DEFLATE -> inflateRawBytes(body, maxOutBytes, body.size.toLong(), entryName)
             else -> throw IOException("Unsupported ZipCrypto compression method: $compressionMethod")
         }
         // Full CRC-32 check catches 1-in-256 false header byte matches!
@@ -2087,24 +2101,29 @@ object PureArchiveEngine {
                     continue
                 }
                 val payloadOffset = locateZipPayloadOffset(source, entry)
+                val maxSingleCompressedBytes = 256L * 1024L * 1024L
+                if (entry.compressedSize < 0L || entry.compressedSize > maxSingleCompressedBytes) {
+                    throw ArchiveLimitExceededException("Compressed entry exceeds 256 MB safety cap: ${entry.name}")
+                }
                 val compBytes = ByteArray(entry.compressedSize.toInt())
                 if (compBytes.isNotEmpty()) {
                     readFullyAt(source, payloadOffset, compBytes, 0, compBytes.size)
                 }
+                val maxSingleEntryBytes = maxTotalBytes.coerceAtMost(256L * 1024L * 1024L)
                 val plainBytes = when (entry.encryptionKind) {
                     ZipEncryptionKind.NONE -> when (entry.compressionMethod) {
                         ZIP_METHOD_STORE -> compBytes
-                        ZIP_METHOD_DEFLATE -> inflateRawBytes(compBytes)
+                        ZIP_METHOD_DEFLATE -> inflateRawBytes(compBytes, maxSingleEntryBytes, entry.compressedSize, entry.name)
                         else -> throw IOException("Unsupported ZIP compression method: ${entry.compressionMethod}")
                     }
                     ZipEncryptionKind.WINZIP_AES -> {
                         val pw = password ?: throw ArchiveEncryptedException("Password required for AES-256 ZIP")
                         val meta = entry.aesMeta ?: throw IOException("Missing AES metadata for ${entry.name}")
-                        decryptWinZipAesPayload(compBytes, meta, pw, entry.crc32)
+                        decryptWinZipAesPayload(compBytes, meta, pw, entry.crc32, maxSingleEntryBytes, entry.name)
                     }
                     ZipEncryptionKind.ZIPCRYPTO -> {
                         val pw = password ?: throw ArchiveEncryptedException("Password required for encrypted ZIP")
-                        decryptZipCryptoPayload(compBytes, pw, entry.compressionMethod, entry.flags, entry.dosTime, entry.crc32)
+                        decryptZipCryptoPayload(compBytes, pw, entry.compressionMethod, entry.flags, entry.dosTime, entry.crc32, maxSingleEntryBytes, entry.name)
                     }
                 }
                 val maxSingleBombBytes = 50L * 1024L * 1024L
@@ -2516,7 +2535,25 @@ object PureArchiveEngine {
                 payloadBytes = ByteArray(0)
             )
         }
-        val rawPlain = src.openStream.invoke().use { it.readBytes() }
+        val maxInMemoryEntryBytes = 256L * 1024L * 1024L
+        if (src.sizeBytes > maxInMemoryEntryBytes) {
+            throw ArchiveLimitExceededException("Entry exceeds 256 MB in-memory packaging limit: ${src.archivePath}")
+        }
+        val rawPlain = src.openStream.invoke().use { inp ->
+            val baos = ByteArrayOutputStream(src.sizeBytes.coerceIn(0L, 65_536L).toInt())
+            val buf = ByteArray(IO_BUFFER_BYTES)
+            var total = 0L
+            while (true) {
+                val n = inp.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > maxInMemoryEntryBytes) {
+                    throw ArchiveLimitExceededException("Entry exceeds 256 MB in-memory packaging limit: ${src.archivePath}")
+                }
+                baos.write(buf, 0, n)
+            }
+            baos.toByteArray()
+        }
         val uncompLen = rawPlain.size.toLong()
         if (password != null && password.isNotEmpty()) {
             val (encPayload, meta) = encryptWinZipAes256Payload(rawPlain, password, useDeflate = true, vendorVersion = WINZIP_AES_AE2)
@@ -2701,18 +2738,32 @@ object PureArchiveEngine {
         }
     }
 
-    private fun inflateRawBytes(compressed: ByteArray): ByteArray {
+    private fun inflateRawBytes(
+        compressed: ByteArray,
+        maxOutBytes: Long = 256L * 1024L * 1024L,
+        compressedSizeHint: Long = compressed.size.toLong(),
+        entryName: String = "entry"
+    ): ByteArray {
         val inflater = Inflater(true)
         return try {
             inflater.setInput(compressed)
             val baos = ByteArrayOutputStream(compressed.size.coerceAtLeast(16))
             val buf = ByteArray(8 * 1024)
+            var outTotal = 0L
+            val bombThreshold = 50L * 1024L * 1024L
             while (!inflater.finished()) {
                 val n = inflater.inflate(buf)
                 if (n > 0) {
+                    outTotal += n.toLong()
+                    if (outTotal > maxOutBytes) {
+                        throw ArchiveLimitExceededException("Entry exceeds uncompressed safety limit: $entryName")
+                    }
+                    if (outTotal > bombThreshold && compressedSizeHint > 0L && (outTotal / compressedSizeHint) > 100L) {
+                        throw ArchiveLimitExceededException("Blocked suspected Zip-Bomb entry: $entryName")
+                    }
                     baos.write(buf, 0, n)
                 } else if (inflater.needsInput() || inflater.needsDictionary()) {
-                    break
+                    throw IOException("Truncated or corrupt DEFLATE stream for $entryName")
                 }
             }
             baos.toByteArray()

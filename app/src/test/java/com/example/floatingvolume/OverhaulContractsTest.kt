@@ -61,4 +61,43 @@ class OverhaulContractsTest {
         NoBackupSecretStore.writeMcpBearerToken(prefs, "")
         assertFalse(NoBackupSecretStore.hasMcpBearerToken(prefs))
     }
+
+    @Test
+    fun experienceTier_freshInstallAndUpgradeSignals() {
+        val fresh = InMemorySharedPreferences()
+        assertEquals(ExperienceTierManager.Tier.ESSENTIAL, ExperienceTierManager.getTier(fresh))
+        assertEquals(ExperienceTierManager.Tier.ESSENTIAL, ExperienceTierManager.initDefaultForFreshInstall(fresh))
+
+        val upgradedAppLock = InMemorySharedPreferences()
+        upgradedAppLock.edit().putBoolean(ExperienceTierManager.KEY_TIER_MOD_APPLOCK, true).apply()
+        assertEquals(ExperienceTierManager.Tier.POWER, ExperienceTierManager.getTier(upgradedAppLock))
+
+        val upgradedModel = InMemorySharedPreferences()
+        upgradedModel.edit().putString("asm_selected_model_id", "qwen2.5-1.5b").apply()
+        assertEquals(ExperienceTierManager.Tier.POWER, ExperienceTierManager.getTier(upgradedModel))
+
+        val explicitCreator = InMemorySharedPreferences()
+        ExperienceTierManager.setTier(explicitCreator, ExperienceTierManager.Tier.CREATOR)
+        assertEquals(ExperienceTierManager.Tier.CREATOR, ExperienceTierManager.initDefaultForFreshInstall(explicitCreator))
+    }
+
+    @Test
+    fun textLogEditorJsonRegex_compilesAndMatchesKeys() {
+        val jsonKeyRx = Regex("\"([^\"\\\\]|\\\\.)*\"\\s*:")
+        val sample = "{\"hello\": \"world\", \"num\": 42}"
+        val matches = jsonKeyRx.findAll(sample).map { it.value }.toList()
+        assertEquals(listOf("\"hello\":", "\"num\":"), matches)
+    }
+
+    @Test
+    fun scheduleRuleEngineFormatMinutes_usesAsciiDigits() {
+        val prev = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale.forLanguageTag("ar-EG"))
+            assertEquals("08:05", ScheduleRuleEngine.formatMinutes(8 * 60 + 5))
+            assertEquals("23:59", ScheduleRuleEngine.formatMinutes(1439))
+        } finally {
+            java.util.Locale.setDefault(prev)
+        }
+    }
 }

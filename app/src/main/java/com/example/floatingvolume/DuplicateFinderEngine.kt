@@ -97,7 +97,7 @@ object DuplicateFinderEngine {
                     md.update(buf, 0, r)
                 }
             }
-            md.digest().joinToString("") { b -> String.format("%02x", b.toInt() and 0xFF) }
+            md.digest().joinToString("") { b -> String.format(java.util.Locale.ROOT, "%02x", b.toInt() and 0xFF) }
         }.getOrNull()
     }
 }

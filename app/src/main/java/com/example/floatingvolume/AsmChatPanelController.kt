@@ -272,7 +272,7 @@ class AsmChatPanelController(
     private var tuningPreset: String = prefs.getString("asm_tuning_preset", "balanced") ?: "balanced"
     private var temperature: Float = prefs.getFloat("asm_temperature", 0.45f).coerceIn(0.05f, 1.50f)
     private var topP: Float = prefs.getFloat("asm_top_p", 0.90f).coerceIn(0.40f, 1.00f)
-    private var topK: Int = prefs.getInt(ModelProfileRegistry.PREF_TOP_K, 64).coerceIn(1, 128)
+    private var topK: Int = prefs.getInt(ModelProfileRegistry.PREF_TOP_K, 40).coerceIn(1, 128)
     private var presencePenalty: Float = prefs.getFloat(ModelProfileRegistry.PREF_PRESENCE_PENALTY, 0.0f).coerceIn(0.0f, 2.0f)
     private var repeatPenalty: Float = prefs.getFloat(ModelProfileRegistry.PREF_REPEAT_PENALTY, 1.05f).coerceIn(0.85f, 1.40f)
     private var maxTokens: Int = prefs.getInt("asm_max_tokens", 512).coerceIn(128, 2048)

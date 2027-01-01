@@ -343,7 +343,7 @@ object Tier0CommandRouter {
                 action = FloatingVolumeService.ACTION_APPLY_AI_TOOL
                 putExtra(FloatingVolumeService.EXTRA_AI_TOOL_NAME, "set_extra_dim")
                 putExtra("arg_enabled", "true")
-                putExtra("arg_opacity", "45")
+                putExtra("arg_intensity", "45")
             }
             val presetIntent = Intent(context, FloatingVolumeService::class.java).apply {
                 action = FloatingVolumeService.ACTION_APPLY_AI_TOOL

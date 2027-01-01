@@ -102,9 +102,9 @@ object SettingsBackupManager {
         val _guardCheck = SecretBoundaryGuard.EXCLUDED_DIRS.isNotEmpty()
         if (!_guardCheck) return JSONObject()
         val colorInt = prefs.getInt(FloatingVolumeService.KEY_OVERLAY_COLOR, FloatingVolumeService.DEFAULT_COLOR)
-        val colorHex = String.format("#%06X", 0xFFFFFF and colorInt)
+        val colorHex = String.format(java.util.Locale.ROOT, "#%06X", 0xFFFFFF and colorInt)
         val brightInt = prefs.getInt(FloatingVolumeService.KEY_BRIGHTNESS_COLOR, FloatingVolumeService.DEFAULT_BRIGHTNESS_COLOR)
-        val brightHex = String.format("#%06X", 0xFFFFFF and brightInt)
+        val brightHex = String.format(java.util.Locale.ROOT, "#%06X", 0xFFFFFF and brightInt)
         val (maxPX, maxPY) = maxPortraitBounds
         val (maxLX, maxLY) = maxLandscapeBounds
         val (screenW, screenH) = context.resources.displayMetrics.let {
@@ -233,7 +233,7 @@ object SettingsBackupManager {
             // Strict redaction guard: mcp_bearer_token is NEVER exported in JSON backups.
             put("edge_handle_enabled", prefs.getBoolean(FloatingVolumeService.KEY_EDGE_HANDLE_ENABLED, true))
             put("custom_panel_enabled", prefs.getBoolean(FloatingVolumeService.KEY_CUSTOM_PANEL_ENABLED, true))
-            put("oem_autostart_confirmed", prefs.getBoolean(FloatingVolumeService.KEY_OEM_AUTOSTART_CONFIRMED, true))
+            put("oem_autostart_confirmed", prefs.getBoolean(FloatingVolumeService.KEY_OEM_AUTOSTART_CONFIRMED, false))
             put("headphoneGuardEnabled", prefs.getBoolean(HeadphoneSafetyGuard.KEY_GUARD_ENABLED, false))
             put("headphoneCeilingPct", HeadphoneSafetyGuard.getCeilingPct(prefs))
             put("headphoneReminderMinutes", HeadphoneSafetyGuard.getReminderMinutes(prefs))

@@ -174,6 +174,12 @@ object FerriteBannerHost {
                 marginEnd = dp(16f)
                 bottomMargin = dp(82f)
             }
+            row.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) = Unit
+                override fun onViewDetachedFromWindow(v: View) {
+                    if (activeBannerView === v) dismissInternal()
+                }
+            })
             decor.addView(row, lp)
             activeContainer = decor
             activeBannerView = row

@@ -65,6 +65,7 @@ object CrashLogStore {
         return trimmed.joinToString(ENTRY_SEPARATOR)
     }
 
+    @Synchronized
     fun recordThrowableToFile(file: File, threadName: String, throwable: Throwable, timestampMs: Long = System.currentTimeMillis()) {
         val sw = StringWriter()
         throwable.printStackTrace(PrintWriter(sw))
@@ -75,7 +76,20 @@ object CrashLogStore {
         val prev = if (file.exists()) runCatching { file.readText() }.getOrDefault("") else ""
         val next = appendEntry(prev, clean, MAX_CRASH_ENTRIES)
         file.parentFile?.let { if (!it.exists()) it.mkdirs() }
-        file.writeText(next)
+        val tmp = File(file.parentFile, "${file.name}.tmp")
+        tmp.writeText(next)
+        tmp.setReadable(false, false)
+        tmp.setReadable(true, true)
+        tmp.setWritable(false, false)
+        tmp.setWritable(true, true)
+        if (!tmp.renameTo(file)) {
+            file.writeText(next)
+            file.setReadable(false, false)
+            file.setReadable(true, true)
+            file.setWritable(false, false)
+            file.setWritable(true, true)
+            runCatching { tmp.delete() }
+        }
     }
 
     fun readLogs(context: Context): List<String> {
