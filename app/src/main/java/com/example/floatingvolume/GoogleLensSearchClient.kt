@@ -584,7 +584,7 @@ class GoogleLensSearchClient(
                 }
                 pendingFileCallback?.onReceiveValue(null)
                 pendingFileCallback = null
-                filePathCallback.onReceiveValue(null)
+                filePathCallback?.onReceiveValue(null)
                 return false
             }
         }

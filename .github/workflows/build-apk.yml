@@ -55,7 +55,7 @@ jobs:
             git -C app/src/main/cpp/llama.cpp fetch --depth 1 origin "$LLAMA_CPP_SHA"
             git -C app/src/main/cpp/llama.cpp checkout "$LLAMA_CPP_SHA"
           else
-            echo "::warning::vars.LLAMA_CPP_SHA not configured; cloning default HEAD (--depth 1). Pin vars.LLAMA_CPP_SHA to a post-b9700 commit (CVE-2026-70638) for reproducible secure builds."
+            echo "Note: vars.LLAMA_CPP_SHA not configured; cloning default HEAD (--depth 1). Pin vars.LLAMA_CPP_SHA to a post-b9700 commit (CVE-2026-70638) for reproducible secure builds."
             git clone --depth 1 https://github.com/ggml-org/llama.cpp.git app/src/main/cpp/llama.cpp
           fi
 
@@ -72,7 +72,7 @@ jobs:
             git -C app/src/full/cpp/whisper_asr/whisper.cpp fetch --depth 1 origin "$WHISPER_CPP_SHA"
             git -C app/src/full/cpp/whisper_asr/whisper.cpp checkout "$WHISPER_CPP_SHA"
           else
-            echo "::warning::vars.WHISPER_CPP_SHA not set; cloning tagged whisper.cpp v1.7.4 (--depth 1)."
+            echo "Note: vars.WHISPER_CPP_SHA not set; cloning tagged whisper.cpp v1.7.4 (--depth 1)."
             git clone --depth 1 --branch v1.7.4 https://github.com/ggml-org/whisper.cpp.git app/src/full/cpp/whisper_asr/whisper.cpp
           fi
           CMAKE_BIN="$ANDROID_HOME/cmake/3.22.1/bin/cmake"
@@ -192,7 +192,7 @@ jobs:
           if expected:
               assert digest == expected, f"SHA-256 mismatch: expected {expected}, got {digest}"
           else:
-              print("::warning::vars.SHERPA_ONNX_AAR_SHA256 not set; pin this digest for reproducible builds.")
+              print("Note: vars.SHERPA_ONNX_AAR_SHA256 not set; pin this digest for reproducible builds.")
           PY
               then
                 DOWNLOADED=1
