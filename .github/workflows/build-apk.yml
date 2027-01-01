@@ -144,6 +144,7 @@ jobs:
                       and str(it.get("path", "")).endswith(".aar")
                       and "tts" not in str(it.get("path", "")).lower()
                       and "static" not in str(it.get("path", "")).lower()
+                      and "rknn" not in str(it.get("path", "")).lower()
                   ]
                   aars.sort(key=semver_key, reverse=True)
                   for p in aars[:3]:
@@ -156,7 +157,7 @@ jobs:
               for rel in releases if isinstance(releases, list) else []:
                   for asset in rel.get("assets", []):
                       name = asset.get("name", "")
-                      if name.endswith(".aar") and "tts" not in name.lower():
+                      if name.endswith(".aar") and "tts" not in name.lower() and "rknn" not in name.lower():
                           urls.append(asset["browser_download_url"])
           except Exception:
               pass
@@ -376,7 +377,7 @@ jobs:
             echo "=== Checking $apk ==="
             "$BT/zipalign" -v -c -P 16 4 "$apk" > /dev/null
             TMP=$(mktemp -d)
-            unzip -q -o "$apk" 'lib/arm64-v8a/*.so' -d "$TMP" || true
+            unzip -l "$apk" 'lib/arm64-v8a/*.so' > /dev/null 2>&1 && unzip -q -o "$apk" 'lib/arm64-v8a/*.so' -d "$TMP" || true
             python3 - "$READELF" "$TMP" <<'PY'
           import pathlib, re, subprocess, sys
           readelf, root = sys.argv[1], pathlib.Path(sys.argv[2])
@@ -385,6 +386,8 @@ jobs:
               "libjnidispatch.so",
               "libonnxruntime",
               "libsherpa-onnx",
+              "librknnrt",
+              "libicing",
               "libc++_shared.so",
               "libtensorflowlite",
               "liblitert",
